@@ -242,6 +242,7 @@ cat > "$TD/transports.c" << 'EOF'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <linux/stat.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -506,7 +507,10 @@ static void *stat_hammer(void *arg) {
 
 /* Exec a crafted ELF and demand a clean exit (42) or a clean rejection
  * (126/127).  A signal, or a loader that never returns, is a failure. */
-static int run_evil_image(const unsigned char *img, size_t len) {
+/* mode: 1 = any clean exit (42/126/127); 2 = must execute (exit 42);
+ * 3 = must be rejected without running (exit 126/127).  A signal, or a loader
+ * that never returns, always fails. */
+static int run_evil_image_mode(const unsigned char *img, size_t len, int mode) {
     int f = open("/work/evil", O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (f < 0) return 1;
     if (write(f, img, len) != (ssize_t)len) { close(f); return 1; }
@@ -522,11 +526,17 @@ static int run_evil_image(const unsigned char *img, size_t len) {
     int wst = 0;
     if (pid > 0 && waitpid(pid, &wst, 0) == pid && WIFEXITED(wst)) {
         int rc = WEXITSTATUS(wst);
-        if (rc == 42 || rc == 126 || rc == 127) bad = 0;
+        if (mode == 2) bad = (rc != 42);
+        else if (mode == 3) bad = (rc != 126 && rc != 127);
+        else bad = (rc != 42 && rc != 126 && rc != 127);
     }
     alarm(0);
     unlink("/work/evil");
     return bad;
+}
+
+static int run_evil_image(const unsigned char *img, size_t len) {
+    return run_evil_image_mode(img, len, 1);
 }
 
 static volatile int g_churn_stop;
@@ -771,7 +781,7 @@ int main(int argc, char **argv) {
             code[0] = 0xd2800540;
             code[1] = 0xd2800bc8;
             code[2] = 0xd4000001;
-            if (run_evil_image(img, sizeof img)) return 60;
+            if (run_evil_image_mode(img, sizeof img, 2)) return 60;
         }
         /* (d) PT_LOAD claiming more file bytes than the file has: mapping it
          * would SIGBUS on the first read past EOF. */
@@ -799,7 +809,7 @@ int main(int argc, char **argv) {
             code[0] = 0xd2800540;
             code[1] = 0xd2800bc8;
             code[2] = 0xd4000001;
-            if (run_evil_image(img, sizeof img)) return 61;
+            if (run_evil_image_mode(img, sizeof img, 3)) return 61;
         }
         printf("EVILELF_OK\n");
         return 0;
@@ -853,8 +863,10 @@ int main(int argc, char **argv) {
         t2[n2] = '\0';
         if (strcmp(t1, t2) != 0) return 73;
         /* /proc/self/root/... must not fall through to the host rootfs */
+        errno = 0;
         int h = open("/proc/self/root/etc/hostname", O_RDONLY);
         if (h >= 0) { close(h); return 74; }
+        if (errno != ENOENT && errno != EACCES) return 89;
         /* O_PATH /proc/self/root must resolve to the guest root, never the
          * host one: the rootfs marker opens, a host-only path does not. */
         int hp = open("/proc/self/root", O_PATH);
@@ -862,8 +874,15 @@ int main(int argc, char **argv) {
         int mk = openat(hp, "etc_file", O_RDONLY);
         if (mk < 0) { close(hp); return 76; }
         close(mk);
+        errno = 0;
         int hx = openat(hp, "data/data/com.termux/files/home/.fp_host_marker", O_RDONLY);
         if (hx >= 0) { close(hx); close(hp); return 77; }
+        if (errno != ENOENT) { close(hp); return 90; }
+        /* the fd must name the guest root, and the virtual link must be "/" */
+        char fdl[64], tgt[8];
+        snprintf(fdl, sizeof fdl, "/proc/self/fd/%d", hp);
+        ssize_t tl = readlink(fdl, tgt, sizeof tgt - 1);
+        if (tl != 1 || tgt[0] != '/') { close(hp); return 91; }
         close(hp);
         /* A dirfd-relative spelling must be guarded like the syscall argument:
          * /proc/<pid>/root is the host root, while plain /proc files stay
@@ -894,6 +913,14 @@ int main(int argc, char **argv) {
         if (fstatat(AT_FDCWD, "/proc/self/root", &lst, AT_SYMLINK_NOFOLLOW) != 0)
             return 80;
         if (!S_ISLNK(lst.st_mode)) return 81;
+        if (lst.st_size != 1) return 92;          /* the target is "/" */
+        if (lst.st_ino == 0 || lst.st_dev == 0) return 93;
+        struct statx stx;
+        if (syscall(SYS_statx, AT_FDCWD, "/proc/self/root", AT_SYMLINK_NOFOLLOW,
+                    STATX_BASIC_STATS, &stx) != 0) return 94;
+        if (!S_ISLNK(stx.stx_mode)) return 95;
+        if ((stx.stx_mask & 0x31f) != 0x31f) return 96;
+        if (stx.stx_size != 1 || stx.stx_ino == 0) return 97;
         /* an inherited dirfd outside the rootfs must not be reachable through
          * its /proc spelling either (fd 3 comes from the launcher) */
         int via = open("/proc/self/fd/3/.fp_host_marker", O_RDONLY);
@@ -902,11 +929,15 @@ int main(int argc, char **argv) {
         snprintf(tp, sizeof tp,
                  "/proc/self/task/%d/root/data/data/com.termux/files/home/.fp_host_marker",
                  (int)syscall(SYS_gettid));
+        errno = 0;
         int ht = open(tp, O_PATH);
         if (ht >= 0) { close(ht); return 78; }
+        if (errno != EACCES && errno != ENOENT) return 98;
+        errno = 0;
         int ht2 = open("/proc/thread-self/root/data/data/com.termux/files/home/.fp_host_marker",
                        O_PATH);
         if (ht2 >= 0) { close(ht2); return 79; }
+        if (errno != EACCES && errno != ENOENT) return 99;
         printf("PROCSELF_OK(%s)\n", t1);
         return 0;
     }
