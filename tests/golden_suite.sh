@@ -923,8 +923,8 @@ int main(int argc, char **argv) {
         if (vb2 < 0) { close(vd); return 108; }
         close(vb2);
         close(vd);
-        /* a synthetic /tmp dirfd (FP_TMP_DIR outside the rootfs) keeps its
-         * guest name through the fd/N spelling as well */
+        /* /tmp resolves through an external FP_TMP_DIR (outside the rootfs);
+         * the fd/N spelling must reach the same file as openat on that fd */
         int td = open("/tmp", O_RDONLY | O_DIRECTORY);
         if (td < 0) return 103;
         int tmf = openat(td, "fdn_chk", O_WRONLY | O_CREAT | O_TRUNC, 0644);
