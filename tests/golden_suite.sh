@@ -894,8 +894,32 @@ int main(int argc, char **argv) {
         if (bad >= 0) { close(bad); close(pd); return 84; }
         int good = openat(pd, "status", O_RDONLY);
         if (good < 0) { close(pd); return 85; }
+        char szb[512], szb2[512];
+        ssize_t gb = read(good, szb, sizeof szb);
         close(good);
+        if (gb <= 0) { close(pd); return 101; }
+        /* the fd/N spelling of the same descriptor must agree with openat */
+        char pdp[64];
+        snprintf(pdp, sizeof pdp, "/proc/self/fd/%d/status", pd);
+        int good2 = open(pdp, O_RDONLY);
+        if (good2 < 0) { close(pd); return 100; }
+        ssize_t gb2 = read(good2, szb2, sizeof szb2);
+        close(good2);
+        if (gb2 != gb || memcmp(szb, szb2, (size_t)gb) != 0) { close(pd); return 102; }
         close(pd);
+        /* a synthetic /tmp dirfd (FP_TMP_DIR outside the rootfs) keeps its
+         * guest name through the fd/N spelling as well */
+        int td = open("/tmp", O_RDONLY | O_DIRECTORY);
+        if (td < 0) return 103;
+        int tmf = openat(td, "fdn_chk", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (tmf < 0) { close(td); return 104; }
+        close(tmf);
+        char tdp[64];
+        snprintf(tdp, sizeof tdp, "/proc/self/fd/%d/fdn_chk", td);
+        int tmo = open(tdp, O_RDONLY);
+        if (tmo < 0) { close(td); return 105; }
+        close(tmo);
+        close(td);
         /* /proc/self/fd/<N>/<rest> must resolve the descriptor in guest space */
         int mf = open("/work/marker_sub", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (mf < 0) return 86;
@@ -1187,7 +1211,7 @@ out=$("$FP" -0 -L -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system
 pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
 
 echo HOST > "$HOME/.fp_host_marker"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself 3<"$HOME")
+out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself 3<"$HOME")
 rm -f "$HOME/.fp_host_marker"
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)

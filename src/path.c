@@ -194,6 +194,7 @@ void fp_virtual_root_set(const char *root) {
     }
     if (locked)
         __atomic_store_n(&g_vroot_wowner, my_tid, __ATOMIC_RELEASE);
+    fp_dircache_invalidate();
     uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
     fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1038,6 +1039,15 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             }
                             if (*q != '\0') return -FP_ENOENT;
                             if (++symlinks > 40) return -FP_ELOOP;
+                            /* A tracked directory keeps its guest identity even
+                             * when its host target is a scratch dir. */
+                            {
+                                char vg[FP_PATH_MAX];
+                                if (fp_vdir_guest((int)fdnum, vg, sizeof(vg))) {
+                                    fp_strcpy(cur_guest, vg);
+                                    continue;
+                                }
+                            }
                             if (fp_guest_to_host(cur_guest, cur_host) < 0)
                                 return -FP_ENOENT;
                             long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
@@ -1049,8 +1059,15 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                                             FP_PATH_MAX - 1);
                             if (ln <= 0) return ln < 0 ? (int)ln : -FP_ENOENT;
                             s->scratch2[ln] = '\0';
-                            if (fp_detranslate_path(s->scratch2, cur_guest) < 0)
-                                return -FP_EACCES;
+                            if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
+                                /* Same compat mapping the dirfd argument uses,
+                                 * so both spellings of one descriptor agree. */
+                                char mapped[FP_PATH_MAX];
+                                const char *mg = compat_guest_for_host(
+                                    s->scratch2, mapped, sizeof(mapped));
+                                if (!mg) return -FP_EACCES;
+                                fp_strcpy(cur_guest, mapped);
+                            }
                             continue;
                         }
                     }

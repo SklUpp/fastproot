@@ -328,6 +328,28 @@ static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint6
 /* A duplicated descriptor shares the file description, so it must keep the
  * same guest identity: otherwise a synthetic dir would leak the host tmp_dir
  * listing and a tracked dir would lose every bind entry on the duplicate. */
+/* Guest name of a tracked directory fd, if the number still names the same
+ * object; lets the path walker resolve /proc/self/fd/<N>/<rest> for synthetic
+ * and bound-parent directories. */
+int fp_vdir_guest(int fd, char *out, size_t out_sz) {
+    int rc = 0;
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
+        while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+        if (g_vdirs[i].used && g_vdirs[i].fd == fd && g_vdirs[i].guest[0]) {
+            uint64_t dev = 0, ino = 0;
+            if (vdir_fd_identity(fd, &dev, &ino) == 0 &&
+                dev == g_vdirs[i].dev && ino == g_vdirs[i].ino) {
+                fp_snprintf(out, out_sz, "%s", g_vdirs[i].guest);
+                rc = 1;
+            }
+        }
+        __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+        if (rc) break;
+    }
+    return rc;
+}
+
 static void vdir_alias(int oldfd, int newfd) {
     char guest[256];
     int syn = 0, found = 0;

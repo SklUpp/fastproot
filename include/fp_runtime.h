@@ -62,6 +62,7 @@ int fp_guest_to_host(const char *guest_path, char *host_out);
 int fp_detranslate_path(const char *host_path, char *guest_out);
 int fp_is_mountpoint(const char *guest_path);
 int fp_proc_escape_subpath(const char *guest_path);
+int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
 /* Trap & dispatch (trap.c) */
