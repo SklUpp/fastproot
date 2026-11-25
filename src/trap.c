@@ -177,7 +177,7 @@ static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *ad
     return 0;
 }
 
-#define FP_MAX_VDIRS 16
+#define FP_MAX_VDIRS 64
 typedef struct {
     volatile uint32_t lock;
     int fd;
@@ -185,6 +185,7 @@ typedef struct {
     uint8_t synthetic;
     uint8_t kernel_eof;
     uint32_t emitted;
+    uint64_t eof_pos;
     char guest[256];
 } FpVdirSlot;
 
@@ -250,6 +251,7 @@ static void vdir_clear(int fd) {
                 g_vdirs[i].synthetic = 0;
                 g_vdirs[i].kernel_eof = 0;
                 g_vdirs[i].emitted = 0;
+                g_vdirs[i].eof_pos = 0;
                 g_vdirs[i].guest[0] = '\0';
                 if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
             }
@@ -286,7 +288,7 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
  * intercepted, so a second listing pass sees only the kernel part. */
 #define FP_SYNTH_BASE 0x7fff0000ULL
 
-static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done) {
+static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint64_t eof_pos) {
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (g_vdirs[i].fd == fd) {
             while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
@@ -294,11 +296,38 @@ static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done) {
                 g_vdirs[i].emitted = emitted;
                 g_vdirs[i].kernel_eof = (uint8_t)kernel_eof;
                 g_vdirs[i].done = (uint8_t)done;
+                g_vdirs[i].eof_pos = eof_pos;
             }
             __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
             break;
         }
     }
+}
+
+/* A duplicated descriptor shares the file description, so it must keep the
+ * same guest identity: otherwise a synthetic dir would leak the host tmp_dir
+ * listing and a tracked dir would lose every bind entry on the duplicate. */
+static void vdir_alias(int oldfd, int newfd) {
+    char guest[256];
+    int syn = 0, found = 0;
+    guest[0] = '\0';
+    if (oldfd >= 0 &&
+        ((oldfd < 64 && (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << oldfd))) ||
+         (oldfd >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))) {
+        for (int i = 0; i < FP_MAX_VDIRS; i++) {
+            if (g_vdirs[i].fd != oldfd) continue;
+            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+            if (g_vdirs[i].fd == oldfd) {
+                fp_strcpy(guest, g_vdirs[i].guest);
+                syn = g_vdirs[i].synthetic;
+                found = 1;
+            }
+            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    if (found) vdir_register(newfd, guest, syn);
+    else vdir_clear(newfd);
 }
 
 static long handle_getdents64(int fd, void *buf, size_t sz) {
@@ -307,6 +336,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     int already_done = 0;
     int kernel_eof = 0;
     uint32_t emitted = 0;
+    uint64_t eof_pos = 0;
     dir_guest[0] = 0;
 
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
@@ -318,6 +348,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                 already_done = g_vdirs[i].done;
                 kernel_eof = g_vdirs[i].kernel_eof;
                 emitted = g_vdirs[i].emitted;
+                eof_pos = g_vdirs[i].eof_pos;
             }
             __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
             break;
@@ -329,13 +360,27 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (r < 0) { vdir_clear(fd); return r; }
         return r;
     }
+    if (!is_syn && (kernel_eof || already_done)) {
+        /* A seek/rewind moves f_pos away from the position where the kernel
+         * reported EOF; restart the whole listing then.  Kernels that reset a
+         * directory's f_pos to 0 at EOF make this indistinguishable from a
+         * rewind, so a second pass may still come back empty there. */
+        long pos = fp_sc3(FP_NR_lseek, fd, 0, 0 /* SEEK_CUR */);
+        if (pos >= 0 && (uint64_t)pos != eof_pos) {
+            emitted = 0;
+            already_done = 0;
+            kernel_eof = 0;
+        }
+    }
     if (already_done) return 0;
     if (!is_syn && !kernel_eof) {
         long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
         if (r < 0) { vdir_clear(fd); return r; }
         if (r > 0) return r;
         kernel_eof = 1;
-        vdir_store(fd, emitted, 1, 0);
+        long pos = fp_sc3(FP_NR_lseek, fd, 0, 0 /* SEEK_CUR */);
+        eof_pos = pos > 0 ? (uint64_t)pos : 0;
+        vdir_store(fd, emitted, 1, 0, eof_pos);
     }
 
     size_t dlen = fp_strlen(dir_guest);
@@ -433,7 +478,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         cursor++;
     }
 
-    vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1);
+    vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos);
     return (long)out_off;
 }
 
@@ -543,8 +588,34 @@ static int fp_maps_range_shared(uintptr_t start, size_t len) {
     return shared;
 }
 
+/* /proc/self/{root,cwd,fd/N} (and the pid variants) are resolved in guest
+ * space by the path walk; passing a sub-path through to the host would expose
+ * files outside the rootfs. */
+static int proc_escape_subpath(const char *p) {
+    /* Only "root" escapes: /proc/self/cwd is this process's own cwd (identical
+     * on the host) and /proc/self/fd/N is the same descriptor. */
+    static const char *const tails[1] = { "root/" };
+    const char *base = NULL;
+    if (fp_strncmp(p, "/proc/self/", 11) == 0) {
+        base = p + 11;
+    } else if (fp_strncmp(p, "/proc/thread-self/", 18) == 0) {
+        base = p + 18;
+    } else if (fp_strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
+        const char *q = p + 6;
+        while (*q >= '0' && *q <= '9') q++;
+        if (*q == '/') base = q + 1;
+    }
+    if (!base) return 0;
+    for (int i = 0; i < 1; i++) {
+        size_t tl = fp_strlen(tails[i]);
+        if (fp_strncmp(base, tails[i], tl) == 0) return 1;
+    }
+    return 0;
+}
+
 static int android_compat_host_override(const char *guest_path, char *out_host) {
     if (!g_cfg->android_compat) return 0;
+    if (proc_escape_subpath(guest_path)) return 0;
     if (g_cfg->linkerconfig_file[0] && fp_strcmp(guest_path, "/linkerconfig/ld.config.txt") == 0) {
         fp_strcpy(out_host, g_cfg->linkerconfig_file);
         return 1;
@@ -664,7 +735,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long r = fp_sc1(FP_NR_dup, a0);
         if (r >= 0) {
             if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
-            vdir_clear((int)r);
+            vdir_alias((int)a0, (int)r);
             fp_fdcache_drop_dirfd((int)r);
         }
         return r;
@@ -674,7 +745,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long r = fp_sc3(FP_NR_dup3, a0, a1, a2);
         if (r >= 0) {
             if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
-            vdir_clear((int)r);
+            vdir_alias((int)a0, (int)r);
             fp_fdcache_drop_dirfd((int)r);
         }
         return r;
@@ -684,7 +755,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
         if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC)) {
             if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
-            vdir_clear((int)r);
+            vdir_alias((int)a0, (int)r);
             fp_fdcache_drop_dirfd((int)r);
         }
         return r;

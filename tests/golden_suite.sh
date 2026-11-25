@@ -500,8 +500,156 @@ static void *stat_hammer(void *arg) {
     return NULL;
 }
 
+
+static volatile int g_churn_stop;
+static void *churn_thread(void *arg) {
+    (void)arg;
+    while (!g_churn_stop) {
+        chdir("/work");
+        chdir("/system/bin");
+    }
+    return NULL;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "child") == 0) return 7;
+
+    /* 14. dup of a synthetic bind-parent directory keeps its guest view */
+    if (argc > 1 && strcmp(argv[1], "dupdir") == 0) {
+        int dfd = open("/virt", O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) return 90;
+        int dupfd = dup(dfd);
+        if (dupfd < 0) return 91;
+        char b[512];
+        int seen_b = 0, leaked = 0, iters = 0;
+        for (;;) {
+            long r = syscall(SYS_getdents64, dupfd, b, sizeof b);
+            if (r < 0) return 92;
+            if (r == 0) break;
+            if (++iters > 100) return 93;
+            for (long off = 0; off < r;) {
+                unsigned short reclen;
+                memcpy(&reclen, b + off + 16, sizeof reclen);
+                if (reclen < 24 || off + reclen > r) return 94;
+                const char *name = b + off + 19;
+                if (strcmp(name, "b") == 0) seen_b = 1;
+                if (strncmp(name, ".fp-", 4) == 0) leaked = 1;
+                off += reclen;
+            }
+        }
+        close(dupfd);
+        close(dfd);
+        if (leaked) return 95;
+        if (!seen_b) return 96;
+        printf("DUPDIR_OK\n");
+        return 0;
+    }
+
+    /* 15. wrapper-overflow ELF headers must be rejected, not dereferenced */
+    if (argc > 1 && strcmp(argv[1], "evilelf") == 0) {
+        /* (a) e_phoff arithmetic wrap through the mprotect scan path */
+        {
+            void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) return 58;
+            memset(m, 0, 4096);
+            unsigned char *p = m;
+            p[0] = 0x7f; p[1] = 'E'; p[2] = 'L'; p[3] = 'F';
+            p[4] = 2; p[5] = 1;
+            *(unsigned short *)(p + 16) = 2;            /* e_type = ET_EXEC */
+            *(unsigned short *)(p + 18) = 183;          /* EM_AARCH64 */
+            *(unsigned long *)(p + 32) = ~0UL - 55;     /* e_phoff wraps */
+            *(unsigned short *)(p + 52) = 56;           /* e_phentsize */
+            *(unsigned short *)(p + 54) = 1;            /* e_phnum */
+            if (mprotect(m, 4096, PROT_READ | PROT_EXEC) != 0) return 58;
+            if (mprotect(m, 4096, PROT_READ | PROT_WRITE) != 0) return 58;
+            munmap(m, 4096);
+        }
+        /* (b) PT_NOTE far beyond every PT_LOAD must be skipped on exec */
+        {
+            static unsigned char img[8192] __attribute__((aligned(8)));
+            memset(img, 0, sizeof img);
+            unsigned char *p = img;
+            p[0] = 0x7f; p[1] = 'E'; p[2] = 'L'; p[3] = 'F';
+            p[4] = 2; p[5] = 1;
+            *(unsigned short *)(p + 16) = 2;             /* ET_EXEC */
+            *(unsigned short *)(p + 18) = 183;
+            *(unsigned long *)(p + 24) = 0x1000;         /* e_entry */
+            *(unsigned long *)(p + 32) = 64;             /* e_phoff */
+            *(unsigned short *)(p + 52) = 56;
+            *(unsigned short *)(p + 54) = 2;
+            unsigned char *ph = p + 64;
+            *(unsigned int *)(ph + 0) = 1;               /* PT_LOAD */
+            *(unsigned int *)(ph + 4) = 5;               /* R|X */
+            *(unsigned long *)(ph + 8) = 0x1000;         /* p_offset */
+            *(unsigned long *)(ph + 16) = 0x1000;        /* p_vaddr */
+            *(unsigned long *)(ph + 32) = 0x100;         /* p_filesz */
+            *(unsigned long *)(ph + 40) = 0x100;         /* p_memsz */
+            ph += 56;
+            *(unsigned int *)(ph + 0) = 4;               /* PT_NOTE */
+            *(unsigned long *)(ph + 8) = 0x2000;         /* p_offset */
+            *(unsigned long *)(ph + 16) = 0x400000000UL; /* p_vaddr: unmapped */
+            *(unsigned long *)(ph + 32) = 12;
+            *(unsigned long *)(ph + 40) = 12;
+            /* exit_group(42) at vaddr 0x1000 */
+            unsigned int *code = (unsigned int *)(img + 0x1000);
+            code[0] = 0xd2800540;  /* mov  x0, #42 */
+            code[1] = 0xd2800bc8;  /* mov  x8, #94 */
+            code[2] = 0xd4000001;  /* svc  #0 */
+            int f = open("/work/evil", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+            if (f < 0) return 59;
+            if (write(f, img, sizeof img) != (ssize_t)sizeof img) return 59;
+            close(f);
+            pid_t pid = fork();
+            if (pid == 0) {
+                char *av[] = { "/work/evil", NULL };
+                execve("/work/evil", av, (char *[]){ NULL });
+                _exit(126);
+            }
+            int wst = 0;
+            if (waitpid(pid, &wst, 0) != pid) return 59;
+            /* Either the loader accepts it and runs exit_group(42), or it
+             * rejects the image cleanly.  A signal (e.g. SIGSEGV on the bogus
+             * PT_NOTE address) is the failure this guards against. */
+            if (!WIFEXITED(wst)) return 59;
+            if (WEXITSTATUS(wst) != 42 && WEXITSTATUS(wst) != 126 && WEXITSTATUS(wst) != 127)
+                return 59;
+            unlink("/work/evil");
+        }
+        printf("EVILELF_OK\n");
+        return 0;
+    }
+
+    /* 16. fork() while another thread is inside the cwd seqlock writer: the
+     *     child must never spin inside the SIGSYS handler. */
+    if (argc > 1 && strcmp(argv[1], "forkchdir") == 0) {
+        pthread_t th;
+        g_churn_stop = 0;
+        alarm(20);
+        if (pthread_create(&th, NULL, churn_thread, NULL) != 0) return 84;
+        for (int i = 0; i < 3000; i++) {
+            pid_t p = fork();
+            if (p < 0) { g_churn_stop = 1; pthread_join(th, NULL); return 85; }
+            if (p == 0) {
+                char cw[512];
+                if (!getcwd(cw, sizeof cw)) _exit(86);
+                struct stat st;
+                if (stat("/work", &st) != 0) _exit(87);
+                _exit(0);
+            }
+            int wst = 0;
+            if (waitpid(p, &wst, 0) != p) { g_churn_stop = 1; pthread_join(th, NULL); return 88; }
+            if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+                g_churn_stop = 1;
+                pthread_join(th, NULL);
+                return 89;
+            }
+        }
+        g_churn_stop = 1;
+        pthread_join(th, NULL);
+        alarm(0);
+        printf("FORKCHDIR_OK\n");
+        return 0;
+    }
 
     /* 11. zero-bind /proc: /proc/self/<sub> passthrough + thread-self parity */
     if (argc > 1 && strcmp(argv[1], "procself") == 0) {
@@ -516,6 +664,9 @@ int main(int argc, char **argv) {
         if (n2 <= 0) return 72;
         t2[n2] = '\0';
         if (strcmp(t1, t2) != 0) return 73;
+        /* /proc/self/root/... must not fall through to the host rootfs */
+        int h = open("/proc/self/root/etc/hostname", O_RDONLY);
+        if (h >= 0) { close(h); return 74; }
         printf("PROCSELF_OK(%s)\n", t1);
         return 0;
     }
@@ -768,6 +919,12 @@ out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)
 [ "$out" = "DIRENTS_OK" ] || fail "tiny-buffer getdents got: $out"
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges dupdir)
+[ "$out" = "DUPDIR_OK" ] || fail "dup of synthetic dir got: $out"
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges evilelf)
+[ "$out" = "EVILELF_OK" ] || fail "crafted ELF headers got: $out"
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges forkchdir)
+[ "$out" = "FORKCHDIR_OK" ] || fail "fork during chdir got: $out"
 pass "zero-bind /proc/self/<sub> + tiny-buffer getdents + low-stack clone"
 
 echo "=== [4/6] Alpine (musl) & Debian (glibc + dpkg + apt-get) ==="

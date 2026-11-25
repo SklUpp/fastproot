@@ -66,30 +66,28 @@ void fp_locks_reset_after_fork(void) {
     }
     uint32_t cs = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED);
     if (cs & 1U) {
-        /* A writer was mid-copy: the buffer may be torn and the fork did not
-         * change the host cwd, so rebuild the guest cwd from it instead of
-         * blessing garbage. */
+        /* A writer was mid-copy and its thread does not exist in the child: the
+         * lock can never be released here, so repair the buffer directly (a CAS
+         * would spin forever) and publish it with an even sequence. */
         char host[FP_PATH_MAX];
         char guest[FP_PATH_MAX];
         long n = fp_sc3(FP_NR_getcwd, (long)host, sizeof(host), 0);
+        /* fork() does not change the host cwd, so it is a valid source. */
         if (n > 0 && fp_detranslate_path(host, guest) == 0) {
-            fp_cwd_set(guest);
+            fp_strcpy(g_state.guest_cwd, guest);
         } else {
             fp_memcpy(g_state.guest_cwd, "/", 2);
-            __atomic_store_n(&g_cwd_seq, cs + 1U, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&g_cwd_seq, (cs & ~1U) + 2U, __ATOMIC_RELEASE);
     }
     uint32_t vs = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED);
     if (vs & 1U) {
-        /* The pre-fork value is gone; a torn vroot would mis-resolve every
-         * path, so fall back to the configured one. */
-        const char *vr = (g_cfg && g_cfg->rootfs[0]) ? g_cfg->rootfs : "/";
-        if (fp_strcmp(vr, "/") == 0) {
-            fp_memcpy(g_virtual_root, "/", 2);
-            __atomic_store_n(&g_vroot_seq, vs + 1U, __ATOMIC_RELEASE);
-        } else {
-            fp_virtual_root_set(vr);
-        }
+        /* Same dead-writer situation.  The guest-visible chroot prefix cannot be
+         * recovered (a host rootfs path here would double-prefix guest paths),
+         * so fall back to "/" and let later chroot() calls restore it. */
+        fp_memcpy(g_virtual_root, "/", 2);
+        __atomic_store_n(&g_vroot_seq, (vs & ~1U) + 2U, __ATOMIC_RELEASE);
+        fp_dircache_invalidate();
     }
     for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
         uint32_t ds = __atomic_load_n(&g_dircache[i].seq, __ATOMIC_RELAXED);
@@ -100,27 +98,44 @@ void fp_locks_reset_after_fork(void) {
     }
 }
 
+/* Readers spin briefly on an odd sequence (writer inside its critical section).
+ * A guest signal handler that interrupts its own thread inside fp_cwd_set would
+ * never see it turn even, so after a bounded spin the (possibly torn) buffer is
+ * copied instead of hanging the guest. */
+#define FP_SEQ_SPIN 4096
+
 void fp_cwd_get(char *out, size_t out_sz) {
-    for (;;) {
+    for (int spins = 0;; spins++) {
         uint32_t s1 = __atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE);
-        if (s1 & 1U) continue;
+        if (s1 & 1U) {
+            if (spins < FP_SEQ_SPIN) continue;
+        } else {
+            size_t len = fp_strnlen(g_state.guest_cwd, out_sz - 1);
+            fp_memcpy(out, g_state.guest_cwd, len);
+            out[len] = '\0';
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE) == s1)
+                return;
+            if (spins < FP_SEQ_SPIN) continue;
+        }
         size_t len = fp_strnlen(g_state.guest_cwd, out_sz - 1);
         fp_memcpy(out, g_state.guest_cwd, len);
         out[len] = '\0';
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE) == s1)
-            return;
+        return;
     }
 }
 
 void fp_cwd_set(const char *cwd) {
-    /* Mask the initial load: an odd observation means another writer is inside
-     * its critical section, and (s & ~1) + 1 would equal the current value, so
-     * the CAS would "succeed" without acquiring the lock. */
-    uint32_t s = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED) & ~1U;
-    while (!__atomic_compare_exchange_n(&g_cwd_seq, &s, (s & ~1U) + 1U, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        s &= ~1U;
+    /* Odd = another writer is copying.  Retry with the value the failing CAS
+     * stored (which may be odd), but never feed that odd value into the CAS as
+     * the expected value: that would "acquire" the lock without owning it. */
+    uint32_t s;
+    for (;;) {
+        s = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED);
+        if (s & 1U) continue;
+        if (__atomic_compare_exchange_n(&g_cwd_seq, &s, s + 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     fp_strcpy(g_state.guest_cwd, cwd);
@@ -141,10 +156,13 @@ void fp_virtual_root_get(char *out, size_t out_sz) {
 }
 
 void fp_virtual_root_set(const char *root) {
-    uint32_t s = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED) & ~1U;
-    while (!__atomic_compare_exchange_n(&g_vroot_seq, &s, (s & ~1U) + 1U, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        s &= ~1U;
+    uint32_t s;
+    for (;;) {
+        s = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED);
+        if (s & 1U) continue;
+        if (__atomic_compare_exchange_n(&g_vroot_seq, &s, s + 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     char norm[FP_PATH_MAX];
@@ -469,8 +487,16 @@ void fp_fdcache_drop_dirfd(int fd) {
         int locked = 1;
         for (int tries = 0; tries < 8 && locked; tries++)
             locked = __atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0;
-        if (locked)
+        if (locked) {
+            /* Give-up: the number now belongs to the guest, so the key must stop
+             * matching (a later pin would resolve guest paths under it) and the
+             * pin must never be closed on our behalf (it may BE the guest fd).
+             * The cached descriptor itself is orphaned, not closed. */
+            e->epoch = 0;
+            e->hash = 0;
+            e->dirfd = -1;
             continue;
+        }
         if (e->dirfd == fd) {
             /* The guest now owns this number: never close it, just forget the pin. */
             e->dirfd = -1;

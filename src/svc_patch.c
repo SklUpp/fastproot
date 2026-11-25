@@ -340,8 +340,11 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
         int covered = 0;
         for (uint16_t j = 0; j < eh->e_phnum && !covered; j++) {
             if (ph[j].p_type != PT_LOAD) continue;
-            if (ph[i].p_vaddr >= ph[j].p_vaddr &&
-                ph[i].p_memsz <= ph[j].p_memsz - (ph[i].p_vaddr - ph[j].p_vaddr))
+            if (ph[i].p_vaddr < ph[j].p_vaddr) continue;
+            uint64_t off = ph[i].p_vaddr - ph[j].p_vaddr;
+            /* Bound the difference before subtracting, or a NOTE far beyond the
+             * LOAD wraps the comparison and "covers" an unmapped address. */
+            if (off <= ph[j].p_memsz && ph[i].p_memsz <= ph[j].p_memsz - off)
                 covered = 1;
         }
         if (!covered) continue;
@@ -396,10 +399,22 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
             if (rd == (long)sizeof(cache_buf) && cache_buf.magic == SVC_CACHE_MAGIC &&
                 cache_buf.flags == cache_flags && cache_buf.count > 0 && cache_buf.count <= MAX_SVC_SITES) {
                 int valid = 1;
-                for (uint32_t i = 0; i < cache_buf.count; i++) {
-                    uint32_t *site = (uint32_t *)(load_bias + cache_buf.offsets[i]);
-                    if (*site != AARCH64_SVC_0) { valid = 0; break; }
-                    sites[i].site = site;
+                for (uint32_t i = 0; i < cache_buf.count && valid; i++) {
+                    uint64_t off = cache_buf.offsets[i];
+                    int in_text = 0;
+                    for (uint16_t j = 0; j < eh->e_phnum; j++) {
+                        if (ph[j].p_type != PT_LOAD ||
+                            (ph[j].p_flags & (PF_X | PF_R)) != (PF_X | PF_R))
+                            continue;
+                        if (off >= ph[j].p_vaddr &&
+                            off + 4 <= ph[j].p_vaddr + ph[j].p_filesz) {
+                            in_text = 1;
+                            break;
+                        }
+                    }
+                    if (!in_text) { valid = 0; break; }
+                    sites[i].site = (uint32_t *)(load_bias + off);
+                    if (*sites[i].site != AARCH64_SVC_0) { valid = 0; break; }
                 }
                 if (valid) {
                     publish_sites(sites, cache_buf.count, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
@@ -463,7 +478,8 @@ void fp_svc_patch_range(uintptr_t start, size_t len, uint32_t prot) {
         p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F') {
         const Elf64_Ehdr *eh = (const Elf64_Ehdr *)p;
         if (eh->e_machine == EM_AARCH64 && eh->e_phoff > 0 &&
-            eh->e_phoff + (size_t)eh->e_phnum * sizeof(Elf64_Phdr) <= len) {
+            eh->e_phoff <= len &&
+            (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) <= (uint64_t)len - eh->e_phoff) {
             const Elf64_Phdr *ph = (const Elf64_Phdr *)(p + eh->e_phoff);
             size_t nsites = 0;
             uint64_t min_va = UINT64_MAX;
