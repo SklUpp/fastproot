@@ -744,6 +744,32 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
     return 0;
 }
 
+/* Shared tail of every open path: recoverable host errors may be a compat
+ * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
+ * vdir registration.  Kept in one place so openat's fast/slow paths and
+ * openat2 cannot drift. */
+static long open_tail(long res, int fl, long mode, FpScratch *s) {
+    int syn = 0;
+    if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
+        if (android_compat_host_override(s->guest1, s->host2)) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
+        } else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) &&
+                   fp_is_virtual_bind_parent(s->guest1)) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, fl, mode);
+            syn = 1;
+        }
+    }
+    if (res >= 0) {
+        if (res < FP_DIRFD_SAFE_SZ)
+            __atomic_store_n(&g_dirfd_safe[res],
+                             (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
+                             __ATOMIC_RELAXED);
+        if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
+        else vdir_clear((int)res);
+    }
+    return res;
+}
+
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (nr) {
     case FP_NR_open_tree:
@@ -1145,23 +1171,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
                 }
                 if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
-                    int syn = 0;
-                    if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
-                        if (android_compat_host_override(s->guest1, s->host2))
-                            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
-                        else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) && fp_is_virtual_bind_parent(s->guest1)) {
-                            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, a2, a3);
-                            syn = 1;
-                        }
-                    }
-                    if (res >= 0) {
-                        if (res < FP_DIRFD_SAFE_SZ)
-                            __atomic_store_n(&g_dirfd_safe[res],
-                                             (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
-                                             __ATOMIC_RELAXED);
-                        if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
-                        else vdir_clear((int)res);
-                    }
+                    res = open_tail(res, (int)a2, a3, s);
                     break;
                 }
             }
@@ -1176,7 +1186,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         } else {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, a2, a3);
         }
-        int syn = 0;
         if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) && special == FP_SPECIAL_NONE) {
             long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
                             (long)s->scratch, FP_PATH_MAX - 1);
@@ -1188,22 +1197,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 }
             }
         }
-        if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
-            if (android_compat_host_override(s->guest1, s->host2)) {
-                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
-            } else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) && fp_is_virtual_bind_parent(s->guest1)) {
-                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, a2, a3);
-                syn = 1;
-            }
-        }
-        if (res >= 0) {
-            if (res < FP_DIRFD_SAFE_SZ)
-                __atomic_store_n(&g_dirfd_safe[res],
-                                 (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
-                                 __ATOMIC_RELAXED);
-            if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
-            else vdir_clear((int)res);
-        }
+        res = open_tail(res, (int)a2, a3, s);
         break;
     }
     case FP_NR_openat2: {
@@ -1239,23 +1233,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 }
             }
         }
-        int syn = 0;
-        if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
-            if (android_compat_host_override(s->guest1, s->host2)) {
-                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, (long)how->flags, (long)how->mode);
-            } else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) && fp_is_virtual_bind_parent(s->guest1)) {
-                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, (long)how->flags, (long)how->mode);
-                syn = 1;
-            }
-        }
-        if (res >= 0) {
-            if (res < FP_DIRFD_SAFE_SZ)
-                __atomic_store_n(&g_dirfd_safe[res],
-                                 (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
-                                 __ATOMIC_RELAXED);
-            if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
-            else vdir_clear((int)res);
-        }
+        res = open_tail(res, (int)how->flags, (long)how->mode, s);
         break;
     }
 
