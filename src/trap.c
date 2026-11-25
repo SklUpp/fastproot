@@ -524,6 +524,32 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     return (long)out_off;
 }
 
+/* A no-follow walk of /proc/self/{root,cwd,exe} breaks before stat and hands
+ * back a special marker; the kernel would report a symlink there. */
+static int fill_special_link_stat(int special, struct fp_stat *st, char *tmp, size_t tmp_sz) {
+    const char *tgt;
+    if (special == FP_SPECIAL_PROC_ROOT) {
+        tgt = "/";
+    } else if (special == FP_SPECIAL_PROC_CWD) {
+        fp_cwd_get(tmp, tmp_sz);
+        tgt = tmp;
+    } else if (special == FP_SPECIAL_PROC_EXE) {
+        tgt = g_state.guest_exe[0] ? g_state.guest_exe : "";
+    } else {
+        return -1;
+    }
+    fp_memset(st, 0, sizeof(*st));
+    st->st_mode = FP_S_IFLNK | 0777;
+    st->st_nlink = 1;
+    st->st_size = (long)fp_strlen(tgt);
+    st->st_blksize = 4096;
+    st->st_dev = 1;
+    st->st_ino = (unsigned long)special;
+    st->st_uid = g_cfg->fake_id0 ? 0 : g_cfg->real_uid;
+    st->st_gid = g_cfg->fake_id0 ? 0 : g_cfg->real_gid;
+    return 0;
+}
+
 static void fill_virtual_dir_stat(struct fp_stat *st) {
     fp_memset(st, 0, sizeof(*st));
     st->st_mode = FP_S_IFDIR | 0755;
@@ -1223,6 +1249,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                                             s->host1, s->guest1, &special,
                                             a2 ? &cached_st : NULL, &cached_ok, &cached_rc, s);
             if (rc < 0) { res = rc; break; }
+            if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD &&
+                a2 && fill_special_link_stat(special, (struct fp_stat *)a2,
+                                             s->scratch, FP_PATH_MAX) == 0) {
+                res = 0;
+                break;
+            }
             if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
                 android_compat_host_override(s->guest1, s->host2)) {
                 res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, a2, a3);
@@ -1278,6 +1310,23 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             int rc = fp_translate_path((int)a0, upath, follow,
                                        s->host1, s->guest1, &special, s);
             if (rc < 0) { res = rc; break; }
+            if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD && a4) {
+                struct fp_stat lst;
+                if (fill_special_link_stat(special, &lst, s->scratch, FP_PATH_MAX) == 0) {
+                    struct fp_statx *stx = (struct fp_statx *)a4;
+                    fp_memset(stx, 0, sizeof(*stx));
+                    stx->stx_mask = 0x7ff;
+                    stx->stx_blksize = (uint32_t)lst.st_blksize;
+                    stx->stx_nlink = (uint32_t)lst.st_nlink;
+                    stx->stx_uid = lst.st_uid;
+                    stx->stx_gid = lst.st_gid;
+                    stx->stx_mode = (uint16_t)lst.st_mode;
+                    stx->stx_ino = lst.st_ino;
+                    stx->stx_size = (uint64_t)lst.st_size;
+                    res = 0;
+                    break;
+                }
+            }
             if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
                 android_compat_host_override(s->guest1, s->host2)) {
                 res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, a2, a3, a4);

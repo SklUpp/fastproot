@@ -31,6 +31,7 @@ static volatile uint32_t g_cwd_seq = 0;
  * and never needs the seqlock retry that used to lose the chroot prefix. */
 static char g_vroot_slot[2][FP_PATH_MAX] = { "/", "/" };
 static volatile uint32_t g_vroot_cur = 0;
+static volatile uint32_t g_vroot_wlock = 0;   /* writer serialisation only */
 
 static inline uint32_t fnv1a(const char *s, size_t n) {
     uint32_t h = 2166136261U;
@@ -84,8 +85,13 @@ void fp_locks_reset_after_fork(void) {
         }
         __atomic_store_n(&g_cwd_seq, (cs & ~1U) + 2U, __ATOMIC_RELEASE);
     }
-    /* The virtual root needs no repair: a half-copied slot is never published,
-     * so the child inherits the last committed prefix. */
+    /* The virtual root needs no data repair: a half-copied slot is never
+     * published, so the child inherits the last committed prefix.  Only the
+     * writer lock must be released, otherwise the child's next chroot() spins
+     * on a lock whose owner thread does not exist. */
+    uint32_t vw = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
+    if (vw & 1U)
+        __atomic_store_n(&g_vroot_wlock, (vw & ~1U) + 2U, __ATOMIC_RELEASE);
     for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
         uint32_t ds = __atomic_load_n(&g_dircache[i].seq, __ATOMIC_RELAXED);
         if (ds & 1U) {
@@ -151,10 +157,21 @@ void fp_virtual_root_set(const char *root) {
     fp_strcpy(norm, (root && root[0]) ? root : "/");
     size_t nl = fp_strlen(norm);
     while (nl > 1 && norm[nl - 1] == '/') norm[--nl] = '\0';
-    uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_RELAXED) & 1U;
+    /* Serialise writers: two chroots must not fill the same inactive slot or
+     * publish a value interleaved with the other's copy. */
+    uint32_t s;
+    for (;;) {
+        s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
+        if (s & 1U) continue;
+        if (__atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+    }
+    uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
     fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
     fp_dircache_invalidate();
 }
 static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
@@ -181,6 +198,27 @@ int fp_is_mountpoint(const char *guest_path) {
 /* /proc/<self|thread-self|tid>[/task/<tid>]/root reaches the host root unless
  * the guest view intercepts it; /proc/self/cwd and /proc/self/fd/N are the
  * process's own and stay pass-through. */
+/* Host directory a guest dirfd may legitimately point at: the rootfs itself,
+ * any bind host, or a compat namespace we expose anyway. */
+static int host_dir_exposed(const char *h) {
+    if (g_cfg->rootfs[0] && fp_strncmp(h, g_cfg->rootfs, g_cfg->rootfs_len) == 0)
+        return 1;
+    if (g_cfg->tmp_dir[0] && fp_strncmp(h, g_cfg->tmp_dir, fp_strlen(g_cfg->tmp_dir)) == 0)
+        return 1;
+    if (g_cfg->shm_dir[0] && fp_strncmp(h, g_cfg->shm_dir, fp_strlen(g_cfg->shm_dir)) == 0)
+        return 1;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (b->hlen && fp_strncmp(h, b->host, b->hlen) == 0) return 1;
+    }
+    static const char *const compat[] = { "/proc", "/dev", "/sys", "/apex", "/linkerconfig" };
+    for (size_t i = 0; i < sizeof(compat) / sizeof(compat[0]); i++) {
+        size_t n = fp_strlen(compat[i]);
+        if (fp_strncmp(h, compat[i], n) == 0 && (h[n] == '\0' || h[n] == '/')) return 1;
+    }
+    return 0;
+}
+
 int fp_proc_escape_subpath(const char *p) {
     const char *base = NULL;
     if (fp_strncmp(p, "/proc/self/", 11) == 0) {
@@ -823,9 +861,19 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
             return (int)n;
         s->scratch2[n] = '\0';
         if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-            /* A dirfd outside the rootfs and outside every bind (e.g. one
-             * minted from /proc/self/root) must not become a host window. */
-            return -FP_EACCES;
+            /* A dirfd outside the rootfs, outside every bind and outside the
+             * compat namespaces (e.g. one minted from /proc/self/root) must
+             * not become a host window. */
+            if (!host_dir_exposed(s->scratch2))
+                return -FP_EACCES;
+            size_t blen = (size_t)n;
+            if (blen + 1 + ulen >= FP_PATH_MAX)
+                return -FP_ENAMETOOLONG;
+            fp_memcpy(host_out, s->scratch2, blen);
+            host_out[blen] = '/';
+            fp_strcpy(host_out + blen + 1, user_path);
+            if (guest_out) fp_strcpy(guest_out, host_out);
+            return 0;
         }
         fp_strcpy(rem, user_path);
     }
@@ -941,6 +989,38 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                                 if (guest_out) fp_strcpy(guest_out, cur_guest);
                                 return 0;
                             }
+                            if (is_final) {
+                                /* plain /proc/self/fd/<N> (readlink, stat) keeps
+                                 * the kernel's own proc answer */
+                                break;
+                            }
+                            /* /proc/self/fd/<N>/<rest>: resolve the descriptor
+                             * in guest space, so this spelling cannot reach a
+                             * host directory that openat(<N>, ...) refuses. */
+                            const char *q = what + 3;
+                            long fdnum = 0;
+                            int ndig = 0;
+                            if (*q < '0' || *q > '9') return -FP_ENOENT;
+                            while (*q >= '0' && *q <= '9' && ndig < 9) {
+                                fdnum = fdnum * 10 + (*q - '0');
+                                q++; ndig++;
+                            }
+                            if (*q != '\0') return -FP_ENOENT;
+                            if (++symlinks > 40) return -FP_ELOOP;
+                            if (fp_guest_to_host(cur_guest, s->scratch) < 0)
+                                return -FP_ENOENT;
+                            long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                             (long)s->scratch, (long)s->scratch2,
+                                             FP_PATH_MAX - 1);
+                            if (ln < 0 && g_cfg->android_compat)
+                                ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                            (long)cur_guest, (long)s->scratch2,
+                                            FP_PATH_MAX - 1);
+                            if (ln <= 0) return ln < 0 ? (int)ln : -FP_ENOENT;
+                            s->scratch2[ln] = '\0';
+                            if (fp_detranslate_path(s->scratch2, cur_guest) < 0)
+                                return -FP_EACCES;
+                            continue;
                         }
                     }
                 }

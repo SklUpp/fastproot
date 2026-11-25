@@ -599,6 +599,33 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* 14b2. chroot + fork: the child inherits the virtual root */
+    if (argc > 1 && strcmp(argv[1], "vrootfork") == 0) {
+        int m = open("/work/vr_marker", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (m < 0) return 120;
+        close(m);
+        if (chroot("/work") != 0) return 121;
+        pid_t p = fork();
+        if (p == 0) {
+            int ok = open("/vr_marker", O_RDONLY);
+            if (ok < 0) _exit(122);
+            close(ok);
+            /* the rootfs root must no longer be visible */
+            int leak = open("/etc_file", O_RDONLY);
+            if (leak >= 0) { close(leak); _exit(123); }
+            char cw[512];
+            if (!getcwd(cw, sizeof cw)) _exit(124);
+            if (strcmp(cw, "/") != 0 && strcmp(cw, "/work") != 0 &&
+                strcmp(cw, "/system/bin") != 0) _exit(125);
+            _exit(0);
+        }
+        int wst = 0;
+        if (waitpid(p, &wst, 0) != p) return 126;
+        if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0) return 127;
+        printf("VROOTFORK_OK\n");
+        return 0;
+    }
+
     /* 14c. a closed tracked directory whose number is reused must not answer */
     if (argc > 1 && strcmp(argv[1], "stalevdir") == 0) {
         char b[512];
@@ -840,6 +867,15 @@ int main(int argc, char **argv) {
         close(hp);
         /* task/<tid>/root and thread-self/root are not guest-virtualised and
          * must not reach the host either. */
+        /* no-follow stat of the virtual root must look like a symlink */
+        struct stat lst;
+        if (fstatat(AT_FDCWD, "/proc/self/root", &lst, AT_SYMLINK_NOFOLLOW) != 0)
+            return 80;
+        if (!S_ISLNK(lst.st_mode)) return 81;
+        /* an inherited dirfd outside the rootfs must not be reachable through
+         * its /proc spelling either (fd 3 comes from the launcher) */
+        int via = open("/proc/self/fd/3/.fp_host_marker", O_RDONLY);
+        if (via >= 0) { close(via); return 82; }
         char tp[160];
         snprintf(tp, sizeof tp,
                  "/proc/self/task/%d/root/data/data/com.termux/files/home/.fp_host_marker",
@@ -1098,7 +1134,7 @@ out=$("$FP" -0 -L -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system
 pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
 
 echo HOST > "$HOME/.fp_host_marker"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself)
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself 3<"$HOME")
 rm -f "$HOME/.fp_host_marker"
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)
@@ -1107,6 +1143,8 @@ out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b
 [ "$out" = "DUPDIR_OK" ] || fail "dup of synthetic dir got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges fdzero)
 [ "$out" = "FDZERO_OK" ] || fail "synthetic dir as fd 0 got: $out"
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges vrootfork)
+[ "$out" = "VROOTFORK_OK" ] || fail "chroot+fork virtual root got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges stalevdir)
 [ "$out" = "STALEVIR_OK" ] || fail "closed tracked dir reuse got: $out"
 out=$(FP_TMP_DIR="$TD/root/tmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges evilelf)
