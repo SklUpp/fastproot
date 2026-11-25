@@ -1,0 +1,508 @@
+#include "fp_runtime.h"
+#include <elf.h>
+
+#define AARCH64_SVC_0       0xd4000001U
+#define AARCH64_B_RANGE     0x08000000LL
+#define MAX_SVC_SITES       2048
+#define SVC_CACHE_MAGIC     0x334356535046ULL
+typedef struct {
+    uint64_t magic;
+    uint32_t count;
+    uint32_t flags;
+    uint64_t offsets[MAX_SVC_SITES];
+} FpSvcCache;
+typedef struct {
+    uint32_t *site;
+    uint32_t branch;
+} FpSvcSite;
+
+int fp_svc_is_supported_nr(int nr) {
+    switch (nr) {
+    case FP_NR_openat:
+    case FP_NR_openat2:
+    case FP_NR_newfstatat:
+    case FP_NR_statx:
+    case FP_NR_faccessat:
+    case FP_NR_faccessat2:
+    case FP_NR_readlinkat:
+    case FP_NR_getdents64:
+    case FP_NR_mkdirat:
+    case FP_NR_unlinkat:
+    case FP_NR_renameat:
+    case FP_NR_renameat2:
+    case FP_NR_symlinkat:
+    case FP_NR_linkat:
+    case FP_NR_fchmodat:
+    case FP_NR_fchmodat2:
+    case FP_NR_fchownat:
+    case FP_NR_fchown:
+        return (nr == FP_NR_fchown) ? (g_cfg && g_cfg->fake_id0) : 1;
+    case FP_NR_utimensat:
+    case FP_NR_chroot:
+    case FP_NR_statfs:
+    case FP_NR_getxattr:
+    case FP_NR_lgetxattr:
+    case FP_NR_setxattr:
+    case FP_NR_lsetxattr:
+    case FP_NR_listxattr:
+    case FP_NR_llistxattr:
+    case FP_NR_removexattr:
+    case FP_NR_lremovexattr:
+    case FP_NR_inotify_add_watch:
+    case FP_NR_chdir:
+    case FP_NR_fchdir:
+    case FP_NR_getcwd:
+    case FP_NR_rseq:
+    case FP_NR_set_robust_list:
+    case FP_NR_get_robust_list:
+    case FP_NR_futex_waitv:
+    case FP_NR_clone3:
+    case FP_NR_dup:
+    case FP_NR_dup3:
+    case FP_NR_sendmsg:
+    case FP_NR_close_range:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int svc_movz_x8(uint32_t insn) {
+    if ((insn & 0xffe0001fU) == 0xd2800008U ||
+        (insn & 0xffe0001fU) == 0x52800008U)
+        return (int)((insn >> 5) & 0xffffU);
+    return -1;
+}
+
+static int svc_arg_insn(uint32_t insn) {
+    if (insn == 0xd503201fU) return 1; /* nop */
+    if ((insn & 31U) == 8U) return 0;  /* modifies x8 */
+    /* mov/sxtw/uxtw/add/sub/ldr/stp/movk/movz */
+    if ((insn & 0xffc00000U) == 0x29000000U ||
+        (insn & 0xffc00000U) == 0xa9000000U ||
+        (insn & 0xffc00000U) == 0xb9000000U ||
+        (insn & 0xffc00000U) == 0xf9000000U) return 1;
+    return (insn & 0xffe0ffe0U) == 0xaa0003e0U ||
+           (insn & 0xffe0ffe0U) == 0x2a0003e0U ||
+           (insn & 0xfffffc00U) == 0x93407c00U ||
+           (insn & 0x7f800000U) == 0x52800000U ||
+           (insn & 0x7f800000U) == 0x12800000U ||
+           (insn & 0xffc00000U) == 0xb9400000U ||
+           (insn & 0xffc00000U) == 0xf9400000U ||
+           (insn & 0xffc00000U) == 0xb9800000U ||
+           (insn & 0xff000000U) == 0x91000000U ||
+           (insn & 0xff000000U) == 0xd1000000U ||
+           (insn & 0xff000000U) == 0x11000000U ||
+           (insn & 0xff000000U) == 0x51000000U;
+}
+
+static int svc_site_nr(const uint32_t *text, size_t at) {
+    for (size_t back = 1; back <= 12 && back <= at; back++) {
+        uint32_t insn = text[at - back];
+        int nr = svc_movz_x8(insn);
+        if (nr >= 0) return nr;
+        if (!svc_arg_insn(insn)) break;
+    }
+    return -1;
+}
+
+static int encode_b(uintptr_t from, uintptr_t to, uint32_t *out) {
+    int64_t delta = (int64_t)to - (int64_t)from;
+    if ((delta & 3) || delta < -AARCH64_B_RANGE || delta >= AARCH64_B_RANGE)
+        return 0;
+    *out = 0x14000000U | ((uint32_t)(delta >> 2) & 0x03ffffffU);
+    return 1;
+}
+
+static int emit_relay(uint32_t *code, uint32_t *site, uint32_t *branch_out) {
+    uint32_t back = 0;
+    if (!encode_b((uintptr_t)site, (uintptr_t)code, branch_out) ||
+        !encode_b((uintptr_t)(code + 5), (uintptr_t)(site + 1), &back))
+        return 0;
+
+    code[0] = 0xa9bf47f0U; /* stp x16, x17, [sp, #-16]! */
+    code[1] = 0x580000f0U; /* ldr x16, [pc, #28] -> code[8] */
+    code[2] = 0x10000051U; /* adr x17, #8 -> code[4] */
+    code[3] = 0xd61f0200U; /* br  x16 */
+    code[4] = 0xa8c147f0U; /* ldp x16, x17, [sp], #16 */
+    code[5] = back;        /* b   site + 1 */
+    uint64_t resume = (uint64_t)(uintptr_t)(site + 1);
+    uint64_t entry  = (uint64_t)(uintptr_t)fp_svc_entry;
+    fp_memcpy(code + 6, &resume, sizeof(resume));
+    fp_memcpy(code + 8, &entry, sizeof(entry));
+    return 1;
+}
+
+static uintptr_t parse_hex(const char **pp) {
+    uintptr_t v = 0;
+    const char *p = *pp;
+    while (*p) {
+        char c = *p;
+        if (c >= '0' && c <= '9') v = (v << 4) | (uintptr_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v = (v << 4) | (uintptr_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v = (v << 4) | (uintptr_t)(c - 'A' + 10);
+        else break;
+        p++;
+    }
+    *pp = p;
+    return v;
+}
+
+static uint32_t *try_map_relay(uintptr_t addr, size_t page) {
+    long p = fp_sc6(FP_NR_mmap, (long)addr, (long)page,
+                    FP_PROT_READ | FP_PROT_WRITE,
+                    FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == (long)addr) return (uint32_t *)p;
+    if (p > 0) fp_sc2(FP_NR_munmap, p, (long)page);
+    return NULL;
+}
+
+static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t relay_hint) {
+    uintptr_t base = near_addr & ~(uintptr_t)(page - 1);
+    uintptr_t min_addr = (base > 0x7800000ULL) ? (base - 0x7800000ULL) : 0x100000ULL;
+    if (min_addr < 0x100000ULL) min_addr = 0x100000ULL;
+    uintptr_t max_addr = base + 0x7800000ULL;
+
+    if (relay_hint >= min_addr && relay_hint + page <= max_addr) {
+        uint32_t *r = try_map_relay(relay_hint & ~(uintptr_t)(page - 1), page);
+        if (r) return r;
+    }
+
+    long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (mfd >= 0) {
+        char mbuf[4096];
+        size_t len = 0;
+        uintptr_t prev_end = 0x100000ULL;
+        int done = 0;
+        while (!done) {
+            long n = fp_sc3(FP_NR_read, mfd, (long)(mbuf + len), (long)(sizeof(mbuf) - 1 - len));
+            if (n <= 0) break;
+            len += (size_t)n;
+            mbuf[len] = '\0';
+            char *cur = mbuf;
+            char *nl;
+            while ((nl = (char *)fp_strchr(cur, '\n')) != NULL) {
+                *nl = '\0';
+                const char *s = cur;
+                uintptr_t lo = parse_hex(&s);
+                if (*s == '-') {
+                    s++;
+                    uintptr_t hi = parse_hex(&s);
+                    uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
+                    cand = (cand + page - 1) & ~(uintptr_t)(page - 1);
+                    if (cand >= min_addr && cand + page <= lo && cand + page <= max_addr) {
+                        uint32_t *r = try_map_relay(cand, page);
+                        if (r) { fp_sc1(FP_NR_close, mfd); return r; }
+                    }
+                    if (hi > prev_end) prev_end = hi;
+                    if (prev_end > max_addr) { done = 1; break; }
+                }
+                cur = nl + 1;
+            }
+            size_t rem = len - (size_t)(cur - mbuf);
+            if (rem > 0 && cur != mbuf) fp_memcpy(mbuf, cur, rem);
+            len = rem;
+        }
+        fp_sc1(FP_NR_close, mfd);
+        uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
+        cand = (cand + page - 1) & ~(uintptr_t)(page - 1);
+        if (cand >= min_addr && cand + page <= max_addr) {
+            uint32_t *r = try_map_relay(cand, page);
+            if (r) return r;
+        }
+    }
+
+    for (uintptr_t off = page; off < 0x7000000ULL; off += 0x10000ULL) {
+        if (base + off > g_gate_addr + 0x100000ULL) {
+            uint32_t *r = try_map_relay(base + off, page);
+            if (r) return r;
+        }
+        if (base > off + 0x100000ULL) {
+            uint32_t *r = try_map_relay(base - off, page);
+            if (r) return r;
+        }
+    }
+    return NULL;
+}
+
+static int g_known_mt = 0;
+
+static int is_single_threaded(void) {
+    if (__atomic_load_n(&g_known_mt, __ATOMIC_RELAXED))
+        return 0;
+    char buf[512];
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/stat",
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    long n = fp_sc3(FP_NR_read, fd, (long)buf, sizeof(buf) - 1);
+    fp_sc1(FP_NR_close, fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char *p = fp_strrchr(buf, ')');
+    if (!p) return 0;
+    p++;
+    int field = 2;
+    while (*p && field < 20) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        field++;
+        if (field == 20) break;
+        while (*p && *p != ' ') p++;
+    }
+    if (field != 20) return 0;
+    long threads = 0;
+    while (*p >= '0' && *p <= '9') { threads = threads * 10 + (*p - '0'); p++; }
+    if (threads != 1) {
+        if (threads > 1) __atomic_store_n(&g_known_mt, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return 1;
+}
+
+static void publish_sites(FpSvcSite *sites, size_t n, uintptr_t relay_hint,
+                          uint32_t restore_prot) {
+    if (n == 0) return;
+    if (!is_single_threaded()) return;
+
+    size_t page = (size_t)g_page_size;
+    long mem = -1;
+    uintptr_t hint = relay_hint;
+
+    for (size_t first = 0; first < n;) {
+        uint32_t *relay = alloc_relay_page((uintptr_t)sites[first].site, page, hint);
+        hint = 0;
+        if (!relay) { first++; continue; }
+
+        size_t end = first;
+        for (; end < n && (end - first + 1) * 40 <= page; end++) {
+            uint32_t *code = relay + (end - first) * 10;
+            if (!emit_relay(code, sites[end].site, &sites[end].branch))
+                break;
+        }
+        __builtin___clear_cache((char *)relay, (char *)relay + page);
+        if (end == first || fp_sc3(FP_NR_mprotect, (long)relay, (long)page,
+                                   FP_PROT_READ | FP_PROT_EXEC) < 0) {
+            fp_sc2(FP_NR_munmap, (long)relay, (long)page);
+            first++;
+            continue;
+        }
+
+        size_t patched = 0;
+        for (size_t i = first; i < end;) {
+            uintptr_t pg = (uintptr_t)sites[i].site & ~(uintptr_t)(page - 1);
+            size_t j = i + 1;
+            while (j < end && (((uintptr_t)sites[j].site & ~(uintptr_t)(page - 1)) == pg))
+                j++;
+
+            if (fp_sc3(FP_NR_mprotect, (long)pg, (long)page,
+                       FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC) == 0) {
+                for (size_t k = i; k < j; k++)
+                    *sites[k].site = sites[k].branch;
+                __builtin___clear_cache((char *)pg, (char *)(pg + page));
+                fp_sc3(FP_NR_mprotect, (long)pg, (long)page, (long)restore_prot);
+                patched += (j - i);
+            } else {
+                if (mem < 0)
+                    mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
+                                 FP_O_RDWR | FP_O_CLOEXEC, 0);
+                if (mem >= 0) {
+                    for (size_t k = i; k < j; k++) {
+                        long w = fp_sc4(FP_NR_pwrite64, mem, (long)&sites[k].branch,
+                                        sizeof(uint32_t), (long)(uintptr_t)sites[k].site);
+                        if (w == sizeof(uint32_t)) {
+                            __builtin___clear_cache((char *)sites[k].site,
+                                                    (char *)(sites[k].site + 1));
+                            patched++;
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+        if (patched == 0)
+            fp_sc2(FP_NR_munmap, (long)relay, (long)page);
+        first = end;
+    }
+
+    if (mem >= 0)
+        fp_sc1(FP_NR_close, mem);
+}
+
+static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
+                               char *out, size_t out_sz) {
+    if (!g_cfg || !g_cfg->tmp_dir[0]) return 0;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_NOTE) continue;
+        /* Non-allocatable PT_NOTE is not mapped at load_bias + p_vaddr. */
+        if (ph[i].p_memsz < sizeof(Elf64_Nhdr)) continue;
+        int covered = 0;
+        for (uint16_t j = 0; j < eh->e_phnum && !covered; j++) {
+            if (ph[j].p_type != PT_LOAD) continue;
+            if (ph[i].p_vaddr >= ph[j].p_vaddr &&
+                ph[i].p_memsz <= ph[j].p_memsz - (ph[i].p_vaddr - ph[j].p_vaddr))
+                covered = 1;
+        }
+        if (!covered) continue;
+        const unsigned char *note = (const unsigned char *)(load_bias + ph[i].p_vaddr);
+        size_t memsz = ph[i].p_memsz;
+        for (size_t off = 0; off + sizeof(Elf64_Nhdr) <= memsz;) {
+            Elf64_Nhdr nh;
+            fp_memcpy(&nh, note + off, sizeof(nh));
+            off += sizeof(nh);
+            size_t nsz = (nh.n_namesz + 3U) & ~3U;
+            size_t dsz = (nh.n_descsz + 3U) & ~3U;
+            if (nsz > memsz - off || dsz > memsz - off - nsz) break;
+            if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 &&
+                fp_memcmp(note + off, "GNU", 4) == 0 &&
+                nh.n_descsz > 0 && nh.n_descsz <= 32) {
+                char hex[65];
+                static const char hx[] = "0123456789abcdef";
+                for (uint32_t j = 0; j < nh.n_descsz; j++) {
+                    unsigned char b = note[off + nsz + j];
+                    hex[2 * j] = hx[b >> 4];
+                    hex[2 * j + 1] = hx[b & 15];
+                }
+                hex[2 * nh.n_descsz] = '\0';
+                fp_snprintf(out, out_sz, "%s/.fp-svc-%s", g_cfg->tmp_dir, hex);
+                return 1;
+            }
+            off += nsz + dsz;
+        }
+    }
+    return 0;
+}
+
+void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint) {
+    (void)path_hint;
+    if (!g_cfg || !g_cfg->svc_patch) return;
+
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
+    static FpSvcSite sites[MAX_SVC_SITES];
+    static FpSvcCache cache_buf;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
+    size_t nsites = 0;
+    uint32_t cache_flags = g_cfg->fake_id0 ? 1U : 0U;
+
+    char cache_path[FP_PATH_MAX];
+    int has_cache = build_id_cache_path(load_bias, eh, cache_path, sizeof(cache_path));
+    if (has_cache) {
+        long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)cache_path,
+                          FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+        if (cfd >= 0) {
+            long rd = fp_sc3(FP_NR_read, cfd, (long)&cache_buf, sizeof(cache_buf));
+            fp_sc1(FP_NR_close, cfd);
+            if (rd == (long)sizeof(cache_buf) && cache_buf.magic == SVC_CACHE_MAGIC &&
+                cache_buf.flags == cache_flags && cache_buf.count > 0 && cache_buf.count <= MAX_SVC_SITES) {
+                int valid = 1;
+                for (uint32_t i = 0; i < cache_buf.count; i++) {
+                    uint32_t *site = (uint32_t *)(load_bias + cache_buf.offsets[i]);
+                    if (*site != AARCH64_SVC_0) { valid = 0; break; }
+                    sites[i].site = site;
+                }
+                if (valid) {
+                    publish_sites(sites, cache_buf.count, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
+                    return;
+                }
+            }
+        }
+    }
+    for (uint16_t i = 0; i < eh->e_phnum && nsites < MAX_SVC_SITES; i++) {
+        /* PF_X without PF_R maps execute-only: scanning it would fault. */
+        if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & (PF_X | PF_R)) != (PF_X | PF_R))
+            continue;
+        uint32_t *text = (uint32_t *)(load_bias + ph[i].p_vaddr);
+        size_t nwords = ph[i].p_filesz / 4;
+        for (size_t j = 1; j < nwords && nsites < MAX_SVC_SITES; j++) {
+            if (text[j] != AARCH64_SVC_0) continue;
+            int nr = svc_site_nr(text, j);
+            if (!fp_svc_is_supported_nr(nr)) continue;
+            sites[nsites++].site = &text[j];
+        }
+    }
+
+    if (nsites > 0 && has_cache) {
+        fp_memset(&cache_buf, 0, sizeof(cache_buf));
+        cache_buf.magic = SVC_CACHE_MAGIC;
+        cache_buf.count = (uint32_t)nsites;
+        cache_buf.flags = cache_flags;
+        for (size_t i = 0; i < nsites; i++)
+            cache_buf.offsets[i] = (uint64_t)((uintptr_t)sites[i].site - load_bias);
+        char tmp[FP_PATH_MAX];
+        fp_snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cache_path, fp_sc0(FP_NR_getpid));
+        long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
+                          FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0600);
+        if (cfd >= 0) {
+            long w = fp_sc3(FP_NR_write, cfd, (long)&cache_buf, sizeof(cache_buf));
+            fp_sc1(FP_NR_close, cfd);
+            if (w == (long)sizeof(cache_buf))
+                fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)cache_path);
+            else
+                fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+        }
+    }
+
+    publish_sites(sites, nsites, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
+}
+
+void fp_svc_patch_range(uintptr_t start, size_t len, uint32_t prot) {
+    if (!g_cfg || !g_cfg->svc_patch) return;
+    /* Scanning dereferences the range: an execute-only mapping would fault. */
+    if (!(prot & FP_PROT_READ)) return;
+    if (len < 16 || len > 64U * 1024U * 1024U) return;
+    /* Any overlap with the gate page, not just a range starting inside it. */
+    if (start < g_gate_addr + g_page_size && g_gate_addr < start + len)
+        return;
+    if (!is_single_threaded())
+        return;
+
+    static FpSvcSite sites[MAX_SVC_SITES];
+    const unsigned char *p = (const unsigned char *)start;
+    if (len >= sizeof(Elf64_Ehdr) &&
+        p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F') {
+        const Elf64_Ehdr *eh = (const Elf64_Ehdr *)p;
+        if (eh->e_machine == EM_AARCH64 && eh->e_phoff > 0 &&
+            eh->e_phoff + (size_t)eh->e_phnum * sizeof(Elf64_Phdr) <= len) {
+            const Elf64_Phdr *ph = (const Elf64_Phdr *)(p + eh->e_phoff);
+            size_t nsites = 0;
+            uint64_t min_va = UINT64_MAX;
+            for (uint16_t i = 0; i < eh->e_phnum; i++) {
+                if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr < min_va)
+                    min_va = ph[i].p_vaddr & ~(g_page_size - 1);
+            }
+            if (min_va == UINT64_MAX) return;
+            uintptr_t bias = start - (uintptr_t)min_va;
+            for (uint16_t i = 0; i < eh->e_phnum && nsites < MAX_SVC_SITES; i++) {
+                if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X))
+                    continue;
+                uintptr_t seg_start = bias + ph[i].p_vaddr;
+                if (seg_start < start || seg_start >= start + len)
+                    continue;
+                size_t avail = (start + len) - seg_start;
+                size_t fsz = (ph[i].p_filesz < avail) ? (size_t)ph[i].p_filesz : avail;
+                const uint32_t *text = (const uint32_t *)seg_start;
+                size_t nwords = fsz / 4;
+                for (size_t j = 1; j < nwords && nsites < MAX_SVC_SITES; j++) {
+                    if (text[j] != AARCH64_SVC_0) continue;
+                    int nr = svc_site_nr(text, j);
+                    if (!fp_svc_is_supported_nr(nr)) continue;
+                    sites[nsites++].site = (uint32_t *)&text[j];
+                }
+            }
+            publish_sites(sites, nsites, 0, prot | FP_PROT_READ | FP_PROT_EXEC);
+            return;
+        }
+    }
+
+    size_t nsites = 0;
+    const uint32_t *text = (const uint32_t *)(start & ~3ULL);
+    size_t nwords = len / 4;
+    for (size_t j = 1; j < nwords && nsites < MAX_SVC_SITES; j++) {
+        if (text[j] != AARCH64_SVC_0) continue;
+        int nr = svc_site_nr(text, j);
+        if (!fp_svc_is_supported_nr(nr)) continue;
+        sites[nsites++].site = (uint32_t *)&text[j];
+    }
+    publish_sites(sites, nsites, 0, prot | FP_PROT_READ | FP_PROT_EXEC);
+}

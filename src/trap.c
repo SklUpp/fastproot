@@ -1,0 +1,1728 @@
+#include "fp_runtime.h"
+
+/* Global runtime state */
+FpConfig *g_cfg = NULL;
+FpProcState g_state;
+uint64_t g_gate_addr = FP_GATE_ADDR;
+uint64_t g_page_size = 4096;
+
+/* Scratch slot pool (mmap'd once, async-signal-safe) */
+static FpScratch *g_scratch_pool = NULL;
+
+int fp_scratch_init(void) {
+    size_t sz = (size_t)FP_SCRATCH_SLOTS * sizeof(FpScratch);
+    long p = fp_sc6(FP_NR_mmap, 0, (long)sz,
+                    FP_PROT_READ | FP_PROT_WRITE,
+                    FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    if (p < 0) return (int)p;
+    g_scratch_pool = (FpScratch *)p;
+    return 0;
+}
+
+FpScratch *fp_scratch_acquire(void) {
+    if (!g_scratch_pool) return NULL;
+    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
+        if (__atomic_exchange_n(&g_scratch_pool[i].in_use, 1U, __ATOMIC_ACQUIRE) == 0)
+            return &g_scratch_pool[i];
+    }
+    return NULL;
+}
+
+void fp_scratch_release(FpScratch *s) {
+    if (s)
+        __atomic_store_n(&s->in_use, 0U, __ATOMIC_RELEASE);
+}
+
+/* Virtualized SIGSYS action for guest */
+static struct fp_k_sigaction g_guest_sigsys_act;
+static volatile uint32_t g_sigact_lock = 0;
+
+/* Virtualized brk heap (256 MiB anonymous region, committed/released on demand) */
+#define FP_BRK_MAX (256ULL * 1024ULL * 1024ULL)
+static uintptr_t g_brk_base = 0;
+static uintptr_t g_brk_cur = 0;
+static uintptr_t g_brk_committed = 0;
+static volatile uint32_t g_brk_lock = 0;
+
+static long emulate_brk(uintptr_t req) {
+    while (__atomic_exchange_n(&g_brk_lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+    if (g_brk_base == 0) {
+        long p = fp_sc6(FP_NR_mmap, 0, (long)FP_BRK_MAX,
+                        FP_PROT_NONE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if (p < 0) {
+            __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+            return 0;
+        }
+        g_brk_base = (uintptr_t)p;
+        g_brk_cur = g_brk_base;
+        g_brk_committed = g_brk_base;
+    }
+    if (req == 0 || req < g_brk_base || req > g_brk_base + FP_BRK_MAX) {
+        uintptr_t cur = g_brk_cur;
+        __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+        return (long)cur;
+    }
+    uintptr_t aligned = (req + g_page_size - 1) & ~(g_page_size - 1);
+    if (aligned > g_brk_committed) {
+        if (fp_sc3(FP_NR_mprotect, (long)g_brk_committed,
+                   (long)(aligned - g_brk_committed),
+                   FP_PROT_READ | FP_PROT_WRITE) < 0) {
+            uintptr_t cur = g_brk_cur;
+            __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+            return (long)cur;
+        }
+        g_brk_committed = aligned;
+    } else if (aligned < g_brk_committed) {
+        fp_sc3(FP_NR_madvise, (long)aligned, (long)(g_brk_committed - aligned), FP_MADV_DONTNEED);
+        fp_sc3(FP_NR_mprotect, (long)aligned, (long)(g_brk_committed - aligned), FP_PROT_NONE);
+        g_brk_committed = aligned;
+    }
+    g_brk_cur = req;
+    __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+    return (long)req;
+}
+
+static long write_readlink_str(const char *str, char *buf, size_t bufsiz) {
+    if (!buf) return -FP_EFAULT;
+    size_t len = fp_strlen(str);
+    size_t n = (len < bufsiz) ? len : bufsiz;
+    fp_memcpy(buf, str, n);
+    return (long)n;
+}
+
+struct fp_sockaddr_un {
+    uint16_t sun_family;
+    char sun_path[108];
+};
+
+static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long addrlen,
+                                  struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
+                                  int *pin_fd_out, FpScratch *s) {
+    *pin_fd_out = -1;
+    size_t maxp = (size_t)addrlen - 2;
+    if (maxp >= sizeof(addr->sun_path)) maxp = sizeof(addr->sun_path) - 1;
+    fp_memcpy(s->scratch, addr->sun_path, maxp);
+    s->scratch[maxp] = '\0';
+
+    int rc = fp_translate_path(FP_AT_FDCWD, s->scratch, 1, s->host1, s->guest1, NULL, s);
+    if (rc < 0) return rc;
+
+    fp_memset(kaddr, 0, sizeof(*kaddr));
+    kaddr->sun_family = 1;
+    size_t hlen = fp_strlen(s->host1);
+    if (hlen < sizeof(kaddr->sun_path)) {
+        fp_memcpy(kaddr->sun_path, s->host1, hlen + 1);
+    } else {
+        /* Pin parent dir via O_PATH so /proc/self/fd/<fd>/<base> fits inside 108 bytes */
+        const char *sl = fp_strrchr(s->host1, '/');
+        if (!sl) return -FP_ENAMETOOLONG;
+        size_t plen = (size_t)(sl - s->host1);
+        fp_memcpy(s->host2, s->host1, plen ? plen : 1);
+        s->host2[plen ? plen : 1] = '\0';
+        int pfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
+                              FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+        if (pfd < 0) return pfd;
+        int n = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
+                            "/proc/self/fd/%d/%s", pfd, sl + 1);
+        if (n < 0 || (size_t)n >= sizeof(kaddr->sun_path)) {
+            fp_sc1(FP_NR_close, pfd);
+            return -FP_ENAMETOOLONG;
+        }
+        *pin_fd_out = pfd;
+    }
+    *klen_out = (uint32_t)(2 + fp_strlen(kaddr->sun_path) + 1);
+    return 0;
+}
+
+static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
+                                  long addrlen, FpScratch *s) {
+    if (!addr || addrlen <= 2 || addr->sun_family != 1 /* AF_UNIX */ ||
+        addr->sun_path[0] == '\0') {
+        return fp_sc3(nr, sockfd, (long)addr, addrlen);
+    }
+    struct fp_sockaddr_un kaddr;
+    uint32_t klen = 0;
+    int pin_fd = -1;
+    int rc = prepare_unix_sock_addr(addr, addrlen, &kaddr, &klen, &pin_fd, s);
+    if (rc < 0) return rc;
+    long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
+    if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+    return r;
+}
+
+static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
+                                 uint32_t *addrlen, FpScratch *s) {
+    if (!addr || !addrlen) return -FP_EFAULT;
+    uint32_t orig_len = *addrlen;
+    struct fp_sockaddr_un kaddr;
+    uint32_t klen = sizeof(kaddr);
+    long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
+    if (r < 0) return r;
+
+    if (kaddr.sun_family == 1 && klen > 2 && kaddr.sun_path[0] != '\0') {
+        size_t slen = fp_strnlen(kaddr.sun_path, klen - 2);
+        fp_memcpy(s->host1, kaddr.sun_path, slen);
+        s->host1[slen] = '\0';
+        if (fp_detranslate_path(s->host1, s->guest1) == 0) {
+            size_t glen = fp_strlen(s->guest1);
+            if (glen < sizeof(kaddr.sun_path)) {
+                fp_memcpy(kaddr.sun_path, s->guest1, glen + 1);
+                klen = (uint32_t)(2 + glen + 1);
+            }
+        }
+    }
+    uint32_t cpy = (klen < orig_len) ? klen : orig_len;
+    fp_memcpy(addr, &kaddr, cpy);
+    *addrlen = klen;
+    return 0;
+}
+
+#define FP_MAX_VDIRS 16
+typedef struct {
+    volatile uint32_t lock;
+    int fd;
+    uint8_t done;
+    uint8_t synthetic;
+    uint8_t kernel_eof;
+    uint32_t emitted;
+    char guest[256];
+} FpVdirSlot;
+
+static FpVdirSlot g_vdirs[FP_MAX_VDIRS];
+static volatile uint64_t g_vdir_mask = 0;
+
+static int has_bind_children(const char *guest_dir) {
+    size_t glen = fp_strlen(guest_dir);
+    if (glen >= 256) return 0;
+    if (g_cfg->android_compat && fp_strcmp(guest_dir, "/") == 0)
+        return 1;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (glen == 1 && guest_dir[0] == '/') {
+            if (b->glen > 1 && b->guest[0] == '/')
+                return 1;
+        } else if (b->glen > glen && fp_memcmp(b->guest, guest_dir, glen) == 0 && b->guest[glen] == '/') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#define FP_DIRFD_SAFE_SZ 1024
+static volatile uint32_t g_vdir_high_count = 0;
+static uint8_t g_dirfd_safe[FP_DIRFD_SAFE_SZ];
+
+static int is_clean_single_component(const char *s) {
+    if (!s || s[0] == '\0' || s[0] == '/') return 0;
+    if (s[0] == '.' && (s[1] == '\0' || (s[1] == '.' && s[2] == '\0'))) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/') return 0;
+    }
+    return 1;
+}
+
+static int dirfd_is_safe_guest(const char *guest_dir) {
+    if (!guest_dir || guest_dir[0] != '/') return 0;
+    if (fp_strcmp(guest_dir, "/") == 0) return 0;
+    if (fp_strncmp(guest_dir, "/proc", 5) == 0 && (guest_dir[5] == '\0' || guest_dir[5] == '/'))
+        return 0;
+    if (g_cfg->android_compat &&
+        (fp_strcmp(guest_dir, "/dev") == 0 || fp_strcmp(guest_dir, "/etc") == 0 ||
+         fp_strcmp(guest_dir, "/linkerconfig") == 0))
+        return 0;
+    if (has_bind_children(guest_dir)) return 0;
+    return 1;
+}
+
+static void vdir_clear(int fd) {
+    if (fd < 0) return;
+    if (fd < 64) {
+        if (!(__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << fd))) return;
+    } else if (__atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) == 0) {
+        return;
+    }
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (g_vdirs[i].fd == fd) {
+            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+            if (g_vdirs[i].fd == fd) {
+                g_vdirs[i].fd = -1;
+                g_vdirs[i].done = 0;
+                g_vdirs[i].synthetic = 0;
+                g_vdirs[i].kernel_eof = 0;
+                g_vdirs[i].emitted = 0;
+                g_vdirs[i].guest[0] = '\0';
+                if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+        }
+    }
+    if (fd < 64) __atomic_and_fetch(&g_vdir_mask, ~(1ULL << fd), __ATOMIC_RELEASE);
+}
+
+static void vdir_register(int fd, const char *guest_dir, int synthetic) {
+    if (fd < 0) return;
+    size_t glen = fp_strlen(guest_dir);
+    if (glen >= 256) return;
+    vdir_clear(fd);
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) continue;
+        if (g_vdirs[i].fd <= 0) {
+            g_vdirs[i].fd = fd;
+            g_vdirs[i].done = 0;
+            g_vdirs[i].synthetic = (uint8_t)(synthetic != 0);
+            fp_strcpy(g_vdirs[i].guest, guest_dir);
+            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+            if (fd < 64) __atomic_or_fetch(&g_vdir_mask, (1ULL << fd), __ATOMIC_RELEASE);
+            else __atomic_add_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+    }
+}
+/* Synthetic entries are handed out with d_off in [FP_SYNTH_BASE, +items); once
+ * the kernel part reported EOF it is never consulted again (some Android
+ * kernels restart a directory at f_pos 0 after EOF, which would loop forever),
+ * the repertoire is resumed from the stored cursor instead.  rewinddir() is not
+ * intercepted, so a second listing pass sees only the kernel part. */
+#define FP_SYNTH_BASE 0x7fff0000ULL
+
+static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done) {
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (g_vdirs[i].fd == fd) {
+            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+            if (g_vdirs[i].fd == fd) {
+                g_vdirs[i].emitted = emitted;
+                g_vdirs[i].kernel_eof = (uint8_t)kernel_eof;
+                g_vdirs[i].done = (uint8_t)done;
+            }
+            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+}
+
+static long handle_getdents64(int fd, void *buf, size_t sz) {
+    char dir_guest[256];
+    int is_syn = 0;
+    int already_done = 0;
+    int kernel_eof = 0;
+    uint32_t emitted = 0;
+    dir_guest[0] = 0;
+
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (g_vdirs[i].fd == fd) {
+            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+            if (g_vdirs[i].fd == fd) {
+                fp_strcpy(dir_guest, g_vdirs[i].guest);
+                is_syn = g_vdirs[i].synthetic;
+                already_done = g_vdirs[i].done;
+                kernel_eof = g_vdirs[i].kernel_eof;
+                emitted = g_vdirs[i].emitted;
+            }
+            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+
+    if (!dir_guest[0]) {
+        long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+        if (r < 0) { vdir_clear(fd); return r; }
+        return r;
+    }
+    if (already_done) return 0;
+    if (!is_syn && !kernel_eof) {
+        long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+        if (r < 0) { vdir_clear(fd); return r; }
+        if (r > 0) return r;
+        kernel_eof = 1;
+        vdir_store(fd, emitted, 1, 0);
+    }
+
+    size_t dlen = fp_strlen(dir_guest);
+    size_t out_off = 0;
+    char cand_guest[FP_PATH_MAX];
+    char cand_rootfs[FP_PATH_MAX];
+    char seen[16][64];
+    int nseen = 0;
+    struct fp_stat st;
+
+    uint32_t idx = 0, cursor = emitted;
+    int truncated = 0;
+
+    if (is_syn) {
+        static const char *dots[2] = { ".", ".." };
+        for (int d = 0; d < 2; d++) {
+            size_t nlen = (size_t)(d + 1);
+            size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
+            if (idx++ < emitted) continue;
+            if (out_off + reclen > sz) { truncated = 1; break; }
+            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + out_off);
+            de->d_ino = (uint64_t)(d + 1);
+            de->d_off = (int64_t)(d + 1);
+            de->d_reclen = (uint16_t)reclen;
+            de->d_type = 4;
+            fp_memcpy(de->d_name, dots[d], nlen + 1);
+            out_off += reclen;
+            cursor++;
+        }
+    }
+
+    uint32_t total_items = g_cfg->nbinds + (g_cfg->android_compat ? 1U : 0U);
+    for (uint32_t i = 0; i < total_items && !truncated; i++) {
+        const char *bg = (i < g_cfg->nbinds) ? g_cfg->binds[i].guest : "/linkerconfig";
+        size_t bglen = fp_strlen(bg);
+        const char *sub = NULL;
+        if (dlen == 1 && dir_guest[0] == '/') {
+            if (bglen > 1 && bg[0] == '/') sub = bg + 1;
+        } else if (bglen > dlen && fp_memcmp(bg, dir_guest, dlen) == 0 && bg[dlen] == '/') {
+            sub = bg + dlen + 1;
+        }
+        if (!sub || !sub[0]) continue;
+        const char *sl = fp_strchr(sub, '/');
+        size_t nlen = sl ? (size_t)(sl - sub) : fp_strlen(sub);
+        if (nlen == 0 || nlen >= 64) continue;
+
+        int dup = 0;
+        for (int s = 0; s < nseen; s++) {
+            if (fp_strlen(seen[s]) == nlen && fp_memcmp(seen[s], sub, nlen) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (nseen < 16) {
+            fp_memcpy(seen[nseen], sub, nlen);
+            seen[nseen][nlen] = '\0';
+            nseen++;
+        }
+
+        if (dlen == 1) {
+            cand_guest[0] = '/';
+            fp_memcpy(cand_guest + 1, sub, nlen);
+            cand_guest[1 + nlen] = '\0';
+        } else {
+            fp_memcpy(cand_guest, dir_guest, dlen);
+            cand_guest[dlen] = '/';
+            fp_memcpy(cand_guest + dlen + 1, sub, nlen);
+            cand_guest[dlen + 1 + nlen] = '\0';
+        }
+        if (!is_syn) {
+            int r_ok = 0;
+            if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
+                r_ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cand_guest,
+                               (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0);
+            } else if (g_cfg->rootfs_len + fp_strlen(cand_guest) < FP_PATH_MAX) {
+                fp_snprintf(cand_rootfs, sizeof(cand_rootfs), "%s%s", g_cfg->rootfs, cand_guest);
+                r_ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cand_rootfs,
+                               (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0);
+            }
+            if (r_ok) continue;
+        }
+
+        size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
+        if (idx++ < emitted) continue;
+        if (out_off + reclen > sz) { truncated = 1; break; }
+        struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + out_off);
+        de->d_ino = 0x46500000ULL + i;
+        de->d_off = (int64_t)(FP_SYNTH_BASE + i + 1);
+        de->d_reclen = (uint16_t)reclen;
+        de->d_type = 4; /* DT_DIR */
+        fp_memcpy(de->d_name, sub, nlen);
+        de->d_name[nlen] = '\0';
+        out_off += reclen;
+        cursor++;
+    }
+
+    vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1);
+    return (long)out_off;
+}
+
+static void fill_virtual_dir_stat(struct fp_stat *st) {
+    fp_memset(st, 0, sizeof(*st));
+    st->st_mode = FP_S_IFDIR | 0755;
+    st->st_nlink = 2;
+    st->st_blksize = 4096;
+    st->st_uid = g_cfg->fake_id0 ? 0 : g_cfg->real_uid;
+    st->st_gid = g_cfg->fake_id0 ? 0 : g_cfg->real_gid;
+}
+
+/* --- MAP_SHARED tracking -------------------------------------------------
+ * svc-patching writes through the mapping; on a shared file mapping that
+ * reaches the page cache and corrupts the file.  Ranges created by a trapped
+ * mmap are remembered here; mprotect() adds the /proc/self/maps check because
+ * an RW shared mapping never reaches the mmap handler. */
+#define FP_SHARED_RANGES 32
+static struct { uintptr_t start, end; } g_shared_ranges[FP_SHARED_RANGES];
+static volatile uint32_t g_shared_count;
+static volatile uint32_t g_shared_saturated;
+
+static void fp_shared_note(uintptr_t start, size_t len) {
+    if (!len) return;
+    uint32_t n = __atomic_load_n(&g_shared_count, __ATOMIC_RELAXED);
+    if (n >= FP_SHARED_RANGES) {
+        __atomic_store_n(&g_shared_saturated, 1U, __ATOMIC_RELAXED);
+        return;
+    }
+    g_shared_ranges[n].start = start;
+    g_shared_ranges[n].end = start + len;
+    __atomic_store_n(&g_shared_count, n + 1, __ATOMIC_RELEASE);
+}
+
+static int fp_shared_overlaps(uintptr_t start, size_t len) {
+    if (__atomic_load_n(&g_shared_saturated, __ATOMIC_RELAXED))
+        return 1;
+    uintptr_t end = start + len;
+    uint32_t n = __atomic_load_n(&g_shared_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < FP_SHARED_RANGES; i++)
+        if (start < g_shared_ranges[i].end && g_shared_ranges[i].start < end)
+            return 1;
+    return 0;
+}
+
+static int fp_hex_u(const char *p, const char *end, uintptr_t *out) {
+    uintptr_t v = 0;
+    int any = 0;
+    while (p < end) {
+        char c = *p;
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        v = (v << 4) | (uintptr_t)d;
+        any = 1;
+        p++;
+    }
+    *out = v;
+    return any;
+}
+
+/* One /proc/self/maps line: "start-end perms offset dev inode path". */
+static int fp_maps_line_shared(const char *line, uintptr_t start, uintptr_t end) {
+    const char *dash = fp_strchr(line, '-');
+    if (!dash) return 0;
+    uintptr_t a, b;
+    if (!fp_hex_u(line, dash, &a)) return 0;
+    const char *sp = fp_strchr(dash + 1, ' ');
+    if (!sp) return 0;
+    if (!fp_hex_u(dash + 1, sp, &b)) return 0;
+    if (sp[4] != 's') return 0;   /* perms are sp[1..4] = rwxp */
+    return (start < b && a < end);
+}
+
+static int fp_maps_range_shared(uintptr_t start, size_t len) {
+    char buf[4096];
+    size_t carry = 0;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return 1;   /* cannot verify: assume shared, never patch */
+    uintptr_t end = start + len;
+    int shared = 0;
+    while (!shared) {
+        long n = fp_sc3(FP_NR_read, fd, (long)(buf + carry), (long)(sizeof(buf) - carry - 1));
+        if (n == -FP_EINTR) continue;
+        if (n < 0) { shared = 1; break; }  /* cannot verify: never patch */
+        if (n == 0) break;
+        size_t total = carry + (size_t)n;
+        buf[total] = '\0';
+        size_t i = 0;
+        while (i < total) {
+            char *nl = (char *)fp_strchr(buf + i, '\n');
+            if (!nl) {
+                if (total >= sizeof(buf) - 1) { shared = 1; break; }  /* line too long: never patch */
+                carry = total - i;
+                for (size_t k = 0; k < carry; k++) buf[k] = buf[i + k];
+                break;
+            }
+            *nl = '\0';
+            if (fp_maps_line_shared(buf + i, start, end)) { shared = 1; break; }
+            i = (size_t)(nl - buf) + 1;
+        }
+    }
+    fp_sc1(FP_NR_close, fd);
+    return shared;
+}
+
+static int android_compat_host_override(const char *guest_path, char *out_host) {
+    if (!g_cfg->android_compat) return 0;
+    if (g_cfg->linkerconfig_file[0] && fp_strcmp(guest_path, "/linkerconfig/ld.config.txt") == 0) {
+        fp_strcpy(out_host, g_cfg->linkerconfig_file);
+        return 1;
+    }
+    if (g_cfg->resolv_file[0] && fp_strcmp(guest_path, "/etc/resolv.conf") == 0) {
+        fp_strcpy(out_host, g_cfg->resolv_file);
+        return 1;
+    }
+    if (g_cfg->shm_dir[0] && fp_strncmp(guest_path, "/dev/shm", 8) == 0 &&
+        (guest_path[8] == '\0' || guest_path[8] == '/')) {
+        fp_snprintf(out_host, FP_PATH_MAX, "%s%s", g_cfg->shm_dir, guest_path + 8);
+        return 1;
+    }
+    if (fp_strcmp(guest_path, "/dev") == 0 ||
+        fp_strcmp(guest_path, "/dev/null") == 0 ||
+        fp_strcmp(guest_path, "/dev/zero") == 0 ||
+        fp_strcmp(guest_path, "/dev/full") == 0 ||
+        fp_strcmp(guest_path, "/dev/urandom") == 0 ||
+        fp_strcmp(guest_path, "/dev/random") == 0 ||
+        fp_strcmp(guest_path, "/dev/tty") == 0 ||
+        fp_strcmp(guest_path, "/dev/ptmx") == 0 ||
+        fp_strcmp(guest_path, "/dev/pts") == 0 ||
+        fp_strncmp(guest_path, "/dev/pts/", 9) == 0) {
+        fp_strcpy(out_host, guest_path);
+        return 1;
+    }
+    if (fp_strcmp(guest_path, "/dev/stdin") == 0) { fp_strcpy(out_host, "/proc/self/fd/0"); return 1; }
+    if (fp_strcmp(guest_path, "/dev/stdout") == 0) { fp_strcpy(out_host, "/proc/self/fd/1"); return 1; }
+    if (fp_strcmp(guest_path, "/dev/stderr") == 0) { fp_strcpy(out_host, "/proc/self/fd/2"); return 1; }
+    if (fp_strcmp(guest_path, "/dev/fd") == 0 || fp_strncmp(guest_path, "/dev/fd/", 8) == 0) {
+        fp_snprintf(out_host, FP_PATH_MAX, "/proc/self/fd%s", guest_path + 7);
+        return 1;
+    }
+    if (fp_strcmp(guest_path, "/proc/self") == 0 ||
+        fp_strcmp(guest_path, "/proc/thread-self") == 0 ||
+        fp_strncmp(guest_path, "/proc/self/", 11) == 0 ||
+        fp_strncmp(guest_path, "/proc/thread-self/", 18) == 0 ||
+        fp_strncmp(guest_path, "/proc/sys/", 10) == 0 ||
+        (fp_strncmp(guest_path, "/proc/", 6) == 0 &&
+         guest_path[6] >= '0' && guest_path[6] <= '9') ||
+        fp_strcmp(guest_path, "/proc/cpuinfo") == 0 ||
+        fp_strcmp(guest_path, "/proc/meminfo") == 0 ||
+        fp_strcmp(guest_path, "/proc/stat") == 0 ||
+        fp_strcmp(guest_path, "/proc/uptime") == 0 ||
+        fp_strcmp(guest_path, "/proc/version") == 0 ||
+        fp_strcmp(guest_path, "/proc/loadavg") == 0) {
+        fp_strcpy(out_host, guest_path);
+        return 1;
+    }
+    return 0;
+}
+
+static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    switch (nr) {
+    case FP_NR_rseq:
+    case FP_NR_futex_waitv:
+    case FP_NR_set_robust_list:
+    case FP_NR_get_robust_list:
+    case FP_NR_clone3:
+        return -FP_ENOSYS;
+
+    case FP_NR_close_range: {
+        uint32_t c_first = (uint32_t)a0;
+        uint32_t c_last = (uint32_t)a1;
+        fp_dircache_drop_all_fds();
+        if (c_first <= c_last) {
+            for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
+                if ((uint32_t)i >= c_first && (uint32_t)i <= c_last)
+                    __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
+            }
+            for (int i = 0; i < FP_MAX_VDIRS; i++) {
+                int vfd = __atomic_load_n(&g_vdirs[i].fd, __ATOMIC_RELAXED);
+                if (vfd >= 0 && (uint32_t)vfd >= c_first && (uint32_t)vfd <= c_last)
+                    vdir_clear(vfd);
+            }
+        }
+        long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
+        if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
+            uint32_t first = (uint32_t)a0;
+            uint32_t last = (uint32_t)a1;
+            if (first > last) return -FP_EINVAL;
+            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/fd",
+                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+            if (dfd < 0) return -FP_ENOSYS;
+            char dbuf[2048];
+            for (;;) {
+                long n = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
+                if (n <= 0) break;
+                long pos = 0;
+                while (pos < n) {
+                    struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(dbuf + pos);
+                    if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
+                        uint64_t fdnum = 0;
+                        const char *p = de->d_name;
+                        while (*p >= '0' && *p <= '9') {
+                            fdnum = fdnum * 10ULL + (uint64_t)(*p - '0');
+                            p++;
+                        }
+                        if (*p == '\0' && fdnum != (uint64_t)dfd &&
+                            fdnum >= (uint64_t)first && fdnum <= (uint64_t)last) {
+                            if (a2 == 4)
+                                fp_sc3(FP_NR_fcntl, (long)fdnum, FP_F_SETFD, FP_FD_CLOEXEC);
+                            else
+                                fp_sc1(FP_NR_close, (long)fdnum);
+                        }
+                    }
+                    pos += de->d_reclen;
+                }
+            }
+            fp_sc1(FP_NR_close, dfd);
+            return 0;
+        }
+        return r;
+    }
+
+    case FP_NR_dup: {
+        long r = fp_sc1(FP_NR_dup, a0);
+        if (r >= 0) {
+            if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
+            vdir_clear((int)r);
+            fp_fdcache_drop_dirfd((int)r);
+        }
+        return r;
+    }
+
+    case FP_NR_dup3: {
+        long r = fp_sc3(FP_NR_dup3, a0, a1, a2);
+        if (r >= 0) {
+            if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
+            vdir_clear((int)r);
+            fp_fdcache_drop_dirfd((int)r);
+        }
+        return r;
+    }
+
+    case FP_NR_fcntl: {
+        long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
+        if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC)) {
+            if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
+            vdir_clear((int)r);
+            fp_fdcache_drop_dirfd((int)r);
+        }
+        return r;
+    }
+    case FP_NR_getdents64:
+        if ((a0 >= 0 && a0 < 64 &&
+             (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << a0))) ||
+            (a0 >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))
+            return handle_getdents64((int)a0, (void *)a1, (size_t)a2);
+        return fp_sc3(FP_NR_getdents64, a0, a1, a2);
+
+    case FP_NR_brk:
+        return emulate_brk((uintptr_t)a0);
+
+    case FP_NR_prctl:
+        if (a0 == FP_PR_SET_DUMPABLE) {
+            g_state.dumpable = (uint8_t)(a1 != 0);
+            return 0;
+        }
+        if (a0 == FP_PR_GET_DUMPABLE)
+            return g_state.dumpable;
+        if (a0 == FP_PR_GET_SECCOMP)
+            return 0;
+        if (a0 == FP_PR_SET_SECCOMP)
+            return -FP_EINVAL;
+        return fp_sc5(nr, a0, a1, a2, a3, a4);
+
+    case FP_NR_uname: {
+        long r = fp_sc1(FP_NR_uname, a0);
+        if (r == 0 && g_cfg->compat_uname && a0) {
+            struct fp_utsname *u = (struct fp_utsname *)a0;
+            fp_memset(u->release, 0, sizeof(u->release));
+            fp_memcpy(u->release, g_cfg->uts_release,
+                      fp_strnlen(g_cfg->uts_release, sizeof(u->release) - 1));
+        }
+        return r;
+    }
+
+    case FP_NR_rt_sigprocmask: {
+        uint64_t clean = 0;
+        long set_ptr = a1;
+        if (set_ptr && a3 == 8 && (a0 == FP_SIG_BLOCK || a0 == FP_SIG_SETMASK)) {
+            fp_memcpy(&clean, (const void *)set_ptr, 8);
+            clean &= ~(1ULL << (FP_SIGSYS - 1));
+            set_ptr = (long)&clean;
+        }
+        return fp_sc4(FP_NR_rt_sigprocmask, a0, set_ptr, a2, a3);
+    }
+
+    case FP_NR_rt_sigaction: {
+        int sig = (int)a0;
+        const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
+        struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
+        if (sig == FP_SIGSYS) {
+            while (__atomic_exchange_n(&g_sigact_lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+            if (oldact) *oldact = g_guest_sigsys_act;
+            if (act) g_guest_sigsys_act = *act;
+            __atomic_store_n(&g_sigact_lock, 0U, __ATOMIC_RELEASE);
+            return 0;
+        }
+        struct fp_k_sigaction clean_act;
+        if (act && a3 == 8) {
+            clean_act = *act;
+            clean_act.sa_mask &= ~(1ULL << (FP_SIGSYS - 1));
+            act = &clean_act;
+        }
+        return fp_sc4(FP_NR_rt_sigaction, a0, (long)act, (long)oldact, a3);
+    }
+
+    case FP_NR_mmap: {
+        long r = fp_sc6(FP_NR_mmap, a0, a1, a2, a3, a4, a5);
+        if (r > 0 && (a3 & FP_MAP_SHARED))
+            fp_shared_note((uintptr_t)r, (size_t)a1);
+        if (r > 0 && (a2 & FP_PROT_EXEC) && (a2 & FP_PROT_READ) &&
+            !(a3 & FP_MAP_ANONYMOUS) && !(a3 & FP_MAP_SHARED) &&
+            (int)a4 >= 0 && g_cfg->svc_patch) {
+            struct fp_stat st;
+            if (fp_sc2(FP_NR_fstat, a4, (long)&st) == 0 && st.st_size > (long)a5) {
+                size_t max_len = (size_t)(st.st_size - (long)a5);
+                size_t scan_len = ((size_t)a1 < max_len) ? (size_t)a1 : max_len;
+                fp_svc_patch_range((uintptr_t)r, scan_len, (uint32_t)a2);
+            }
+        }
+        return r;
+    }
+
+    case FP_NR_mprotect: {
+        long r = fp_sc3(FP_NR_mprotect, a0, a1, a2);
+        /* Only read+exec pages: RWX means a JIT arena (pointless to patch and it
+         * may be a MAP_SHARED file mapping, where patching would hit the file). */
+        if (r == 0 && g_cfg->svc_patch &&
+            (a2 & FP_PROT_EXEC) && (a2 & FP_PROT_READ) &&
+            !(a2 & FP_PROT_WRITE) && !fp_shared_overlaps((uintptr_t)a0, (size_t)a1) &&
+            !fp_maps_range_shared((uintptr_t)a0, (size_t)a1))
+            fp_svc_patch_range((uintptr_t)a0, (size_t)a1, (uint32_t)a2);
+        return r;
+    }
+
+    /* fake_id0 syscalls */
+    case FP_NR_getuid:  return g_cfg->fake_id0 ? (long)g_state.uid  : fp_sc0(nr);
+    case FP_NR_geteuid: return g_cfg->fake_id0 ? (long)g_state.euid : fp_sc0(nr);
+    case FP_NR_getgid:  return g_cfg->fake_id0 ? (long)g_state.gid  : fp_sc0(nr);
+    case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
+    case FP_NR_getresuid:
+        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
+        if (a0) *(uint32_t *)a0 = g_state.uid;
+        if (a1) *(uint32_t *)a1 = g_state.euid;
+        if (a2) *(uint32_t *)a2 = g_state.suid;
+        return 0;
+    case FP_NR_getresgid:
+        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
+        if (a0) *(uint32_t *)a0 = g_state.gid;
+        if (a1) *(uint32_t *)a1 = g_state.egid;
+        if (a2) *(uint32_t *)a2 = g_state.sgid;
+        return 0;
+    case FP_NR_getgroups:
+        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
+        if (a0 == 0) return 1;
+        if (a1) *(uint32_t *)a1 = g_state.gid;
+        return 1;
+    case FP_NR_setuid:
+        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
+        g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = (uint32_t)a0;
+        return 0;
+    case FP_NR_setgid:
+        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
+        g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = (uint32_t)a0;
+        return 0;
+    case FP_NR_setreuid:
+        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
+        if ((int32_t)a0 != -1) g_state.uid = (uint32_t)a0;
+        if ((int32_t)a1 != -1) g_state.euid = g_state.fsuid = (uint32_t)a1;
+        return 0;
+    case FP_NR_setregid:
+        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
+        if ((int32_t)a0 != -1) g_state.gid = (uint32_t)a0;
+        if ((int32_t)a1 != -1) g_state.egid = g_state.fsgid = (uint32_t)a1;
+        return 0;
+    case FP_NR_setresuid:
+        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
+        if ((int32_t)a0 != -1) g_state.uid = (uint32_t)a0;
+        if ((int32_t)a1 != -1) g_state.euid = g_state.fsuid = (uint32_t)a1;
+        if ((int32_t)a2 != -1) g_state.suid = (uint32_t)a2;
+        return 0;
+    case FP_NR_setresgid:
+        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
+        if ((int32_t)a0 != -1) g_state.gid = (uint32_t)a0;
+        if ((int32_t)a1 != -1) g_state.egid = g_state.fsgid = (uint32_t)a1;
+        if ((int32_t)a2 != -1) g_state.sgid = (uint32_t)a2;
+        return 0;
+    case FP_NR_setfsuid:
+        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
+        { uint32_t prev = g_state.fsuid; g_state.fsuid = (uint32_t)a0; return (long)prev; }
+    case FP_NR_setfsgid:
+        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
+        { uint32_t prev = g_state.fsgid; g_state.fsgid = (uint32_t)a0; return (long)prev; }
+    case FP_NR_setgroups:
+        return g_cfg->fake_id0 ? 0 : fp_sc2(nr, a0, a1);
+    case FP_NR_fchown:
+        return g_cfg->fake_id0 ? 0 : fp_sc3(nr, a0, a1, a2);
+    case FP_NR_fstat: {
+        long r = fp_sc2(FP_NR_fstat, a0, a1);
+        if (r == 0 && g_cfg->fake_id0 && a1) {
+            struct fp_stat *st = (struct fp_stat *)a1;
+            if (st->st_uid == g_cfg->real_uid) st->st_uid = 0;
+            if (st->st_gid == g_cfg->real_gid) st->st_gid = 0;
+        }
+        return r;
+    }
+
+    case FP_NR_getcwd: {
+        char *buf = (char *)a0;
+        size_t size = (size_t)a1;
+        if (!buf) return -FP_EFAULT;
+        char cwd[FP_PATH_MAX], out[FP_PATH_MAX];
+        fp_cwd_get(cwd, sizeof(cwd));
+        fp_vroot_strip(cwd, out, sizeof(out));
+        size_t len = fp_strlen(out) + 1;
+        if (size < len) return -FP_ERANGE;
+        fp_memcpy(buf, out, len);
+        return (long)len;
+    }
+
+    case FP_NR_openat: {
+        int dfd = (int)a0;
+        const char *upath = (const char *)a1;
+        int fl = (int)a2;
+        if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+            __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
+            !(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
+            ((fl & FP_O_TMPFILE) != FP_O_TMPFILE) &&
+            is_clean_single_component(upath)) {
+            long r = fp_sc4(FP_NR_openat, dfd, a1, (long)(fl | FP_O_NOFOLLOW), a3);
+            if (r != -FP_ELOOP && !(r == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
+                if (r >= 0) {
+                    if (r < FP_DIRFD_SAFE_SZ)
+                        __atomic_store_n(&g_dirfd_safe[r], (fl & FP_O_DIRECTORY) ? 1 : 0, __ATOMIC_RELAXED);
+                    vdir_clear((int)r);
+                }
+                return r;
+            }
+        }
+        break;
+    }
+
+    case FP_NR_newfstatat: {
+        int dfd = (int)a0;
+        const char *upath = (const char *)a1;
+        if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+            __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
+            is_clean_single_component(upath)) {
+            long r = fp_sc4(FP_NR_newfstatat, dfd, a1, a2, a3 | FP_AT_SYMLINK_NOFOLLOW);
+            int l2s_skip = (g_cfg->link2symlink && r == 0 && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
+                            a2 && FP_S_ISLNK(((struct fp_stat *)a2)->st_mode));
+            if (!l2s_skip &&
+                ((a3 & FP_AT_SYMLINK_NOFOLLOW) ||
+                 r == -FP_ENOENT || r == -FP_ENOTDIR ||
+                 (r == 0 && a2 && !FP_S_ISLNK(((struct fp_stat *)a2)->st_mode)))) {
+                if (r == 0 && g_cfg->fake_id0 && a2) {
+                    struct fp_stat *st = (struct fp_stat *)a2;
+                    if (st->st_uid == g_cfg->real_uid) st->st_uid = 0;
+                    if (st->st_gid == g_cfg->real_gid) st->st_gid = 0;
+                }
+                return r;
+            }
+        }
+        break;
+    }
+
+    case FP_NR_statx: {
+        int dfd = (int)a0;
+        const char *upath = (const char *)a1;
+        int fl = (int)a2;
+        if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+            __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
+            is_clean_single_component(upath)) {
+            long r = fp_sc5(FP_NR_statx, dfd, a1, fl | FP_AT_SYMLINK_NOFOLLOW, a3, a4);
+            int l2s_skip = (g_cfg->link2symlink && r == 0 && (fl & FP_AT_SYMLINK_NOFOLLOW) &&
+                            a4 && FP_S_ISLNK(((struct fp_statx *)a4)->stx_mode));
+            if (!l2s_skip &&
+                ((fl & FP_AT_SYMLINK_NOFOLLOW) ||
+                 r == -FP_ENOENT || r == -FP_ENOTDIR ||
+                 (r == 0 && a4 && !FP_S_ISLNK(((struct fp_statx *)a4)->stx_mode)))) {
+                if (r == 0 && g_cfg->fake_id0 && a4) {
+                    struct fp_statx *stx = (struct fp_statx *)a4;
+                    if (stx->stx_uid == g_cfg->real_uid) stx->stx_uid = 0;
+                    if (stx->stx_gid == g_cfg->real_gid) stx->stx_gid = 0;
+                }
+                return r;
+            }
+        }
+        break;
+    }
+    case FP_NR_clone: {
+        long r = fp_sc5(FP_NR_clone, a0, a1, a2, a3, a4);
+        if (r == 0 && !(a0 & FP_CLONE_VM)) {
+            __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_sigact_lock, 0U, __ATOMIC_RELEASE);
+            fp_locks_reset_after_fork();
+            for (int i = 0; i < FP_MAX_VDIRS; i++)
+                __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+            if (g_scratch_pool) {
+                for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
+                    __atomic_store_n(&g_scratch_pool[i].in_use, 0U, __ATOMIC_RELEASE);
+            }
+        }
+        return r;
+    }
+
+    case FP_NR_execve:
+        return fp_exec_in_process((const char *)a0, (char *const *)a1,
+                                  (char *const *)a2, FP_AT_FDCWD, 0);
+
+    case FP_NR_execveat:
+        return fp_exec_in_process((const char *)a1, (char *const *)a2,
+                                  (char *const *)a3, (int)a0, (int)a4);
+    }
+    FpScratch *s = fp_scratch_acquire();
+    if (!s) return -FP_ENOMEM;
+
+    long res = -FP_ENOSYS;
+    int special = FP_SPECIAL_NONE;
+
+    switch (nr) {
+    case FP_NR_openat: {
+        const char *upath = (const char *)a1;
+        int fl = (int)a2;
+        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
+            break;
+        }
+        if (!(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
+            ((fl & FP_O_TMPFILE) != FP_O_TMPFILE)) {
+            int pfd = -1, pslot = -1;
+            const char *bname = NULL;
+            if (fp_translate_clean_fd((int)a0, upath, s->host1, s->guest1,
+                                      &pfd, &pslot, &bname, s)) {
+                if (pfd > 0 && bname) {
+                    res = fp_sc4(FP_NR_openat, pfd, (long)bname, (long)(fl | FP_O_NOFOLLOW), a3);
+                    fp_fdcache_release(pslot);
+                    if (res == -FP_EBADF) {
+                        fp_dircache_drop_fd(s->guest2);
+                        res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
+                    }
+                } else {
+                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
+                }
+                if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
+                    int syn = 0;
+                    if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
+                        if (android_compat_host_override(s->guest1, s->host2))
+                            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
+                        else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) && fp_is_virtual_bind_parent(s->guest1)) {
+                            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, a2, a3);
+                            syn = 1;
+                        }
+                    }
+                    if (res >= 0) {
+                        if (res < FP_DIRFD_SAFE_SZ)
+                            __atomic_store_n(&g_dirfd_safe[res],
+                                             (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
+                                             __ATOMIC_RELAXED);
+                        if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
+                        else vdir_clear((int)res);
+                    }
+                    break;
+                }
+            }
+        }
+        int follow = !((a2 & FP_O_NOFOLLOW) || ((a2 & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
+        int rc = fp_translate_path((int)a0, upath, follow,
+                                   s->host1, s->guest1, &special, s);
+        if (rc < 0) { res = rc; break; }
+        if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+            android_compat_host_override(s->guest1, s->host2)) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
+        } else {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        }
+        int syn = 0;
+        if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) && special == FP_SPECIAL_NONE) {
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                            (long)s->scratch, FP_PATH_MAX - 1);
+            if (n > 0) {
+                s->scratch[n] = '\0';
+                if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                    fp_guest_to_host(s->scratch, s->host2) == 0) {
+                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
+                }
+            }
+        }
+        if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
+            if (android_compat_host_override(s->guest1, s->host2)) {
+                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
+            } else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) && fp_is_virtual_bind_parent(s->guest1)) {
+                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, a2, a3);
+                syn = 1;
+            }
+        }
+        if (res >= 0) {
+            if (res < FP_DIRFD_SAFE_SZ)
+                __atomic_store_n(&g_dirfd_safe[res],
+                                 (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
+                                 __ATOMIC_RELAXED);
+            if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
+            else vdir_clear((int)res);
+        }
+        break;
+    }
+    case FP_NR_openat2: {
+        const char *upath = (const char *)a1;
+        const struct fp_open_how *how = (const struct fp_open_how *)a2;
+        if (!how || a3 < (long)sizeof(*how)) { res = -FP_EINVAL; break; }
+        if (how->resolve != 0) { res = -FP_ENOSYS; break; }
+        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
+                         (long)how->flags, (long)how->mode);
+            break;
+        }
+        int fl = (int)how->flags;
+        int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
+        int rc = fp_translate_path((int)a0, upath, follow,
+                                   s->host1, s->guest1, &special, s);
+        if (rc < 0) { res = rc; break; }
+        if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+            android_compat_host_override(s->guest1, s->host2)) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, (long)how->flags, (long)how->mode);
+        } else {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)how->flags, (long)how->mode);
+        }
+        if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) && special == FP_SPECIAL_NONE) {
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                            (long)s->scratch, FP_PATH_MAX - 1);
+            if (n > 0) {
+                s->scratch[n] = '\0';
+                if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                    fp_guest_to_host(s->scratch, s->host2) == 0) {
+                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
+                                 (long)how->flags, (long)how->mode);
+                }
+            }
+        }
+        int syn = 0;
+        if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
+            if (android_compat_host_override(s->guest1, s->host2)) {
+                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, (long)how->flags, (long)how->mode);
+            } else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) && fp_is_virtual_bind_parent(s->guest1)) {
+                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, (long)how->flags, (long)how->mode);
+                syn = 1;
+            }
+        }
+        if (res >= 0) {
+            if (res < FP_DIRFD_SAFE_SZ)
+                __atomic_store_n(&g_dirfd_safe[res],
+                                 (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
+                                 __ATOMIC_RELAXED);
+            if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
+            else vdir_clear((int)res);
+        }
+        break;
+    }
+
+    case FP_NR_newfstatat: {
+        const char *upath = (const char *)a1;
+        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+            res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
+        } else if ((a3 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+            res = fp_sc4(FP_NR_newfstatat, a0, a1, a2, a3);
+        } else {
+            int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
+            struct fp_stat cached_st;
+            int cached_ok = 0;
+            int cached_rc = 0;
+            int rc = fp_translate_path_stat((int)a0, upath, follow,
+                                            s->host1, s->guest1, &special,
+                                            a2 ? &cached_st : NULL, &cached_ok, &cached_rc, s);
+            if (rc < 0) { res = rc; break; }
+            if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+                android_compat_host_override(s->guest1, s->host2)) {
+                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, a2, a3);
+            } else if (cached_ok && a2) {
+                res = cached_rc;
+                if (res == 0)
+                    fp_memcpy((void *)a2, &cached_st, sizeof(cached_st));
+            } else {
+                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+            }
+            if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
+                if (android_compat_host_override(s->guest1, s->host2)) {
+                    res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, a2, a3);
+                } else if (fp_is_virtual_bind_parent(s->guest1)) {
+                    if (a2) fill_virtual_dir_stat((struct fp_stat *)a2);
+                    res = 0;
+                    break;
+                }
+            }
+        }
+        if (res == 0 && g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
+            a2 && FP_S_ISLNK(((struct fp_stat *)a2)->st_mode) && special == FP_SPECIAL_NONE) {
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                            (long)s->scratch, FP_PATH_MAX - 1);
+            if (n > 0) {
+                s->scratch[n] = '\0';
+                if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                    fp_guest_to_host(s->scratch, s->host2) == 0) {
+                    long rr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, a2, 0);
+                    if (rr == 0) {
+                        struct fp_stat *st = (struct fp_stat *)a2;
+                        if (st->st_nlink < 2) st->st_nlink = 2;
+                    }
+                }
+            }
+        }
+        if (res == 0 && g_cfg->fake_id0 && a2) {
+            struct fp_stat *st = (struct fp_stat *)a2;
+            if (st->st_uid == g_cfg->real_uid) st->st_uid = 0;
+            if (st->st_gid == g_cfg->real_gid) st->st_gid = 0;
+        }
+        break;
+    }
+
+    case FP_NR_statx: {
+        const char *upath = (const char *)a1;
+        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+            res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3, a4);
+        } else if ((a2 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+            res = fp_sc5(FP_NR_statx, a0, a1, a2, a3, a4);
+        } else {
+            int follow = !(a2 & FP_AT_SYMLINK_NOFOLLOW);
+            int rc = fp_translate_path((int)a0, upath, follow,
+                                       s->host1, s->guest1, &special, s);
+            if (rc < 0) { res = rc; break; }
+            if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+                android_compat_host_override(s->guest1, s->host2)) {
+                res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, a2, a3, a4);
+            } else {
+                res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host1, a2, a3, a4);
+            }
+            if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
+                if (android_compat_host_override(s->guest1, s->host2)) {
+                    res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, a2, a3, a4);
+                } else if (fp_is_virtual_bind_parent(s->guest1) && a4) {
+                    struct fp_statx *stx = (struct fp_statx *)a4;
+                    fp_memset(stx, 0, sizeof(*stx));
+                    stx->stx_mask = 0x7ff;
+                    stx->stx_blksize = 4096;
+                    stx->stx_nlink = 2;
+                    stx->stx_mode = FP_S_IFDIR | 0755;
+                    stx->stx_uid = g_cfg->fake_id0 ? 0 : g_cfg->real_uid;
+                    stx->stx_gid = g_cfg->fake_id0 ? 0 : g_cfg->real_gid;
+                    res = 0;
+                    break;
+                }
+            }
+        }
+        if (res == 0 && g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW) &&
+            a4 && FP_S_ISLNK(((struct fp_statx *)a4)->stx_mode) && special == FP_SPECIAL_NONE) {
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                            (long)s->scratch, FP_PATH_MAX - 1);
+            if (n > 0) {
+                s->scratch[n] = '\0';
+                if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                    fp_guest_to_host(s->scratch, s->host2) == 0) {
+                    long rr = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, 0, a3, a4);
+                    if (rr == 0) {
+                        struct fp_statx *stx = (struct fp_statx *)a4;
+                        if (stx->stx_nlink < 2) stx->stx_nlink = 2;
+                    }
+                }
+            }
+        }
+        if (res == 0 && g_cfg->fake_id0 && a4) {
+            struct fp_statx *stx = (struct fp_statx *)a4;
+            if (stx->stx_uid == g_cfg->real_uid) stx->stx_uid = 0;
+            if (stx->stx_gid == g_cfg->real_gid) stx->stx_gid = 0;
+        }
+        break;
+    }
+
+    case FP_NR_faccessat:
+    case FP_NR_faccessat2: {
+        const char *upath = (const char *)a1;
+        int flags = (nr == FP_NR_faccessat2) ? (int)a3 : 0;
+        if ((flags & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+            char fdlink[48];
+            fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
+            res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, a2);
+            break;
+        }
+        int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, upath, follow,
+                                   s->host1, s->guest1, &special, s);
+        if (rc < 0) { res = rc; break; }
+        if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+            android_compat_host_override(s->guest1, s->host2)) {
+            res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)s->host2, a2);
+        } else {
+            res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)s->host1, a2);
+        }
+        if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
+            if (android_compat_host_override(s->guest1, s->host2))
+                res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)s->host2, a2);
+            else if (fp_is_virtual_bind_parent(s->guest1))
+                res = 0;
+        }
+        break;
+    }
+
+    case FP_NR_readlinkat: {
+        const char *upath = (const char *)a1;
+        if (upath && upath[0] == '\0') {
+            long n = fp_sc4(FP_NR_readlinkat, a0, a1, (long)s->scratch, FP_PATH_MAX - 1);
+            if (n < 0) { res = n; break; }
+            s->scratch[n] = '\0';
+            if (s->scratch[0] == '/' && fp_detranslate_path(s->scratch, s->guest2) == 0) {
+                res = write_readlink_str(s->guest2, (char *)a2, (size_t)a3);
+            } else {
+                size_t cpy = ((size_t)n < (size_t)a3) ? (size_t)n : (size_t)a3;
+                fp_memcpy((void *)a2, s->scratch, cpy);
+                res = (long)cpy;
+            }
+            break;
+        }
+        int rc = fp_translate_path((int)a0, upath, 0, s->host1, s->guest1, &special, s);
+        if (rc < 0) { res = rc; break; }
+        if (special == FP_SPECIAL_PROC_EXE) {
+            char exe[FP_PATH_MAX];
+            fp_vroot_strip(g_state.guest_exe, exe, sizeof(exe));
+            res = write_readlink_str(exe, (char *)a2, (size_t)a3);
+            break;
+        }
+        if (special == FP_SPECIAL_PROC_ROOT) {
+            res = write_readlink_str("/", (char *)a2, (size_t)a3);
+            break;
+        }
+        if (special == FP_SPECIAL_PROC_CWD) {
+            char cwd[FP_PATH_MAX];
+            fp_cwd_get(s->scratch, FP_PATH_MAX);
+            fp_vroot_strip(s->scratch, cwd, sizeof(cwd));
+            res = write_readlink_str(cwd, (char *)a2, (size_t)a3);
+            break;
+        }
+        if (special == FP_SPECIAL_PROC_FD) {
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                            (long)s->scratch, FP_PATH_MAX - 1);
+            if (n < 0) { res = n; break; }
+            s->scratch[n] = '\0';
+            if (s->scratch[0] == '/' && fp_detranslate_path(s->scratch, s->guest2) == 0) {
+                res = write_readlink_str(s->guest2, (char *)a2, (size_t)a3);
+            } else {
+                size_t cpy = ((size_t)n < (size_t)a3) ? (size_t)n : (size_t)a3;
+                fp_memcpy((void *)a2, s->scratch, cpy);
+                res = (long)cpy;
+            }
+            break;
+        }
+        if (g_cfg->link2symlink) {
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                            (long)s->scratch, FP_PATH_MAX - 1);
+            if (n < 0) { res = n; break; }
+            s->scratch[n] = '\0';
+            if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL) {
+                res = -FP_EINVAL;
+                break;
+            }
+            size_t cpy = ((size_t)n < (size_t)a3) ? (size_t)n : (size_t)a3;
+            fp_memcpy((void *)a2, s->scratch, cpy);
+            res = (long)cpy;
+            break;
+        }
+        res = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        break;
+    }
+    case FP_NR_mkdirat: {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
+        if (res == 0) fp_dircache_invalidate();
+        break;
+    }
+
+    case FP_NR_unlinkat: {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
+        res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
+        if (res == 0) fp_dircache_invalidate();
+        break;
+    }
+
+    case FP_NR_mknodat: {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        break;
+    }
+
+    case FP_NR_renameat:
+    case FP_NR_renameat2: {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
+        rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
+        if (nr == FP_NR_renameat2)
+            res = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
+        else
+            res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2);
+        if (res == 0) fp_dircache_invalidate();
+        break;
+    }
+
+    case FP_NR_symlinkat: {
+        int rc = fp_translate_path((int)a1, (const char *)a2, 0, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc3(FP_NR_symlinkat, a0, FP_AT_FDCWD, (long)s->host1);
+        if (res == 0) fp_dircache_invalidate();
+        break;
+    }
+
+    case FP_NR_linkat: {
+        static volatile uint32_t g_l2s_seq = 0;
+        int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
+        int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
+        if ((res == -FP_EACCES || res == -FP_EPERM) && g_cfg->link2symlink) {
+            struct fp_stat st_old, st_new;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                       (long)&st_new, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                res = -FP_EEXIST;
+                break;
+            }
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                       (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                if (FP_S_ISLNK(st_old.st_mode)) {
+                    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                                    (long)s->scratch, FP_PATH_MAX - 1);
+                    if (n > 0) {
+                        s->scratch[n] = '\0';
+                        res = fp_sc3(FP_NR_symlinkat, (long)s->scratch, FP_AT_FDCWD, (long)s->host2);
+                    } else {
+                        res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
+                    }
+                } else if (FP_S_ISREG(st_old.st_mode)) {
+                    const char *hsl = fp_strrchr(s->host1, '/');
+                    const char *gsl = fp_strrchr(s->guest1, '/');
+                    if (hsl && gsl) {
+                        uint32_t seq = __atomic_add_fetch(&g_l2s_seq, 1U, __ATOMIC_RELAXED);
+                        long pid = fp_sc0(FP_NR_getpid);
+                        size_t hdlen = (size_t)(hsl - s->host1);
+                        size_t gdlen = (size_t)(gsl - s->guest1);
+                        char tag[64];
+                        fp_snprintf(tag, sizeof(tag), ".fp.l2s.%ld.%u", pid, seq);
+                        if (hdlen + 1 + fp_strlen(tag) < FP_PATH_MAX &&
+                            gdlen + 1 + fp_strlen(tag) < FP_PATH_MAX) {
+                            fp_memcpy(s->scratch, s->host1, hdlen);
+                            s->scratch[hdlen] = '/';
+                            fp_strcpy(s->scratch + hdlen + 1, tag);
+                            fp_memcpy(s->scratch2, s->guest1, gdlen);
+                            s->scratch2[gdlen] = '/';
+                            fp_strcpy(s->scratch2 + gdlen + 1, tag);
+                            if (fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
+                                       FP_AT_FDCWD, (long)s->scratch) == 0) {
+                                if (fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
+                                           FP_AT_FDCWD, (long)s->host1) == 0) {
+                                    res = fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
+                                                 FP_AT_FDCWD, (long)s->host2);
+                                } else {
+                                    fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->scratch,
+                                           FP_AT_FDCWD, (long)s->host1);
+                                }
+                            }
+                        }
+                    }
+                    if (res != 0)
+                        res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
+                } else {
+                    res = -FP_EPERM;
+                }
+            }
+        }
+        if (res == 0) fp_dircache_invalidate();
+        break;
+    }
+
+    case FP_NR_fchmodat:
+    case FP_NR_fchmodat2: {
+        int flags = (nr == FP_NR_fchmodat2) ? (int)a3 : 0;
+        int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        if (!follow) {
+            struct fp_stat st;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                FP_S_ISLNK(st.st_mode)) {
+                res = -FP_EOPNOTSUPP;
+                break;
+            }
+        }
+        res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
+        break;
+    }
+    case FP_NR_fchownat: {
+        const char *upath = (const char *)a1;
+        if ((a4 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+            res = g_cfg->fake_id0 ? 0 : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
+            break;
+        }
+        int follow = !(a4 & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        if (g_cfg->fake_id0) {
+            struct fp_stat st;
+            res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                         (long)&st, follow ? 0 : FP_AT_SYMLINK_NOFOLLOW);
+        } else {
+            res = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1, a2, a3, a4);
+        }
+        break;
+    }
+
+    case FP_NR_utimensat: {
+        const char *upath = (const char *)a1;
+        if (!upath || ((a3 & FP_AT_EMPTY_PATH) && upath[0] == '\0')) {
+            res = fp_sc4(FP_NR_utimensat, a0, a1, a2, a3);
+            break;
+        }
+        int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        break;
+    }
+    case FP_NR_truncate: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc2(FP_NR_truncate, (long)s->host1, a1);
+        break;
+    }
+
+    case FP_NR_statfs: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc2(FP_NR_statfs, (long)s->host1, a1);
+        break;
+    }
+
+    case FP_NR_getxattr:
+    case FP_NR_lgetxattr: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_getxattr, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc4(nr, (long)s->host1, a1, a2, a3);
+        break;
+    }
+
+    case FP_NR_setxattr:
+    case FP_NR_lsetxattr: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_setxattr, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc5(nr, (long)s->host1, a1, a2, a3, a4);
+        break;
+    }
+
+    case FP_NR_listxattr:
+    case FP_NR_llistxattr: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_listxattr, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc3(nr, (long)s->host1, a1, a2);
+        break;
+    }
+
+    case FP_NR_removexattr:
+    case FP_NR_lremovexattr: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_removexattr, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc2(nr, (long)s->host1, a1);
+        break;
+    }
+
+    case FP_NR_inotify_add_watch: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a1, 1, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc3(FP_NR_inotify_add_watch, a0, (long)s->host1, a2);
+        break;
+    }
+
+    case FP_NR_chdir: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        struct fp_stat st;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, 0);
+        if (sr < 0) { res = sr; break; }
+        if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
+        long cr = fp_sc1(FP_NR_chdir, (long)s->host1);
+        if (cr < 0) { res = cr; break; }
+        fp_cwd_set(s->guest1);
+        res = 0;
+        break;
+    }
+
+    case FP_NR_fchdir: {
+        char fdlink[48];
+        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                        (long)s->host1, FP_PATH_MAX - 1);
+        if (n < 0) { res = n; break; }
+        s->host1[n] = '\0';
+        long cr = fp_sc1(FP_NR_fchdir, a0);
+        if (cr < 0) { res = cr; break; }
+        if (fp_detranslate_path(s->host1, s->guest1) == 0)
+            fp_cwd_set(s->guest1);
+        res = 0;
+        break;
+    }
+
+    case FP_NR_chroot: {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        struct fp_stat st;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, 0);
+        if (sr < 0) { res = sr; break; }
+        if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
+        if (!g_cfg->fake_id0) { res = -FP_EPERM; break; }
+        fp_virtual_root_set(s->guest1);
+        fp_cwd_set(s->guest1);
+        fp_memset(g_dirfd_safe, 0, sizeof(g_dirfd_safe));
+        res = 0;
+        break;
+    }
+    case FP_NR_bind:
+    case FP_NR_connect:
+        res = handle_unix_sock_addr(nr, a0, (const struct fp_sockaddr_un *)a1, a2, s);
+        break;
+
+    case FP_NR_sendto:
+        if (a4 && a5 > 2) {
+            const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
+            if (ua->sun_family == 1 && ua->sun_path[0] != '\0') {
+                struct fp_sockaddr_un kaddr;
+                uint32_t klen = 0;
+                int pin_fd = -1;
+                int rc = prepare_unix_sock_addr(ua, a5, &kaddr, &klen, &pin_fd, s);
+                if (rc < 0) { res = rc; break; }
+                res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
+                if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+                break;
+            }
+        }
+        res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, a4, a5);
+        break;
+
+    case FP_NR_sendmsg: {
+        const struct fp_msghdr *umsg = (const struct fp_msghdr *)a1;
+        if (umsg && umsg->msg_name && umsg->msg_namelen > 2) {
+            const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)umsg->msg_name;
+            if (ua->sun_family == 1 && ua->sun_path[0] != '\0') {
+                struct fp_sockaddr_un kaddr;
+                uint32_t klen = 0;
+                int pin_fd = -1;
+                int rc = prepare_unix_sock_addr(ua, (long)umsg->msg_namelen, &kaddr, &klen, &pin_fd, s);
+                if (rc < 0) { res = rc; break; }
+                struct fp_msghdr kmsg = *umsg;
+                kmsg.msg_name = &kaddr;
+                kmsg.msg_namelen = klen;
+                res = fp_sc3(FP_NR_sendmsg, a0, (long)&kmsg, a2);
+                if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+                break;
+            }
+        }
+        res = fp_sc3(FP_NR_sendmsg, a0, a1, a2);
+        break;
+    }
+    case FP_NR_getsockname:
+    case FP_NR_getpeername:
+        res = handle_get_sock_name(nr, a0, (struct fp_sockaddr_un *)a1, (uint32_t *)a2, s);
+        break;
+
+    default:
+        res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
+        break;
+    }
+
+    fp_scratch_release(s);
+    return res;
+}
+
+long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
+    (void)resume_pc;
+    return dispatch_syscall((long)regs[8],
+                            (long)regs[0], (long)regs[1], (long)regs[2],
+                            (long)regs[3], (long)regs[4], (long)regs[5]);
+}
+
+long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
+    return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5);
+}
+void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
+    (void)sig;
+    struct fp_ucontext *uc = (struct fp_ucontext *)uctx;
+
+    if (!info || info->si_code != FP_SYS_SECCOMP) {
+        if (g_guest_sigsys_act.sa_handler_fn &&
+            (uintptr_t)g_guest_sigsys_act.sa_handler_fn > 1) {
+            void (*fn)(int, struct fp_siginfo *, void *) =
+                (void (*)(int, struct fp_siginfo *, void *))g_guest_sigsys_act.sa_handler_fn;
+            fn(FP_SIGSYS, info, uctx);
+        }
+        return;
+    }
+
+    uint16_t tag = (uint16_t)(info->si_errno & 0xffff);
+    if (tag != 0 && tag != FP_TRAP_TAG) {
+        if (g_guest_sigsys_act.sa_handler_fn &&
+            (uintptr_t)g_guest_sigsys_act.sa_handler_fn > 1) {
+            void (*fn)(int, struct fp_siginfo *, void *) =
+                (void (*)(int, struct fp_siginfo *, void *))g_guest_sigsys_act.sa_handler_fn;
+            fn(FP_SIGSYS, info, uctx);
+            return;
+        }
+    }
+    long nr = (long)uc->regs[8];
+    uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;
+    if (call_ip >= g_gate_addr && call_ip < g_gate_addr + g_page_size) {
+        /* Host Android app seccomp trapped an already-gated syscall: never recurse */
+        switch (nr) {
+        case FP_NR_setuid:
+        case FP_NR_setgid:
+            uc->regs[0] = ((uint32_t)uc->regs[0] == (nr == FP_NR_setuid ? g_cfg->real_uid : g_cfg->real_gid))
+                          ? 0ULL : (uint64_t)(-FP_EPERM);
+            return;
+        case FP_NR_setreuid:
+        case FP_NR_setregid:
+        case FP_NR_setresuid:
+        case FP_NR_setresgid:
+        case FP_NR_setfsuid:
+        case FP_NR_setfsgid:
+        case FP_NR_setgroups:
+            uc->regs[0] = (uint64_t)(-FP_EPERM);
+            return;
+        default:
+            uc->regs[0] = (uint64_t)(-FP_ENOSYS);
+            return;
+        }
+    }
+    if (nr == FP_NR_rt_sigprocmask && (long)uc->regs[3] == 8) {
+        int how = (int)uc->regs[0];
+        const uint64_t *setp = (const uint64_t *)(uintptr_t)uc->regs[1];
+        uint64_t *oldp = (uint64_t *)(uintptr_t)uc->regs[2];
+        uint64_t cur = uc->uc_sigmask[0];
+        /* Read and validate *setp before writing *oldp: sigprocmask(how, &m, &m) aliases them. */
+        if (setp) {
+            uint64_t nv = *setp;
+            uint64_t clean = nv & ~(1ULL << (FP_SIGSYS - 1));
+            if (how == FP_SIG_BLOCK) uc->uc_sigmask[0] = (cur | clean);
+            else if (how == FP_SIG_UNBLOCK) uc->uc_sigmask[0] = (cur & ~nv);
+            else if (how == FP_SIG_SETMASK) uc->uc_sigmask[0] = clean;
+            else { uc->regs[0] = (uint64_t)(-FP_EINVAL); return; }
+        }
+        if (oldp) *oldp = cur;
+        uc->regs[0] = 0;
+        return;
+    }
+    long r = dispatch_syscall(nr,
+                              (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
+                              (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5]);
+    uc->regs[0] = (uint64_t)r;
+}
+
+void fp_trap_init(void) {
+    struct fp_k_sigaction sa;
+    fp_memset(&sa, 0, sizeof(sa));
+    sa.sa_handler_fn = (void *)fp_sigsys_handler;
+    sa.sa_flags = FP_SA_SIGINFO | FP_SA_NODEFER | FP_SA_RESTORER;
+    sa.sa_restorer = (void *)fp_rt_sigreturn_trampoline;
+    sa.sa_mask = 0;
+    fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&sa, 0, 8);
+}

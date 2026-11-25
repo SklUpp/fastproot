@@ -1,0 +1,69 @@
+#ifndef FP_CONFIG_H
+#define FP_CONFIG_H
+
+#include <stdint.h>
+
+#define FP_MAGIC        0x46505254U /* "FPRT" */
+#define FP_VERSION      2U
+#define FP_PATH_MAX     4096
+#define FP_MAX_BINDS    128
+#define FP_GATE_ADDR    0x4000000000ULL
+#define FP_GATE_DISPATCH_OFF 64U
+#define FP_TRAP_TAG     0x4650U
+#define FP_DIR_CACHE_SZ 512
+#define FP_FD_CACHE_SZ  64
+#define FP_FD_CACHE_MIN 8192
+#define FP_SCRATCH_SLOTS 128
+#define FP_PRELOAD_GUEST_PATH "/.fp/libfp_preload.so"
+
+typedef struct {
+    char host[FP_PATH_MAX];
+    char guest[FP_PATH_MAX];
+    uint32_t hlen;
+    uint32_t glen;
+} FpBind;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t gate_addr;
+    uint64_t page_size;
+    uint16_t trap_tag;
+    uint8_t fake_id0;
+    uint8_t link2symlink;
+    uint8_t compat_uname;
+    uint8_t svc_patch;
+    uint8_t verbose;
+    uint8_t use_preload;
+    uint8_t set_umask;
+    uint8_t android_compat;
+    uint8_t resolv_override;
+    uint32_t real_uid;
+    uint32_t real_gid;
+    uint32_t guest_umask;
+    uint32_t rlim_nofile;
+    char uts_release[65];
+    char loader_path[FP_PATH_MAX];
+    char preload_path[FP_PATH_MAX];
+    char cfg_file[FP_PATH_MAX];
+    char tmp_dir[FP_PATH_MAX];
+    char rootfs[FP_PATH_MAX];
+    char linkerconfig_file[FP_PATH_MAX];
+    char resolv_file[FP_PATH_MAX];
+    char shm_dir[FP_PATH_MAX];
+    uint32_t rootfs_len;
+    uint32_t nbinds;
+    FpBind binds[FP_MAX_BINDS];
+} FpConfig;
+
+typedef struct {
+    char guest_exe[FP_PATH_MAX];
+    char guest_cwd[FP_PATH_MAX];
+    uint32_t uid, euid, suid, fsuid;
+    uint32_t gid, egid, sgid, fsgid;
+    uint32_t umask;
+    uint8_t dumpable;
+    uint8_t pad[3];
+} FpProcState;
+
+#endif

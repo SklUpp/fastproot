@@ -1,0 +1,1004 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+FP="$ROOT_DIR/bin/fastproot"
+ALPINE_ROOTFS="$ROOT_DIR/../lkl-probe/rootfs-prep/rootfs"
+DEBIAN_TAR="/data/data/com.termux/files/usr/var/lib/proot-distro/dlcache/debian-trixie-aarch64-pd-v4.37.0.tar.xz"
+RUN_BENCH="${FP_BENCH:-1}"
+
+if [ ! -x "$FP" ]; then
+  make -C "$ROOT_DIR"
+fi
+
+TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fp-golden.XXXXXX")
+trap 'rm -rf "$TD"' EXIT
+
+pass() { printf "  [PASS] %s\n" "$1"; }
+fail() { printf "  [FAIL] %s\n" "$1" >&2; exit 1; }
+
+echo "=== [1/6] Static ELF, Shebangs, NULL envp, & Path Edge Cases ==="
+mkdir -p "$TD/root/work" "$TD/root/tmp" "$TD/root/proc" "$TD/root/dev" \
+         "$TD/root/system" "$TD/root/apex" "$TD/root/data/data/com.termux/files/usr" \
+         "$TD/root/opt/sub" "$TD/bind_opt" "$TD/bind_sub"
+echo "FROM_OPT" > "$TD/bind_opt/tag.txt"
+echo "FROM_SUB" > "$TD/bind_sub/tag.txt"
+echo "ROOT_ETC" > "$TD/root/etc_file"
+
+cat > "$TD/edge.c" << 'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static void assert_true(int cond, const char *msg) {
+    if (!cond) { fprintf(stderr, "ASSERT FAIL: %s (errno=%d)\n", msg, errno); exit(1); }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--child-null-env") == 0) {
+        printf("NULL_ENV_CHILD_OK\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--child-many-args") == 0) {
+        assert_true(argc == 352 && strcmp(argv[351], "arg349") == 0, "350+ argv preserved");
+        char *nargv[] = { "/work/edge", "--child-null-env", NULL };
+        syscall(SYS_execve, "/work/edge", nargv, NULL);
+        return 2;
+    }
+    char cwd[PATH_MAX];
+    assert_true(getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/work") == 0, "initial cwd /work");
+
+    /* Nested bind mount precedence */
+    char buf[64] = {0};
+    int fd = open("/opt/tag.txt", O_RDONLY);
+    assert_true(fd >= 0 && read(fd, buf, sizeof(buf) - 1) > 0, "read /opt/tag.txt");
+    close(fd);
+    assert_true(strncmp(buf, "FROM_OPT", 8) == 0, "outer bind /opt");
+
+    memset(buf, 0, sizeof(buf));
+    fd = open("/opt/sub/tag.txt", O_RDONLY);
+    assert_true(fd >= 0 && read(fd, buf, sizeof(buf) - 1) > 0, "read /opt/sub/tag.txt");
+    close(fd);
+    assert_true(strncmp(buf, "FROM_SUB", 8) == 0, "inner nested bind /opt/sub");
+
+    /* Mountpoint unlink/rename must return EBUSY */
+    errno = 0;
+    assert_true(unlink("/opt") == -1 && errno == EBUSY, "unlink mountpoint EBUSY");
+    errno = 0;
+    assert_true(rename("/opt", "/opt2") == -1 && errno == EBUSY, "rename mountpoint EBUSY");
+
+    /* Root escape clamping */
+    struct stat st;
+    assert_true(stat("/../../../../etc_file", &st) == 0, "root escape clamp");
+
+    /* Symlink ELOOP */
+    assert_true(symlink("/work/loop_b", "/work/loop_a") == 0, "symlink loop_a");
+    assert_true(symlink("/work/loop_a", "/work/loop_b") == 0, "symlink loop_b");
+    errno = 0;
+    assert_true(stat("/work/loop_a", &st) == -1 && errno == ELOOP, "ELOOP detected");
+
+    /* Symlink to guest absolute path + openat O_NOFOLLOW fallback */
+    assert_true(symlink("/etc_file", "/work/abs_link") == 0, "symlink abs_link");
+    memset(buf, 0, sizeof(buf));
+    fd = open("/work/abs_link", O_RDONLY);
+    assert_true(fd >= 0 && read(fd, buf, sizeof(buf) - 1) > 0, "open guest abs symlink");
+    close(fd);
+    assert_true(strncmp(buf, "ROOT_ETC", 8) == 0, "guest abs symlink content");
+
+    errno = 0;
+    assert_true(open("/work/abs_link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP, "O_NOFOLLOW ELOOP");
+
+    /* Relative clean path fastpath + ENOENT fastpath */
+    errno = 0;
+    assert_true(stat("nonexistent_file_123", &st) == -1 && errno == ENOENT, "relative ENOENT");
+    assert_true(stat("abs_link", &st) == 0, "relative symlink stat");
+
+    /* /proc/self/{exe,root,cwd,fd} */
+    char rl[PATH_MAX] = {0};
+    ssize_t rn = readlink("/proc/self/exe", rl, sizeof(rl) - 1);
+    assert_true(rn > 0, "/proc/self/exe");
+    rl[rn] = '\0';
+    assert_true(strcmp(rl, "/work/edge") == 0, "/proc/self/exe == /work/edge");
+
+    rn = readlink("/proc/self/cwd", rl, sizeof(rl) - 1);
+    assert_true(rn > 0, "/proc/self/cwd");
+    rl[rn] = '\0';
+    assert_true(strcmp(rl, "/work") == 0, "/proc/self/cwd == /work");
+
+    fd = open("/etc_file", O_RDONLY);
+    assert_true(fd >= 0, "open /etc_file for /proc/self/fd");
+    char fdp[64];
+    snprintf(fdp, sizeof(fdp), "/proc/self/fd/%d", fd);
+    rn = readlink(fdp, rl, sizeof(rl) - 1);
+    close(fd);
+    assert_true(rn > 0, "/proc/self/fd readlink");
+    rl[rn] = '\0';
+    assert_true(strcmp(rl, "/etc_file") == 0, "/proc/self/fd detranslation");
+
+    /* fchdir + chdir */
+    int dfd = open("/opt/sub", O_RDONLY | O_DIRECTORY);
+    assert_true(dfd >= 0 && fchdir(dfd) == 0, "fchdir /opt/sub");
+    close(dfd);
+    assert_true(getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/opt/sub") == 0, "cwd after fchdir");
+    assert_true(chdir("/work") == 0, "chdir back to /work");
+
+    /* Clean guest environ (no __FP_* / FP_CFG_* leak) */
+    for (char **e = environ; e && *e; e++) {
+        assert_true(strncmp(*e, "__FP_", 5) != 0 && strncmp(*e, "FP_CFG_", 7) != 0,
+                    "no internal fastproot env vars in guest");
+    }
+
+    /* PR_GET_SECCOMP virtualized as 0 */
+    assert_true(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0, "PR_GET_SECCOMP == 0");
+
+    /* futimens(fd, NULL) + utimensat(AT_FDCWD, path, NULL, 0) */
+    int tfd = open("/work/utime_t", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    assert_true(tfd >= 0 && futimens(tfd, NULL) == 0, "futimens");
+    close(tfd);
+    assert_true(utimensat(AT_FDCWD, "/work/utime_t", NULL, 0) == 0, "utimensat path");
+    unlink("/work/utime_t");
+
+    /* close_range safety against O_PATH dirfd cache + <5.9 emulation */
+    register long x0 __asm__("x0") = 500;
+    register long x1 __asm__("x1") = 10000;
+    register long x2 __asm__("x2") = 0;
+    register long x8 __asm__("x8") = 436;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    assert_true(x0 == 0, "close_range returns 0");
+    assert_true(stat("/etc_file", &st) == 0, "stat after close_range");
+    /* link2symlink: link + unlink(src) + lstat(dst) + open(dst) */
+    int lfd = open("/work/lsrc", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    assert_true(lfd >= 0 && write(lfd, "L2S_OK", 6) == 6, "write lsrc");
+    close(lfd);
+    unlink("/work/ldst");
+    assert_true(link("/work/lsrc", "/work/ldst") == 0, "link lsrc -> ldst");
+    assert_true(unlink("/work/lsrc") == 0, "unlink lsrc");
+    assert_true(lstat("/work/ldst", &st) == 0 && S_ISREG(st.st_mode), "lstat ldst S_ISREG");
+    char lbuf[16] = {0};
+    lfd = open("/work/ldst", O_RDONLY);
+    assert_true(lfd >= 0 && read(lfd, lbuf, 6) == 6 && strcmp(lbuf, "L2S_OK") == 0, "read ldst");
+    close(lfd);
+    unlink("/work/ldst");
+
+    /* 350-argument execve -> chroot -> NULL envp chain */
+    char *margv[354];
+    char abuf[350][12];
+    margv[0] = "/work/edge";
+    margv[1] = "--child-many-args";
+    for (int i = 0; i < 350; i++) {
+        snprintf(abuf[i], sizeof(abuf[i]), "arg%d", i);
+        margv[2 + i] = abuf[i];
+    }
+    margv[352] = NULL;
+    execv("/work/edge", margv);
+    return 2;
+}
+EOF
+clang -O2 "$TD/edge.c" -o "$TD/root/work/edge"
+cat > "$TD/chroot_exec.c" << 'EOF'
+static long sc3(long n, long a, long b, long c) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+}
+static long sc4(long n, long a, long b, long c, long d) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    return x0;
+}
+void _start(void) {
+    char cwd[64];
+    long n = sc3(17 /* getcwd */, (long)cwd, sizeof(cwd), 0);
+    if (n == 2 && cwd[0] == '/' && cwd[1] == '\0') {
+        /* Inside the chroot there is no /proc mounted: the lookup must fail with
+         * ENOENT instead of leaking the host root prefix. */
+        char lc[64];
+        long mc = sc4(78 /* readlinkat */, -100, (long)"/proc/self/cwd", (long)lc, sizeof(lc));
+        if (mc != -2) sc3(94, 21, 0, 0);
+        sc3(64 /* write */, 1, (long)"CHROOT_EXEC_OK\n", 15);
+        sc3(94, 0, 0, 0);
+    }
+    if (sc3(51 /* chroot */, (long)"/work", 0, 0) != 0) sc3(94, 12, 0, 0);
+    const char *av[] = { "/chroot_exec", 0 };
+    sc3(221 /* execve */, (long)"/chroot_exec", (long)av, 0);
+    sc3(94, 13, 0, 0);
+}
+EOF
+clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
+for mode in "" "--no-svc-patch"; do
+  out=$("$FP" -0 -L $mode -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+        -b "$TD/bind_opt:/opt" -b "$TD/bind_sub:/opt/sub" -w /work /work/edge)
+  [ "$out" = "NULL_ENV_CHILD_OK" ] || fail "edge test ($mode) got: $out"
+  cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec)
+  [ "$cout" = "CHROOT_EXEC_OK" ] || fail "chroot exec test ($mode) got: $cout"
+  rm -f "$TD/root/work/loop_a" "$TD/root/work/loop_b" "$TD/root/work/abs_link" "$TD/root/work"/.fp.l2s.*
+done
+pass "edge cases + /proc + nested binds + chroot + 350-arg execve + NULL envp (svc-patch & --no-svc-patch)"
+
+echo "=== [2/6] Transports: Long AF_UNIX, Abstract Socket, 2MiB Pipe, FIFO, mmap ==="
+cat > "$TD/transports.c" << 'EOF'
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void fail_exit(const char *m) { perror(m); exit(1); }
+
+int main(void) {
+    /* 1. AF_UNIX STREAM (>108 byte host path) + getsockname/getpeername */
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    strcpy(su.sun_path, "/work/test.sock");
+    unlink("/work/test.sock");
+    if (bind(srv, (struct sockaddr *)&su, sizeof(su)) != 0) fail_exit("bind");
+    if (listen(srv, 4) != 0) fail_exit("listen");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(srv);
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (connect(c, (struct sockaddr *)&su, sizeof(su)) != 0) fail_exit("connect");
+        struct sockaddr_un peer;
+        socklen_t plen = sizeof(peer);
+        if (getpeername(c, (struct sockaddr *)&peer, &plen) != 0) fail_exit("getpeername");
+        if (strcmp(peer.sun_path, "/work/test.sock") != 0) _exit(3);
+        write(c, "PING", 4);
+        close(c);
+        _exit(0);
+    }
+    int acc = accept(srv, NULL, NULL);
+    char b[8] = {0};
+    if (acc < 0 || read(acc, b, 4) != 4 || strcmp(b, "PING") != 0) fail_exit("accept/read");
+    close(acc);
+    close(srv);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) fail_exit("unix child");
+
+    /* 2. Abstract AF_UNIX socketpair + sendmsg AF_UNIX SOCK_DGRAM */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) fail_exit("socketpair");
+    write(sv[0], "AB", 2);
+    char ab[4] = {0};
+    if (read(sv[1], ab, 2) != 2 || strcmp(ab, "AB") != 0) fail_exit("socketpair io");
+    close(sv[0]); close(sv[1]);
+
+    int dsrv = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int dcli = socket(AF_UNIX, SOCK_DGRAM, 0);
+    mkdir("/work/long_dgram_dir_for_opath_pinning_exceeding_108_bytes", 0755);
+    struct sockaddr_un dsu;
+    memset(&dsu, 0, sizeof(dsu));
+    dsu.sun_family = AF_UNIX;
+    strcpy(dsu.sun_path, "/work/long_dgram_dir_for_opath_pinning_exceeding_108_bytes/dgram.sock");
+    unlink(dsu.sun_path);
+    if (bind(dsrv, (struct sockaddr *)&dsu, sizeof(dsu)) != 0) fail_exit("bind dgram");
+    char mdata[4] = "MSG";
+    struct iovec iov = { .iov_base = mdata, .iov_len = 3 };
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_name = &dsu;
+    mh.msg_namelen = sizeof(dsu);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    if (sendmsg(dcli, &mh, 0) != 3) fail_exit("sendmsg AF_UNIX");
+    char mbuf[8] = {0};
+    if (recv(dsrv, mbuf, sizeof(mbuf), 0) != 3 || strcmp(mbuf, "MSG") != 0) fail_exit("recv dgram");
+    close(dcli); close(dsrv); unlink(dsu.sun_path);
+    /* 3. 2 MiB Pipe streaming integrity */
+    int pfd[2];
+    if (pipe(pfd) != 0) fail_exit("pipe");
+    pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        uint8_t blk[4096];
+        for (int i = 0; i < 4096; i++) blk[i] = (uint8_t)(i * 13 + 7);
+        for (int c = 0; c < 512; c++) {
+            size_t off = 0;
+            while (off < sizeof(blk)) {
+                ssize_t w = write(pfd[1], blk + off, sizeof(blk) - off);
+                if (w <= 0) _exit(4);
+                off += (size_t)w;
+            }
+        }
+        close(pfd[1]);
+        _exit(0);
+    }
+    close(pfd[1]);
+    size_t total = 0;
+    uint8_t rbuf[4096];
+    while (1) {
+        ssize_t r = read(pfd[0], rbuf, sizeof(rbuf));
+        if (r == 0) break;
+        if (r < 0) fail_exit("pipe read");
+        for (ssize_t i = 0; i < r; i++) {
+            uint8_t exp = (uint8_t)(((total + (size_t)i) & 4095) * 13 + 7);
+            if (rbuf[i] != exp) fail_exit("pipe corrupt");
+        }
+        total += (size_t)r;
+    }
+    close(pfd[0]);
+    waitpid(pid, &st, 0);
+    if (total != 512 * 4096 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) fail_exit("pipe size");
+
+    /* 4. FIFO + MAP_SHARED */
+    unlink("/work/test.fifo");
+    if (mkfifo("/work/test.fifo", 0644) != 0) fail_exit("mkfifo");
+    int ffd = open("/work/test.fifo", O_RDWR);
+    if (ffd < 0) fail_exit("open fifo");
+    write(ffd, "FI", 2);
+    char fb[4] = {0};
+    if (read(ffd, fb, 2) != 2 || strcmp(fb, "FI") != 0) fail_exit("fifo io");
+    close(ffd);
+
+    int mfd = open("/work/mmap.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (mfd < 0 || ftruncate(mfd, 4096) != 0) fail_exit("mmap file");
+    char *mp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (mp == MAP_FAILED) fail_exit("mmap");
+    strcpy(mp, "MMAP_OK");
+    munmap(mp, 4096);
+    lseek(mfd, 0, SEEK_SET);
+    char mb[16] = {0};
+    read(mfd, mb, 7);
+    close(mfd);
+    if (strcmp(mb, "MMAP_OK") != 0) fail_exit("mmap verify");
+
+    printf("TRANSPORTS_OK\n");
+    return 0;
+}
+EOF
+clang -O2 "$TD/transports.c" -o "$TD/root/work/transports"
+out=$("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/transports)
+[ "$out" = "TRANSPORTS_OK" ] || fail "transports got: $out"
+pass "AF_UNIX >108B, socketpair, 2MiB pipe, FIFO, MAP_SHARED"
+
+echo "=== [3/6] Concurrency, Signals, & posix_spawn/vfork ==="
+cat > "$TD/mt_sig.c" << 'EOF'
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+static volatile sig_atomic_t g_usr1 = 0;
+static void on_usr1(int s) { (void)s; g_usr1++; }
+
+static void *worker(void *arg) {
+    int id = (int)(long)arg;
+    sigset_t s, chk;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR2);
+    if (pthread_sigmask(SIG_BLOCK, &s, NULL) != 0) return (void *)1;
+    sigemptyset(&chk);
+    if (pthread_sigmask(SIG_SETMASK, NULL, &chk) != 0) return (void *)2;
+    if (!sigismember(&chk, SIGUSR2)) return (void *)3;
+
+    char p[64];
+    snprintf(p, sizeof(p), "/work/mt_%d", id);
+    for (int i = 0; i < 200; i++) {
+        int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd < 0) return (void *)4;
+        if (fchown(fd, 0, 0) != 0) { close(fd); return (void *)5; }
+        close(fd);
+        struct stat st;
+        if (stat(p, &st) != 0 || st.st_uid != 0) return (void *)6;
+        unlink(p);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && argv[1][0] == 'c') return 42;
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    raise(SIGUSR1);
+    if (g_usr1 != 1) return 1;
+
+    pthread_t th[8];
+    for (int i = 0; i < 8; i++) pthread_create(&th[i], NULL, worker, (void *)(long)i);
+    for (int i = 0; i < 8; i++) {
+        void *rv = NULL;
+        pthread_join(th[i], &rv);
+        if (rv) { fprintf(stderr, "worker %d failed %ld\n", i, (long)rv); return 2; }
+    }
+
+    pid_t pid = vfork();
+    if (pid < 0) return 3;
+    if (pid == 0) {
+        char *cargv[] = { "/work/mt_sig", "child", NULL };
+        execve("/work/mt_sig", cargv, environ);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 42) return 4;
+    printf("MT_SIG_SPAWN_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -pthread "$TD/mt_sig.c" -o "$TD/root/work/mt_sig"
+out=$("$FP" -0 -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/mt_sig)
+[ "$out" = "MT_SIG_SPAWN_OK" ] || fail "mt_sig got: $out"
+pass "8-thread pthread_sigmask + fchown + SIGUSR1 + vfork/execve"
+
+cat > "$TD/rust_edges.c" << 'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+
+static int clone_stack_child(void *arg) {
+    (void)arg;
+    _exit(0);
+}
+
+/* Runs on a stack below 4 GiB: the BPF child_stack test must look at both
+ * words, otherwise this clone is trapped and crashes in the emulated child. */
+static int clone_lowstack_child(void *arg) {
+    volatile long x = (long)arg;
+    (void)x;
+    return 0;
+}
+
+static volatile int g_stop = 0;
+static void *stat_hammer(void *arg) {
+    (void)arg;
+    int dfd = open("/work", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return (void *)1;
+    struct stat st;
+    while (!g_stop) {
+        fstatat(dfd, "edge_file", &st, AT_SYMLINK_NOFOLLOW);
+    }
+    close(dfd);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "child") == 0) return 7;
+
+    /* 11. zero-bind /proc: /proc/self/<sub> passthrough + thread-self parity */
+    if (argc > 1 && strcmp(argv[1], "procself") == 0) {
+        int f = open("/proc/self/fd/0", O_RDONLY);
+        if (f < 0) return 70;
+        close(f);
+        char t1[512], t2[512];
+        ssize_t n1 = readlink("/proc/self/cwd", t1, sizeof t1 - 1);
+        if (n1 <= 0) return 71;
+        t1[n1] = '\0';
+        ssize_t n2 = readlink("/proc/thread-self/cwd", t2, sizeof t2 - 1);
+        if (n2 <= 0) return 72;
+        t2[n2] = '\0';
+        if (strcmp(t1, t2) != 0) return 73;
+        printf("PROCSELF_OK(%s)\n", t1);
+        return 0;
+    }
+
+    /* 12. getdents64 with a tiny buffer must neither lose the synthetic bind
+     *     entries nor loop forever. */
+    if (argc > 1 && strcmp(argv[1], "dirents") == 0) {
+        int dfd = open("/", O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) return 60;
+        char b[64];
+        int seen_dot = 0, seen_dev = 0, iters = 0;
+        for (;;) {
+            long r = syscall(SYS_getdents64, dfd, b, sizeof b);
+            if (r < 0) return 61;
+            if (r == 0) break;
+            if (++iters > 20000) return 62;
+            for (long off = 0; off < r;) {
+                unsigned short reclen;
+                memcpy(&reclen, b + off + 16, sizeof reclen);
+                if (reclen < 24 || off + reclen > r) return 66;
+                const char *name = b + off + 19;
+                if (strcmp(name, ".") == 0) seen_dot = 1;
+                if (strcmp(name, "dev") == 0) seen_dev = 1;
+                off += reclen;
+            }
+        }
+        close(dfd);
+        if (!seen_dot || !seen_dev) return 63;
+        printf("DIRENTS_OK\n");
+        return 0;
+    }
+
+    /* 1. link2symlink + O_NOFOLLOW + renameat2(RENAME_NOREPLACE) */
+    int fd = open("/work/edge_file", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) return 10;
+    write(fd, "DATA", 4);
+    close(fd);
+    unlink("/work/edge_link");
+    if (link("/work/edge_file", "/work/edge_link") != 0) return 11;
+    struct stat st;
+    if (lstat("/work/edge_link", &st) != 0 || !S_ISREG(st.st_mode)) return 12;
+    int nfd = open("/work/edge_link", O_RDONLY | O_NOFOLLOW);
+    if (nfd < 0) return 13;
+    close(nfd);
+    unlink("/work/real_sym");
+    if (symlink("/work/edge_file", "/work/real_sym") != 0) return 14;
+    if (open("/work/real_sym", O_RDONLY | O_NOFOLLOW) >= 0 || errno != ELOOP) return 15;
+    int sfd = open("/work/edge_staged", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (sfd < 0) return 16;
+    close(sfd);
+    if (syscall(SYS_renameat2, AT_FDCWD, "/work/edge_staged", AT_FDCWD, "/work/edge_link", RENAME_NOREPLACE) == 0 || errno != EEXIST)
+        return 17;
+    unlink("/work/edge_fresh");
+    if (syscall(SYS_renameat2, AT_FDCWD, "/work/edge_staged", AT_FDCWD, "/work/edge_fresh", RENAME_NOREPLACE) != 0)
+        return 18;
+
+    /* 2. fcntl(F_DUPFD_CLOEXEC) g_dirfd_safe anti-aliasing */
+    mkdir("/work/safe_d", 0755);
+    int sd = open("/work/safe_d", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sd < 0) return 20;
+    int pd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pd < 0) return 21;
+    close(sd);
+    int fd2 = fcntl(pd, F_DUPFD_CLOEXEC, sd);
+    if (fd2 < 0) return 22;
+    struct stat pst;
+    if (fstatat(fd2, "self/exe", &pst, 0) != 0) return 23;
+    close(fd2);
+    close(pd);
+
+    /* 3. Multi-threaded fork() + setsid() + execve() lock safety */
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, stat_hammer, NULL);
+    for (int r = 0; r < 10; r++) {
+        pid_t c = fork();
+        if (c < 0) return 30;
+        if (c == 0) {
+            setsid();
+            char *cargv[] = { "/work/rust_edges", "child", NULL };
+            execve("/work/rust_edges", cargv, (char *[]){ NULL });
+            _exit(127);
+        }
+        int wst = 0;
+        waitpid(c, &wst, 0);
+        if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 7) return 31;
+    }
+    g_stop = 1;
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+
+    /* 4. openat2(O_NOFOLLOW) must unwrap link2symlink like openat does */
+    {
+        struct { uint64_t flags, mode, resolve; } how = { O_RDONLY | O_NOFOLLOW, 0, 0 };
+        int of = (int)syscall(SYS_openat2, AT_FDCWD, "/work/edge_link", &how, sizeof(how));
+        if (of < 0) return 60;
+        close(of);
+    }
+
+    /* 5. sigprocmask(how, &m, &m) aliased set/oldset must still apply the mask */
+    {
+        sigset_t ss;
+        sigemptyset(&ss);
+        sigaddset(&ss, SIGUSR1);
+        if (sigprocmask(SIG_BLOCK, &ss, &ss) != 0) return 61;
+        sigset_t cur;
+        if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0) return 62;
+        if (!sigismember(&cur, SIGUSR1)) return 63;
+        sigemptyset(&ss);
+        if (sigprocmask(SIG_SETMASK, &ss, NULL) != 0) return 64;
+    }
+
+    /* 7. dup3() onto a cached O_PATH dirfd (>= 8192) must not alias it */
+    {
+        struct stat st;
+        for (int i = 0; i < 8; i++)
+            if (stat("/work", &st) != 0) return 70;
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) {
+            if (dup3(nul, 8192, 0) >= 0) {
+                /* 8192 now refers to /dev/null, not to the cached /work dirfd */
+                if (stat("/work", &st) != 0 || !S_ISDIR(st.st_mode)) return 71;
+                for (int i = 0; i < 8; i++) {
+                    int f = open("/work/rust_edges", O_RDONLY);
+                    if (f < 0) return 72;
+                    close(f);
+                }
+                close(8192);
+            }
+            close(nul);
+        }
+    }
+
+    /* 8. svc-patch must not rewrite a MAP_SHARED executable file mapping */
+    {
+        int src = open("/work/rust_edges", O_RDONLY);
+        if (src < 0) return 73;
+        int dst = open("/work/shared_copy", O_RDWR | O_CREAT | O_TRUNC, 0755);
+        if (dst < 0) { close(src); return 73; }
+        char buf[8192];
+        ssize_t n;
+        while ((n = read(src, buf, sizeof buf)) > 0)
+            if (write(dst, buf, (size_t)n) != n) { close(src); close(dst); return 73; }
+        off_t fsz = lseek(dst, 0, SEEK_END);
+        unsigned long sum1 = 0, sum2 = 0;
+        for (off_t o = 0; o < fsz; o++) {
+            unsigned char b;
+            if (pread(dst, &b, 1, o) != 1) break;
+            sum1 = sum1 * 131UL + b;
+        }
+        void *m = mmap(NULL, (size_t)fsz, PROT_READ | PROT_EXEC, MAP_SHARED, dst, 0);
+        if (m == MAP_FAILED) { close(src); close(dst); return 74; }
+        volatile unsigned char probe = ((volatile unsigned char *)m)[0];
+        (void)probe;
+        munmap(m, (size_t)fsz);
+        for (off_t o = 0; o < fsz; o++) {
+            unsigned char b;
+            if (pread(dst, &b, 1, o) != 1) break;
+            sum2 = sum2 * 131UL + b;
+        }
+        close(src);
+        close(dst);
+        if (sum1 != sum2) return 75;
+    }
+
+    /* 8b. mprotect(PROT_READ|PROT_EXEC) on a MAP_SHARED mapping must not patch it */
+    {
+        int dst = open("/work/shared_copy", O_RDWR);
+        if (dst >= 0) {
+            off_t fsz = lseek(dst, 0, SEEK_END);
+            unsigned long b0 = 0, b1 = 0;
+            void *m = mmap(NULL, (size_t)fsz, PROT_READ | PROT_WRITE, MAP_SHARED, dst, 0);
+            if (m != MAP_FAILED) {
+                for (off_t o = 0; o < fsz; o++) {
+                    unsigned char b;
+                    if (pread(dst, &b, 1, o) != 1) break;
+                    b0 = b0 * 131UL + b;
+                }
+                if (mprotect(m, (size_t)fsz, PROT_READ | PROT_EXEC) != 0) {
+                    close(dst);
+                    return 76;
+                }
+                volatile unsigned char probe = ((volatile unsigned char *)m)[64];
+                (void)probe;
+                for (off_t o = 0; o < fsz; o++) {
+                    unsigned char b;
+                    if (pread(dst, &b, 1, o) != 1) break;
+                    b1 = b1 * 131UL + b;
+                }
+                munmap(m, (size_t)fsz);
+                close(dst);
+                if (b0 != b1) return 77;
+            } else {
+                close(dst);
+            }
+        }
+    }
+
+    /* 10. vfork/posix_spawn must not leak a scratch slot per spawn */
+    {
+        char *cargv[] = { "/work/rust_edges", "child", NULL };
+        for (int i = 0; i < 200; i++) {
+            pid_t sp = vfork();
+            if (sp < 0) return 80;
+            if (sp == 0) {
+                execve("/work/rust_edges", cargv, (char *[]){ NULL });
+                _exit(127);
+            }
+            int wst = 0;
+            if (waitpid(sp, &wst, 0) != sp) return 81;
+            if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 7) return 82;
+        }
+        int f = open("/work", O_RDONLY | O_DIRECTORY);
+        if (f < 0) return 83;
+        close(f);
+    }
+
+    /* 9. clone() with an explicit child stack and no CLONE_VM */
+    {
+        char *stk = malloc(1u << 16);
+        if (!stk) return 65;
+        pid_t cp = clone(clone_stack_child, stk + (1u << 16), SIGCHLD, NULL);
+        if (cp < 0) return 66;
+        int wst = 0;
+        if (waitpid(cp, &wst, 0) != cp || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) return 67;
+        free(stk);
+    }
+
+    /* 13. clone() with an explicit stack below 4 GiB stays native */
+    {
+        void *low = mmap((void *)0x20000000UL, 1u << 16, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (low == MAP_FAILED) return 55;
+        pid_t cp = clone(clone_lowstack_child, (char *)low + (1u << 16), SIGCHLD,
+                         (void *)0x1234);
+        if (cp < 0) return 56;
+        int wst = 0;
+        if (waitpid(cp, &wst, 0) != cp || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) return 57;
+        munmap(low, 1u << 16);
+    }
+
+    printf("RUST_EDGES_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -pthread "$TD/rust_edges.c" -o "$TD/root/work/rust_edges"
+out=$("$FP" -0 -L -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges)
+[ "$out" = "RUST_EDGES_OK" ] || fail "rust_edges got: $out"
+pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
+
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself)
+case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)
+[ "$out" = "DIRENTS_OK" ] || fail "tiny-buffer getdents got: $out"
+pass "zero-bind /proc/self/<sub> + tiny-buffer getdents + low-stack clone"
+
+echo "=== [4/6] Alpine (musl) & Debian (glibc + dpkg + apt-get) ==="
+if [ -d "$ALPINE_ROOTFS" ]; then
+  out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    "$FP" -0 -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -w / \
+    /bin/sh -c 'echo "$(uname -r):$(id -u):$(readlink /proc/self/exe)"')
+  [ "$out" = "6.6.0-fp:0:/bin/busybox" ] || fail "alpine got: $out"
+  pass "Alpine musl/busybox"
+fi
+
+if [ -f "$DEBIAN_TAR" ]; then
+  mkdir -p "$TD/deb"
+  tar -xJf "$DEBIAN_TAR" --strip-components=1 -C "$TD/deb" 2>/dev/null || true
+  mkdir -p "$TD/deb/dev" "$TD/deb/proc" "$TD/deb/tmp" \
+           "$TD/deb/var/cache/apt/archives/partial" "$TD/deb/var/lib/apt/lists/partial"
+
+  mkdir -p "$TD/vbind"
+  echo "VDIR_FILE" > "$TD/vbind/v.txt"
+  out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    "$FP" --umask=022 -0 -L -k 6.6.0-fp -r "$TD/deb" -b /dev -b /proc -b "$TD/vbind:/vparent/sub" -w /tmp /bin/bash -c '
+    set -e
+    ! env | grep -qE "^(__FP_|FP_CFG_)"
+    test "$(umask)" = "0022"
+    stat /vparent >/dev/null
+    ls / | grep -q "^vparent$"
+    ls -la /vparent | grep -q "sub$"
+    test "$(cat /vparent/sub/v.txt)" = "VDIR_FILE"
+    test -r /linkerconfig/ld.config.txt
+    test -d /dev/shm
+    touch /dev/shm/shm_ok && test -f /dev/shm/shm_ok && rm /dev/shm/shm_ok
+    test -r /etc/resolv.conf
+    mkdir -p /tmp/repo /tmp/pkg/DEBIAN /tmp/pkg/usr/local/bin
+    cat > /tmp/pkg/DEBIAN/control << "EOF"
+Package: fp-golden-pkg
+Version: 1.0.0
+Architecture: arm64
+Maintainer: fp <fp@example.com>
+Description: fastproot golden apt test
+EOF
+    printf "#!/bin/sh\necho APT_GOLDEN_OK\n" > /tmp/pkg/usr/local/bin/fp-golden-bin
+    chmod 755 /tmp/pkg/usr/local/bin/fp-golden-bin
+    dpkg-deb -b /tmp/pkg /tmp/repo/fp-golden-pkg_1.0.0_arm64.deb >/dev/null
+    cd /tmp/repo
+    SIZE=$(stat -c%s fp-golden-pkg_1.0.0_arm64.deb)
+    MD5=$(md5sum fp-golden-pkg_1.0.0_arm64.deb | awk "{print \$1}")
+    SHA256=$(sha256sum fp-golden-pkg_1.0.0_arm64.deb | awk "{print \$1}")
+    {
+      dpkg-deb -f fp-golden-pkg_1.0.0_arm64.deb
+      echo "Filename: ./fp-golden-pkg_1.0.0_arm64.deb"
+      echo "Size: $SIZE"
+      echo "MD5sum: $MD5"
+      echo "SHA256: $SHA256"
+      echo ""
+    } > Packages
+    gzip -9c Packages > Packages.gz
+    echo "deb [trusted=yes] file:/tmp/repo ./" > /etc/apt/sources.list
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq --no-install-recommends fp-golden-pkg >/dev/null 2>&1
+    /usr/local/bin/fp-golden-bin
+    apt-get remove -y -qq fp-golden-pkg >/dev/null 2>&1
+  ')
+  [ "$out" = "APT_GOLDEN_OK" ] || fail "apt got: $out"
+  pass "Debian trixie glibc + env/umask/vdir/shm/resolv/linkerconfig + dpkg/apt-get"
+
+  make -C "$ROOT_DIR" android-jnilibs >/dev/null
+  APK_FP="$ROOT_DIR/bin/jnilibs/arm64-v8a/libfastproot.so"
+  probe_json=$("$APK_FP" --probe)
+  echo "$probe_json" | grep -q '"ok":true' || fail "android probe failed: $probe_json"
+  echo "$probe_json" | grep -q 'libfastproot_loader.so' || fail "android loader missing: $probe_json"
+  mkdir -p "$TD/apktmp"
+  apk_out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    FP_TMP_DIR="$TD/apktmp" FP_DNS="9.9.9.9 1.1.1.1" \
+    "$APK_FP" -r "$TD/deb" -0 -L -w /tmp /bin/sh -c '
+    set -e
+    echo ok > /dev/null
+    test -c /dev/urandom
+    head -c 8 /dev/urandom | wc -c | grep -qx 8
+    test -d /proc/self/fd
+    test -r "/proc/$$/stat"
+    test -r "/proc/$$/status"
+    grep -qE "processor|Features|CPU" /proc/cpuinfo
+    grep -q "^nameserver 9.9.9.9$" /etc/resolv.conf
+    echo APK_ZERO_BIND_OK
+  ')
+  [ "$apk_out" = "APK_ZERO_BIND_OK" ] || fail "android zero-bind failed: $apk_out"
+  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    FP_TMP_DIR="$TD/apktmp" "$APK_FP" -r "$TD/deb" -0 -L -w /tmp /bin/sleep 30 &
+  spid=$!
+  sleep 0.15
+  kill -TERM "$spid"
+  wait "$spid" || true
+  leaked=$(ls -A "$TD/apktmp" | grep -v '^\.fp-svc-' || true)
+  [ -z "$leaked" ] || fail "SIGTERM leaked temp files: $leaked"
+  pass "Android APK jniLibs (--probe, zero-bind /dev+/proc, FP_DNS, SIGTERM cleanup)"
+fi
+
+echo "=== [5/6] Node/npm & Cargo multi-crate workspace (with build.rs) ==="
+mkdir -p "$TD/root/work/dep/bin" "$TD/root/work/app"
+printf '{"name":"fp-dep","version":"1.0.0","bin":{"fp-cli":"bin/cli.js"}}\n' > "$TD/root/work/dep/package.json"
+printf '#!/usr/bin/env node\nconsole.log("NPM_GOLDEN_OK:" + process.cwd());\n' > "$TD/root/work/dep/bin/cli.js"
+chmod 755 "$TD/root/work/dep/bin/cli.js"
+printf '{"name":"fp-app","version":"1.0.0","scripts":{"check":"fp-cli"}}\n' > "$TD/root/work/app/package.json"
+
+"$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/app \
+  "$PREFIX/bin/npm" --offline --no-audit --no-fund install ../dep >/dev/null 2>&1
+out=$("$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/app \
+  "$PREFIX/bin/npm" run -s check)
+[ "$out" = "NPM_GOLDEN_OK:/work/app" ] || fail "npm got: $out"
+pass "npm install + npm run (.bin #!/usr/bin/env node)"
+
+if command -v cargo >/dev/null 2>&1; then
+  mkdir -p "$TD/root/work/ws/liba/src" "$TD/root/work/ws/app/src"
+  cat > "$TD/root/work/ws/Cargo.toml" << 'EOF'
+[workspace]
+members = ["liba", "app"]
+resolver = "2"
+EOF
+  cat > "$TD/root/work/ws/liba/Cargo.toml" << 'EOF'
+[package]
+name = "liba"
+version = "0.1.0"
+edition = "2021"
+EOF
+  cat > "$TD/root/work/ws/liba/build.rs" << 'EOF'
+fn main() { println!("cargo:rustc-env=FP_BUILD_TAG=GOLDEN_RS"); }
+EOF
+  cat > "$TD/root/work/ws/liba/src/lib.rs" << 'EOF'
+pub fn tag() -> &'static str { env!("FP_BUILD_TAG") }
+#[test] fn it_works() { assert_eq!(tag(), "GOLDEN_RS"); }
+EOF
+  cat > "$TD/root/work/ws/app/Cargo.toml" << 'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+liba = { path = "../liba" }
+EOF
+  cat > "$TD/root/work/ws/app/src/main.rs" << 'EOF'
+fn main() { println!("{}", liba::tag()); }
+#[test] fn app_works() { assert_eq!(liba::tag(), "GOLDEN_RS"); }
+EOF
+
+  "$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/ws \
+    "$PREFIX/bin/cargo" test --quiet
+  pass "cargo multi-crate workspace test (with build.rs)"
+fi
+
+if [ "$RUN_BENCH" = "1" ] && command -v proot >/dev/null 2>&1; then
+  echo "=== [6/6] Deterministic Benchmarks: fastproot vs stock proot ==="
+  cat > "$TD/bench.c" << 'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static double ms_since(struct timespec a, struct timespec b) {
+    return (b.tv_sec - a.tv_sec) * 1000.0 + (b.tv_nsec - a.tv_nsec) / 1e6;
+}
+
+int main(int argc, char **argv) {
+    int mode = (argc > 1) ? atoi(argv[1]) : 0;
+    struct timespec t0, t1;
+    struct stat st;
+    if (mode == 0) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 20000; i++) stat("/work/bench_target", &st);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        printf("stat_20k_ms=%.2f\n", ms_since(t0, t1));
+    } else if (mode == 1) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 20000; i++) stat("/work/no_such_file_xyz", &st);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        printf("enoent_20k_ms=%.2f\n", ms_since(t0, t1));
+    } else {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 20000; i++) {
+            int fd = open("/work/bench_target", O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) close(fd);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        printf("open_close_20k_ms=%.2f\n", ms_since(t0, t1));
+    }
+    return 0;
+}
+EOF
+  clang -O2 "$TD/bench.c" -o "$TD/root/work/bench"
+  echo "x" > "$TD/root/work/bench_target"
+
+  for m in 0 1 2; do
+    p_out=$(proot -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/bench "$m")
+    f_out=$("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/bench "$m")
+    n_out=$("$FP" --no-svc-patch -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/bench "$m")
+    printf "  proot: %-26s | fastproot: %-26s | no-svc: %s\n" "$p_out" "$f_out" "$n_out"
+  done
+
+  if [ -d "$TD/deb/usr" ]; then
+    PROOT_BIN="$(command -v proot)"
+    t0=$(date +%s%N)
+    env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -w / -r "$TD/deb" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    t1=$(date +%s%N)
+    t2=$(date +%s%N)
+    env -i PATH=/usr/bin:/bin "$FP" -0 -L -w / -r "$TD/deb" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    t3=$(date +%s%N)
+    t4=$(date +%s%N)
+    env -i PATH=/usr/bin:/bin "$FP" --no-preload -0 -L -w / -r "$TD/deb" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    t5=$(date +%s%N)
+    printf "  find /usr (Debian): proot=%dms | fastproot=%dms | no-preload=%dms\n" \
+      "$(((t1 - t0) / 1000000))" "$(((t3 - t2) / 1000000))" "$(((t5 - t4) / 1000000))"
+  fi
+
+  if command -v cargo >/dev/null 2>&1; then
+    for kind in cold noop; do
+      if [ "$kind" = "cold" ]; then rm -rf "$TD/root/work/ws/target"; fi
+      t0=$(date +%s%N)
+      proot -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/ws \
+        "$PREFIX/bin/cargo" test --quiet >/dev/null 2>&1
+      t1=$(date +%s%N)
+      if [ "$kind" = "cold" ]; then rm -rf "$TD/root/work/ws/target"; fi
+      t2=$(date +%s%N)
+      "$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/ws \
+        "$PREFIX/bin/cargo" test --quiet >/dev/null 2>&1
+      t3=$(date +%s%N)
+      printf "  cargo test (%s): proot=%dms | fastproot=%dms\n" \
+        "$kind" "$(((t1 - t0) / 1000000))" "$(((t3 - t2) / 1000000))"
+    done
+  fi
+fi
+
+echo "GOLDEN_SUITE_PASSED"

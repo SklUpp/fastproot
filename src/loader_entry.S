@@ -1,0 +1,103 @@
+.text
+.p2align 4
+.global _start
+.type _start, %function
+_start:
+    /* x0 = orig_sp (argc, argv, envp, auxv)
+     * x1 = load_bias (__ehdr_start)
+     * x2 = _DYNAMIC
+     */
+    mov     x0, sp
+    adrp    x1, __ehdr_start
+    add     x1, x1, :lo12:__ehdr_start
+    adrp    x2, _DYNAMIC
+    add     x2, x2, :lo12:_DYNAMIC
+    /* Ensure 16-byte stack alignment */
+    and     sp, x0, #~15
+    bl      fp_loader_main
+    /* Should not return */
+    mov     x8, #94
+    mov     x0, #127
+    svc     #0
+
+.p2align 4
+.global fp_gate_code
+.global fp_gate_code_end
+fp_gate_code:
+    mov     x8, x6
+    svc     #0
+    ret
+    .space  64 - (. - fp_gate_code), 0
+    /* Offset 64 (FP_GATE_DISPATCH_OFF): patched at startup with fp_preload_dispatch */
+    ldr     x16, 1f
+    br      x16
+    .p2align 3
+1:  .quad   0
+fp_gate_code_end:
+.p2align 4
+.global fp_rt_sigreturn_trampoline
+.type fp_rt_sigreturn_trampoline, %function
+fp_rt_sigreturn_trampoline:
+    mov     x8, #139
+    svc     #0
+
+.p2align 4
+.global fp_jump_to_guest
+.type fp_jump_to_guest, %function
+fp_jump_to_guest:
+    /* x0 = target pc, x1 = target sp */
+    mov     x16, x0
+    mov     sp, x1
+    mov     x0, #0
+    br      x16
+
+.p2align 4
+.global fp_svc_entry
+.type fp_svc_entry, %function
+fp_svc_entry:
+    /* Stack on entry has [sp, #0] = orig x16, [sp, #8] = orig x17.
+     * x17 holds address of code[4] (ldp x16, x17, [sp], #16; b site+4). */
+    sub     sp, sp, #256
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x18, x19, [sp, #128]
+    stp     x20, x21, [sp, #144]
+    stp     x22, x23, [sp, #160]
+    stp     x24, x25, [sp, #176]
+    stp     x26, x27, [sp, #192]
+    stp     x28, x29, [sp, #208]
+    stp     x30, x17, [sp, #224]
+    mrs     x0, nzcv
+    str     x0, [sp, #240]
+    /* Frame pointer: x0 = sp; x1 = *(x17 + 8) = resume pc */
+    mov     x0, sp
+    ldr     x1, [x17, #8]
+    bl      fp_svc_dispatch
+    str     x0, [sp, #0]
+    ldr     x0, [sp, #240]
+    msr     nzcv, x0
+    ldp     x0, x1, [sp, #0]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x18, x19, [sp, #128]
+    ldp     x20, x21, [sp, #144]
+    ldp     x22, x23, [sp, #160]
+    ldp     x24, x25, [sp, #176]
+    ldp     x26, x27, [sp, #192]
+    ldp     x28, x29, [sp, #208]
+    ldr     x30, [sp, #224]
+    ldr     x16, [sp, #232]
+    add     sp, sp, #256
+    br      x16
+.size fp_svc_entry, .-fp_svc_entry

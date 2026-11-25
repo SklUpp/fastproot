@@ -1,0 +1,1013 @@
+#include "fp_runtime.h"
+
+#define FP_DC_BUCKETS (FP_DIR_CACHE_SZ / 2)
+
+typedef struct {
+    volatile uint32_t seq;
+    uint32_t epoch;
+    uint32_t hash;
+    uint64_t ts_ticks;
+    char guest[FP_PATH_MAX];
+    char host[FP_PATH_MAX];
+} FpDirEntry;
+
+typedef struct {
+    volatile uint32_t lock;
+    volatile int32_t refs;
+    uint32_t epoch;
+    uint32_t hash;
+    int dirfd;
+    char guest[FP_PATH_MAX];
+} FpFdEntry;
+
+static FpDirEntry g_dircache[FP_DIR_CACHE_SZ];
+static FpFdEntry g_fdcache[FP_FD_CACHE_SZ];
+static volatile uint32_t g_dir_epoch = 1;
+static uint64_t g_cntfrq = 0;
+static volatile uint32_t g_cwd_seq = 0;
+static char g_virtual_root[FP_PATH_MAX] = "/";
+static volatile uint32_t g_vroot_seq = 0;
+
+static inline uint32_t fnv1a(const char *s, size_t n) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static inline uint64_t read_ticks(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t ttl_ticks(void) {
+    uint64_t f = __atomic_load_n(&g_cntfrq, __ATOMIC_RELAXED);
+    if (!f) {
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+        if (!f) f = 19200000ULL;
+        __atomic_store_n(&g_cntfrq, f, __ATOMIC_RELAXED);
+    }
+    return f * 2ULL;
+}
+
+void fp_dircache_invalidate(void) {
+    __atomic_add_fetch(&g_dir_epoch, 1, __ATOMIC_RELEASE);
+}
+
+void fp_locks_reset_after_fork(void) {
+    for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
+        /* Pins held by other threads die with the parent: a stale refs > 0 would
+         * make the slot permanently un-evictable in the child. */
+        __atomic_store_n(&g_fdcache[i].refs, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fdcache[i].lock, 0U, __ATOMIC_RELEASE);
+    }
+    uint32_t cs = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED);
+    if (cs & 1U) {
+        /* A writer was mid-copy: the buffer may be torn and the fork did not
+         * change the host cwd, so rebuild the guest cwd from it instead of
+         * blessing garbage. */
+        char host[FP_PATH_MAX];
+        char guest[FP_PATH_MAX];
+        long n = fp_sc3(FP_NR_getcwd, (long)host, sizeof(host), 0);
+        if (n > 0 && fp_detranslate_path(host, guest) == 0) {
+            fp_cwd_set(guest);
+        } else {
+            fp_memcpy(g_state.guest_cwd, "/", 2);
+            __atomic_store_n(&g_cwd_seq, cs + 1U, __ATOMIC_RELEASE);
+        }
+    }
+    uint32_t vs = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED);
+    if (vs & 1U) {
+        /* The pre-fork value is gone; a torn vroot would mis-resolve every
+         * path, so fall back to the configured one. */
+        const char *vr = (g_cfg && g_cfg->rootfs[0]) ? g_cfg->rootfs : "/";
+        if (fp_strcmp(vr, "/") == 0) {
+            fp_memcpy(g_virtual_root, "/", 2);
+            __atomic_store_n(&g_vroot_seq, vs + 1U, __ATOMIC_RELEASE);
+        } else {
+            fp_virtual_root_set(vr);
+        }
+    }
+    for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
+        uint32_t ds = __atomic_load_n(&g_dircache[i].seq, __ATOMIC_RELAXED);
+        if (ds & 1U) {
+            g_dircache[i].epoch = 0;
+            __atomic_store_n(&g_dircache[i].seq, ds + 1U, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+void fp_cwd_get(char *out, size_t out_sz) {
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1U) continue;
+        size_t len = fp_strnlen(g_state.guest_cwd, out_sz - 1);
+        fp_memcpy(out, g_state.guest_cwd, len);
+        out[len] = '\0';
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE) == s1)
+            return;
+    }
+}
+
+void fp_cwd_set(const char *cwd) {
+    /* Mask the initial load: an odd observation means another writer is inside
+     * its critical section, and (s & ~1) + 1 would equal the current value, so
+     * the CAS would "succeed" without acquiring the lock. */
+    uint32_t s = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED) & ~1U;
+    while (!__atomic_compare_exchange_n(&g_cwd_seq, &s, (s & ~1U) + 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        s &= ~1U;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    fp_strcpy(g_state.guest_cwd, cwd);
+    __atomic_store_n(&g_cwd_seq, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+}
+
+void fp_virtual_root_get(char *out, size_t out_sz) {
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1U) continue;
+        size_t len = fp_strnlen(g_virtual_root, out_sz - 1);
+        fp_memcpy(out, g_virtual_root, len);
+        out[len] = '\0';
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE) == s1)
+            return;
+    }
+}
+
+void fp_virtual_root_set(const char *root) {
+    uint32_t s = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED) & ~1U;
+    while (!__atomic_compare_exchange_n(&g_vroot_seq, &s, (s & ~1U) + 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        s &= ~1U;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    char norm[FP_PATH_MAX];
+    fp_strcpy(norm, (root && root[0]) ? root : "/");
+    size_t nl = fp_strlen(norm);
+    while (nl > 1 && norm[nl - 1] == '/') norm[--nl] = '\0';
+    fp_strcpy(g_virtual_root, norm);
+    __atomic_store_n(&g_vroot_seq, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+    fp_dircache_invalidate();
+}
+static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
+    if (plen == 1 && prefix[0] == '/')
+        return path[0] == '/';
+    if (pathlen < plen)
+        return 0;
+    if (fp_memcmp(prefix, path, plen) != 0)
+        return 0;
+    return path[plen] == '\0' || path[plen] == '/';
+}
+
+int fp_is_mountpoint(const char *guest_path) {
+    if (fp_strcmp(guest_path, "/") == 0)
+        return 1;
+    size_t glen = fp_strlen(guest_path);
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        if (g_cfg->binds[i].glen == glen && fp_strcmp(g_cfg->binds[i].guest, guest_path) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int fp_is_virtual_bind_parent(const char *guest_path) {
+    size_t glen = fp_strlen(guest_path);
+    if (glen <= 1) return 0;
+    if (g_cfg->android_compat && fp_strcmp(guest_path, "/linkerconfig") == 0)
+        return 1;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (b->glen > glen &&
+            fp_memcmp(b->guest, guest_path, glen) == 0 &&
+            b->guest[glen] == '/')
+            return 1;
+    }
+    return 0;
+}
+
+static int g_host_shm_ok = -1;
+
+int fp_guest_to_host(const char *guest_path, char *host_out) {
+    size_t glen = fp_strlen(guest_path);
+    uint32_t matched_glen = 0;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (path_is_prefix(b->guest, b->glen, guest_path, glen)) {
+            matched_glen = b->glen;
+            const char *rest = (b->glen == 1) ? guest_path : guest_path + b->glen;
+            if (b->hlen == 1 && b->host[0] == '/') {
+                fp_strcpy(host_out, rest[0] ? rest : "/");
+            } else if (rest[0] == '\0') {
+                fp_strcpy(host_out, b->host);
+            } else {
+                if (b->hlen + fp_strlen(rest) >= FP_PATH_MAX)
+                    return -FP_ENAMETOOLONG;
+                fp_memcpy(host_out, b->host, b->hlen);
+                fp_strcpy(host_out + b->hlen, rest);
+            }
+            break;
+        }
+    }
+    if (matched_glen == 0) {
+        if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
+            fp_strcpy(host_out, guest_path);
+        } else if (fp_strcmp(guest_path, "/") == 0) {
+            fp_strcpy(host_out, g_cfg->rootfs);
+        } else {
+            if (g_cfg->rootfs_len + glen >= FP_PATH_MAX)
+                return -FP_ENAMETOOLONG;
+            fp_memcpy(host_out, g_cfg->rootfs, g_cfg->rootfs_len);
+            fp_strcpy(host_out + g_cfg->rootfs_len, guest_path);
+        }
+    }
+    if (g_cfg->android_compat && g_cfg->shm_dir[0] && matched_glen < 8 &&
+        path_is_prefix("/dev/shm", 8, guest_path, glen)) {
+        int ok = __atomic_load_n(&g_host_shm_ok, __ATOMIC_RELAXED);
+        if (ok < 0) {
+            char base[FP_PATH_MAX];
+            struct fp_stat st;
+            if (fp_strcmp(guest_path, "/dev/shm") == 0) {
+                ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host_out, (long)&st, 0) == 0 &&
+                      FP_S_ISDIR(st.st_mode)) ? 1 : 0;
+            } else {
+                size_t cut = fp_strlen(host_out) - (glen - 8);
+                fp_memcpy(base, host_out, cut);
+                base[cut] = '\0';
+                ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)base, (long)&st, 0) == 0 &&
+                      FP_S_ISDIR(st.st_mode)) ? 1 : 0;
+            }
+            __atomic_store_n(&g_host_shm_ok, ok, __ATOMIC_RELAXED);
+        }
+        if (ok == 0) {
+            const char *rest = guest_path + 8;
+            if (fp_strlen(g_cfg->shm_dir) + fp_strlen(rest) >= FP_PATH_MAX)
+                return -FP_ENAMETOOLONG;
+            fp_snprintf(host_out, FP_PATH_MAX, "%s%s", g_cfg->shm_dir, rest);
+        }
+    }
+    return 0;
+}
+
+int fp_detranslate_path(const char *host_path, char *guest_out) {
+    size_t hlen = fp_strlen(host_path);
+    int best_idx = -1;
+    uint32_t best_hlen = 0;
+
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (path_is_prefix(b->host, b->hlen, host_path, hlen)) {
+            /* If host bind is "/" and we have rootfs, skip unless rootfs doesn't match */
+            if (b->hlen > best_hlen) {
+                best_hlen = b->hlen;
+                best_idx = (int)i;
+            }
+        }
+    }
+    /* Check if rootfs is a more specific host prefix than matched bind (or no bind matched) */
+    if (path_is_prefix(g_cfg->rootfs, g_cfg->rootfs_len, host_path, hlen) &&
+        g_cfg->rootfs_len >= best_hlen) {
+        const char *rest = (g_cfg->rootfs_len == 1) ? host_path : host_path + g_cfg->rootfs_len;
+        if (rest[0] == '\0') {
+            fp_strcpy(guest_out, "/");
+            return 0;
+        }
+        if (fp_strlen(rest) >= FP_PATH_MAX)
+            return -FP_ENAMETOOLONG;
+        fp_strcpy(guest_out, rest);
+        return 0;
+    }
+    if (best_idx >= 0) {
+        const FpBind *b = &g_cfg->binds[best_idx];
+        const char *rest = (b->hlen == 1) ? host_path : host_path + b->hlen;
+        if (rest[0] == '\0') {
+            fp_strcpy(guest_out, b->guest);
+            return 0;
+        }
+        if (b->glen == 1 && b->guest[0] == '/') {
+            fp_strcpy(guest_out, rest);
+            return 0;
+        }
+        if (b->glen + fp_strlen(rest) >= FP_PATH_MAX)
+            return -FP_ENAMETOOLONG;
+        fp_memcpy(guest_out, b->guest, b->glen);
+        fp_strcpy(guest_out + b->glen, rest);
+        return 0;
+    }
+    return -FP_ENOENT;
+}
+
+static int dircache_lookup(const char *guest_dir, char *host_out) {
+    size_t n = fp_strlen(guest_dir);
+    uint32_t h = fnv1a(guest_dir, n);
+    uint32_t base = (h & (FP_DC_BUCKETS - 1)) * 2U;
+    uint32_t epoch = __atomic_load_n(&g_dir_epoch, __ATOMIC_ACQUIRE);
+    uint64_t now = read_ticks();
+    uint64_t ttl = ttl_ticks();
+
+    for (uint32_t w = 0; w < 2; w++) {
+        FpDirEntry *e = &g_dircache[base + w];
+        uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1U) continue;
+        if (e->epoch != epoch || e->hash != h) continue;
+        if (fp_strcmp(e->guest, guest_dir) != 0) continue;
+        if ((now - e->ts_ticks) >= ttl) continue;
+        fp_strcpy(host_out, e->host);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) == s1)
+            return 1;
+    }
+    return 0;
+}
+
+static void dircache_store(const char *guest_dir, const char *host_dir) {
+    size_t n = fp_strlen(guest_dir);
+    if (n >= FP_PATH_MAX || fp_strlen(host_dir) >= FP_PATH_MAX)
+        return;
+    uint32_t h = fnv1a(guest_dir, n);
+    uint32_t base = (h & (FP_DC_BUCKETS - 1)) * 2U;
+    uint32_t epoch = __atomic_load_n(&g_dir_epoch, __ATOMIC_ACQUIRE);
+    uint64_t now = read_ticks();
+
+    uint32_t pick = base;
+    uint64_t best_ts = UINT64_MAX;
+    for (uint32_t w = 0; w < 2; w++) {
+        FpDirEntry *e = &g_dircache[base + w];
+        if (e->epoch != epoch || (e->hash == h && fp_strcmp(e->guest, guest_dir) == 0)) {
+            pick = base + w;
+            break;
+        }
+        if (e->ts_ticks < best_ts) {
+            best_ts = e->ts_ticks;
+            pick = base + w;
+        }
+    }
+
+    FpDirEntry *e = &g_dircache[pick];
+    uint32_t s0 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED) & ~1U;
+    if (!__atomic_compare_exchange_n(&e->seq, &s0, s0 + 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->epoch = epoch;
+    e->hash = h;
+    e->ts_ticks = now;
+    fp_strcpy(e->guest, guest_dir);
+    fp_strcpy(e->host, host_dir);
+    __atomic_store_n(&e->seq, s0 + 2U, __ATOMIC_RELEASE);
+}
+
+static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_out) {
+    if (slot_out) *slot_out = -1;
+    if (!g_cfg || g_cfg->rlim_nofile < 4096) return -1;
+    size_t n = fp_strlen(guest_dir);
+    if (n == 0 || n >= FP_PATH_MAX) return -1;
+    uint32_t h = fnv1a(guest_dir, n);
+    uint32_t idx = h & (FP_FD_CACHE_SZ - 1);
+    uint32_t epoch = __atomic_load_n(&g_dir_epoch, __ATOMIC_ACQUIRE);
+    FpFdEntry *e = &g_fdcache[idx];
+
+    if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0)
+        return -1;
+
+    if (e->dirfd > 0 && e->epoch == epoch && e->hash == h && fp_strcmp(e->guest, guest_dir) == 0) {
+        __atomic_add_fetch(&e->refs, 1, __ATOMIC_RELAXED);
+        int fd = e->dirfd;
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+        if (slot_out) *slot_out = (int)idx;
+        return fd;
+    }
+
+    if (__atomic_load_n(&e->refs, __ATOMIC_RELAXED) != 0) {
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+        return -1;
+    }
+
+    if (e->dirfd > 0) {
+        fp_sc1(FP_NR_close, e->dirfd);
+        e->dirfd = -1;
+    }
+
+    long raw = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host_dir,
+                      FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (raw < 0) {
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+        return -1;
+    }
+    long hfd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, FP_FD_CACHE_MIN);
+    fp_sc1(FP_NR_close, raw);
+    if (hfd < 0) {
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+        return -1;
+    }
+    e->epoch = epoch;
+    e->hash = h;
+    e->dirfd = (int)hfd;
+    fp_strcpy(e->guest, guest_dir);
+    __atomic_add_fetch(&e->refs, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+    if (slot_out) *slot_out = (int)idx;
+    return (int)hfd;
+}
+
+void fp_fdcache_release(int slot) {
+    if (slot >= 0 && slot < FP_FD_CACHE_SZ)
+        __atomic_sub_fetch(&g_fdcache[slot].refs, 1, __ATOMIC_RELAXED);
+}
+
+static void fdcache_invalidate_slot(int slot) {
+    if (slot < 0 || slot >= FP_FD_CACHE_SZ) return;
+    FpFdEntry *e = &g_fdcache[slot];
+    if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0) return;
+    if (e->dirfd > 0 && __atomic_load_n(&e->refs, __ATOMIC_RELAXED) == 0) {
+        fp_sc1(FP_NR_close, e->dirfd);
+        e->dirfd = -1;
+    }
+    __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+}
+
+void fp_dircache_drop_fd(const char *guest_dir) {
+    size_t n = fp_strlen(guest_dir);
+    uint32_t h = fnv1a(guest_dir, n);
+    fdcache_invalidate_slot((int)(h & (FP_FD_CACHE_SZ - 1)));
+}
+
+void fp_dircache_drop_all_fds(void) {
+    fp_dircache_invalidate();
+    for (int i = 0; i < FP_FD_CACHE_SZ; i++)
+        fdcache_invalidate_slot(i);
+}
+
+void fp_vroot_strip(const char *in, char *out, size_t out_sz) {
+    if (!in) in = "/";
+    char vroot[FP_PATH_MAX];
+    fp_virtual_root_get(vroot, sizeof(vroot));
+    const char *p = in;
+    if (vroot[1] != '\0') {
+        size_t vl = fp_strlen(vroot);
+        if (fp_strncmp(in, vroot, vl) == 0 && (in[vl] == '\0' || in[vl] == '/'))
+            p = (in[vl] == '\0') ? "/" : in + vl;
+    }
+    size_t len = fp_strnlen(p, out_sz - 1);
+    fp_memcpy(out, p, len);
+    out[len] = '\0';
+}
+
+void fp_fdcache_drop_dirfd(int fd) {
+    if (fd < FP_FD_CACHE_MIN)
+        return;
+    for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
+        FpFdEntry *e = &g_fdcache[i];
+        /* Bounded retry: the owner may be a thread inside fdcache_pin; spinning
+         * forever would deadlock if that thread is this one.  A slot that stays
+         * locked keeps its stale pin for one eviction cycle at worst. */
+        int locked = 1;
+        for (int tries = 0; tries < 8 && locked; tries++)
+            locked = __atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0;
+        if (locked)
+            continue;
+        if (e->dirfd == fd) {
+            /* The guest now owns this number: never close it, just forget the pin. */
+            e->dirfd = -1;
+            e->epoch = 0;
+        }
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+    }
+}
+
+static void pop_component(char *path) {
+    size_t len = fp_strlen(path);
+    if (len <= 1) {
+        path[0] = '/';
+        path[1] = '\0';
+        return;
+    }
+    while (len > 1 && path[len - 1] == '/') len--;
+    while (len > 1 && path[len - 1] != '/') len--;
+    if (len > 1) len--;
+    path[len] = '\0';
+    if (len == 0) {
+        path[0] = '/';
+        path[1] = '\0';
+    }
+}
+
+static int parse_proc_pid(const char *seg, long my_pid) {
+    if (fp_strcmp(seg, "self") == 0 || fp_strcmp(seg, "thread-self") == 0)
+        return 1;
+    long v = 0;
+    if (!seg[0]) return 0;
+    for (size_t i = 0; seg[i]; i++) {
+        if (seg[i] < '0' || seg[i] > '9') return 0;
+        v = v * 10 + (seg[i] - '0');
+    }
+    return v == my_pid;
+}
+
+/* Check if path is clean (no '.', '..', '//', or '/proc') and try fast parent
+ * verification via lock-free dircache or single O_PATH open.
+ */
+static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
+                          char *host_out, char *guest_out,
+                          struct fp_stat *st_out, int *st_valid, int *st_rc,
+                          int *pinned_dirfd, int *pinned_slot, const char **base_out,
+                          FpScratch *s) {
+    if (st_valid) *st_valid = 0;
+    if (st_rc) *st_rc = 0;
+    if (pinned_dirfd) *pinned_dirfd = -1;
+    if (pinned_slot) *pinned_slot = -1;
+    if (base_out) *base_out = NULL;
+
+    const char *full_guest = user_path;
+    if (user_path[0] != '/') {
+        if (dirfd != FP_AT_FDCWD) return 0;
+        fp_cwd_get(s->scratch2, FP_PATH_MAX);
+        size_t pos = fp_strlen(s->scratch2);
+        if (pos == 1 && s->scratch2[0] == '/') pos = 0;
+        const char *q = user_path;
+        while (*q) {
+            while (*q == '/') q++;
+            if (*q == '\0') return 0;
+            const char *sl = fp_strchr(q, '/');
+            size_t clen = sl ? (size_t)(sl - q) : fp_strlen(q);
+            if (clen == 1 && q[0] == '.') {
+                if (!sl) return 0;
+                q = sl + 1;
+                continue;
+            }
+            if (clen == 2 && q[0] == '.' && q[1] == '.') return 0;
+            if (pos + 1 + clen >= FP_PATH_MAX) return 0;
+            s->scratch2[pos++] = '/';
+            fp_memcpy(s->scratch2 + pos, q, clen);
+            pos += clen;
+            if (!sl) break;
+            q = sl + 1;
+            if (*q == '\0') return 0;
+        }
+        if (pos == 0) return 0;
+        s->scratch2[pos] = '\0';
+        full_guest = s->scratch2;
+    } else {
+        int has_dup = 0;
+        const char *p = user_path + 1;
+        while (*p) {
+            const char *sl = fp_strchr(p, '/');
+            size_t clen = sl ? (size_t)(sl - p) : fp_strlen(p);
+            if (clen == 0) { has_dup = 1; break; }
+            if (clen == 1 && p[0] == '.') { has_dup = 1; break; }
+            if (clen == 2 && p[0] == '.' && p[1] == '.') return 0;
+            if (!sl) break;
+            p = sl + 1;
+        }
+        if (has_dup) {
+            size_t pos = 0;
+            const char *q = user_path + 1;
+            while (*q) {
+                while (*q == '/') q++;
+                if (*q == '\0') return 0;
+                const char *sl = fp_strchr(q, '/');
+                size_t clen = sl ? (size_t)(sl - q) : fp_strlen(q);
+                if (clen == 1 && q[0] == '.') {
+                    if (!sl) return 0;
+                    q = sl + 1;
+                    continue;
+                }
+                if (clen == 2 && q[0] == '.' && q[1] == '.') return 0;
+                if (pos + 1 + clen >= FP_PATH_MAX) return 0;
+                s->scratch2[pos++] = '/';
+                fp_memcpy(s->scratch2 + pos, q, clen);
+                pos += clen;
+                if (!sl) break;
+                q = sl + 1;
+                if (*q == '\0') return 0;
+            }
+            if (pos == 0) return 0;
+            s->scratch2[pos] = '\0';
+            full_guest = s->scratch2;
+        }
+    }
+    if (fp_strncmp(full_guest, "/proc", 5) == 0 && (full_guest[5] == '\0' || full_guest[5] == '/'))
+        return 0;
+    const char *last_slash = fp_strrchr(full_guest, '/');
+    if (!last_slash || last_slash[1] == '\0')
+        return 0;
+
+    int have_parent = 0;
+    if (last_slash != full_guest) {
+        size_t plen = (size_t)(last_slash - full_guest);
+        if (plen >= FP_PATH_MAX) return 0;
+        fp_memcpy(s->guest2, full_guest, plen);
+        s->guest2[plen] = '\0';
+
+        if (dircache_lookup(s->guest2, s->host2)) {
+            have_parent = 1;
+        } else {
+            if (fp_guest_to_host(s->guest2, s->scratch) < 0)
+                return 0;
+            int verified = 0;
+            const char *gp_sl = fp_strrchr(s->guest2, '/');
+            if (gp_sl && gp_sl != s->guest2 && !fp_is_mountpoint(s->guest2)) {
+                size_t gplen = (size_t)(gp_sl - s->guest2);
+                char saved = s->guest2[gplen];
+                s->guest2[gplen] = '\0';
+                int gp_hit = dircache_lookup(s->guest2, s->host2);
+                s->guest2[gplen] = saved;
+                if (gp_hit) {
+                    struct fp_stat pst;
+                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                               (long)&pst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                        FP_S_ISDIR(pst.st_mode)) {
+                        fp_strcpy(s->host2, s->scratch);
+                        dircache_store(s->guest2, s->host2);
+                        verified = 1;
+                    }
+                }
+            }
+            if (!verified) {
+                long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->scratch,
+                                 FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                if (fd < 0)
+                    return 0;
+                char fdlink[48];
+                fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%ld", fd);
+                long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                                (long)s->host2, FP_PATH_MAX - 1);
+                fp_sc1(FP_NR_close, fd);
+                if (n <= 0)
+                    return 0;
+                s->host2[n] = '\0';
+                if (fp_strcmp(s->host2, s->scratch) != 0)
+                    return 0;
+                dircache_store(s->guest2, s->host2);
+            }
+            have_parent = 1;
+        }
+    }
+
+    if (fp_strlen(full_guest) >= FP_PATH_MAX)
+        return 0;
+    if (guest_out)
+        fp_strcpy(guest_out, full_guest);
+    if (fp_guest_to_host(full_guest, host_out) < 0)
+        return 0;
+
+    int can_pin = have_parent && !fp_is_mountpoint(full_guest) &&
+                  !(g_cfg->android_compat &&
+                    (fp_strcmp(full_guest, "/linkerconfig/ld.config.txt") == 0 ||
+                     fp_strcmp(full_guest, "/etc/resolv.conf") == 0 ||
+                     fp_strncmp(full_guest, "/dev/shm", 8) == 0));
+    if (g_cfg->android_compat && g_cfg->resolv_override &&
+        fp_strcmp(full_guest, "/etc/resolv.conf") == 0)
+        return 0;
+    if (follow_final) {
+        struct fp_stat tmp_st;
+        struct fp_stat *dst = st_out ? st_out : &tmp_st;
+        long r = -1;
+        int used_pin = 0;
+        if (can_pin) {
+            int pslot = -1;
+            int pfd = fdcache_pin(s->guest2, s->host2, &pslot);
+            if (pfd > 0) {
+                r = fp_sc4(FP_NR_newfstatat, pfd, (long)(last_slash + 1),
+                           (long)dst, FP_AT_SYMLINK_NOFOLLOW);
+                fp_fdcache_release(pslot);
+                if (r == -FP_EBADF) {
+                    fdcache_invalidate_slot(pslot);
+                } else {
+                    used_pin = 1;
+                }
+            }
+        }
+        if (!used_pin) {
+            r = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host_out,
+                       (long)dst, FP_AT_SYMLINK_NOFOLLOW);
+        }
+        if (r == 0) {
+            if (FP_S_ISLNK(dst->st_mode))
+                return 0;
+            if (st_out && st_valid) {
+                *st_valid = 1;
+                if (st_rc) *st_rc = 0;
+            }
+        } else if ((r == -FP_ENOENT || r == -FP_ENOTDIR) && st_out && st_valid) {
+            if (r == -FP_ENOENT && fp_is_virtual_bind_parent(full_guest))
+                return 0;
+            *st_valid = 1;
+            if (st_rc) *st_rc = (int)r;
+        }
+    } else if (can_pin && pinned_dirfd && pinned_slot && base_out && guest_out) {
+        int pslot = -1;
+        int pfd = fdcache_pin(s->guest2, s->host2, &pslot);
+        if (pfd > 0) {
+            const char *gsl = fp_strrchr(guest_out, '/');
+            if (gsl && gsl[1]) {
+                *pinned_dirfd = pfd;
+                *pinned_slot = pslot;
+                *base_out = gsl + 1;
+            } else {
+                fp_fdcache_release(pslot);
+            }
+        }
+    }
+    return 1;
+}
+
+int fp_translate_clean_fd(int dirfd, const char *user_path,
+                          char *host_out, char *guest_out,
+                          int *pinned_dirfd, int *pinned_slot,
+                          const char **base_out, FpScratch *s) {
+    if (pinned_dirfd) *pinned_dirfd = -1;
+    if (pinned_slot) *pinned_slot = -1;
+    if (base_out) *base_out = NULL;
+    if (!user_path || user_path[0] == '\0')
+        return 0;
+    if (dirfd != FP_AT_FDCWD && user_path[0] != '/')
+        return 0;
+    if (fp_strlen(user_path) >= FP_PATH_MAX)
+        return 0;
+    char vroot[FP_PATH_MAX];
+    fp_virtual_root_get(vroot, sizeof(vroot));
+    if (vroot[1] != '\0')
+        return 0;
+    return try_fast_clean(dirfd, user_path, 0, host_out, guest_out,
+                          NULL, NULL, NULL, pinned_dirfd, pinned_slot, base_out, s);
+}
+
+int fp_translate_path_clean(int dirfd, const char *user_path,
+                            char *host_out, char *guest_out, FpScratch *s) {
+    return fp_translate_clean_fd(dirfd, user_path, host_out, guest_out, NULL, NULL, NULL, s);
+}
+
+int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
+                           char *host_out, char *guest_out, int *special_out,
+                           struct fp_stat *st_out, int *st_valid, int *st_rc,
+                           FpScratch *s) {
+    if (special_out) *special_out = FP_SPECIAL_NONE;
+    if (st_valid) *st_valid = 0;
+    if (st_rc) *st_rc = 0;
+    if (!user_path)
+        return -FP_EFAULT;
+    if (user_path[0] == '\0')
+        return -FP_ENOENT;
+
+    size_t ulen = fp_strlen(user_path);
+    if (ulen >= FP_PATH_MAX)
+        return -FP_ENAMETOOLONG;
+
+    if (dirfd == FP_AT_FDCWD || user_path[0] == '/') {
+        char vroot[FP_PATH_MAX];
+        fp_virtual_root_get(vroot, sizeof(vroot));
+        if (vroot[1] == '\0' &&
+            try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
+                           st_out, st_valid, st_rc, NULL, NULL, NULL, s))
+            return 0;
+    }
+
+    char *rem = s->scratch;
+    char *cur_guest = s->guest2;
+    char *cur_host = s->host2;
+    char vroot[FP_PATH_MAX];
+    fp_virtual_root_get(vroot, sizeof(vroot));
+    size_t vroot_len = (vroot[1] == '\0') ? 0 : fp_strlen(vroot);
+
+    if (user_path[0] == '/') {
+        fp_strcpy(cur_guest, vroot);
+        fp_strcpy(rem, user_path + 1);
+    } else if (dirfd == FP_AT_FDCWD) {
+        fp_cwd_get(cur_guest, FP_PATH_MAX);
+        fp_strcpy(rem, user_path);
+    } else {
+        char fdlink[48];
+        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                        (long)s->scratch2, FP_PATH_MAX - 1);
+        if (n < 0)
+            return (int)n;
+        s->scratch2[n] = '\0';
+        if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
+            /* Host dir outside rootfs (e.g. inherited dirfd): pass through host path */
+            size_t blen = (size_t)n;
+            if (blen + 1 + ulen >= FP_PATH_MAX)
+                return -FP_ENAMETOOLONG;
+            fp_memcpy(host_out, s->scratch2, blen);
+            host_out[blen] = '/';
+            fp_strcpy(host_out + blen + 1, user_path);
+            if (guest_out) fp_strcpy(guest_out, host_out);
+            return 0;
+        }
+        fp_strcpy(rem, user_path);
+    }
+
+    int trailing_slash = (ulen > 0 && user_path[ulen - 1] == '/');
+    long my_pid = fp_sc0(FP_NR_getpid);
+    int symlinks = 0;
+
+    while (rem[0] != '\0') {
+        while (rem[0] == '/') {
+            size_t rl = fp_strlen(rem);
+            for (size_t i = 0; i < rl; i++) rem[i] = rem[i + 1];
+        }
+        if (rem[0] == '\0')
+            break;
+
+        const char *sl = fp_strchr(rem, '/');
+        size_t clen = sl ? (size_t)(sl - rem) : fp_strlen(rem);
+        if (clen >= 256)
+            return -FP_ENAMETOOLONG;
+
+        char comp[256];
+        fp_memcpy(comp, rem, clen);
+        comp[clen] = '\0';
+
+        /* Advance rem */
+        if (sl) {
+            const char *next = sl + 1;
+            while (*next == '/') next++;
+            size_t nl = fp_strlen(next);
+            for (size_t i = 0; i <= nl; i++) rem[i] = next[i];
+        } else {
+            rem[0] = '\0';
+        }
+        int is_final = (rem[0] == '\0');
+
+        if (fp_strcmp(comp, ".") == 0)
+            continue;
+        if (fp_strcmp(comp, "..") == 0) {
+            pop_component(cur_guest);
+            if (vroot_len > 0 && fp_strlen(cur_guest) < vroot_len)
+                fp_strcpy(cur_guest, vroot);
+            continue;
+        }
+
+        /* Append comp to cur_guest */
+        size_t cgl = fp_strlen(cur_guest);
+        if (cgl + 1 + clen >= FP_PATH_MAX)
+            return -FP_ENAMETOOLONG;
+        if (!(cgl == 1 && cur_guest[0] == '/')) {
+            cur_guest[cgl++] = '/';
+        }
+        fp_memcpy(cur_guest + cgl, comp, clen + 1);
+
+        /* Special /proc/<self|pid>/{exe,root,cwd,fd} handling */
+        if (fp_strncmp(cur_guest, "/proc/", 6) == 0) {
+            const char *after = cur_guest + 6;
+            const char *sl2 = fp_strchr(after, '/');
+            if (sl2) {
+                size_t pidlen = (size_t)(sl2 - after);
+                char pidbuf[32];
+                if (pidlen < sizeof(pidbuf)) {
+                    fp_memcpy(pidbuf, after, pidlen);
+                    pidbuf[pidlen] = '\0';
+                    if (parse_proc_pid(pidbuf, my_pid)) {
+                        const char *what = sl2 + 1;
+                        if (fp_strcmp(what, "exe") == 0) {
+                            if (is_final && !follow_final && !trailing_slash) {
+                                if (special_out) *special_out = FP_SPECIAL_PROC_EXE;
+                                break;
+                            }
+                            /* Follow /proc/self/exe to g_state.guest_exe */
+                            if (g_state.guest_exe[0]) {
+                                if (++symlinks > 40) return -FP_ELOOP;
+                                cur_guest[0] = '/';
+                                cur_guest[1] = '\0';
+                                size_t elen = fp_strlen(g_state.guest_exe + 1);
+                                size_t rlen = fp_strlen(rem);
+                                if (elen + 1 + rlen >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+                                if (rlen > 0) {
+                                    for (long i = (long)rlen; i >= 0; i--)
+                                        rem[i + elen + 1] = rem[i];
+                                    fp_memcpy(rem, g_state.guest_exe + 1, elen);
+                                    rem[elen] = '/';
+                                } else {
+                                    fp_strcpy(rem, g_state.guest_exe + 1);
+                                }
+                                continue;
+                            }
+                        } else if (fp_strcmp(what, "root") == 0) {
+                            if (is_final && !follow_final && !trailing_slash) {
+                                if (special_out) *special_out = FP_SPECIAL_PROC_ROOT;
+                                break;
+                            }
+                            if (++symlinks > 40) return -FP_ELOOP;
+                            cur_guest[0] = '/';
+                            cur_guest[1] = '\0';
+                            continue;
+                        } else if (fp_strcmp(what, "cwd") == 0) {
+                            if (is_final && !follow_final && !trailing_slash) {
+                                if (special_out) *special_out = FP_SPECIAL_PROC_CWD;
+                                break;
+                            }
+                            if (++symlinks > 40) return -FP_ELOOP;
+                            fp_cwd_get(cur_guest, FP_PATH_MAX);
+                            continue;
+                        } else if (fp_strncmp(what, "fd/", 3) == 0) {
+                            if (is_final && !follow_final && !trailing_slash) {
+                                if (special_out) *special_out = FP_SPECIAL_PROC_FD;
+                                fp_strcpy(cur_host, cur_guest);
+                                fp_strcpy(host_out, cur_host);
+                                if (guest_out) fp_strcpy(guest_out, cur_guest);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        int rc = fp_guest_to_host(cur_guest, cur_host);
+        if (rc < 0)
+            return rc;
+
+        if (is_final && !follow_final && !trailing_slash)
+            break;
+
+        struct fp_stat st;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
+                         (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+        if (sr < 0) {
+            if ((sr == -FP_ENOENT || sr == -FP_EACCES) &&
+                (fp_is_virtual_bind_parent(cur_guest) ||
+                 (g_cfg->android_compat &&
+                  (fp_strcmp(cur_guest, "/proc") == 0 ||
+                   fp_strcmp(cur_guest, "/proc/self") == 0 ||
+                   fp_strcmp(cur_guest, "/proc/thread-self") == 0 ||
+                   fp_strncmp(cur_guest, "/proc/self/", 11) == 0 ||
+                   fp_strncmp(cur_guest, "/proc/thread-self/", 18) == 0 ||
+                   fp_strcmp(cur_guest, "/proc/sys") == 0 ||
+                   fp_strncmp(cur_guest, "/proc/sys/", 10) == 0 ||
+                   (fp_strncmp(cur_guest, "/proc/", 6) == 0 &&
+                    cur_guest[6] >= '0' && cur_guest[6] <= '9') ||
+                   fp_strcmp(cur_guest, "/dev") == 0 ||
+                   fp_strcmp(cur_guest, "/dev/fd") == 0 ||
+                   fp_strcmp(cur_guest, "/dev/pts") == 0)))) {
+                if (!is_final || trailing_slash)
+                    continue;
+                break;
+            }
+            if (is_final)
+                break; /* Missing final component (O_CREAT, ENOENT by kernel) */
+            return (int)sr;
+        }
+        if (FP_S_ISLNK(st.st_mode)) {
+            if (++symlinks > 40)
+                return -FP_ELOOP;
+            long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)cur_host,
+                             (long)s->scratch2, FP_PATH_MAX - 1);
+            if (ln < 0)
+                return (int)ln;
+            s->scratch2[ln] = '\0';
+
+            if (s->scratch2[0] == '/') {
+                fp_strcpy(cur_guest, vroot);
+            } else {
+                pop_component(cur_guest);
+            }
+
+            const char *tgt = s->scratch2;
+            while (*tgt == '/') tgt++;
+            size_t tlen = fp_strlen(tgt);
+            size_t rlen = fp_strlen(rem);
+            if (tlen + 1 + rlen >= FP_PATH_MAX)
+                return -FP_ENAMETOOLONG;
+            if (rlen > 0 && tlen > 0) {
+                for (long i = (long)rlen; i >= 0; i--)
+                    rem[i + tlen + 1] = rem[i];
+                fp_memcpy(rem, tgt, tlen);
+                rem[tlen] = '/';
+            } else if (tlen > 0) {
+                fp_strcpy(rem, tgt);
+            }
+            /* Note: if symlink ends with '/', preserve trailing_slash semantics if it was final */
+            continue;
+        }
+
+        if ((!is_final || trailing_slash) && !FP_S_ISDIR(st.st_mode))
+            return -FP_ENOTDIR;
+    }
+
+    int rc = fp_guest_to_host(cur_guest, host_out);
+    if (rc < 0)
+        return rc;
+    if (trailing_slash && fp_strcmp(host_out, "/") != 0) {
+        size_t hl = fp_strlen(host_out);
+        if (hl + 1 < FP_PATH_MAX && host_out[hl - 1] != '/') {
+            host_out[hl] = '/';
+            host_out[hl + 1] = '\0';
+        }
+    }
+    if (guest_out)
+        fp_strcpy(guest_out, cur_guest);
+    return 0;
+}
+
+int fp_translate_path(int dirfd, const char *user_path, int follow_final,
+                      char *host_out, char *guest_out, int *special_out,
+                      FpScratch *s) {
+    return fp_translate_path_stat(dirfd, user_path, follow_final, host_out, guest_out,
+                                  special_out, NULL, NULL, NULL, s);
+}

@@ -1,0 +1,125 @@
+# fastproot — Архитектура и документация решения
+
+## 1. Назначение
+`fastproot` — беc-`ptrace`, адаптивная замена `PRoot` для `aarch64` Linux / Android (Termux и мобильные среды без `root` и `user_namespaces`).
+
+Решает главную проблему классического `PRoot` (`15–60 µs` на каждый перехваченный syscall из-за двух межъядерных wake-up к внешнему процессу-трассировщику и узкого горлышка одного потока `event_loop()`), переводя трансляцию путей и системных вызовов внутрь процесса гостя.
+
+---
+
+## 2. Топология и поток запуска
+
+```text
+fastproot (CLI-лаунчер)
+ ├── Разбирает -r <rootfs>, -b <host:guest>, -w <cwd>, -0, -k <rel>, --link2symlink
+ ├── Сортирует bind-маунты по убыванию длины guest-префикса
+ ├── Записывает FpConfig во временный файл + открытый fd (FP_CFG_FD / FP_CFG_FILE)
+ ├── Ставит seccomp BPF фильтр (диспетчер по nr -> проверка allow-gate IP)
+ └── Делает execve(fastproot-loader, ...)
+         │
+         ▼
+fastproot-loader (static PIE, -nostdlib, без зависимости от glibc/musl/Bionic)
+ ├── Саморелокация .rela.dyn (R_AARCH64_RELATIVE) по __ehdr_start
+ ├── Мапит страницу-трамплин allow-gate по фиксированному адресу FP_GATE_ADDR (0x4000000000)
+ ├── Инициализирует пул scratch-слотов (mmap, lock-free CAS, async-signal-safe)
+ ├── Ставит обработчик SIGSYS (SA_SIGINFO | SA_NODEFER | SA_RESTORER)
+ ├── Резолвит целевой бинарник: shebang (#!), PATH, ELF + PT_INTERP
+ ├── Мапит PT_LOAD-сегменты (с обнулением хвоста BSS до конца страницы) и строит auxv/стек
+ ├── Выполняет предстартовый svc-patch по PF_X (и кэширует по NT_GNU_BUILD_ID)
+ └── Передаёт управление на _start гостя (PT_INTERP или static entry)
+```
+
+---
+
+## 3. Адаптивная трёхуровневая модель перехвата (без `ptrace`)
+
+| Слой | Механизм | Кого покрывает | Цена вызова |
+|---|---|---|---|
+| **Tier 0** | `SECCOMP_RET_ALLOW` в BPF сразу по `nr` | `read`, `write`, `futex`, `ppoll`, `epoll`, `ioctl`, non-exec `mprotect`/`mmap`, `clock_gettime` | **0 ns** (нативно + kernel seccomp bitmap cache) |
+| **Tier B** | Предстартовый и runtime бинарный патчинг `svc #0` (`svc_patch.c`) + relay-страница в `±128 MiB` | `glibc` (`libc.so.6`, `ld-linux-aarch64.so.1`), `musl`, статические `PF_X` с известным `mov x8, #imm` | **~0.1–0.6 µs** (без ухода в ядро на trap) |
+| **Tier C** | Внутрипроцессный `SECCOMP_RET_TRAP` (`SIGSYS`) + виртуализация `rt_sigprocmask`/`rt_sigaction` | Статические `Go`/`musl`/`busybox`, JIT, непатченные `svc #0`, Android-blocked `rseq`/`faccessat2`/`openat2` | **~0.83 µs** (без смены процесса) |
+
+### Критические инварианты корректности
+1. **Порядок проверок в seccomp BPF (`fastproot.c`)**:
+   - В начале фильтра стоит быстрый whitelist 14 самых горячих нативных Tier 0 syscalls (`read`, `write`, `futex`, `close`, `lseek`, `pread64`, `pwrite64`, `ppoll`, `epoll_pwait`, `clock_gettime`, `rt_sigreturn`, `getpid`, `gettid`, `ioctl`), ранний выход для `mmap`/`mprotect` без `PROT_EXEC`, ранний выход для `sendto(..., dest_addr == NULL)`, ранний выход для `clone` с `CLONE_VM` **или с явным `child_stack`** (сброс lock'ов выполняется только для fork-подобного `clone(0, ..., NULL)` в `SIGSYS`-обработчике), и ранний выход для `fcntl` кроме `F_DUPFD`/`F_DUPFD_CLOEXEC`.
+   - `fp_svc_patch_range` работает только по `PROT_READ|PROT_EXEC` отображениям (execute-only сканировать нельзя) и восстанавливает исходный `prot` (включая `PROT_WRITE` для RWX/JIT-страниц). `mmap`-ветка пропускает `MAP_SHARED` (запись ушла бы в файл), `mprotect`-ветка — `PROT_WRITE|PROT_EXEC` (JIT-арены патчить бессмысленно).
+   - `mprotect` не знает о `MAP_SHARED`: RW-shared маппинг никогда не попадает в `mmap`-ветку (BPF пропускает `!(prot & PROT_EXEC)`), поэтому перед патчингом `fp_maps_range_shared()` разбирает `/proc/self/maps` и ищет `'s'` в perms пересекающегося VMA; если `/proc/self/maps` недоступен — консервативно считается shared (не патчим). Стоимость — один `openat`+`read` на редкий `mprotect(PROT_EXEC)`, не на горячем пути.
+   - Синтетические записи bind-моунтов в `getdents64` выдаются курсором (`emitted`) и продолжаются на следующем вызове, если буфер гостя мал; после EOF ядра каталог больше не опрашивается (некоторые Android-ядра сбрасывают `f_pos` каталога в 0 на EOF → бесконечная выдача), `done` ставится только после полной выдачи. Известное ограничение: `rewinddir()`/повторный проход по каталогу видят только реальную часть, синтетические bind-записи не повторяются.
+   - `clone` с явным стеком (любое из двух слов `args[1] != 0`) остаётся нативным; эмулируется только fork-подобный `clone(flags, NULL, …)`.
+   - `fp_maps_range_shared`: ошибка `open`/`read` `/proc/self/maps` → консервативно «shared» (не патчим), `EINTR` ретраится; строка длиннее буфера тоже блокирует патч.
+   - Гейт-страница защищена от патча при любом пересечении диапазона, а не только когда диапазон начинается внутри неё.
+   - Post-fork: порванный (нечётный seq) `cwd` пересобирается из host `getcwd` + де-трансляции, `virtual_root` — из сконфигурированного rootfs; torn-буферы больше не «освящаются».
+   - `fp_exec_in_process` берёт scratch-слот и 24 KiB стек-блок; при `vfork`/`posix_spawn` (`CLONE_VM`, разделяемый mm) успешный `execve` не возвращается, поэтому слот освобождается **до** `execve`, а блок живёт на стеке вызывающего — иначе каждый spawn оставлял бы занятый слот (128 spawn'ов → `-ENOMEM` на первом же перехваченном syscall) и VMA в родителе.
+   - Префикс chroot (`vroot`) снимается единым `fp_vroot_strip` в `getcwd`, `readlink /proc/self/{cwd,exe}` и `AT_EXECFN`, чтобы гость не видел хост-путь.
+   - Проверка `instruction_pointer ∈ [FP_GATE_ADDR, FP_GATE_ADDR + page_size)` выполняется **только внутри перехватываемых `nr`**, чтобы не ломать кэш решений seccomp в ядре Linux.
+2. **Трёхуровневый перехват (Tier A + Tier B + Tier C)**:
+   - **Tier A (`libfp_preload.so`)**: freestanding `LD_PRELOAD`-библиотека без зависимостей от `libc`, автоматически подключаемая `fastproot-loader` только для `glibc` `PT_INTERP` (`ld-linux-aarch64`) и автоматически снимаемая для `Bionic`/`musl`/статики. Проецируется через виртуальный путь `/.fp/libfp_preload.so` и вызывает `fp_preload_dispatch` напрямую через `FP_GATE_ADDR + 64` без `SIGSYS` и без 256-байтового spill-фрейма.
+   - **Tier B (`svc_patch.c`)**: сканирование `PT_LOAD`/`PF_X` до `2048` сайтов `svc #0` (до `64 MiB`, lookback `12`, `static` таблицы без переполнения стека) с версионированным Build-ID кэшем, поиском relay-окна по `/proc/self/maps` / `relay_hint`, проверкой многопоточности через `/proc/self/stat` и постраничным групповым `mprotect(RWX)` вместо поэлементных `pwrite64`.
+   - **Tier C (`SECCOMP_RET_TRAP`)**: универсальный fallback для статики, `musl`, `Go`, `Bionic`, `syscall()` и многопоточных `dlopen`.
+3. **Виртуализация `SIGSYS` (`rt_sigprocmask`, `rt_sigaction`) и `prctl`**:
+   - Библиотеки (`glibc` в `pthread_create`/`posix_spawn`, `Go`) массово блокируют все сигналы через `rt_sigprocmask`. `trap.c` вырезает бит `SIGSYS` (`31`) из масок, а `fp_sigsys_handler` обновляет `uc->uc_sigmask[0]` напрямую до `rt_sigreturn`.
+   - `prctl(PR_GET_SECCOMP)` виртуализируется в `0` (скрывает внешний фильтр от гостей).
+4. **Async-signal-safe scratch-слоты, `vfork`, `close_range`, динамический `execve` и чистое окружение**:
+   - Обработчик `SIGSYS` компилируется с `-mgeneral-regs-only`; трамплин `fp_svc_entry` сохраняет 256 байт GPR/NZCV-фрейма (без SIMD/FP).
+   - `fp_loader_main` скрывает внутренние `__FP_*`/`FP_CFG_*` из гостевого `environ`, а `fp_exec_in_process` выделяет `argv`/`envp` динамически (через `mmap`, без лимита в 250 аргументов), сохраняет виртуальный `chroot` (`__FP_ROOT`), ре-инжектит конфиг при `execve(..., NULL)` / `env -i` и ограничивает поиск `PATH` только первичным CLI-запуском.
+   - `close_range` сбрасывает `O_PATH` dirfd кэш, очищает `g_dirfd_safe`/`g_vdirs` и эмулируется через хостовый `/proc/self/fd` на ядрах Linux `< 5.9` (`-ENOSYS`).
+   - Стек гостя строится на реальном ядерном `[stack]` VMA ниже `orig_sp`; эмулируется `brk` (до `256 MiB` с `MADV_DONTNEED` при сжатии), пробрасывается vDSO (`AT_SYSINFO_EHDR`).
+
+---
+
+## 4. Подсистема путей, кэширования и совместимости (`path.c`, `trap.c`)
+
+* **Трансляция `guest ↔ host`**: таблица bind-маунтов отсортирована по убыванию длины guest-пути; fallback — `rootfs`. Отсутствующие в `rootfs` промежуточные каталоги bind-маунтов синтезируются автоматически в `stat`/`openat`/`getdents64`.
+* **Трёхуровневый кэш директорий (`path.c`, `trap.c`)**:
+  - `g_dirfd_safe[1024]`: zero-scratch 1-syscall fastpath для `newfstatat(dirfd, name)`, `statx(dirfd, name)` и `openat(dirfd, name)` по безопасным открытым каталогам (с инвалидацией на `dup`/`dup3`/`fcntl(F_DUPFD*)`/`close_range`/`chroot`), ускоряющий `find /usr` до `68 ms` и 8-поточный обход `rust-agent` до `16 ms`. Тот же `dup`/`dup3`/`fcntl(F_DUPFD*)` сбрасывает и совпавший `dirfd` в 64-слотовом `O_PATH`-кэше (`fp_fdcache_drop_dirfd`, fd не закрывается — им теперь владеет гость).
+  - 512-слотовый 2-way lock-free `dircache` на per-slot CAS seqlock и аппаратном таймере `cntvct_el0` (без `clock_gettime`), плюс `128` scratch-слотов и post-fork (`!(flags & CLONE_VM)`) сброс внутренних блокировок/слотов.
+  - 64-слотовый потокобезопасный кэш открытых `O_PATH` `dirfd` (`fd >= 8192` с refcount и защитой от `-EBADF`), позволяющий `openat`/`newfstatat` пропускать проход 10+ префиксных инодов ядра.
+  - `try_fast_clean` работает для абсолютных и относительных `AT_FDCWD` путей (включая нормализацию `./` и `//`): `openat` идёт за **1 syscall** (`openat(..., flags | O_NOFOLLOW)` с fallback на `-ELOOP`), `newfstatat`/`statx` переиспользуют быстрый путь (включая `ENOENT`/`ENOTDIR`) за **1 syscall**, а промах `/a/b/c` при кэшированном `/a/b` проверяется одним `newfstatat`.
+* **Android / Linux совместимость (`--android-compat`, включено по умолчанию)**:
+  - Виртуальные `/linkerconfig/ld.config.txt` (убирает `WARNING: linker:` от Android `linker64`), `/dev/shm` → `tmp_dir/.fp-shm-*`, фолбэк `/dev/{null,zero,urandom,random}`, авто-оверрайд `/etc/resolv.conf` при отсутствии файла или заглушке `127.0.0.53`.
+  - `rseq`, `futex_waitv`, `set_robust_list`, `get_robust_list`, `clone3` → `-ENOSYS`.
+  - `faccessat2` → `faccessat`, `fchmodat2` → `fchmodat`, `openat2(resolve==0)` → `openat` (с оверрайдами и preload), `utimensat(NULL)`/`futimens`, виртуальный `chroot` (при `-0`), `--umask=MODE`.
+  - `--link2symlink` (rename в скрытый `.fp.l2s.*` + два symlink и прозрачная развёртка в `lstat`/`statx`/`openat(..., O_NOFOLLOW)` и маскировка в `readlinkat`, корректно переживает `link` + `unlink(old)` + `O_NOFOLLOW` в `git`, `dpkg`, `rust-agent`), `-0` (`fake_id0`, включая `fstat`/`fchown`), `-k <rel>`.
+* **Единый загрузчик для всех ABI (`glibc`, `musl`, `Bionic`, static ELF)**: `fastproot-loader` не зависит от `libc`, читает `PT_INTERP` загружаемого бинарника и маршрутизирует `LD_PRELOAD` (`/.fp/libfp_preload.so`) только в совместимые `glibc`-процессы, автоматически снимая его при переходе через `execve` на `Bionic`, `musl` или статические бинарники.
+* **Dev-профиль** (без `-0` / `-L`): максимальная скорость для сборок (`cargo`, `rustc`, `npm`, `node`, `python3`, `gcc`).
+* **Admin-профиль** (`-0 -L -k 6.6.0-fastproot --umask=022`): пакетные менеджеры (`apt`, `dpkg`, `apk`) с виртуальным `uid/gid 0`, эмуляцией `hardlink` → `symlink` на SELinux-ограниченных ФС и чистым окружением.
+
+---
+
+## 6. Ограничения и модель угроз
+
+* **Не является границей безопасности против недоверенного кода**: любой код внутри процесса может вызвать `allow-gate` (`0x4000000000`) напрямую, минуя трансляцию путей (same-UID модель для доверенных инструментов разработчика).
+* **Архитектура**: текущая реализация нацелена на **ARM64 (`aarch64`)** нативных гостей (без 32-bit эмуляции / QEMU user-mode).
+* **`execve` / `fork`**: переключение адресного пространства остаётся ядерным `execve` на `fastproot-loader`; частые спавны коротких shell-команд нужно перехватывать на уровне `brush` in-process.
+* **Обновление бинарного патча (`svc-patch`)**: выполняется только в однопоточном режиме (`is_single_threaded()`) до спавна рабочих потоков; многопоточные динамические `dlopen` страхуются слоем Tier C (`SECCOMP_RET_TRAP`), а сегменты `> 64 MiB` и анонимные `mmap` пропускаются.
+---
+
+## 7. Интеграция в единое Android-приложение (Rust Agent `io.ag`)
+
+1. **Упаковка `jniLibs/arm64-v8a/` (`make -C fastproot android-jnilibs`)**:
+   - `libfastproot.so`, `libfastproot_loader.so`, `libfp_preload.so` без `RUNPATH` на Termux (`libc.so` + `libdl.so` только для `libfastproot.so`; 0 `DT_NEEDED` для loader/preload).
+   - `libfastproot.so` ищет `libfastproot_loader.so` рядом с `/proc/self/exe` (в `ApplicationInfo.nativeLibraryDir`, `apk_data_file`), либо через `--loader=`/`FASTPROOT_LOADER`.
+2. **Preflight-проверка и супервизия из Rust (`tokio::process` / `process-wrap` / `portable-pty`)**:
+   - `libfastproot.so --probe` проверяет loader, preload, `FP_GATE_ADDR` и `seccomp` (в форкнутом процессе) и отдаёт JSON.
+   - `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGWINCH` пробрасываются гостю, `SIGTTOU`/`SIGTTIN` игнорируются в родителе, в ребёнке ставится `PR_SET_PDEATHSIG(SIGKILL)` (нет зомби даже при `SIGKILL` на лаунчер), временные файлы (`.fp-cfg-*`, `.fp-ldcfg-*`, `.fp-resolv-*`, `.fp-shm-*`) удаляются при выходе; кэш `.fp-svc-*` сохраняется в `FP_TMP_DIR`.
+3. **Среда Android-приложения без Termux**:
+   - `tmp_dir`: `FP_TMP_DIR` → `PROOT_TMP_DIR` → `TMPDIR` → `<rootfs>/tmp` → Termux fallback (если доступен) → `/tmp`.
+   - `DNS`: `FP_DNS` (из `ConnectivityManager`) → `FP_RESOLV_CONF` → Termux/fallback `8.8.8.8 / 1.1.1.1`; авто-оверрайд `/etc/resolv.conf`, если файл отсутствует или содержит `127.0.0.53`.
+   - Нулевые обязательные bind'ы: `/dev/{null,zero,full,urandom,random,tty,ptmx,pts/*,fd,stdin,stdout,stderr}` и `/proc/{self/*,thread-self/*,<pid>/*,sys/*,cpuinfo,meminfo,stat,uptime,version,loadavg}` прозрачно эмулируются даже при запуске вида `libfastproot.so -r <rootfs> -0 -L -w <ws> <cmd>` без `-b /dev -b /proc`.
+---
+
+## 8. Замеренная производительность (Termux ARM64, Linux 5.4.147)
+
+### Золотой набор `make -C fastproot golden` + реальные замеры на `rust-agent`
+| Тест | `proot` (`termux/proot`) | `fastproot` (полный стек) | `fastproot --no-svc-patch` |
+|---|---:|---:|---:|
+| `20,000` × `stat()` | `884.43 ms` | **`29.18 ms` (`1.46 µs`, `30.3×`)** | `58.19 ms` |
+| `20,000` × `stat()` (`ENOENT`) | `998.07 ms` | **`21.61 ms` (`1.08 µs`, `46.2×`)** | `52.33 ms` |
+| `20,000` × `open()+close()` | `1992.54 ms` | **`48.23 ms` (`2.41 µs`, `41.3×`)** | `82.58 ms` |
+| `find /usr` в Debian (`6,038` записей) | `356 ms` | **`57 ms`** (`--no-preload 75 ms`) | — |
+| `cargo test` (2 крейта + `build.rs`, cold / noop) | `1432 ms` / `269 ms` | **`1041 ms` / `174 ms`** | — |
+| 8-thread `rust-agent` walk+read (`200` dirs / `1,172` files) | `429.87 ms` | **`16.06 ms` (`26.8×`)** | — |
+| `cargo metadata` на `rust-agent` (offline) | `127 ms` | **`114 ms`** (`native 86 ms`) | `111 ms` |
+### Проверенные внешние GNU/Linux-инструменты внутри Debian Trixie (`fastproot` без `-b /dev` и `-b resolv.conf`)
+- `apt-get update` + `apt-get install -y --no-install-recommends python3 git jq sqlite3 file curl` (`dpkg` + `py3compile` + `ldconfig`, `0` ошибок)
+- `python3.13` (`subprocess.check_output(["/usr/bin/dpkg", ...])`, `sqlite3`, `threading`), `git` (`init`/`add`/`commit`/`gc`/`log`), `curl` (`HTTP/2 200` на `deb.debian.org`), `jq`, `sqlite3`, `file`, `perl`, `openssl`, `dpkg-query` (проверены под `strace -f -c`).

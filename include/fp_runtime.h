@@ -1,0 +1,86 @@
+#ifndef FP_RUNTIME_H
+#define FP_RUNTIME_H
+
+#include "fp_config.h"
+#include "fp_sys.h"
+
+/* Special path markers returned by fp_translate_path */
+#define FP_SPECIAL_NONE      0
+#define FP_SPECIAL_PROC_EXE  1
+#define FP_SPECIAL_PROC_ROOT 2
+#define FP_SPECIAL_PROC_CWD  3
+#define FP_SPECIAL_PROC_FD   4
+
+typedef struct {
+    volatile uint32_t in_use;
+    uint32_t pad;
+    char host1[FP_PATH_MAX];
+    char guest1[FP_PATH_MAX];
+    char host2[FP_PATH_MAX];
+    char guest2[FP_PATH_MAX];
+    char scratch[FP_PATH_MAX];
+    char scratch2[FP_PATH_MAX];
+} FpScratch;
+
+extern FpConfig *g_cfg;
+extern FpProcState g_state;
+extern uint64_t g_gate_addr;
+extern uint64_t g_page_size;
+
+/* Scratch slot pool (async-signal-safe, zero heap locks) */
+int fp_scratch_init(void);
+FpScratch *fp_scratch_acquire(void);
+void fp_scratch_release(FpScratch *s);
+
+/* Path translation (path.c) */
+int fp_translate_path(int dirfd, const char *user_path, int follow_final,
+                      char *host_out, char *guest_out, int *special_out,
+                      FpScratch *s);
+int fp_translate_path_clean(int dirfd, const char *user_path,
+                            char *host_out, char *guest_out, FpScratch *s);
+int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
+                           char *host_out, char *guest_out, int *special_out,
+                           struct fp_stat *st_out, int *st_valid, int *st_rc,
+                           FpScratch *s);
+int fp_translate_clean_fd(int dirfd, const char *user_path,
+                          char *host_out, char *guest_out,
+                          int *pinned_dirfd, int *pinned_slot,
+                          const char **base_out, FpScratch *s);
+void fp_fdcache_release(int slot);
+void fp_dircache_drop_fd(const char *guest_dir);
+void fp_dircache_drop_all_fds(void);
+/* Drop (never close) a cached O_PATH dirfd that a guest dup/dup3/fcntl just replaced. */
+void fp_fdcache_drop_dirfd(int fd);
+/* Copy `in` with the chroot prefix (virtual root) stripped. */
+void fp_vroot_strip(const char *in, char *out, size_t out_sz);
+void fp_cwd_get(char *out, size_t out_sz);
+void fp_cwd_set(const char *cwd);
+void fp_virtual_root_get(char *out, size_t out_sz);
+void fp_virtual_root_set(const char *root);
+int fp_is_virtual_bind_parent(const char *guest_path);
+int fp_guest_to_host(const char *guest_path, char *host_out);
+int fp_detranslate_path(const char *host_path, char *guest_out);
+int fp_is_mountpoint(const char *guest_path);
+void fp_dircache_invalidate(void);
+void fp_locks_reset_after_fork(void);
+/* Trap & dispatch (trap.c) */
+void fp_trap_init(void);
+void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);
+long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc);
+long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr);
+long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
+                        int dirfd, int flags);
+
+/* Binary svc #0 patcher (svc_patch.c) */
+void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint);
+void fp_svc_patch_range(uintptr_t start, size_t len, uint32_t prot);
+int fp_svc_is_supported_nr(int nr);
+
+/* Assembly entry points (loader_entry.S) */
+extern char fp_gate_code[];
+extern char fp_gate_code_end[];
+void fp_rt_sigreturn_trampoline(void);
+void fp_jump_to_guest(uint64_t entry_pc, uint64_t guest_sp) __attribute__((noreturn));
+void fp_svc_entry(void);
+
+#endif
