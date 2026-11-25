@@ -31,6 +31,9 @@ static volatile uint32_t g_cwd_seq = 0;
  * and never needs the seqlock retry that used to lose the chroot prefix. */
 static char g_vroot_slot[2][FP_PATH_MAX] = { "/", "/" };
 static volatile uint32_t g_vroot_cur = 0;
+/* Generous: a live holder's critical section is one fp_strcpy, so reaching
+ * this bound means the owner thread is not running anymore. */
+#define FP_VROOT_LOCK_MAX (1L << 22)
 static inline void fp_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
 static volatile uint32_t g_vroot_wlock = 0;   /* writer serialisation only */
 static volatile int32_t g_vroot_wowner = -1;  /* tid holding the writer lock */
@@ -169,7 +172,7 @@ void fp_virtual_root_set(const char *root) {
     const int32_t my_tid = (int32_t)fp_sc0(FP_NR_gettid);
     uint32_t s = 0;
     int locked = 0;
-    for (;;) {
+    for (long spins = 0;; spins++) {
         s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
         if (!(s & 1U)) {
             if (__atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
@@ -180,7 +183,13 @@ void fp_virtual_root_set(const char *root) {
             continue;
         }
         if (__atomic_load_n(&g_vroot_wowner, __ATOMIC_ACQUIRE) == my_tid)
-            break;   /* re-entry: publish below, release nothing */
+            break;   /* provable self re-entry: publish below, release nothing */
+        /* The holder only does a strcpy, so a live holder always releases.
+         * Past this bound the holder is either preempted mid-CAS (owner not
+         * yet stored) or gone (thread cancelled inside the window): prefer a
+         * rare torn publish over a permanent hang, as 41a96d6 did. */
+        if (spins > FP_VROOT_LOCK_MAX)
+            break;
         fp_cpu_relax();
     }
     if (locked)
