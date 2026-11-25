@@ -360,6 +360,15 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (r < 0) { vdir_clear(fd); return r; }
         return r;
     }
+    if (is_syn) {
+        /* close() is native, so the fd number may be reused by a socket, pipe
+         * or another directory: never synthesise entries for a stranger. */
+        uint64_t dev = 0, ino = 0;
+        if (vdir_fd_identity(fd, &dev, &ino) != 0 || dev != slot_dev || ino != slot_ino) {
+            vdir_clear(fd);
+            return fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+        }
+    }
     if (!is_syn && (kernel_eof || already_done)) {
         /* A seek/rewind moves f_pos away from the position where the kernel
          * reported EOF; restart the whole listing then.  Kernels that reset a
