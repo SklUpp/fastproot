@@ -894,19 +894,35 @@ int main(int argc, char **argv) {
         if (bad >= 0) { close(bad); close(pd); return 84; }
         int good = openat(pd, "status", O_RDONLY);
         if (good < 0) { close(pd); return 85; }
-        char szb[512], szb2[512];
-        ssize_t gb = read(good, szb, sizeof szb);
+        struct stat s1;
+        if (fstat(good, &s1) != 0 || s1.st_ino == 0 || s1.st_dev == 0) { close(good); close(pd); return 101; }
         close(good);
-        if (gb <= 0) { close(pd); return 101; }
-        /* the fd/N spelling of the same descriptor must agree with openat */
+        /* the fd/N spelling of the same descriptor must name the same file */
         char pdp[64];
         snprintf(pdp, sizeof pdp, "/proc/self/fd/%d/status", pd);
         int good2 = open(pdp, O_RDONLY);
         if (good2 < 0) { close(pd); return 100; }
-        ssize_t gb2 = read(good2, szb2, sizeof szb2);
+        struct stat s2;
+        int fs2 = fstat(good2, &s2);
         close(good2);
-        if (gb2 != gb || memcmp(szb, szb2, (size_t)gb) != 0) { close(pd); return 102; }
+        if (fs2 != 0 || s2.st_dev != s1.st_dev || s2.st_ino != s1.st_ino) {
+            close(pd);
+            return 102;
+        }
         close(pd);
+        /* a dirfd whose host backing is scratch (virtual bind parent) must
+         * resolve to its guest name as an argument, not EACCES via scratch */
+        int vd = open("/virt", O_RDONLY | O_DIRECTORY);
+        if (vd < 0) return 106;
+        int vb = openat(vd, "b/bmark", O_RDONLY);
+        if (vb < 0) { close(vd); return 107; }
+        close(vb);
+        char vdp[64];
+        snprintf(vdp, sizeof vdp, "/proc/self/fd/%d/b/bmark", vd);
+        int vb2 = open(vdp, O_RDONLY);
+        if (vb2 < 0) { close(vd); return 108; }
+        close(vb2);
+        close(vd);
         /* a synthetic /tmp dirfd (FP_TMP_DIR outside the rootfs) keeps its
          * guest name through the fd/N spelling as well */
         int td = open("/tmp", O_RDONLY | O_DIRECTORY);
@@ -1211,7 +1227,9 @@ out=$("$FP" -0 -L -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system
 pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
 
 echo HOST > "$HOME/.fp_host_marker"
-out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself 3<"$HOME")
+mkdir -p "$TD/apktmp"
+printf x > "$TD/root/work/bmark"
+out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges procself 3<"$HOME")
 rm -f "$HOME/.fp_host_marker"
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)

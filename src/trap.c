@@ -332,17 +332,20 @@ static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint6
  * object; lets the path walker resolve /proc/self/fd/<N>/<rest> for synthetic
  * and bound-parent directories. */
 int fp_vdir_guest(int fd, char *out, size_t out_sz) {
+    if (fd < 0) return 0;
+    if (fd < 64 && !((__atomic_load_n(&g_vdir_mask, __ATOMIC_ACQUIRE) >> fd) & 1U) &&
+        __atomic_load_n(&g_vdir_high_count, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    uint64_t dev = 0, ino = 0;
+    if (vdir_fd_identity(fd, &dev, &ino) != 0) return 0;   /* no syscall under lock */
     int rc = 0;
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
         while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-        if (g_vdirs[i].used && g_vdirs[i].fd == fd && g_vdirs[i].guest[0]) {
-            uint64_t dev = 0, ino = 0;
-            if (vdir_fd_identity(fd, &dev, &ino) == 0 &&
-                dev == g_vdirs[i].dev && ino == g_vdirs[i].ino) {
-                fp_snprintf(out, out_sz, "%s", g_vdirs[i].guest);
-                rc = 1;
-            }
+        if (g_vdirs[i].used && g_vdirs[i].fd == fd && g_vdirs[i].guest[0] &&
+            g_vdirs[i].dev == dev && g_vdirs[i].ino == ino) {
+            fp_snprintf(out, out_sz, "%s", g_vdirs[i].guest);
+            rc = 1;
         }
         __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
         if (rc) break;

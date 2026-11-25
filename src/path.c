@@ -890,22 +890,32 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
         fp_cwd_get(cur_guest, FP_PATH_MAX);
         fp_strcpy(rem, user_path);
     } else {
-        char fdlink[48];
-        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
-        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
-                        (long)s->scratch2, FP_PATH_MAX - 1);
-        if (n < 0)
-            return (int)n;
-        s->scratch2[n] = '\0';
-        if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-            /* Not under the rootfs and not a bind host: only compat namespaces
-             * (guest spelling == host spelling, or /dev/shm) may be mapped back
-             * into guest space.  The component walker then re-applies ".."
-             * clamping and the /proc/<pid>/root guard, so no host window opens. */
-            char mapped[FP_PATH_MAX];
-            if (!compat_guest_for_host(s->scratch2, mapped, sizeof(mapped)))
-                return -FP_EACCES;
-            fp_strcpy(cur_guest, mapped);
+        /* A tracked directory (virtual bind parent, external tmp dir) names a
+         * guest path directly, exactly as its /proc/self/fd spelling does; the
+         * readlink/detranslate path below would otherwise detranslate the
+         * scratch host dir it really points at. */
+        char vg[FP_PATH_MAX];
+        if (fp_vdir_guest(dirfd, vg, sizeof(vg))) {
+            fp_strcpy(cur_guest, vg);
+        } else {
+            char fdlink[48];
+            fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                            (long)s->scratch2, FP_PATH_MAX - 1);
+            if (n < 0)
+                return (int)n;
+            s->scratch2[n] = '\0';
+            if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
+                /* Not under the rootfs and not a bind host: only compat
+                 * namespaces (guest spelling == host spelling, or /dev/shm)
+                 * may be mapped back into guest space.  The component walker
+                 * then re-applies ".." clamping and the /proc/<pid>/root
+                 * guard, so no host window opens. */
+                char mapped[FP_PATH_MAX];
+                if (!compat_guest_for_host(s->scratch2, mapped, sizeof(mapped)))
+                    return -FP_EACCES;
+                fp_strcpy(cur_guest, mapped);
+            }
         }
         fp_strcpy(rem, user_path);
     }
