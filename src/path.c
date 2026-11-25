@@ -31,7 +31,9 @@ static volatile uint32_t g_cwd_seq = 0;
  * and never needs the seqlock retry that used to lose the chroot prefix. */
 static char g_vroot_slot[2][FP_PATH_MAX] = { "/", "/" };
 static volatile uint32_t g_vroot_cur = 0;
+static inline void fp_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
 static volatile uint32_t g_vroot_wlock = 0;   /* writer serialisation only */
+static volatile int32_t g_vroot_wowner = -1;  /* tid holding the writer lock */
 
 static inline uint32_t fnv1a(const char *s, size_t n) {
     uint32_t h = 2166136261U;
@@ -90,8 +92,10 @@ void fp_locks_reset_after_fork(void) {
      * writer lock must be released, otherwise the child's next chroot() spins
      * on a lock whose owner thread does not exist. */
     uint32_t vw = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
-    if (vw & 1U)
+    if (vw & 1U) {
+        __atomic_store_n(&g_vroot_wowner, -1, __ATOMIC_RELAXED);
         __atomic_store_n(&g_vroot_wlock, (vw & ~1U) + 2U, __ATOMIC_RELEASE);
+    }
     for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
         uint32_t ds = __atomic_load_n(&g_dircache[i].seq, __ATOMIC_RELAXED);
         if (ds & 1U) {
@@ -158,28 +162,37 @@ void fp_virtual_root_set(const char *root) {
     size_t nl = fp_strlen(norm);
     while (nl > 1 && norm[nl - 1] == '/') norm[--nl] = '\0';
     /* Serialise writers: two chroots must not fill the same inactive slot or
-     * publish a value interleaved with the other's copy. */
+     * publish a value interleaved with the other's copy.  Only provable
+     * self-re-entry (a guest signal handler that interrupted this thread's own
+     * set) may publish without the lock; a foreign holder always releases, so
+     * waiting for it cannot deadlock and must not be turned into a bypass. */
+    const int32_t my_tid = (int32_t)fp_sc0(FP_NR_gettid);
     uint32_t s = 0;
     int locked = 0;
-    for (int spins = 0; spins < FP_SEQ_SPIN && !locked; spins++) {
+    for (;;) {
         s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
-        if (s & 1U) continue;
-        locked = __atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
-                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        if (!(s & 1U)) {
+            if (__atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                locked = 1;
+                break;
+            }
+            continue;
+        }
+        if (__atomic_load_n(&g_vroot_wowner, __ATOMIC_ACQUIRE) == my_tid)
+            break;   /* re-entry: publish below, release nothing */
+        fp_cpu_relax();
     }
-    if (!locked) {
-        /* Re-entry (chroot from a guest signal handler that interrupted this
-         * thread's own set): publish without the lock instead of hanging the
-         * handler forever; a concurrent writer may then tear, as it could
-         * before the lock existed. */
-        s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
-    }
+    if (locked)
+        __atomic_store_n(&g_vroot_wowner, my_tid, __ATOMIC_RELEASE);
     uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
     fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
-    if (locked)
+    if (locked) {
+        __atomic_store_n(&g_vroot_wowner, -1, __ATOMIC_RELAXED);
         __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+    }
     fp_dircache_invalidate();
 }
 static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
