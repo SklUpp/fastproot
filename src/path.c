@@ -26,8 +26,11 @@ static FpFdEntry g_fdcache[FP_FD_CACHE_SZ];
 static volatile uint32_t g_dir_epoch = 1;
 static uint64_t g_cntfrq = 0;
 static volatile uint32_t g_cwd_seq = 0;
-static char g_virtual_root[FP_PATH_MAX] = "/";
-static volatile uint32_t g_vroot_seq = 0;
+/* Double-buffered virtual root: the writer publishes a slot only after it is
+ * fully copied, so a reader (or a forked child) always sees one coherent value
+ * and never needs the seqlock retry that used to lose the chroot prefix. */
+static char g_vroot_slot[2][FP_PATH_MAX] = { "/", "/" };
+static volatile uint32_t g_vroot_cur = 0;
 
 static inline uint32_t fnv1a(const char *s, size_t n) {
     uint32_t h = 2166136261U;
@@ -81,15 +84,8 @@ void fp_locks_reset_after_fork(void) {
         }
         __atomic_store_n(&g_cwd_seq, (cs & ~1U) + 2U, __ATOMIC_RELEASE);
     }
-    uint32_t vs = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED);
-    if (vs & 1U) {
-        /* Same dead-writer situation.  The guest-visible chroot prefix cannot be
-         * recovered (a host rootfs path here would double-prefix guest paths),
-         * so fall back to "/" and let later chroot() calls restore it. */
-        fp_memcpy(g_virtual_root, "/", 2);
-        __atomic_store_n(&g_vroot_seq, (vs & ~1U) + 2U, __ATOMIC_RELEASE);
-        fp_dircache_invalidate();
-    }
+    /* The virtual root needs no repair: a half-copied slot is never published,
+     * so the child inherits the last committed prefix. */
     for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
         uint32_t ds = __atomic_load_n(&g_dircache[i].seq, __ATOMIC_RELAXED);
         if (ds & 1U) {
@@ -144,40 +140,21 @@ void fp_cwd_set(const char *cwd) {
 }
 
 void fp_virtual_root_get(char *out, size_t out_sz) {
-    /* Bounded spin, like fp_cwd_get: a guest signal handler that interrupted
-     * this thread inside fp_virtual_root_set can never see the seq released. */
-    for (int spins = 0; spins <= FP_SEQ_SPIN; spins++) {
-        uint32_t s1 = __atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE);
-        if (!(s1 & 1U)) {
-            size_t len = fp_strnlen(g_virtual_root, out_sz - 1);
-            fp_memcpy(out, g_virtual_root, len);
-            out[len] = '\0';
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE) == s1)
-                return;
-        }
-    }
-    size_t len = fp_strnlen(g_virtual_root, out_sz - 1);
-    fp_memcpy(out, g_virtual_root, len);
+    uint32_t idx = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
+    size_t len = fp_strnlen(g_vroot_slot[idx], out_sz - 1);
+    fp_memcpy(out, g_vroot_slot[idx], len);
     out[len] = '\0';
 }
 
 void fp_virtual_root_set(const char *root) {
-    uint32_t s;
-    for (;;) {
-        s = __atomic_load_n(&g_vroot_seq, __ATOMIC_RELAXED);
-        if (s & 1U) continue;
-        if (__atomic_compare_exchange_n(&g_vroot_seq, &s, s + 1U, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            break;
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
     char norm[FP_PATH_MAX];
     fp_strcpy(norm, (root && root[0]) ? root : "/");
     size_t nl = fp_strlen(norm);
     while (nl > 1 && norm[nl - 1] == '/') norm[--nl] = '\0';
-    fp_strcpy(g_virtual_root, norm);
-    __atomic_store_n(&g_vroot_seq, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+    uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_RELAXED) & 1U;
+    fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
     fp_dircache_invalidate();
 }
 static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
@@ -199,6 +176,32 @@ int fp_is_mountpoint(const char *guest_path) {
             return 1;
     }
     return 0;
+}
+
+/* /proc/<self|thread-self|tid>[/task/<tid>]/root reaches the host root unless
+ * the guest view intercepts it; /proc/self/cwd and /proc/self/fd/N are the
+ * process's own and stay pass-through. */
+int fp_proc_escape_subpath(const char *p) {
+    const char *base = NULL;
+    if (fp_strncmp(p, "/proc/self/", 11) == 0) {
+        base = p + 11;
+    } else if (fp_strncmp(p, "/proc/thread-self/", 18) == 0) {
+        base = p + 18;
+    } else if (fp_strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
+        const char *q = p + 6;
+        while (*q >= '0' && *q <= '9') q++;
+        if (*q == '/') base = q + 1;
+    }
+    if (!base) return 0;
+    for (;;) {
+        if (fp_strncmp(base, "task/", 5) != 0) break;
+        const char *q = base + 5;
+        if (*q < '0' || *q > '9') return 0;
+        while (*q >= '0' && *q <= '9') q++;
+        if (*q != '/') return 0;
+        base = q + 1;
+    }
+    return fp_strncmp(base, "root", 4) == 0 && (base[4] == '\0' || base[4] == '/');
 }
 
 int fp_is_virtual_bind_parent(const char *guest_path) {
@@ -394,8 +397,11 @@ static void fdcache_reclaim_poisoned(FpFdEntry *e) {
     e->dirfd = -1;
     e->epoch = 0;
     e->hash = 0;
-    __atomic_store_n(&e->refs, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->poisoned, 0U, __ATOMIC_RELEASE);
+    /* An in-flight pin may still hold refs and will release it later; never
+     * zero the count under it (a later release would underflow and kill the
+     * slot for the rest of the process). */
+    if (__atomic_load_n(&e->refs, __ATOMIC_RELAXED) == 0)
+        __atomic_store_n(&e->poisoned, 0U, __ATOMIC_RELEASE);
 }
 
 static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_out) {
@@ -655,24 +661,6 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
             if (fp_guest_to_host(s->guest2, s->scratch) < 0)
                 return 0;
             int verified = 0;
-            const char *gp_sl = fp_strrchr(s->guest2, '/');
-            if (gp_sl && gp_sl != s->guest2 && !fp_is_mountpoint(s->guest2)) {
-                size_t gplen = (size_t)(gp_sl - s->guest2);
-                char saved = s->guest2[gplen];
-                s->guest2[gplen] = '\0';
-                int gp_hit = dircache_lookup(s->guest2, s->host2);
-                s->guest2[gplen] = saved;
-                if (gp_hit) {
-                    struct fp_stat pst;
-                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
-                               (long)&pst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                        FP_S_ISDIR(pst.st_mode)) {
-                        fp_strcpy(s->host2, s->scratch);
-                        dircache_store(s->guest2, s->host2);
-                        verified = 1;
-                    }
-                }
-            }
             if (!verified) {
                 long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->scratch,
                                  FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
@@ -835,21 +823,15 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
             return (int)n;
         s->scratch2[n] = '\0';
         if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-            /* Host dir outside rootfs (e.g. inherited dirfd): pass through host path */
-            size_t blen = (size_t)n;
-            if (blen + 1 + ulen >= FP_PATH_MAX)
-                return -FP_ENAMETOOLONG;
-            fp_memcpy(host_out, s->scratch2, blen);
-            host_out[blen] = '/';
-            fp_strcpy(host_out + blen + 1, user_path);
-            if (guest_out) fp_strcpy(guest_out, host_out);
-            return 0;
+            /* A dirfd outside the rootfs and outside every bind (e.g. one
+             * minted from /proc/self/root) must not become a host window. */
+            return -FP_EACCES;
         }
         fp_strcpy(rem, user_path);
     }
 
     int trailing_slash = (ulen > 0 && user_path[ulen - 1] == '/');
-    long my_pid = fp_sc0(FP_NR_getpid);
+    long my_pid = -1;   /* resolved lazily: only /proc/<pid> paths need it */
     int symlinks = 0;
 
     while (rem[0] != '\0') {
@@ -900,6 +882,7 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
 
         /* Special /proc/<self|pid>/{exe,root,cwd,fd} handling */
         if (fp_strncmp(cur_guest, "/proc/", 6) == 0) {
+            if (my_pid < 0) my_pid = fp_sc0(FP_NR_getpid);
             const char *after = cur_guest + 6;
             const char *sl2 = fp_strchr(after, '/');
             if (sl2) {
@@ -975,6 +958,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
         long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
                          (long)&st, FP_AT_SYMLINK_NOFOLLOW);
         if (sr < 0) {
+            if (g_cfg->android_compat && fp_proc_escape_subpath(cur_guest))
+                return -FP_EACCES;
             if ((sr == -FP_ENOENT || sr == -FP_EACCES) &&
                 (fp_is_virtual_bind_parent(cur_guest) ||
                  (g_cfg->android_compat &&

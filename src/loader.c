@@ -436,6 +436,16 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
         return -FP_ENOEXEC;
     }
 
+    /* A segment claiming more file bytes than the file has maps a hole past
+     * EOF that faults on the first read (SIGBUS); reject such images. */
+    unsigned char stbuf[256];
+    if (fp_sc2(FP_NR_fstat, fd, (long)stbuf) != 0) {
+        fp_sc1(FP_NR_close, fd);
+        return -FP_ENOEXEC;
+    }
+    uint64_t st_size = 0;
+    fp_memcpy(&st_size, stbuf + 48, 8);   /* struct stat: st_size at byte 48 */
+
     uint64_t min_va = UINT64_MAX, max_va = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         if (ph[i].p_type == PT_INTERP && ph[i].p_filesz > 0 && ph[i].p_filesz < sizeof(out->interp)) {
@@ -446,6 +456,11 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
             }
         }
         if (ph[i].p_type == PT_LOAD) {
+            if (ph[i].p_filesz > 0 &&
+                (ph[i].p_offset > st_size || ph[i].p_filesz > st_size - ph[i].p_offset)) {
+                fp_sc1(FP_NR_close, fd);
+                return -FP_ENOEXEC;
+            }
             uint64_t s = ph[i].p_vaddr & ~(g_page_size - 1);
             uint64_t e = (ph[i].p_vaddr + ph[i].p_memsz + g_page_size - 1) & ~(g_page_size - 1);
             if (s < min_va) min_va = s;
@@ -520,16 +535,15 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
     out->phnum = eh.e_phnum;
     out->end_va = bias + (uintptr_t)max_va;
     out->ehdr_copy = eh;
+    /* Locate the mapped program headers through the LOAD that contains the
+     * whole table (base + phdr_vaddr - e_phoff must stay inside that mapping). */
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        if (ph[i].p_type == PT_PHDR) {
-            out->phdr_vaddr = bias + ph[i].p_vaddr;
-            break;
-        }
-        if (ph[i].p_type == PT_LOAD && eh.e_phoff >= ph[i].p_offset &&
-            eh.e_phoff < ph[i].p_offset + ph[i].p_filesz) {
-            out->phdr_vaddr = bias + ph[i].p_vaddr + (eh.e_phoff - ph[i].p_offset);
-            break;
-        }
+        if (ph[i].p_type != PT_LOAD) continue;
+        if (eh.e_phoff < ph[i].p_offset) continue;
+        uint64_t doff = eh.e_phoff - ph[i].p_offset;
+        if (doff > ph[i].p_filesz || ph_sz > ph[i].p_filesz - doff) continue;
+        out->phdr_vaddr = bias + ph[i].p_vaddr + doff;
+        break;
     }
     return 0;
 }

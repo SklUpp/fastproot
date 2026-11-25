@@ -340,6 +340,8 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
         int covered = 0;
         for (uint16_t j = 0; j < eh->e_phnum && !covered; j++) {
             if (ph[j].p_type != PT_LOAD) continue;
+            /* An unreadable LOAD is mapped PROT_NONE: reading the note faults. */
+            if ((ph[j].p_flags & PF_R) == 0) continue;
             if (ph[i].p_vaddr < ph[j].p_vaddr) continue;
             uint64_t off = ph[i].p_vaddr - ph[j].p_vaddr;
             /* Bound the difference before subtracting, or a NOTE far beyond the
@@ -354,9 +356,10 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
             Elf64_Nhdr nh;
             fp_memcpy(&nh, note + off, sizeof(nh));
             off += sizeof(nh);
-            size_t nsz = (nh.n_namesz + 3U) & ~3U;
-            size_t dsz = (nh.n_descsz + 3U) & ~3U;
+            uint64_t nsz = ((uint64_t)nh.n_namesz + 3U) & ~(uint64_t)3U;
+            uint64_t dsz = ((uint64_t)nh.n_descsz + 3U) & ~(uint64_t)3U;
             if (nsz > memsz - off || dsz > memsz - off - nsz) break;
+            if (nsz + dsz == 0) break;   /* no progress: never spin here */
             if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 &&
                 fp_memcmp(note + off, "GNU", 4) == 0 &&
                 nh.n_descsz > 0 && nh.n_descsz <= 32) {
@@ -406,8 +409,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
                         if (ph[j].p_type != PT_LOAD ||
                             (ph[j].p_flags & (PF_X | PF_R)) != (PF_X | PF_R))
                             continue;
-                        if (off >= ph[j].p_vaddr &&
-                            off + 4 <= ph[j].p_vaddr + ph[j].p_filesz) {
+                        uint64_t base = ph[j].p_vaddr, fsz = ph[j].p_filesz;
+                        if (fsz >= 4 && off >= base && off - base <= fsz - 4) {
                             in_text = 1;
                             break;
                         }

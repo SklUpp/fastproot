@@ -112,6 +112,7 @@
 #define FP_NR_execveat          281
 #define FP_NR_statx             291
 #define FP_NR_rseq              293
+#define FP_NR_open_tree         428
 #define FP_NR_clone3            435
 #define FP_NR_close_range       436
 #define FP_NR_openat2           437

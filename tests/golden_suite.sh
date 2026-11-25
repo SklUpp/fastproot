@@ -36,6 +36,7 @@ cat > "$TD/edge.c" << 'EOF'
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -43,6 +44,7 @@ extern char **environ;
 static void assert_true(int cond, const char *msg) {
     if (!cond) { fprintf(stderr, "ASSERT FAIL: %s (errno=%d)\n", msg, errno); exit(1); }
 }
+
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--child-null-env") == 0) {
@@ -243,6 +245,7 @@ cat > "$TD/transports.c" << 'EOF'
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -501,6 +504,31 @@ static void *stat_hammer(void *arg) {
 }
 
 
+/* Exec a crafted ELF and demand a clean exit (42) or a clean rejection
+ * (126/127).  A signal, or a loader that never returns, is a failure. */
+static int run_evil_image(const unsigned char *img, size_t len) {
+    int f = open("/work/evil", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (f < 0) return 1;
+    if (write(f, img, len) != (ssize_t)len) { close(f); return 1; }
+    close(f);
+    alarm(20);
+    int bad = 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *av[] = { "/work/evil", NULL };
+        execve("/work/evil", av, (char *[]){ NULL });
+        _exit(126);
+    }
+    int wst = 0;
+    if (pid > 0 && waitpid(pid, &wst, 0) == pid && WIFEXITED(wst)) {
+        int rc = WEXITSTATUS(wst);
+        if (rc == 42 || rc == 126 || rc == 127) bad = 0;
+    }
+    alarm(0);
+    unlink("/work/evil");
+    return bad;
+}
+
 static volatile int g_churn_stop;
 static void *churn_thread(void *arg) {
     (void)arg;
@@ -571,6 +599,38 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* 14c. a closed tracked directory whose number is reused must not answer */
+    if (argc > 1 && strcmp(argv[1], "stalevdir") == 0) {
+        char b[512];
+        int p[2];
+        for (int round = 0; round < 3; round++) {
+            int dfd = open(round == 0 ? "/" : "/virt", O_RDONLY | O_DIRECTORY);
+            if (dfd < 0) return 102;
+            for (int i = 0; i < 100; i++) {
+                long r = syscall(SYS_getdents64, dfd, b, sizeof b);
+                if (r <= 0) break;
+            }
+            close(dfd);
+            if (round == 0) {
+                /* non-synthetic tracked dir: the number may already be the pipe */
+                if (pipe(p) != 0) return 103;
+                long r = syscall(SYS_getdents64, p[0], b, sizeof b);
+                if (r != -1 || errno != ENOTDIR) { close(p[0]); close(p[1]); return 104; }
+                close(p[0]); close(p[1]);
+            } else {
+                /* dup() of the reused number must not inherit the old identity */
+                if (pipe(p) != 0) return 103;
+                int d = dup(p[0]);
+                if (d < 0) return 105;
+                long r = syscall(SYS_getdents64, d, b, sizeof b);
+                if (r != -1 || errno != ENOTDIR) { close(d); close(p[0]); close(p[1]); return 106; }
+                close(d); close(p[0]); close(p[1]);
+            }
+        }
+        printf("STALEVIR_OK\n");
+        return 0;
+    }
+
     /* 15. wrapper-overflow ELF headers must be rejected, not dereferenced */
     if (argc > 1 && strcmp(argv[1], "evilelf") == 0) {
         /* (a) e_phoff arithmetic wrap through the mprotect scan path */
@@ -585,8 +645,9 @@ int main(int argc, char **argv) {
             *(unsigned short *)(p + 16) = 2;            /* e_type = ET_EXEC */
             *(unsigned short *)(p + 18) = 183;          /* EM_AARCH64 */
             *(unsigned long *)(p + 32) = ~0UL - 55;     /* e_phoff wraps */
-            *(unsigned short *)(p + 52) = 56;           /* e_phentsize */
-            *(unsigned short *)(p + 54) = 1;            /* e_phnum */
+            *(unsigned short *)(p + 52) = 64;           /* e_ehsize */
+            *(unsigned short *)(p + 54) = 56;           /* e_phentsize */
+            *(unsigned short *)(p + 56) = 1;            /* e_phnum */
             if (mprotect(m, 4096, PROT_READ | PROT_EXEC) != 0) return 58;
             if (mprotect(m, 4096, PROT_READ | PROT_WRITE) != 0) return 58;
             munmap(m, 4096);
@@ -602,8 +663,9 @@ int main(int argc, char **argv) {
             *(unsigned short *)(p + 18) = 183;
             *(unsigned long *)(p + 24) = 0x1000;         /* e_entry */
             *(unsigned long *)(p + 32) = 64;             /* e_phoff */
-            *(unsigned short *)(p + 52) = 56;
-            *(unsigned short *)(p + 54) = 2;
+            *(unsigned short *)(p + 52) = 64;
+            *(unsigned short *)(p + 54) = 56;
+            *(unsigned short *)(p + 56) = 2;
             unsigned char *ph = p + 64;
             *(unsigned int *)(ph + 0) = 1;               /* PT_LOAD */
             *(unsigned int *)(ph + 4) = 5;               /* R|X */
@@ -642,6 +704,76 @@ int main(int argc, char **argv) {
                 return 59;
             unlink("/work/evil");
         }
+        /* (c) PT_NOTE inside a PROT_NONE PT_LOAD: reading it would fault.
+         * ET_DYN keeps the image loadable at any bias; the readable LOAD holds
+         * the header and the code, the non-readable one only the note. */
+        {
+            static unsigned char img[0x3000] __attribute__((aligned(8)));
+            memset(img, 0, sizeof img);
+            unsigned char *p = img;
+            p[0] = 0x7f; p[1] = 'E'; p[2] = 'L'; p[3] = 'F';
+            p[4] = 2; p[5] = 1;
+            *(unsigned short *)(p + 16) = 3;             /* ET_DYN */
+            *(unsigned short *)(p + 18) = 183;
+            *(unsigned short *)(p + 20) = 1;
+            *(unsigned long *)(p + 24) = 0x200;          /* e_entry */
+            *(unsigned long *)(p + 32) = 64;             /* e_phoff */
+            *(unsigned short *)(p + 52) = 64;
+            *(unsigned short *)(p + 54) = 56;
+            *(unsigned short *)(p + 56) = 3;
+            unsigned char *ph = p + 64;
+            *(unsigned int *)(ph + 0) = 1;               /* PT_LOAD R|X */
+            *(unsigned int *)(ph + 4) = 5;
+            *(unsigned long *)(ph + 8) = 0;
+            *(unsigned long *)(ph + 16) = 0;
+            *(unsigned long *)(ph + 32) = 0x1000;
+            *(unsigned long *)(ph + 40) = 0x1000;
+            ph += 56;
+            *(unsigned int *)(ph + 0) = 1;               /* PT_LOAD, no PF_R */
+            *(unsigned long *)(ph + 8) = 0x1000;
+            *(unsigned long *)(ph + 16) = 0x200000;
+            *(unsigned long *)(ph + 32) = 16;
+            *(unsigned long *)(ph + 40) = 16;
+            ph += 56;
+            *(unsigned int *)(ph + 0) = 4;               /* PT_NOTE */
+            *(unsigned long *)(ph + 8) = 0x1000;
+            *(unsigned long *)(ph + 16) = 0x200000;
+            *(unsigned long *)(ph + 32) = 16;
+            *(unsigned long *)(ph + 40) = 16;
+            unsigned int *code = (unsigned int *)(img + 0x200);
+            code[0] = 0xd2800540;
+            code[1] = 0xd2800bc8;
+            code[2] = 0xd4000001;
+            if (run_evil_image(img, sizeof img)) return 60;
+        }
+        /* (d) PT_LOAD claiming more file bytes than the file has: mapping it
+         * would SIGBUS on the first read past EOF. */
+        {
+            static unsigned char img[0x2000] __attribute__((aligned(8)));
+            memset(img, 0, sizeof img);
+            unsigned char *p = img;
+            p[0] = 0x7f; p[1] = 'E'; p[2] = 'L'; p[3] = 'F';
+            p[4] = 2; p[5] = 1;
+            *(unsigned short *)(p + 16) = 2;
+            *(unsigned short *)(p + 18) = 183;
+            *(unsigned long *)(p + 24) = 0x1000000;
+            *(unsigned long *)(p + 32) = 64;
+            *(unsigned short *)(p + 52) = 64;
+            *(unsigned short *)(p + 54) = 56;
+            *(unsigned short *)(p + 56) = 1;
+            unsigned char *ph = p + 64;
+            *(unsigned int *)(ph + 0) = 1;
+            *(unsigned int *)(ph + 4) = 5;
+            *(unsigned long *)(ph + 8) = 0;
+            *(unsigned long *)(ph + 16) = 0x1000000;
+            *(unsigned long *)(ph + 32) = 0x200000;      /* past EOF */
+            *(unsigned long *)(ph + 40) = 0x200000;
+            unsigned int *code = (unsigned int *)(img + 0x1000);
+            code[0] = 0xd2800540;
+            code[1] = 0xd2800bc8;
+            code[2] = 0xd4000001;
+            if (run_evil_image(img, sizeof img)) return 61;
+        }
         printf("EVILELF_OK\n");
         return 0;
     }
@@ -659,8 +791,10 @@ int main(int argc, char **argv) {
             if (p == 0) {
                 char cw[512];
                 if (!getcwd(cw, sizeof cw)) _exit(86);
-                struct stat st;
-                if (stat("/work", &st) != 0) _exit(87);
+                /* the repaired cwd must be a state the parent really held, not
+                 * a silent fallback such as "/" */
+                if (strcmp(cw, "/work") != 0 && strcmp(cw, "/system/bin") != 0)
+                    _exit(87);
                 _exit(0);
             }
             int wst = 0;
@@ -694,6 +828,27 @@ int main(int argc, char **argv) {
         /* /proc/self/root/... must not fall through to the host rootfs */
         int h = open("/proc/self/root/etc/hostname", O_RDONLY);
         if (h >= 0) { close(h); return 74; }
+        /* O_PATH /proc/self/root must resolve to the guest root, never the
+         * host one: the rootfs marker opens, a host-only path does not. */
+        int hp = open("/proc/self/root", O_PATH);
+        if (hp < 0) return 75;
+        int mk = openat(hp, "etc_file", O_RDONLY);
+        if (mk < 0) { close(hp); return 76; }
+        close(mk);
+        int hx = openat(hp, "data/data/com.termux/files/home/.fp_host_marker", O_RDONLY);
+        if (hx >= 0) { close(hx); close(hp); return 77; }
+        close(hp);
+        /* task/<tid>/root and thread-self/root are not guest-virtualised and
+         * must not reach the host either. */
+        char tp[160];
+        snprintf(tp, sizeof tp,
+                 "/proc/self/task/%d/root/data/data/com.termux/files/home/.fp_host_marker",
+                 (int)syscall(SYS_gettid));
+        int ht = open(tp, O_PATH);
+        if (ht >= 0) { close(ht); return 78; }
+        int ht2 = open("/proc/thread-self/root/data/data/com.termux/files/home/.fp_host_marker",
+                       O_PATH);
+        if (ht2 >= 0) { close(ht2); return 79; }
         printf("PROCSELF_OK(%s)\n", t1);
         return 0;
     }
@@ -942,7 +1097,9 @@ out=$("$FP" -0 -L -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system
 [ "$out" = "RUST_EDGES_OK" ] || fail "rust_edges got: $out"
 pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
 
+echo HOST > "$HOME/.fp_host_marker"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges procself)
+rm -f "$HOME/.fp_host_marker"
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)
 [ "$out" = "DIRENTS_OK" ] || fail "tiny-buffer getdents got: $out"
@@ -950,7 +1107,9 @@ out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b
 [ "$out" = "DUPDIR_OK" ] || fail "dup of synthetic dir got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges fdzero)
 [ "$out" = "FDZERO_OK" ] || fail "synthetic dir as fd 0 got: $out"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges evilelf)
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges stalevdir)
+[ "$out" = "STALEVIR_OK" ] || fail "closed tracked dir reuse got: $out"
+out=$(FP_TMP_DIR="$TD/root/tmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges evilelf)
 [ "$out" = "EVILELF_OK" ] || fail "crafted ELF headers got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges forkchdir)
 [ "$out" = "FORKCHDIR_OK" ] || fail "fork during chdir got: $out"

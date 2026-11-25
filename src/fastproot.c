@@ -193,6 +193,7 @@ static int install_seccomp(const FpConfig *cfg) {
     ADD_NR(FP_NR_futex_waitv);
     ADD_NR(FP_NR_set_robust_list);
     ADD_NR(FP_NR_get_robust_list);
+    ADD_NR(FP_NR_open_tree);
     ADD_NR(FP_NR_clone3);
 
     if (cfg->compat_uname) {

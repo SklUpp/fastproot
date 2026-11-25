@@ -339,9 +339,16 @@ static void vdir_alias(int oldfd, int newfd) {
             if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
             while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
             if (g_vdirs[i].used && g_vdirs[i].fd == oldfd) {
-                fp_strcpy(guest, g_vdirs[i].guest);
-                syn = g_vdirs[i].synthetic;
-                found = 1;
+                /* close() is native: the number may now be a pipe or socket
+                 * that the slot still remembers.  Only a live identical object
+                 * may inherit the guest identity. */
+                uint64_t dev = 0, ino = 0;
+                if (vdir_fd_identity(oldfd, &dev, &ino) == 0 &&
+                    dev == g_vdirs[i].dev && ino == g_vdirs[i].ino) {
+                    fp_strcpy(guest, g_vdirs[i].guest);
+                    syn = g_vdirs[i].synthetic;
+                    found = 1;
+                }
             }
             __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
             break;
@@ -385,9 +392,10 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (r < 0) { vdir_clear(fd); return r; }
         return r;
     }
-    if (is_syn) {
+    if (dir_guest[0]) {
         /* close() is native, so the fd number may be reused by a socket, pipe
-         * or another directory: never synthesise entries for a stranger. */
+         * or another directory: answer with the kernel's own result for a
+         * stranger instead of a stale guest identity. */
         uint64_t dev = 0, ino = 0;
         if (vdir_fd_identity(fd, &dev, &ino) != 0 || dev != slot_dev || ino != slot_ino) {
             vdir_clear(fd);
@@ -629,31 +637,10 @@ static int fp_maps_range_shared(uintptr_t start, size_t len) {
 /* /proc/self/{root,cwd,fd/N} (and the pid variants) are resolved in guest
  * space by the path walk; passing a sub-path through to the host would expose
  * files outside the rootfs. */
-static int proc_escape_subpath(const char *p) {
-    /* Only "root" escapes: /proc/self/cwd is this process's own cwd (identical
-     * on the host) and /proc/self/fd/N is the same descriptor. */
-    static const char *const tails[1] = { "root/" };
-    const char *base = NULL;
-    if (fp_strncmp(p, "/proc/self/", 11) == 0) {
-        base = p + 11;
-    } else if (fp_strncmp(p, "/proc/thread-self/", 18) == 0) {
-        base = p + 18;
-    } else if (fp_strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
-        const char *q = p + 6;
-        while (*q >= '0' && *q <= '9') q++;
-        if (*q == '/') base = q + 1;
-    }
-    if (!base) return 0;
-    for (int i = 0; i < 1; i++) {
-        size_t tl = fp_strlen(tails[i]);
-        if (fp_strncmp(base, tails[i], tl) == 0) return 1;
-    }
-    return 0;
-}
 
 static int android_compat_host_override(const char *guest_path, char *out_host) {
     if (!g_cfg->android_compat) return 0;
-    if (proc_escape_subpath(guest_path)) return 0;
+    if (fp_proc_escape_subpath(guest_path)) return 0;
     if (g_cfg->linkerconfig_file[0] && fp_strcmp(guest_path, "/linkerconfig/ld.config.txt") == 0) {
         fp_strcpy(out_host, g_cfg->linkerconfig_file);
         return 1;
@@ -708,6 +695,11 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
 
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (nr) {
+    case FP_NR_open_tree:
+        /* open_tree(..., 0) mints an O_PATH fd to a host namespace entry that
+         * no later syscall would translate; refuse it like the other
+         * unsupported new mount API calls. */
+        return -FP_ENOSYS;
     case FP_NR_rseq:
     case FP_NR_futex_waitv:
     case FP_NR_set_robust_list:

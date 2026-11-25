@@ -61,6 +61,7 @@ int fp_is_virtual_bind_parent(const char *guest_path);
 int fp_guest_to_host(const char *guest_path, char *host_out);
 int fp_detranslate_path(const char *host_path, char *guest_out);
 int fp_is_mountpoint(const char *guest_path);
+int fp_proc_escape_subpath(const char *guest_path);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
 /* Trap & dispatch (trap.c) */
