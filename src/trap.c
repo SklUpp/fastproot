@@ -589,106 +589,6 @@ static void fill_virtual_dir_stat(struct fp_stat *st) {
  * reaches the page cache and corrupts the file.  Ranges created by a trapped
  * mmap are remembered here; mprotect() adds the /proc/self/maps check because
  * an RW shared mapping never reaches the mmap handler. */
-#define FP_SHARED_RANGES 32
-static struct { uintptr_t start, end; } g_shared_ranges[FP_SHARED_RANGES];
-static volatile uint32_t g_shared_count;
-static volatile uint32_t g_shared_saturated;
-
-static void fp_shared_note(uintptr_t start, size_t len) {
-    if (!len) return;
-    uint32_t n = __atomic_load_n(&g_shared_count, __ATOMIC_RELAXED);
-    if (n >= FP_SHARED_RANGES) {
-        __atomic_store_n(&g_shared_saturated, 1U, __ATOMIC_RELAXED);
-        return;
-    }
-    g_shared_ranges[n].start = start;
-    g_shared_ranges[n].end = start + len;
-    __atomic_store_n(&g_shared_count, n + 1, __ATOMIC_RELEASE);
-}
-
-static int fp_shared_overlaps(uintptr_t start, size_t len) {
-    if (__atomic_load_n(&g_shared_saturated, __ATOMIC_RELAXED))
-        return 1;
-    uintptr_t end = start + len;
-    uint32_t n = __atomic_load_n(&g_shared_count, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < n && i < FP_SHARED_RANGES; i++)
-        if (start < g_shared_ranges[i].end && g_shared_ranges[i].start < end)
-            return 1;
-    return 0;
-}
-
-static int fp_hex_u(const char *p, const char *end, uintptr_t *out) {
-    uintptr_t v = 0;
-    int any = 0;
-    while (p < end) {
-        char c = *p;
-        int d;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-        else break;
-        v = (v << 4) | (uintptr_t)d;
-        any = 1;
-        p++;
-    }
-    *out = v;
-    return any;
-}
-
-/* One /proc/self/maps line: "start-end perms offset dev inode path". */
-static int fp_maps_line_shared(const char *line, uintptr_t start, uintptr_t end) {
-    const char *dash = fp_strchr(line, '-');
-    if (!dash) return 0;
-    uintptr_t a, b;
-    if (!fp_hex_u(line, dash, &a)) return 0;
-    const char *sp = fp_strchr(dash + 1, ' ');
-    if (!sp) return 0;
-    if (!fp_hex_u(dash + 1, sp, &b)) return 0;
-    if (sp[4] != 's') return 0;   /* perms are sp[1..4] = rwxp */
-    return (start < b && a < end);
-}
-
-static int fp_maps_range_shared(uintptr_t start, size_t len) {
-    char buf[4096];
-    size_t carry = 0;
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
-                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return 1;   /* cannot verify: assume shared, never patch */
-    uintptr_t end = start + len;
-    int shared = 0;
-    while (!shared) {
-        long n = fp_sc3(FP_NR_read, fd, (long)(buf + carry), (long)(sizeof(buf) - carry - 1));
-        if (n == -FP_EINTR) continue;
-        if (n < 0) { shared = 1; break; }  /* cannot verify: never patch */
-        if (n == 0) break;
-        size_t total = carry + (size_t)n;
-        buf[total] = '\0';
-        size_t i = 0;
-        while (i < total) {
-            char *nl = (char *)fp_strchr(buf + i, '\n');
-            if (!nl) {
-                if (total >= sizeof(buf) - 1) { shared = 1; break; }  /* line too long: never patch */
-                break;               /* partial line stays in buf[carry..] */
-            }
-            *nl = '\0';
-            if (fp_maps_line_shared(buf + i, start, end)) { shared = 1; break; }
-            i = (size_t)(nl - buf) + 1;
-        }
-        if (shared) break;
-        /* Always recompute: a chunk that ends exactly on '\n' leaves no
-         * partial line, and keeping the old carry would splice the already
-         * parsed prefix onto the next chunk (fail-open for this guard). */
-        carry = total - i;
-        for (size_t k = 0; k < carry; k++) buf[k] = buf[i + k];
-    }
-    fp_sc1(FP_NR_close, fd);
-    return shared;
-}
-
-/* /proc/self/{root,cwd,fd/N} (and the pid variants) are resolved in guest
- * space by the path walk; passing a sub-path through to the host would expose
- * files outside the rootfs. */
-
 static int android_compat_host_override(const char *guest_path, char *out_host) {
     if (!g_cfg->android_compat) return 0;
     if (fp_proc_escape_subpath(guest_path)) return 0;
@@ -933,33 +833,14 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     }
 
     case FP_NR_mmap: {
-        long r = fp_sc6(FP_NR_mmap, a0, a1, a2, a3, a4, a5);
-        if (r > 0 && (a3 & FP_MAP_SHARED))
-            fp_shared_note((uintptr_t)r, (size_t)a1);
-        if (r > 0 && (a2 & FP_PROT_EXEC) && (a2 & FP_PROT_READ) &&
-            !(a3 & FP_MAP_ANONYMOUS) && !(a3 & FP_MAP_SHARED) &&
-            (int)a4 >= 0 && g_cfg->svc_patch) {
-            struct fp_stat st;
-            if (fp_sc2(FP_NR_fstat, a4, (long)&st) == 0 && st.st_size > (long)a5) {
-                size_t max_len = (size_t)(st.st_size - (long)a5);
-                size_t scan_len = ((size_t)a1 < max_len) ? (size_t)a1 : max_len;
-                fp_svc_patch_range((uintptr_t)r, scan_len, (uint32_t)a2);
-            }
-        }
-        return r;
+        /* Guest main/ld.so are patched by the loader at exec; shared libraries
+         * are deliberately left alone (see fp_svc_* notes): scanning them at
+         * every mprotect cost more than the avoided traps on real tools. */
+        return fp_sc6(FP_NR_mmap, a0, a1, a2, a3, a4, a5);
     }
 
-    case FP_NR_mprotect: {
-        long r = fp_sc3(FP_NR_mprotect, a0, a1, a2);
-        /* Only read+exec pages: RWX means a JIT arena (pointless to patch and it
-         * may be a MAP_SHARED file mapping, where patching would hit the file). */
-        if (r == 0 && g_cfg->svc_patch &&
-            (a2 & FP_PROT_EXEC) && (a2 & FP_PROT_READ) &&
-            !(a2 & FP_PROT_WRITE) && !fp_shared_overlaps((uintptr_t)a0, (size_t)a1) &&
-            !fp_maps_range_shared((uintptr_t)a0, (size_t)a1))
-            fp_svc_patch_range((uintptr_t)a0, (size_t)a1, (uint32_t)a2);
-        return r;
-    }
+    case FP_NR_mprotect:
+        return fp_sc3(FP_NR_mprotect, a0, a1, a2);
 
     /* fake_id0 syscalls */
     case FP_NR_getuid:  return g_cfg->fake_id0 ? (long)g_state.uid  : fp_sc0(nr);

@@ -75,7 +75,6 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
 
 /* Binary svc #0 patcher (svc_patch.c) */
 void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint);
-void fp_svc_patch_range(uintptr_t start, size_t len, uint32_t prot);
 int fp_svc_is_supported_nr(int nr);
 
 /* Assembly entry points (loader_entry.S) */
