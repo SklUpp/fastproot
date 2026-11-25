@@ -1315,7 +1315,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 if (fill_special_link_stat(special, &lst, s->scratch, FP_PATH_MAX) == 0) {
                     struct fp_statx *stx = (struct fp_statx *)a4;
                     fp_memset(stx, 0, sizeof(*stx));
-                    stx->stx_mask = 0x7ff;
+                    /* TYPE|MODE|NLINK|UID|GID|INO|SIZE: only what we fill */
+                    stx->stx_mask = 0x31f;
                     stx->stx_blksize = (uint32_t)lst.st_blksize;
                     stx->stx_nlink = (uint32_t)lst.st_nlink;
                     stx->stx_uid = lst.st_uid;
@@ -1339,7 +1340,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 } else if (fp_is_virtual_bind_parent(s->guest1) && a4) {
                     struct fp_statx *stx = (struct fp_statx *)a4;
                     fp_memset(stx, 0, sizeof(*stx));
-                    stx->stx_mask = 0x7ff;
+                    stx->stx_mask = 0x1f;   /* TYPE|MODE|NLINK|UID|GID */
                     stx->stx_blksize = 4096;
                     stx->stx_nlink = 2;
                     stx->stx_mode = FP_S_IFDIR | 0755;

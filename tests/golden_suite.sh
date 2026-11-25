@@ -865,8 +865,30 @@ int main(int argc, char **argv) {
         int hx = openat(hp, "data/data/com.termux/files/home/.fp_host_marker", O_RDONLY);
         if (hx >= 0) { close(hx); close(hp); return 77; }
         close(hp);
-        /* task/<tid>/root and thread-self/root are not guest-virtualised and
-         * must not reach the host either. */
+        /* A dirfd-relative spelling must be guarded like the syscall argument:
+         * /proc/<pid>/root is the host root, while plain /proc files stay
+         * reachable. */
+        int pd = open("/proc/self", O_PATH | O_DIRECTORY);
+        if (pd < 0) return 83;
+        int bad = openat(pd, "root/data/data/com.termux/files/home/.fp_host_marker",
+                         O_RDONLY);
+        if (bad >= 0) { close(bad); close(pd); return 84; }
+        int good = openat(pd, "status", O_RDONLY);
+        if (good < 0) { close(pd); return 85; }
+        close(good);
+        close(pd);
+        /* /proc/self/fd/<N>/<rest> must resolve the descriptor in guest space */
+        int mf = open("/work/marker_sub", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mf < 0) return 86;
+        close(mf);
+        int wd = open("/work", O_RDONLY | O_DIRECTORY);
+        if (wd < 0) return 87;
+        char fdp[64];
+        snprintf(fdp, sizeof fdp, "/proc/self/fd/%d/marker_sub", wd);
+        int sub = open(fdp, O_RDONLY);
+        if (sub < 0) { close(wd); return 88; }
+        close(sub);
+        close(wd);
         /* no-follow stat of the virtual root must look like a symlink */
         struct stat lst;
         if (fstatat(AT_FDCWD, "/proc/self/root", &lst, AT_SYMLINK_NOFOLLOW) != 0)

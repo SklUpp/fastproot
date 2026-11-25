@@ -159,19 +159,27 @@ void fp_virtual_root_set(const char *root) {
     while (nl > 1 && norm[nl - 1] == '/') norm[--nl] = '\0';
     /* Serialise writers: two chroots must not fill the same inactive slot or
      * publish a value interleaved with the other's copy. */
-    uint32_t s;
-    for (;;) {
+    uint32_t s = 0;
+    int locked = 0;
+    for (int spins = 0; spins < FP_SEQ_SPIN && !locked; spins++) {
         s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
         if (s & 1U) continue;
-        if (__atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            break;
+        locked = __atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
+                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    }
+    if (!locked) {
+        /* Re-entry (chroot from a guest signal handler that interrupted this
+         * thread's own set): publish without the lock instead of hanging the
+         * handler forever; a concurrent writer may then tear, as it could
+         * before the lock existed. */
+        s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
     }
     uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
     fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+    if (locked)
+        __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
     fp_dircache_invalidate();
 }
 static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
@@ -195,30 +203,36 @@ int fp_is_mountpoint(const char *guest_path) {
     return 0;
 }
 
+/* A dirfd whose target does not detranslate may still be a compat namespace we
+ * expose with identical guest and host spelling (or /dev/shm).  Returns the
+ * guest path for it and NULL otherwise; never returns a host-only path, so the
+ * caller can keep walking components (which clamps ".." and keeps the
+ * /proc/<pid>/root guard). */
+static const char *compat_guest_for_host(const char *h, char *out, size_t out_sz) {
+    static const char *const idents[] = { "/proc", "/dev", "/sys", "/apex", "/linkerconfig" };
+    size_t hl = fp_strlen(h);
+    for (size_t i = 0; i < sizeof(idents) / sizeof(idents[0]); i++) {
+        size_t n = fp_strlen(idents[i]);
+        if (path_is_prefix(idents[i], n, h, hl)) {
+            if (hl >= out_sz) return NULL;
+            fp_strcpy(out, h);
+            return out;
+        }
+    }
+    size_t sl = fp_strlen(g_cfg->shm_dir);
+    if (sl && path_is_prefix(g_cfg->shm_dir, sl, h, hl)) {
+        size_t tail = hl - sl;
+        if (8 + tail >= out_sz) return NULL;
+        fp_strcpy(out, "/dev/shm");
+        if (tail) fp_strcpy(out + 8, h + sl);
+        return out;
+    }
+    return NULL;
+}
+
 /* /proc/<self|thread-self|tid>[/task/<tid>]/root reaches the host root unless
  * the guest view intercepts it; /proc/self/cwd and /proc/self/fd/N are the
  * process's own and stay pass-through. */
-/* Host directory a guest dirfd may legitimately point at: the rootfs itself,
- * any bind host, or a compat namespace we expose anyway. */
-static int host_dir_exposed(const char *h) {
-    if (g_cfg->rootfs[0] && fp_strncmp(h, g_cfg->rootfs, g_cfg->rootfs_len) == 0)
-        return 1;
-    if (g_cfg->tmp_dir[0] && fp_strncmp(h, g_cfg->tmp_dir, fp_strlen(g_cfg->tmp_dir)) == 0)
-        return 1;
-    if (g_cfg->shm_dir[0] && fp_strncmp(h, g_cfg->shm_dir, fp_strlen(g_cfg->shm_dir)) == 0)
-        return 1;
-    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
-        const FpBind *b = &g_cfg->binds[i];
-        if (b->hlen && fp_strncmp(h, b->host, b->hlen) == 0) return 1;
-    }
-    static const char *const compat[] = { "/proc", "/dev", "/sys", "/apex", "/linkerconfig" };
-    for (size_t i = 0; i < sizeof(compat) / sizeof(compat[0]); i++) {
-        size_t n = fp_strlen(compat[i]);
-        if (fp_strncmp(h, compat[i], n) == 0 && (h[n] == '\0' || h[n] == '/')) return 1;
-    }
-    return 0;
-}
-
 int fp_proc_escape_subpath(const char *p) {
     const char *base = NULL;
     if (fp_strncmp(p, "/proc/self/", 11) == 0) {
@@ -861,19 +875,14 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
             return (int)n;
         s->scratch2[n] = '\0';
         if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-            /* A dirfd outside the rootfs, outside every bind and outside the
-             * compat namespaces (e.g. one minted from /proc/self/root) must
-             * not become a host window. */
-            if (!host_dir_exposed(s->scratch2))
+            /* Not under the rootfs and not a bind host: only compat namespaces
+             * (guest spelling == host spelling, or /dev/shm) may be mapped back
+             * into guest space.  The component walker then re-applies ".."
+             * clamping and the /proc/<pid>/root guard, so no host window opens. */
+            char mapped[FP_PATH_MAX];
+            if (!compat_guest_for_host(s->scratch2, mapped, sizeof(mapped)))
                 return -FP_EACCES;
-            size_t blen = (size_t)n;
-            if (blen + 1 + ulen >= FP_PATH_MAX)
-                return -FP_ENAMETOOLONG;
-            fp_memcpy(host_out, s->scratch2, blen);
-            host_out[blen] = '/';
-            fp_strcpy(host_out + blen + 1, user_path);
-            if (guest_out) fp_strcpy(guest_out, host_out);
-            return 0;
+            fp_strcpy(cur_guest, mapped);
         }
         fp_strcpy(rem, user_path);
     }
@@ -1007,10 +1016,10 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             }
                             if (*q != '\0') return -FP_ENOENT;
                             if (++symlinks > 40) return -FP_ELOOP;
-                            if (fp_guest_to_host(cur_guest, s->scratch) < 0)
+                            if (fp_guest_to_host(cur_guest, cur_host) < 0)
                                 return -FP_ENOENT;
                             long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
-                                             (long)s->scratch, (long)s->scratch2,
+                                             (long)cur_host, (long)s->scratch2,
                                              FP_PATH_MAX - 1);
                             if (ln < 0 && g_cfg->android_compat)
                                 ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
