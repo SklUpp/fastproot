@@ -544,6 +544,33 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* 14b. a synthetic directory opened as fd 0 must stay tracked */
+    if (argc > 1 && strcmp(argv[1], "fdzero") == 0) {
+        int dfd = open("/virt", O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) return 97;
+        if (dfd != 0) {
+            if (dup2(dfd, 0) != 0) return 98;
+            close(dfd);
+        }
+        char b[512];
+        int seen_b = 0;
+        for (int it = 0; it < 100; it++) {
+            long r = syscall(SYS_getdents64, 0, b, sizeof b);
+            if (r < 0) return 99;
+            if (r == 0) break;
+            for (long off = 0; off < r;) {
+                unsigned short reclen;
+                memcpy(&reclen, b + off + 16, sizeof reclen);
+                if (reclen < 24 || off + reclen > r) return 100;
+                if (strcmp(b + off + 19, "b") == 0) seen_b = 1;
+                off += reclen;
+            }
+        }
+        if (!seen_b) return 101;
+        printf("FDZERO_OK\n");
+        return 0;
+    }
+
     /* 15. wrapper-overflow ELF headers must be rejected, not dereferenced */
     if (argc > 1 && strcmp(argv[1], "evilelf") == 0) {
         /* (a) e_phoff arithmetic wrap through the mprotect scan path */
@@ -921,6 +948,8 @@ out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w
 [ "$out" = "DIRENTS_OK" ] || fail "tiny-buffer getdents got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges dupdir)
 [ "$out" = "DUPDIR_OK" ] || fail "dup of synthetic dir got: $out"
+out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges fdzero)
+[ "$out" = "FDZERO_OK" ] || fail "synthetic dir as fd 0 got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges evilelf)
 [ "$out" = "EVILELF_OK" ] || fail "crafted ELF headers got: $out"
 out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges forkchdir)

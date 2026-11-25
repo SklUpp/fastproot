@@ -17,6 +17,7 @@ typedef struct {
     uint32_t epoch;
     uint32_t hash;
     int dirfd;
+    uint8_t poisoned;   /* give-up marker: never close or reuse this pin */
     char guest[FP_PATH_MAX];
 } FpFdEntry;
 
@@ -143,16 +144,22 @@ void fp_cwd_set(const char *cwd) {
 }
 
 void fp_virtual_root_get(char *out, size_t out_sz) {
-    for (;;) {
+    /* Bounded spin, like fp_cwd_get: a guest signal handler that interrupted
+     * this thread inside fp_virtual_root_set can never see the seq released. */
+    for (int spins = 0; spins <= FP_SEQ_SPIN; spins++) {
         uint32_t s1 = __atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE);
-        if (s1 & 1U) continue;
-        size_t len = fp_strnlen(g_virtual_root, out_sz - 1);
-        fp_memcpy(out, g_virtual_root, len);
-        out[len] = '\0';
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE) == s1)
-            return;
+        if (!(s1 & 1U)) {
+            size_t len = fp_strnlen(g_virtual_root, out_sz - 1);
+            fp_memcpy(out, g_virtual_root, len);
+            out[len] = '\0';
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_vroot_seq, __ATOMIC_ACQUIRE) == s1)
+                return;
+        }
     }
+    size_t len = fp_strnlen(g_virtual_root, out_sz - 1);
+    fp_memcpy(out, g_virtual_root, len);
+    out[len] = '\0';
 }
 
 void fp_virtual_root_set(const char *root) {
@@ -380,6 +387,17 @@ static void dircache_store(const char *guest_dir, const char *host_dir) {
     __atomic_store_n(&e->seq, s0 + 2U, __ATOMIC_RELEASE);
 }
 
+/* Reclaim a poisoned pin; must hold e->lock.  The cached descriptor may now be
+ * the guest's own fd, so it is orphaned, never closed. */
+static void fdcache_reclaim_poisoned(FpFdEntry *e) {
+    if (!__atomic_load_n(&e->poisoned, __ATOMIC_RELAXED)) return;
+    e->dirfd = -1;
+    e->epoch = 0;
+    e->hash = 0;
+    __atomic_store_n(&e->refs, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->poisoned, 0U, __ATOMIC_RELEASE);
+}
+
 static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_out) {
     if (slot_out) *slot_out = -1;
     if (!g_cfg || g_cfg->rlim_nofile < 4096) return -1;
@@ -393,6 +411,7 @@ static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_ou
     if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0)
         return -1;
 
+    fdcache_reclaim_poisoned(e);
     if (e->dirfd > 0 && e->epoch == epoch && e->hash == h && fp_strcmp(e->guest, guest_dir) == 0) {
         __atomic_add_fetch(&e->refs, 1, __ATOMIC_RELAXED);
         int fd = e->dirfd;
@@ -442,6 +461,7 @@ static void fdcache_invalidate_slot(int slot) {
     if (slot < 0 || slot >= FP_FD_CACHE_SZ) return;
     FpFdEntry *e = &g_fdcache[slot];
     if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0) return;
+    fdcache_reclaim_poisoned(e);
     if (e->dirfd > 0 && __atomic_load_n(&e->refs, __ATOMIC_RELAXED) == 0) {
         fp_sc1(FP_NR_close, e->dirfd);
         e->dirfd = -1;
@@ -485,16 +505,15 @@ void fp_fdcache_drop_dirfd(int fd) {
          * forever would deadlock if that thread is this one.  A slot that stays
          * locked keeps its stale pin for one eviction cycle at worst. */
         int locked = 1;
-        for (int tries = 0; tries < 8 && locked; tries++)
+        for (int tries = 0; tries < 64 && locked; tries++)
             locked = __atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0;
         if (locked) {
-            /* Give-up: the number now belongs to the guest, so the key must stop
-             * matching (a later pin would resolve guest paths under it) and the
-             * pin must never be closed on our behalf (it may BE the guest fd).
-             * The cached descriptor itself is orphaned, not closed. */
-            e->epoch = 0;
-            e->hash = 0;
-            e->dirfd = -1;
+            /* Give-up: the number now belongs to the guest.  Only set the
+             * poison byte; the owner may still be inside fdcache_pin writing
+             * the other fields, and it may yet install the guest's number here
+             * as a "pin".  A poisoned slot is reclaimed (never closed) by the
+             * next pin / invalidate that gets the lock. */
+            __atomic_store_n(&e->poisoned, 1U, __ATOMIC_RELEASE);
             continue;
         }
         if (e->dirfd == fd) {

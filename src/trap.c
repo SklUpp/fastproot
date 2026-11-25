@@ -184,8 +184,11 @@ typedef struct {
     uint8_t done;
     uint8_t synthetic;
     uint8_t kernel_eof;
+    uint8_t used;
     uint32_t emitted;
     uint64_t eof_pos;
+    uint64_t dev;
+    uint64_t ino;
     char guest[256];
 } FpVdirSlot;
 
@@ -235,6 +238,16 @@ static int dirfd_is_safe_guest(const char *guest_dir) {
     return 1;
 }
 
+/* dev/ino of an fd, so a reused descriptor number can be recognised. */
+static int vdir_fd_identity(int fd, uint64_t *dev, uint64_t *ino) {
+    unsigned char st[256];
+    if (fp_sc2(FP_NR_fstat, fd, (long)st) != 0)
+        return -1;
+    fp_memcpy(dev, st, 8);       /* struct stat: st_dev lo, st_ino lo */
+    fp_memcpy(ino, st + 8, 8);
+    return 0;
+}
+
 static void vdir_clear(int fd) {
     if (fd < 0) return;
     if (fd < 64) {
@@ -243,20 +256,22 @@ static void vdir_clear(int fd) {
         return;
     }
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
-        if (g_vdirs[i].fd == fd) {
-            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-            if (g_vdirs[i].fd == fd) {
-                g_vdirs[i].fd = -1;
-                g_vdirs[i].done = 0;
-                g_vdirs[i].synthetic = 0;
-                g_vdirs[i].kernel_eof = 0;
-                g_vdirs[i].emitted = 0;
-                g_vdirs[i].eof_pos = 0;
-                g_vdirs[i].guest[0] = '\0';
-                if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
-            }
-            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+        if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
+        while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+        if (g_vdirs[i].used && g_vdirs[i].fd == fd) {
+            g_vdirs[i].fd = -1;
+            g_vdirs[i].done = 0;
+            g_vdirs[i].synthetic = 0;
+            g_vdirs[i].kernel_eof = 0;
+            g_vdirs[i].emitted = 0;
+            g_vdirs[i].eof_pos = 0;
+            g_vdirs[i].dev = 0;
+            g_vdirs[i].ino = 0;
+            g_vdirs[i].guest[0] = '\0';
+            __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
+            if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
     }
     if (fd < 64) __atomic_and_fetch(&g_vdir_mask, ~(1ULL << fd), __ATOMIC_RELEASE);
 }
@@ -265,14 +280,19 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
     if (fd < 0) return;
     size_t glen = fp_strlen(guest_dir);
     if (glen >= 256) return;
+    uint64_t dev = 0, ino = 0;
+    if (vdir_fd_identity(fd, &dev, &ino) != 0) return;
     vdir_clear(fd);
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) continue;
-        if (g_vdirs[i].fd <= 0) {
+        if (!g_vdirs[i].used) {
             g_vdirs[i].fd = fd;
             g_vdirs[i].done = 0;
             g_vdirs[i].synthetic = (uint8_t)(synthetic != 0);
+            g_vdirs[i].dev = dev;
+            g_vdirs[i].ino = ino;
             fp_strcpy(g_vdirs[i].guest, guest_dir);
+            __atomic_store_n(&g_vdirs[i].used, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
             if (fd < 64) __atomic_or_fetch(&g_vdir_mask, (1ULL << fd), __ATOMIC_RELEASE);
             else __atomic_add_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
@@ -290,9 +310,10 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
 
 static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint64_t eof_pos) {
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
-        if (g_vdirs[i].fd == fd) {
+        if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
+        {
             while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-            if (g_vdirs[i].fd == fd) {
+            if (g_vdirs[i].used && g_vdirs[i].fd == fd) {
                 g_vdirs[i].emitted = emitted;
                 g_vdirs[i].kernel_eof = (uint8_t)kernel_eof;
                 g_vdirs[i].done = (uint8_t)done;
@@ -315,9 +336,9 @@ static void vdir_alias(int oldfd, int newfd) {
         ((oldfd < 64 && (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << oldfd))) ||
          (oldfd >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))) {
         for (int i = 0; i < FP_MAX_VDIRS; i++) {
-            if (g_vdirs[i].fd != oldfd) continue;
+            if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
             while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-            if (g_vdirs[i].fd == oldfd) {
+            if (g_vdirs[i].used && g_vdirs[i].fd == oldfd) {
                 fp_strcpy(guest, g_vdirs[i].guest);
                 syn = g_vdirs[i].synthetic;
                 found = 1;
@@ -337,18 +358,22 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     int kernel_eof = 0;
     uint32_t emitted = 0;
     uint64_t eof_pos = 0;
+    uint64_t slot_dev = 0, slot_ino = 0;
     dir_guest[0] = 0;
 
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
-        if (g_vdirs[i].fd == fd) {
-            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-            if (g_vdirs[i].fd == fd) {
+        if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
+        while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+        {
+            if (g_vdirs[i].used && g_vdirs[i].fd == fd) {
                 fp_strcpy(dir_guest, g_vdirs[i].guest);
                 is_syn = g_vdirs[i].synthetic;
                 already_done = g_vdirs[i].done;
                 kernel_eof = g_vdirs[i].kernel_eof;
                 emitted = g_vdirs[i].emitted;
                 eof_pos = g_vdirs[i].eof_pos;
+                slot_dev = g_vdirs[i].dev;
+                slot_ino = g_vdirs[i].ino;
             }
             __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
             break;
@@ -584,14 +609,18 @@ static int fp_maps_range_shared(uintptr_t start, size_t len) {
             char *nl = (char *)fp_strchr(buf + i, '\n');
             if (!nl) {
                 if (total >= sizeof(buf) - 1) { shared = 1; break; }  /* line too long: never patch */
-                carry = total - i;
-                for (size_t k = 0; k < carry; k++) buf[k] = buf[i + k];
-                break;
+                break;               /* partial line stays in buf[carry..] */
             }
             *nl = '\0';
             if (fp_maps_line_shared(buf + i, start, end)) { shared = 1; break; }
             i = (size_t)(nl - buf) + 1;
         }
+        if (shared) break;
+        /* Always recompute: a chunk that ends exactly on '\n' leaves no
+         * partial line, and keeping the old carry would splice the already
+         * parsed prefix onto the next chunk (fail-open for this guard). */
+        carry = total - i;
+        for (size_t k = 0; k < carry; k++) buf[k] = buf[i + k];
     }
     fp_sc1(FP_NR_close, fd);
     return shared;
