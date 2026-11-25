@@ -1726,6 +1726,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     }
 
     case FP_NR_fchdir: {
+        /* A tracked directory names a guest path even when its host target is
+         * scratch; detranslating the host path would lose it (and EACCES). */
+        if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX)) {
+            long cr = fp_sc1(FP_NR_fchdir, a0);
+            if (cr < 0) { res = cr; break; }
+            fp_cwd_set(s->guest1);
+            res = 0;
+            break;
+        }
         char fdlink[48];
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,

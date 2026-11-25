@@ -879,8 +879,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
     char *rem = s->scratch;
     char *cur_guest = s->guest2;
     char *cur_host = s->host2;
-    char vroot[FP_PATH_MAX];
-    fp_virtual_root_get(vroot, sizeof(vroot));
+    char *vroot = s->host1;   /* free in this walker; keeps the frame small */
+    fp_virtual_root_get(vroot, FP_PATH_MAX);
     size_t vroot_len = (vroot[1] == '\0') ? 0 : fp_strlen(vroot);
 
     if (user_path[0] == '/') {
@@ -894,8 +894,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
          * guest path directly, exactly as its /proc/self/fd spelling does; the
          * readlink/detranslate path below would otherwise detranslate the
          * scratch host dir it really points at. */
-        char vg[FP_PATH_MAX];
-        if (fp_vdir_guest(dirfd, vg, sizeof(vg))) {
+        char *vg = s->guest1;
+        if (fp_vdir_guest(dirfd, vg, FP_PATH_MAX)) {
             fp_strcpy(cur_guest, vg);
         } else {
             char fdlink[48];
@@ -911,8 +911,9 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                  * may be mapped back into guest space.  The component walker
                  * then re-applies ".." clamping and the /proc/<pid>/root
                  * guard, so no host window opens. */
-                char mapped[FP_PATH_MAX];
-                if (!compat_guest_for_host(s->scratch2, mapped, sizeof(mapped)))
+                const char *mapped = compat_guest_for_host(s->scratch2, s->scratch,
+                                                          FP_PATH_MAX);
+                if (!mapped)
                     return -FP_EACCES;
                 fp_strcpy(cur_guest, mapped);
             }
@@ -1051,12 +1052,9 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             if (++symlinks > 40) return -FP_ELOOP;
                             /* A tracked directory keeps its guest identity even
                              * when its host target is a scratch dir. */
-                            {
-                                char vg[FP_PATH_MAX];
-                                if (fp_vdir_guest((int)fdnum, vg, sizeof(vg))) {
-                                    fp_strcpy(cur_guest, vg);
-                                    continue;
-                                }
+                            if (fp_vdir_guest((int)fdnum, s->guest1, FP_PATH_MAX)) {
+                                fp_strcpy(cur_guest, s->guest1);
+                                continue;
                             }
                             if (fp_guest_to_host(cur_guest, cur_host) < 0)
                                 return -FP_ENOENT;
@@ -1072,11 +1070,9 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
                                 /* Same compat mapping the dirfd argument uses,
                                  * so both spellings of one descriptor agree. */
-                                char mapped[FP_PATH_MAX];
-                                const char *mg = compat_guest_for_host(
-                                    s->scratch2, mapped, sizeof(mapped));
-                                if (!mg) return -FP_EACCES;
-                                fp_strcpy(cur_guest, mapped);
+                                if (!compat_guest_for_host(s->scratch2, cur_guest,
+                                                           FP_PATH_MAX))
+                                return -FP_EACCES;
                             }
                             continue;
                         }

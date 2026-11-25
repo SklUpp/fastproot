@@ -922,7 +922,19 @@ int main(int argc, char **argv) {
         int vb2 = open(vdp, O_RDONLY);
         if (vb2 < 0) { close(vd); return 108; }
         close(vb2);
+        /* fchdir(vdirfd) must move the guest cwd to the tracked directory, not
+         * leave it behind because the host target is scratch */
+        if (fchdir(vd) != 0) { close(vd); return 109; }
+        char cwv[256];
+        if (!getcwd(cwv, sizeof cwv) || strcmp(cwv, "/virt") != 0) {
+            close(vd);
+            return 110;
+        }
+        int vrel = open("b/bmark", O_RDONLY);
+        if (vrel < 0) { close(vd); return 111; }
+        close(vrel);
         close(vd);
+        if (chdir("/work") != 0) return 112;
         /* /tmp resolves through an external FP_TMP_DIR (outside the rootfs);
          * the fd/N spelling must reach the same file as openat on that fd */
         int td = open("/tmp", O_RDONLY | O_DIRECTORY);
