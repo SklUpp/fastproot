@@ -12,7 +12,8 @@ if [ ! -x "$FP" ]; then
 fi
 
 TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fp-golden.XXXXXX")
-trap 'rm -rf "$TD"' EXIT
+HM=""
+trap 'rm -rf "$TD" "${HM:-}"' EXIT
 
 pass() { printf "  [PASS] %s\n" "$1"; }
 fail() { printf "  [FAIL] %s\n" "$1" >&2; exit 1; }
@@ -1260,6 +1261,374 @@ out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w
 [ "$out" = "FORKCHDIR_OK" ] || fail "fork during chdir got: $out"
 pass "zero-bind /proc/self/<sub> + tiny-buffer getdents + low-stack clone"
 
+echo "=== [3b/6] Credentials, blocked syscalls, sockets, loader/preload ==="
+cat > "$TD/prog.c" << 'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+extern long __readlink_chk(const char *, char *, size_t, size_t);
+extern long __readlinkat_chk(int, const char *, char *, size_t, size_t);
+extern char *__getcwd_chk(char *, size_t, size_t);
+
+static void die(const char *msg) {
+    fprintf(stderr, "ASSERT FAIL: %s (errno=%d)\n", msg, errno);
+    exit(1);
+}
+static void check(int cond, const char *msg) { if (!cond) die(msg); }
+
+/* n bytes ending exactly at a PROT_NONE page: any overrun faults instead of
+ * silently corrupting the heap. */
+static void *guard_end(size_t n) {
+    long pg = sysconf(_SC_PAGESIZE);
+    char *p = mmap(NULL, (size_t)pg * 2, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) die("mmap guard");
+    if (mprotect(p + pg, (size_t)pg, PROT_NONE) != 0) die("mprotect guard");
+    return p + pg - n;
+}
+
+static void unix_addr(struct sockaddr_un *a, const char *path) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    check(strlen(path) < sizeof a->sun_path, "unix path fits");
+    strcpy(a->sun_path, path);
+}
+
+static void blocked_one(const char *name, long nr, long a0, long a1, long a2,
+                        long a3, long a4, long a5) {
+    errno = 0;
+    long r = syscall(nr, a0, a1, a2, a3, a4, a5);
+    if (r != -1 || (errno != ENOSYS && errno != EPERM)) {
+        fprintf(stderr, "%s not fail-closed: r=%ld errno=%d\n", name, r, errno);
+        exit(1);
+    }
+}
+
+static int mode_blocked(void) {
+    blocked_one("io_uring_setup", SYS_io_uring_setup, 1, 0, 0, 0, 0, 0);
+    blocked_one("open_by_handle_at", SYS_open_by_handle_at, -100, 0, 0, 0, 0, 0);
+    blocked_one("mount", SYS_mount, 0, 0, 0, 0, 0, 0);
+    blocked_one("unshare", SYS_unshare, CLONE_NEWNS, 0, 0, 0, 0, 0);
+    blocked_one("setns", SYS_setns, -1, 0, 0, 0, 0, 0);
+    blocked_one("fanotify_mark", SYS_fanotify_mark, -1, 0, 0, -1, 0, 0);
+    printf("BLOCKED_OK\n");
+    return 0;
+}
+
+static int mode_ids(void) {
+    printf("IDS=%u:%u:%u:%u\n", (unsigned)getuid(), (unsigned)geteuid(),
+           (unsigned)getgid(), (unsigned)getegid());
+    check(seteuid(1000) == 0, "seteuid(1000)");
+    check(setresuid((uid_t)-1, 1000, (uid_t)-1) == 0, "setresuid euid=1000");
+    check(geteuid() == 1000, "euid is 1000");
+    errno = 0;
+    check(getgroups(-1, NULL) == -1 && errno == EINVAL, "getgroups(-1) EINVAL");
+    errno = 0;
+    check(syscall(SYS_getgroups, 0xffffffffUL, NULL) == -1 && errno == EINVAL,
+          "getgroups(0xffffffff) EINVAL");
+    errno = 0;
+    check(getgroups(1, NULL) == -1 && errno == EFAULT, "getgroups(1,NULL) EFAULT");
+    check(getgroups(0, NULL) == 1, "getgroups(0,NULL) count");
+    errno = 0;
+    check(fchown(-1, 0, 0) == -1 && errno == EBADF, "fchown(-1) EBADF");
+    errno = 0;
+    check(fchdir(-1) == -1 && errno == EBADF, "fchdir(-1) EBADF");
+    uid_t r, e, s;
+    check(getresuid(&r, &e, &s) == 0, "getresuid");
+    errno = 0;
+    check(syscall(SYS_getresuid, NULL, NULL, NULL) == -1 && errno == EFAULT,
+          "getresuid(NULL) EFAULT");
+    check(dup2(1, 1) == 1, "dup2(fd,fd)");
+    errno = 0;
+    check(dup2(999, 999) == -1 && errno == EBADF, "dup2(bad,bad) EBADF");
+    printf("IDS_OK\n");
+    return 0;
+}
+
+static int mode_chroot_denied(void) {
+    errno = 0;
+    check(chroot("/work") == -1 && errno == EPERM, "chroot denied as non-root");
+    printf("CHROOT_DENIED_OK\n");
+    return 0;
+}
+
+static int mode_chroot_root(void) {
+    check(chroot("/work") == 0, "chroot /work as root");
+    char cwd[64];
+    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/") == 0,
+          "cwd is / after chroot");
+    int f = open("/hello.txt", O_RDONLY);
+    check(f >= 0, "open under virtual root");
+    char b[16] = {0};
+    check(read(f, b, 5) == 5 && memcmp(b, "HELLO", 5) == 0, "read under chroot");
+    close(f);
+    printf("CHROOT_ROOT_OK\n");
+    return 0;
+}
+
+static int mode_paths(void) {
+    int dev = open("/dev", O_PATH | O_DIRECTORY);
+    check(dev >= 0, "open /dev O_PATH");
+    int nul = openat(dev, "null", O_RDONLY);
+    check(nul >= 0, "openat(dev_fd, null)");
+    close(nul);
+    errno = 0;
+    const char *hm = getenv("FP_HOST_MARKER");
+    check(hm != NULL, "FP_HOST_MARKER set");
+    int esc = openat(dev, hm, O_RDONLY);
+    if (esc >= 0) { close(esc); die("dev dirfd escaped the guest root"); }
+    close(dev);
+
+    int wd = open("/work", O_PATH | O_DIRECTORY | O_NOFOLLOW);
+    check(wd >= 0, "open /work O_PATH");
+    char wfp[64], lb[512];
+    snprintf(wfp, sizeof wfp, "/proc/self/fd/%d", wd);
+    ssize_t wn = readlinkat(AT_FDCWD, wfp, lb, sizeof lb - 1);
+    check(wn > 0, "readlinkat(/proc/self/fd/wd)");
+    lb[wn] = '\0';
+    check(strcmp(lb, "/work") == 0, "proc/self/fd readlink is guest name");
+    close(wd);
+
+    int sfd = open("/work/emp_host_link", O_PATH | O_NOFOLLOW);
+    check(sfd >= 0, "open /work/emp_host_link O_PATH|O_NOFOLLOW");
+    ssize_t n = readlinkat(sfd, "", lb, sizeof lb - 1);
+    check(n > 0, "readlinkat(empty path)");
+    lb[n] = '\0';
+    check(strcmp(lb, "/work/fd_payload") == 0, "empty-path readlink is guest name");
+    close(sfd);
+    int m = open("/proc/mounts", O_RDONLY);
+    check(m >= 0, "open /proc/mounts");
+    char mb[64];
+    check(read(m, mb, sizeof mb) > 0, "read /proc/mounts");
+    close(m);
+    int t = open("/proc/net/tcp", O_RDONLY);
+    if (t >= 0) close(t);
+    else check(errno == EACCES || errno == EPERM,
+               "/proc/net/tcp forwarded (not ENOENT)");
+    printf("PATHS_OK\n");
+    return 0;
+}
+
+static int mode_sock(void) {
+    /* SCM_RIGHTS: a received fd that lands on a number still carrying a stale
+     * tracked-dir identity must stop looking like that directory. */
+    int sv[2];
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0, "socketpair");
+    int payload = open("/work/fd_payload", O_RDONLY);
+    check(payload >= 0, "open payload");
+    int probe = open("/dev/null", O_RDONLY);
+    check(probe >= 0, "probe free fd");
+    close(probe);
+    int stale = open("/", O_RDONLY | O_DIRECTORY);
+    check(stale == probe, "root dir reuses lowest fd");
+    close(stale);   /* native close leaves the vdir slot behind */
+
+    char byte = 'F', got_byte = 0;
+    struct iovec iov = { &byte, 1 };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof cbuf);
+    struct msghdr sm;
+    memset(&sm, 0, sizeof sm);
+    sm.msg_iov = &iov;
+    sm.msg_iovlen = 1;
+    sm.msg_control = cbuf;
+    sm.msg_controllen = sizeof cbuf;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&sm);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &payload, sizeof payload);
+    check(sendmsg(sv[0], &sm, 0) == 1, "sendmsg SCM_RIGHTS");
+
+    struct iovec riov = { &got_byte, 1 };
+    char rcbuf[CMSG_SPACE(sizeof(int))];
+    memset(rcbuf, 0, sizeof rcbuf);
+    struct msghdr rm;
+    memset(&rm, 0, sizeof rm);
+    rm.msg_iov = &riov;
+    rm.msg_iovlen = 1;
+    rm.msg_control = rcbuf;
+    rm.msg_controllen = sizeof rcbuf;
+    check(recvmsg(sv[1], &rm, 0) == 1, "recvmsg SCM_RIGHTS");
+    check(got_byte == 'F', "SCM_RIGHTS payload");
+    int got = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&rm); c; c = CMSG_NXTHDR(&rm, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+            memcpy(&got, CMSG_DATA(c), sizeof got);
+    check(got >= 0, "received rights fd");
+    check(got == probe, "SCM_RIGHTS fd reused the stale slot");
+    struct stat st;
+    check(fstat(got, &st) == 0 && S_ISREG(st.st_mode), "received fd is a file");
+    char fdp[64], link[256];
+    snprintf(fdp, sizeof fdp, "/proc/self/fd/%d", got);
+    ssize_t ln = readlink(fdp, link, sizeof link - 1);
+    check(ln > 0, "readlink received fd");
+    link[ln] = '\0';
+    check(strcmp(link, "/work/fd_payload") == 0, "received fd guest readlink");
+    char dbuf[256];
+    errno = 0;
+    long dr = syscall(SYS_getdents64, got, dbuf, sizeof dbuf);
+    check(dr == -1 && errno == ENOTDIR, "stale vdir identity forgotten");
+    close(got); close(payload); close(sv[0]); close(sv[1]);
+
+    /* accept4 with a 4-byte sockaddr buffer against a guard page. */
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(srv >= 0, "stream socket");
+    struct sockaddr_un sa;
+    unix_addr(&sa, "/tmp/fp_acc_srv.sock");
+    unlink("/tmp/fp_acc_srv.sock");
+    check(bind(srv, (void *)&sa, sizeof sa) == 0, "bind long stream server");
+    check(listen(srv, 2) == 0, "listen");
+    int cli = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(cli >= 0, "client socket");
+    struct sockaddr_un ca;
+    unix_addr(&ca, "/short/fp_acc_cli.sock");
+    unlink("/short/fp_acc_cli.sock");
+    check(bind(cli, (void *)&ca, sizeof ca) == 0, "bind client");
+    check(connect(cli, (void *)&sa, sizeof sa) == 0, "connect");
+    char *small = guard_end(4);
+    socklen_t alen = 4;
+    int acc = accept4(srv, (struct sockaddr *)small, &alen, SOCK_CLOEXEC);
+    check(acc >= 0, "accept4 with small addr");
+    check(alen == (socklen_t)(2 + strlen("/short/fp_acc_cli.sock") + 1),
+          "accept4 guest addrlen");
+    check((fcntl(acc, F_GETFD) & FD_CLOEXEC) != 0, "accept4 CLOEXEC");
+    close(acc); close(cli); close(srv);
+
+    /* recvmsg name detranslation and a 4-byte name buffer against a guard. */
+    int ds = socket(AF_UNIX, SOCK_DGRAM, 0);
+    check(ds >= 0, "dgram server");
+    struct sockaddr_un dsa;
+    unix_addr(&dsa, "/tmp/fp_dg_srv.sock");
+    unlink("/tmp/fp_dg_srv.sock");
+    check(bind(ds, (void *)&dsa, sizeof dsa) == 0, "bind dgram server");
+    int dc = socket(AF_UNIX, SOCK_DGRAM, 0);
+    check(dc >= 0, "dgram client");
+    struct sockaddr_un dca;
+    unix_addr(&dca, "/short/fp_dg_cli.sock");
+    unlink("/short/fp_dg_cli.sock");
+    check(bind(dc, (void *)&dca, sizeof dca) == 0, "bind dgram client");
+    check(sendto(dc, "Q", 1, 0, (void *)&dsa, sizeof dsa) == 1, "sendto");
+    char q[4] = {0};
+    struct sockaddr_un peer;
+    memset(&peer, 0, sizeof peer);
+    struct iovec qi = { q, 1 };
+    struct msghdr qm;
+    memset(&qm, 0, sizeof qm);
+    qm.msg_iov = &qi;
+    qm.msg_iovlen = 1;
+    qm.msg_name = &peer;
+    qm.msg_namelen = sizeof peer;
+    check(recvmsg(ds, &qm, 0) == 1 && q[0] == 'Q', "recvmsg name");
+    check(qm.msg_namelen == (socklen_t)(2 + strlen("/short/fp_dg_cli.sock") + 1),
+          "recvmsg guest namelen");
+    check(strcmp(peer.sun_path, "/short/fp_dg_cli.sock") == 0,
+          "recvmsg guest path");
+    check(sendto(dc, "R", 1, 0, (void *)&dsa, sizeof dsa) == 1, "sendto small");
+    char *small2 = guard_end(4);
+    q[0] = 0;
+    qm.msg_name = small2;
+    qm.msg_namelen = 4;
+    errno = 0;
+    check(recvmsg(ds, &qm, 0) == 1 && q[0] == 'R', "recvmsg small ncap");
+    check(qm.msg_namelen >= 4 && qm.msg_namelen <= sizeof(struct sockaddr_un),
+          "small ncap length sane");
+    check(((struct sockaddr_un *)small2)->sun_family == AF_UNIX,
+          "small ncap family");
+    close(dc); close(ds);
+    printf("SOCK_OK\n");
+    return 0;
+}
+
+static int mode_chk(void) {
+    char b[256];
+    long n = __readlink_chk("/proc/self/exe", b, sizeof b - 1, sizeof b);
+    check(n > 0, "__readlink_chk");
+    b[n] = '\0';
+    check(b[0] == '/' && strstr(b, "prog") != NULL, "chk exe guest path");
+    long n2 = __readlinkat_chk(AT_FDCWD, "/proc/self/cwd", b, sizeof b - 1,
+                               sizeof b);
+    check(n2 > 0, "__readlinkat_chk");
+    b[n2] = '\0';
+    check(strcmp(b, "/work") == 0, "chk cwd guest path");
+    char *c = __getcwd_chk(b, sizeof b, sizeof b);
+    check(c != NULL && strcmp(c, "/work") == 0, "__getcwd_chk");
+    printf("CHK_OK\n");
+    return 0;
+}
+
+static int mode_execmarker(void) {
+    printf("REL_PATH_OK\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "blocked") == 0) return mode_blocked();
+    if (strcmp(argv[1], "ids") == 0) return mode_ids();
+    if (strcmp(argv[1], "chroot_denied") == 0) return mode_chroot_denied();
+    if (strcmp(argv[1], "chroot_root") == 0) return mode_chroot_root();
+    if (strcmp(argv[1], "paths") == 0) return mode_paths();
+    if (strcmp(argv[1], "sock") == 0) return mode_sock();
+    if (strcmp(argv[1], "chk") == 0) return mode_chk();
+    if (strcmp(argv[1], "execmarker") == 0) return mode_execmarker();
+    return 2;
+}
+EOF
+clang -O2 -D_FORTIFY_SOURCE=2 "$TD/prog.c" -o "$TD/root/work/prog"
+echo "HELLO" > "$TD/root/work/hello.txt"
+printf 'FDPAYLOAD\n' > "$TD/root/work/fd_payload"
+ln -sf "$TD/root/work/fd_payload" "$TD/root/work/emp_host_link"
+LONGDIR="$TD/$(printf 'x%.0s' {1..80})"
+SHORTDIR="$TD/short"
+mkdir -p "$LONGDIR" "$SHORTDIR"
+HM=$(mktemp "$HOME/.fp_host_marker.XXXXXX")
+echo HOST > "$HM"
+FPB=("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+     -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work)
+
+out=$(FP_TMP_DIR="$TD/root/tmp" "${FPB[@]}" -0 /work/prog blocked)
+[ "$out" = "BLOCKED_OK" ] || fail "blocked syscalls got: $out"
+out=$(FP_TMP_DIR="$TD/root/tmp" "${FPB[@]}" -0 --no-svc-patch /work/prog blocked)
+[ "$out" = "BLOCKED_OK" ] || fail "blocked syscalls (SIGSYS) got: $out"
+
+out=$("${FPB[@]}" -0 /work/prog ids)
+case "$out" in "IDS=0:0:0:0"*IDS_OK) ;; *) fail "root ids got: $out" ;; esac
+out=$("${FPB[@]}" -i 1000:2000 /work/prog ids)
+case "$out" in "IDS=1000:1000:2000:2000"*IDS_OK) ;; *) fail "change-id ids got: $out" ;; esac
+
+out=$("${FPB[@]}" -i 1000:2000 /work/prog chroot_denied)
+[ "$out" = "CHROOT_DENIED_OK" ] || fail "chroot non-root got: $out"
+out=$("${FPB[@]}" -0 /work/prog chroot_root)
+[ "$out" = "CHROOT_ROOT_OK" ] || fail "chroot root got: $out"
+
+out=$(FP_HOST_MARKER="..${HM}" "${FPB[@]}" -0 /work/prog paths)
+[ "$out" = "PATHS_OK" ] || fail "dirfd/readlink/proc got: $out"
+out=$("${FPB[@]}" -0 /work/prog sock)
+[ "$out" = "SOCK_OK" ] || fail "socket syscalls got: $out"
+
+out=$("${FPB[@]}" -0 /work/prog chk)
+[ "$out" = "CHK_OK" ] || fail "fortify chk symbols got: $out"
+
+out=$(cd "$TD" && env -i PATH=. FP_TMP_DIR="$TD/root/tmp" "$FP" -r "$TD/root" \
+  -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+  -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work prog execmarker)
+[ "$out" = "REL_PATH_OK" ] || fail "relative PATH=. execve got: $out"
+pass "creds/fds + blocked syscalls + accept4/recvmsg + relative PATH + fortify chk"
+
 echo "=== [4/6] Alpine (musl) & Debian (glibc + dpkg + apt-get) ==="
 if [ -d "$ALPINE_ROOTFS" ]; then
   out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -1267,6 +1636,32 @@ if [ -d "$ALPINE_ROOTFS" ]; then
     /bin/sh -c 'echo "$(uname -r):$(id -u):$(readlink /proc/self/exe)"')
   [ "$out" = "6.6.0-fp:0:/bin/busybox" ] || fail "alpine got: $out"
   pass "Alpine musl/busybox"
+
+  # Tier A preload injection must be exact-token based: a loadable path that
+  # merely contains FP_PRELOAD_GUEST_PATH as a substring must not suppress the
+  # real entry, and --no-preload must remove only the exact token.
+  APATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  mkdir -p "$TD/alptmp/fp-preload/.fp"
+  ln -sf /lib/libz.so.1 "$TD/alptmp/fp-preload/.fp/libfp_preload.so.bak"
+  out=$(env -i PATH="$APATH" \
+    "$FP" -0 -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -b "$TD/alptmp:/tmp" -w / \
+    /bin/sh -c 'LD_PRELOAD=/lib/libz.so.1 exec /bin/sh -c "printf %s \"\$LD_PRELOAD\""')
+  [ "$out" = "/.fp/libfp_preload.so:/lib/libz.so.1" ] ||
+    fail "alpine preload injection got: $out"
+  out=$(env -i PATH="$APATH" \
+    "$FP" -0 -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -b "$TD/alptmp:/tmp" -w / \
+    /bin/sh -c 'LD_PRELOAD=/tmp/fp-preload/.fp/libfp_preload.so.bak exec /bin/sh -c "printf %s \"\$LD_PRELOAD\""')
+  [ "$out" = "/.fp/libfp_preload.so:/tmp/fp-preload/.fp/libfp_preload.so.bak" ] ||
+    fail "alpine preload substring match got: $out"
+  out=$(env -i PATH="$APATH" \
+    "$FP" -0 --no-preload -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -b "$TD/alptmp:/tmp" -w / \
+    /bin/sh -c 'LD_PRELOAD=/.fp/libfp_preload.so exec /bin/sh -c "printf %s \"\${LD_PRELOAD-unset}\""')
+  [ "$out" = "unset" ] || fail "alpine preload strip got: $out"
+  out=$(env -i PATH="$APATH" \
+    "$FP" -0 --no-preload -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -b "$TD/alptmp:/tmp" -w / \
+    /bin/sh -c 'LD_PRELOAD=/.fp/libfp_preload.so:/lib/libz.so.1 exec /bin/sh -c "printf %s \"\${LD_PRELOAD-unset}\""')
+  [ "$out" = "/lib/libz.so.1" ] || fail "alpine preload mixed strip got: $out"
+  pass "Alpine LD_PRELOAD injection/strip + exact-token match"
 fi
 
 if [ -f "$DEBIAN_TAR" ]; then

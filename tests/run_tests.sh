@@ -14,7 +14,7 @@ fi
 TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fp-suite.XXXXXX")
 trap 'rm -rf "$TD"' EXIT
 
-echo "[1/5] Static no-libc ELF test (getcwd, openat, execve chain)"
+echo "[1/7] Static no-libc ELF test (getcwd, openat, execve chain)"
 mkdir -p "$TD/sroot/work" "$TD/sroot/tmp" "$TD/sroot/proc" "$TD/sroot/dev"
 cat > "$TD/static.c" << 'EOF'
 #include <stdint.h>
@@ -51,37 +51,162 @@ out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/static_bin)
 expected=$(printf 'STATIC_CWD=/work\nSTATIC_READ_OK')
 [ "$out" = "$expected" ] || { printf "static_bin mismatch:\n%s\n" "$out" >&2; exit 1; }
 
-echo "[2/5] Unix socket AF_UNIX bind/connect (>108 byte host path) test"
+echo "[2/7] Blocked syscalls fail closed (io_uring/handle/mount/ns/fanotify)"
+cat > "$TD/blocked.c" << 'EOF'
+static inline long sc(long nr, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5) : "memory","cc");
+    return x0;
+}
+void _start(void) {
+    long nrs[6] = {425, 265, 40, 97, 268, 301};
+    for (long i = 0; i < 6; i++) {
+        long r = sc(nrs[i], 0, 0, 0, 0, 0, 0);
+        if (r != -1 && r != -38) sc(94, 1, 0, 0, 0, 0, 0);
+    }
+    sc(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/blocked.c" -o "$TD/sroot/work/blocked"
+"$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
+"$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
+
+echo "[3/7] CLI flags, change-id credentials, relative PATH exec"
+check_rc2() {
+  set +e
+  "$@" >/dev/null 2>&1
+  local rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || { echo "expected rc 2, got $rc: $*" >&2; exit 1; }
+}
+check_rc2 "$FP" --umask=8 -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --umask=0778 -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --umask=1000 -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --umask= -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --umask=0x1 -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" -i abc -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" -i 1000:x -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" -i 4294967296 -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --change-id= -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --change-id -1 -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" -i
+"$FP" --umask=022 -r "$TD/sroot" -b /dev -b /proc -w /work /work/static_bin >/dev/null
+
+FPB=("$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work)
+out=$("${FPB[@]}" -i 1000:2000 "$PREFIX/bin/id" -u)
+[ "$out" = 1000 ] || { echo "-i uid got $out" >&2; exit 1; }
+out=$("${FPB[@]}" -i 1000:2000 "$PREFIX/bin/id" -g)
+[ "$out" = 2000 ] || { echo "-i gid got $out" >&2; exit 1; }
+out=$("${FPB[@]}" --change-id=7:8 "$PREFIX/bin/id" -u)
+[ "$out" = 7 ] || { echo "--change-id= uid got $out" >&2; exit 1; }
+out=$("${FPB[@]}" --change-id=7:8 "$PREFIX/bin/id" -g)
+[ "$out" = 8 ] || { echo "--change-id= gid got $out" >&2; exit 1; }
+out=$("${FPB[@]}" --change-id 5 "$PREFIX/bin/id" -u)
+[ "$out" = 5 ] || { echo "--change-id uid got $out" >&2; exit 1; }
+out=$("${FPB[@]}" --change-id 5 "$PREFIX/bin/id" -g)
+[ "$out" = 5 ] || { echo "--change-id gid got $out" >&2; exit 1; }
+out=$("${FPB[@]}" -0 "$PREFIX/bin/id" -u)
+[ "$out" = 0 ] || { echo "-0 uid got $out" >&2; exit 1; }
+
+cat > "$TD/relprog.c" << 'EOF'
+#include <stdio.h>
+int main(void) { printf("REL_PATH_OK\n"); return 0; }
+EOF
+clang -O2 "$TD/relprog.c" -o "$TD/sroot/work/relprog"
+out=$(cd "$TD" && env -i PATH=. "$FP" -r "$TD/sroot" -b /dev -b /proc \
+  -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work relprog)
+[ "$out" = "REL_PATH_OK" ] || { echo "relative PATH exec got $out" >&2; exit 1; }
+
+echo "[4/7] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
 cat > "$TD/unixsock.c" << 'EOF'
+#define _GNU_SOURCE
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/uio.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 int main(void) {
+    const char *srv_path = "/tmp/fp_test.sock";
+    const char *cli_path = "/short/fp_test_cli.sock";
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un addr = {0};
+    struct sockaddr_un addr = {0}, cli = {0}, peer;
     addr.sun_family = AF_UNIX;
-    strcpy(addr.sun_path, "/tmp/fp_test.sock");
-    unlink("/tmp/fp_test.sock");
+    strcpy(addr.sun_path, srv_path);
+    unlink(srv_path);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); return 1; }
     if (listen(srv, 1) != 0) { perror("listen"); return 1; }
-    int cli = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (connect(cli, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("connect"); return 1; }
-    int acc = accept(srv, NULL, NULL);
-    write(cli, "PING", 4);
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    cli.sun_family = AF_UNIX;
+    strcpy(cli.sun_path, cli_path);
+    unlink(cli_path);
+    if (bind(cfd, (struct sockaddr *)&cli, sizeof(cli)) != 0) { perror("bind cli"); return 1; }
+    if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("connect"); return 1; }
+    memset(&peer, 0, sizeof(peer));
+    socklen_t plen = sizeof(peer);
+    int acc = accept4(srv, (struct sockaddr *)&peer, &plen, SOCK_CLOEXEC);
+    if (acc < 0) { perror("accept4"); return 1; }
+    if (strcmp(peer.sun_path, cli_path) != 0) { fprintf(stderr, "accept peer=%s\n", peer.sun_path); return 1; }
+    if (!(fcntl(acc, F_GETFD) & FD_CLOEXEC)) { fprintf(stderr, "accept4 lost CLOEXEC\n"); return 1; }
+    int pfd = open("/work/fd_payload", O_RDONLY);
+    if (pfd < 0) { perror("open payload"); return 1; }
+    struct iovec iov = { (void *)"PING", 4 };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct msghdr sm = {0};
+    sm.msg_iov = &iov;
+    sm.msg_iovlen = 1;
+    sm.msg_control = cbuf;
+    sm.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&sm);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &pfd, sizeof(pfd));
+    if (sendmsg(cfd, &sm, 0) != 4) { perror("sendmsg"); return 1; }
     char buf[8] = {0};
-    read(acc, buf, 4);
+    struct iovec riov = { buf, 4 };
+    char rcbuf[CMSG_SPACE(sizeof(int))];
+    memset(rcbuf, 0, sizeof(rcbuf));
+    struct msghdr rm = {0};
+    rm.msg_iov = &riov;
+    rm.msg_iovlen = 1;
+    rm.msg_control = rcbuf;
+    rm.msg_controllen = sizeof(rcbuf);
+    memset(&peer, 0, sizeof(peer));
+    rm.msg_name = &peer;
+    rm.msg_namelen = sizeof(peer);
+    if (recvmsg(acc, &rm, 0) != 4) { perror("recvmsg"); return 1; }
+    int got = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&rm); c; c = CMSG_NXTHDR(&rm, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+            memcpy(&got, CMSG_DATA(c), sizeof(got));
+    if (got < 0) { fprintf(stderr, "no SCM_RIGHTS fd\n"); return 1; }
+    char payload[16] = {0};
+    if (read(got, payload, sizeof(payload) - 1) <= 0) { perror("read fd"); return 1; }
+    if (strcmp(payload, "FDPAYLOAD") != 0) { fprintf(stderr, "payload=%s\n", payload); return 1; }
     printf("UNIX_SOCK=%s\n", buf);
-    close(acc); close(cli); close(srv);
-    unlink("/tmp/fp_test.sock");
-    return strcmp(buf, "PING") == 0 ? 0 : 1;
+    close(got); close(pfd); close(acc); close(cfd); close(srv);
+    unlink(cli_path); unlink(srv_path);
+    return strcmp(buf, "PING") == 0 && strcmp(peer.sun_path, cli_path) == 0 ? 0 : 1;
 }
 EOF
 clang -O2 "$TD/unixsock.c" -o "$TD/sroot/work/unixsock"
-"$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/unixsock
+printf 'FDPAYLOAD' > "$TD/sroot/work/fd_payload"
+LONGDIR="$TD/$(printf 'x%.0s' {1..80})"
+SHORTDIR="$TD/short"
+mkdir -p "$LONGDIR" "$SHORTDIR"
+"$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+  -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work /work/unixsock
 
-echo "[3/5] Alpine (musl + busybox) built-in commands test"
+echo "[5/7] Alpine (musl + busybox) built-in commands test"
 if [ -d "$ALPINE_ROOTFS" ]; then
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color \
     "$FP" -0 -L -k 6.6.0-fast -r "$ALPINE_ROOTFS" -b /dev -b /proc -w /tmp \
@@ -99,7 +224,7 @@ else
   echo "SKIP: Alpine rootfs not found at $ALPINE_ROOTFS"
 fi
 
-echo "[4/5] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
+echo "[6/7] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
 if [ -f "$DEBIAN_TAR" ]; then
   mkdir -p "$TD/deb"
   tar -xJf "$DEBIAN_TAR" --strip-components=1 -C "$TD/deb" 2>/dev/null
@@ -130,7 +255,7 @@ else
   echo "SKIP: Debian tarball not found at $DEBIAN_TAR"
 fi
 
-echo "[5/5] External dev tools (node/npm & cargo --version) inside fastproot"
+echo "[7/7] External dev tools (node/npm & cargo --version) inside fastproot"
 mkdir -p "$TD/devroot/tmp" "$TD/devroot/work" "$TD/devroot/dev" "$TD/devroot/proc" "$TD/devroot/system" "$TD/devroot/apex" "$TD/devroot/data/data/com.termux/files/usr"
 "$FP" -r "$TD/devroot" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work \
   "$PREFIX/bin/node" -e "const fs=require('fs'); console.log('NODE_VER=' + process.version + ' WORK=' + fs.existsSync('/work'))"

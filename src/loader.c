@@ -133,10 +133,14 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
             const char *col = fp_strchr(p, ':');
             size_t dlen = col ? (size_t)(col - p) : fp_strlen(p);
             if (dlen > 0 && dlen + 1 + fp_strlen(user_path) < FP_PATH_MAX) {
-                fp_memcpy(s->scratch2, p, dlen);
-                s->scratch2[dlen] = '/';
-                fp_strcpy(s->scratch2 + dlen + 1, user_path);
-                if (fp_translate_path(FP_AT_FDCWD, s->scratch2, follow, cur_host, cur_guest, NULL, s) == 0) {
+                /* Dedicated stack buffer: fp_translate_path reuses every
+                 * FpScratch field, so s->scratch2 would be clobbered before
+                 * it is read for relative PATH entries (e.g. PATH=.). */
+                char cand[FP_PATH_MAX];
+                fp_memcpy(cand, p, dlen);
+                cand[dlen] = '/';
+                fp_strcpy(cand + dlen + 1, user_path);
+                if (fp_translate_path(FP_AT_FDCWD, cand, follow, cur_host, cur_guest, NULL, s) == 0) {
                     struct fp_stat st;
                     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st,
                                follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0 &&
@@ -251,6 +255,19 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
     return -FP_ELOOP;
 }
 
+/* True when entry is exactly one ':'-delimited token of val. */
+static int preload_has_entry(const char *val, const char *entry) {
+    size_t elen = fp_strlen(entry);
+    const char *p = val;
+    for (;;) {
+        const char *end = fp_strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : fp_strlen(p);
+        if (len == elen && fp_strncmp(p, entry, elen) == 0) return 1;
+        if (!end) return 0;
+        p = end + 1;
+    }
+}
+
 /* Remove FP_PRELOAD_GUEST_PATH entries from any position of a colon-separated
  * LD_PRELOAD value. Returns the number of entries removed and writes the
  * remaining list (possibly empty) to out. */
@@ -278,6 +295,23 @@ static int strip_preload_entries(const char *val, char *out, size_t out_sz) {
     return removed;
 }
 
+/* Format one required internal env entry into the string pool and append it to
+ * new_envp. Returns -FP_E2BIG instead of silently dropping it when the pool or
+ * the slot array is exhausted. */
+static int add_internal_env(char **new_envp, int ne_cap, int *ne,
+                            char *str_pool, size_t *pool_off, size_t pool_cap,
+                            const char *fmt, ...) {
+    if (*ne + 1 >= ne_cap || *pool_off >= pool_cap) return -FP_E2BIG;
+    va_list ap;
+    va_start(ap, fmt);
+    int len = fp_vsnprintf(str_pool + *pool_off, pool_cap - *pool_off, fmt, ap);
+    va_end(ap);
+    if (len < 0 || (size_t)len + 1 > pool_cap - *pool_off) return -FP_E2BIG;
+    new_envp[(*ne)++] = str_pool + *pool_off;
+    *pool_off += (size_t)len + 1;
+    return 0;
+}
+
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags) {
     FpScratch *s = fp_scratch_acquire();
@@ -299,6 +333,9 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     }
     char **new_argv = (char **)blk;
     char **new_envp = new_argv + (argc_orig + 24);
+    /* Slots reserved for new_envp by ptrs_bytes: envp the caller passed minus
+     * filtered entries + up to 6 internal vars + NULL fits within 24 spare. */
+    int ne_cap = envc_orig + 24;
     char *str_pool  = blk + ptrs_bytes;
     size_t pool_cap = sizeof(blk) - ptrs_bytes;
 
@@ -383,53 +420,31 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         }
     }
 
-    if (g_cfg_fd >= 0) {
-        char *env_cfd = str_pool + pool_off;
-        int fl = fp_snprintf(env_cfd, pool_cap - pool_off, "FP_CFG_FD=%d", g_cfg_fd);
-        if (fl > 0 && pool_off + (size_t)fl + 1 < pool_cap) {
-            new_envp[ne++] = env_cfd;
-            pool_off += (size_t)fl + 1;
-        }
-    }
-    if (g_cfg_file[0]) {
-        char *env_cfile = str_pool + pool_off;
-        int fl = fp_snprintf(env_cfile, pool_cap - pool_off, "FP_CFG_FILE=%s", g_cfg_file);
-        if (fl > 0 && pool_off + (size_t)fl + 1 < pool_cap) {
-            new_envp[ne++] = env_cfile;
-            pool_off += (size_t)fl + 1;
-        }
-    }
-    char *env_exe = str_pool + pool_off;
-    int el = fp_snprintf(env_exe, pool_cap - pool_off, "__FP_EXE=%s", exec_guest);
-    if (el > 0 && pool_off + (size_t)el + 1 < pool_cap) {
-        new_envp[ne++] = env_exe;
-        pool_off += (size_t)el + 1;
-    }
-
-    char *env_cwd = str_pool + pool_off;
+    int erc = 0;
+    if (g_cfg_fd >= 0)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "FP_CFG_FD=%d", g_cfg_fd);
+    if (!erc && g_cfg_file[0])
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "FP_CFG_FILE=%s", g_cfg_file);
     fp_cwd_get(s->scratch2, FP_PATH_MAX);
-    int cl = fp_snprintf(env_cwd, pool_cap - pool_off, "__FP_CWD=%s", s->scratch2);
-    if (cl > 0 && pool_off + (size_t)cl + 1 < pool_cap) {
-        new_envp[ne++] = env_cwd;
-        pool_off += (size_t)cl + 1;
-    }
-
-    if (cur_vroot[1] != '\0') {
-        char *env_root = str_pool + pool_off;
-        int rl = fp_snprintf(env_root, pool_cap - pool_off, "__FP_ROOT=%s", cur_vroot);
-        if (rl > 0 && pool_off + (size_t)rl + 1 < pool_cap) {
-            new_envp[ne++] = env_root;
-            pool_off += (size_t)rl + 1;
-        }
-    }
-
-    char *env_ids = str_pool + pool_off;
-    int il = fp_snprintf(env_ids, pool_cap - pool_off, "__FP_IDS=%u:%u:%u:%u:%u:%u",
-                         g_state.uid, g_state.euid, g_state.suid,
-                         g_state.gid, g_state.egid, g_state.sgid);
-    if (il > 0 && pool_off + (size_t)il + 1 < pool_cap) {
-        new_envp[ne++] = env_ids;
-        pool_off += (size_t)il + 1;
+    if (!erc)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_EXE=%s", exec_guest);
+    if (!erc)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_CWD=%s", s->scratch2);
+    if (!erc && cur_vroot[1] != '\0')
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_ROOT=%s", cur_vroot);
+    if (!erc)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_IDS=%u:%u:%u:%u:%u:%u",
+                               g_state.uid, g_state.euid, g_state.suid,
+                               g_state.gid, g_state.egid, g_state.sgid);
+    if (erc < 0) {
+        fp_scratch_release(s);
+        return erc;
     }
     new_envp[ne] = NULL;
 
@@ -864,7 +879,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 size_t pglen = fp_strlen(FP_PRELOAD_GUEST_PATH);
                 if (want_preload) {
                     injected_preload = 1;
-                    if (fp_strstr(val, FP_PRELOAD_GUEST_PATH)) {
+                    if (preload_has_entry(val, FP_PRELOAD_GUEST_PATH)) {
                         guest_envp[guest_envc++] = orig_envp[i];
                     } else if (val[0]) {
                         size_t need = 11 + pglen + 1 + fp_strlen(val) + 1;

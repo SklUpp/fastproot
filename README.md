@@ -14,7 +14,7 @@ make -C fastproot golden
 Артефакты:
 - `fastproot/bin/fastproot` — CLI-лаунчер и установщик `seccomp` BPF.
 - `fastproot/bin/fastproot-loader` — freestanding `static-pie` ELF-загрузчик и диспетчер (без зависимостей от `libc`).
-- `fastproot/bin/libfp_preload.so` — freestanding Tier A `LD_PRELOAD`-библиотека для `glibc` (автоматически подключается/снимается `fastproot-loader` по `PT_INTERP`).
+- `fastproot/bin/libfp_preload.so` — freestanding Tier A `LD_PRELOAD`-библиотека для `glibc` и `musl` (автоматически подключается/снимается `fastproot-loader` по `PT_INTERP`).
 - `fastproot/bin/jnilibs/arm64-v8a/{libfastproot.so,libfastproot_loader.so,libfp_preload.so}` — готовая раскладка для Android APK (`nativeLibraryDir`, без `RUNPATH` на Termux).
 ## Запуск
 
@@ -31,12 +31,13 @@ fastproot -0 -L -k 6.6.0-fastproot --umask=022 -r /path/to/rootfs -b /dev -b /pr
 - `-b, --bind=HOST[:GUEST]` — bind-маунт каталога/файла хоста в гостя (отсутствующие промежуточные каталоги в `rootfs` синтезируются автоматически)
 - `-w, --pwd=PATH` — стартовый рабочий каталог внутри гостя
 - `-0, --root-id` — эмуляция `uid=0/gid=0`
+- `-i, --change-id=UID[:GID]` — эмуляция произвольных `UID`/`GID` (`GID` по умолчанию равен `UID`)
 - `-k, --kernel-release=REL` — эмуляция `utsname.release` без отключения vDSO
 - `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (через скрытый `.fp.l2s.*` с сохранением данных после `unlink` и прозрачным `lstat`)
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--loader=PATH`, `--preload=PATH` — явные пути к загрузчику и preload-библиотеке (плюс `FASTPROOT_LOADER`/`FASTPROOT_PRELOAD`)
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
-- `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`
+- `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`/`musl`
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
 - `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`) для старта Android-агента
 - `--version`, `-v, --verbose`, `-h, --help`
@@ -49,11 +50,12 @@ fastproot -0 -L -k 6.6.0-fastproot --umask=022 -r /path/to/rootfs -b /dev -b /pr
 
 ## Проверенные возможности и замеры (`aarch64`, Android Linux `5.4.147`)
 - **Золотой набор (`make -C fastproot golden`)**:
-  - `20,000 × stat()`: `proot 884.43 ms` → `fastproot 29.18 ms` (**30.3×** быстрее, `--no-svc-patch 58.19 ms`)
-  - `20,000 × stat(ENOENT)`: `proot 998.07 ms` → `fastproot 21.61 ms` (**46.2×** быстрее, `--no-svc-patch 52.33 ms`)
-  - `20,000 × open()+close()`: `proot 1992.54 ms` → `fastproot 48.23 ms` (**41.3×** быстрее, `--no-svc-patch 82.58 ms`)
-  - `find /usr` в Debian (`6,038` записей): `proot 356 ms` → `fastproot 57 ms` (`--no-preload 75 ms`)
-  - `cargo test` (2 крейта + `build.rs`): `proot 1432 ms / 269 ms` → `fastproot 1041 ms / 174 ms`
+  - `20,000 × stat()`: `proot 961.33 ms` → `fastproot 57.75 ms` (`--no-svc-patch 59.28 ms`)
+  - `20,000 × stat(ENOENT)`: `proot 850.49 ms` → `fastproot 53.16 ms` (`--no-svc-patch 57.44 ms`)
+  - `20,000 × open()+close()`: `proot 2335.43 ms` → `fastproot 88.88 ms` (`--no-svc-patch 87.36 ms`)
+  - `find /usr` в Debian (`6,038` записей): `proot 392 ms` → `fastproot 72 ms` (`--no-preload 64 ms`; `make test`: `proot 876 ms` → `fastproot 60 ms`)
+  - `cargo test` (2 крейта + `build.rs`, cold / noop): `proot 1422 ms / 253 ms` → `fastproot 1013 ms / 163 ms`
   - `Android APK jniLibs`: `--probe`, zero-bind `/dev` + `/proc/<pid>` + `FP_DNS`, `SIGTERM` без утечки временных файлов
+  - `Alpine (musl)` + `Debian Trixie (glibc)`: Tier A `LD_PRELOAD` для `glibc` и `musl` (`ld-musl-aarch64`), `accept4`/`recvmsg` (`SCM_RIGHTS` + `AF_UNIX`), `-i uid[:gid]`, fail-closed блок (`io_uring_*`, `mount`, `unshare`, `setns`, `open_by_handle_at`, `fanotify_mark`), `_FORTIFY_SOURCE=2` (`__readlink_chk`/`__readlinkat_chk`/`__getcwd_chk`).
   - `rust-agent` паттерны: `l2s` + `open(O_NOFOLLOW)` + `renameat2(RENAME_NOREPLACE)` + `fcntl(F_DUPFD_CLOEXEC)` + 4-thread `fork()+setsid()+execve()`, 8-поточный walk+read по `/data/data/com.termux/files/home/rust-agent` (`200` dirs / `1,172` files): `proot 429.87 ms` → `fastproot 16.06 ms` (**26.8×**), `cargo metadata`: `114 ms` (`native 86 ms`, `proot 127 ms`)
 - **Debian Trixie (`glibc`) внутри `fastproot`**: `apt-get update` + `apt-get install python3 git jq sqlite3 file curl`, `python3.13` (`subprocess.run` / `os.posix_spawn` через эмуляцию `close_range` на Linux `< 5.9`), `git init/add/commit/gc/log`, `curl` HTTPS (`HTTP/2 200` без `-b resolv.conf`), `jq`, `sqlite3`, `file`, `perl`, `openssl`, `dpkg-query`.

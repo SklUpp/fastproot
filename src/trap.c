@@ -122,12 +122,15 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long addrle
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
                                   int *pin_fd_out, FpScratch *s) {
     *pin_fd_out = -1;
+    /* Local copy: fp_translate_path() may use s->scratch for its own cwd
+     * lookup on a dircache miss, and user_path must survive that. */
+    char sun_copy[sizeof(addr->sun_path)];
     size_t maxp = (size_t)addrlen - 2;
     if (maxp >= sizeof(addr->sun_path)) maxp = sizeof(addr->sun_path) - 1;
-    fp_memcpy(s->scratch, addr->sun_path, maxp);
-    s->scratch[maxp] = '\0';
+    fp_memcpy(sun_copy, addr->sun_path, maxp);
+    sun_copy[maxp] = '\0';
 
-    int rc = fp_translate_path(FP_AT_FDCWD, s->scratch, 1, s->host1, s->guest1, NULL, s);
+    int rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 1, s->host1, s->guest1, NULL, s);
     if (rc < 0) return rc;
 
     fp_memset(kaddr, 0, sizeof(*kaddr));
@@ -391,23 +394,24 @@ static void vdir_alias(int oldfd, int newfd) {
     if (oldfd >= 0 &&
         ((oldfd < 64 && (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << oldfd))) ||
          (oldfd >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))) {
-        for (int i = 0; i < FP_MAX_VDIRS; i++) {
-            if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
-            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-            if (g_vdirs[i].used && g_vdirs[i].fd == oldfd) {
-                /* close() is native: the number may now be a pipe or socket
-                 * that the slot still remembers.  Only a live identical object
-                 * may inherit the guest identity. */
-                uint64_t dev = 0, ino = 0;
-                if (vdir_fd_identity(oldfd, &dev, &ino) == 0 &&
+        /* close() is native: the number may now be a pipe or socket that the
+         * slot still remembers.  Only a live identical object may inherit the
+         * guest identity.  Identity is resolved before the lock so no fstat
+         * runs under a spinlock. */
+        uint64_t dev = 0, ino = 0;
+        if (vdir_fd_identity(oldfd, &dev, &ino) == 0) {
+            for (int i = 0; i < FP_MAX_VDIRS; i++) {
+                if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
+                while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+                if (g_vdirs[i].used && g_vdirs[i].fd == oldfd &&
                     dev == g_vdirs[i].dev && ino == g_vdirs[i].ino) {
                     fp_strcpy(guest, g_vdirs[i].guest);
                     syn = g_vdirs[i].synthetic;
                     found = 1;
                 }
+                __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+                break;
             }
-            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-            break;
         }
     }
     if (found) vdir_register(newfd, guest, syn);
@@ -815,69 +819,89 @@ static int fake_gid_in_set(uint32_t v) {
 static long fake_setuid(long uid) {
     uint32_t u = (uint32_t)uid;
     if (u == 0xffffffffU) return -FP_EINVAL;
-    if (g_state.euid != 0 && u != g_state.uid && u != g_state.suid) return -FP_EPERM;
-    g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = u;
+    if (g_state.euid == 0) {
+        g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = u;
+        return 0;
+    }
+    /* Unprivileged setuid() may only switch the effective id, and only to
+     * the real or saved id. */
+    if (u != g_state.uid && u != g_state.suid) return -FP_EPERM;
+    g_state.euid = g_state.fsuid = u;
     return 0;
 }
 
 static long fake_setgid(long gid) {
     uint32_t g = (uint32_t)gid;
     if (g == 0xffffffffU) return -FP_EINVAL;
-    if (g_state.egid != 0 && g != g_state.gid && g != g_state.sgid) return -FP_EPERM;
-    g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = g;
+    if (g_state.egid == 0) {
+        g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = g;
+        return 0;
+    }
+    if (g != g_state.gid && g != g_state.sgid) return -FP_EPERM;
+    g_state.egid = g_state.fsgid = g;
     return 0;
 }
 
 static long fake_setreuid(long ruid, long euid) {
+    uint32_t ru = (uint32_t)ruid;
+    uint32_t eu = (uint32_t)euid;
     if (g_state.euid != 0 &&
-        ((ruid != -1 && !fake_uid_in_set((uint32_t)ruid)) ||
-         (euid != -1 && !fake_uid_in_set((uint32_t)euid))))
+        ((ru != 0xffffffffU && !fake_uid_in_set(ru)) ||
+         (eu != 0xffffffffU && !fake_uid_in_set(eu))))
         return -FP_EPERM;
-    if (ruid != -1) g_state.uid = (uint32_t)ruid;
-    if (euid != -1) g_state.euid = g_state.fsuid = (uint32_t)euid;
+    if (ru != 0xffffffffU) g_state.uid = ru;
+    if (eu != 0xffffffffU) g_state.euid = g_state.fsuid = eu;
     g_state.suid = g_state.euid;   /* saved id follows the new effective id */
     return 0;
 }
 
 static long fake_setregid(long rgid, long egid) {
+    uint32_t rg = (uint32_t)rgid;
+    uint32_t eg = (uint32_t)egid;
     if (g_state.egid != 0 &&
-        ((rgid != -1 && !fake_gid_in_set((uint32_t)rgid)) ||
-         (egid != -1 && !fake_gid_in_set((uint32_t)egid))))
+        ((rg != 0xffffffffU && !fake_gid_in_set(rg)) ||
+         (eg != 0xffffffffU && !fake_gid_in_set(eg))))
         return -FP_EPERM;
-    if (rgid != -1) g_state.gid = (uint32_t)rgid;
-    if (egid != -1) g_state.egid = g_state.fsgid = (uint32_t)egid;
+    if (rg != 0xffffffffU) g_state.gid = rg;
+    if (eg != 0xffffffffU) g_state.egid = g_state.fsgid = eg;
     g_state.sgid = g_state.egid;
     return 0;
 }
 
 static long fake_setresuid(long ruid, long euid, long suid) {
+    uint32_t ru = (uint32_t)ruid;
+    uint32_t eu = (uint32_t)euid;
+    uint32_t su = (uint32_t)suid;
     if (g_state.euid != 0 &&
-        ((ruid != -1 && !fake_uid_in_set((uint32_t)ruid)) ||
-         (euid != -1 && !fake_uid_in_set((uint32_t)euid)) ||
-         (suid != -1 && !fake_uid_in_set((uint32_t)suid))))
+        ((ru != 0xffffffffU && !fake_uid_in_set(ru)) ||
+         (eu != 0xffffffffU && !fake_uid_in_set(eu)) ||
+         (su != 0xffffffffU && !fake_uid_in_set(su))))
         return -FP_EPERM;
-    if (ruid != -1) g_state.uid = (uint32_t)ruid;
-    if (euid != -1) g_state.euid = g_state.fsuid = (uint32_t)euid;
-    if (suid != -1) g_state.suid = (uint32_t)suid;
+    if (ru != 0xffffffffU) g_state.uid = ru;
+    if (eu != 0xffffffffU) g_state.euid = g_state.fsuid = eu;
+    if (su != 0xffffffffU) g_state.suid = su;
     return 0;
 }
 
 static long fake_setresgid(long rgid, long egid, long sgid) {
+    uint32_t rg = (uint32_t)rgid;
+    uint32_t eg = (uint32_t)egid;
+    uint32_t sg = (uint32_t)sgid;
     if (g_state.egid != 0 &&
-        ((rgid != -1 && !fake_gid_in_set((uint32_t)rgid)) ||
-         (egid != -1 && !fake_gid_in_set((uint32_t)egid)) ||
-         (sgid != -1 && !fake_gid_in_set((uint32_t)sgid))))
+        ((rg != 0xffffffffU && !fake_gid_in_set(rg)) ||
+         (eg != 0xffffffffU && !fake_gid_in_set(eg)) ||
+         (sg != 0xffffffffU && !fake_gid_in_set(sg))))
         return -FP_EPERM;
-    if (rgid != -1) g_state.gid = (uint32_t)rgid;
-    if (egid != -1) g_state.egid = g_state.fsgid = (uint32_t)egid;
-    if (sgid != -1) g_state.sgid = (uint32_t)sgid;
+    if (rg != 0xffffffffU) g_state.gid = rg;
+    if (eg != 0xffffffffU) g_state.egid = g_state.fsgid = eg;
+    if (sg != 0xffffffffU) g_state.sgid = sg;
     return 0;
 }
 
 static long fake_setfsuid(long uid) {
     uint32_t prev = g_state.fsuid;
     uint32_t u = (uint32_t)uid;
-    if (u != prev && (g_state.euid == 0 || fake_uid_in_set(u)))
+    if (u != 0xffffffffU && u != prev && (g_state.euid == 0 || fake_uid_in_set(u)))
         g_state.fsuid = u;
     return (long)prev;   /* setfsuid reports the previous id, never an error */
 }
@@ -885,7 +909,7 @@ static long fake_setfsuid(long uid) {
 static long fake_setfsgid(long gid) {
     uint32_t prev = g_state.fsgid;
     uint32_t g = (uint32_t)gid;
-    if (g != prev && (g_state.egid == 0 || fake_gid_in_set(g)))
+    if (g != 0xffffffffU && g != prev && (g_state.egid == 0 || fake_gid_in_set(g)))
         g_state.fsgid = g;
     return (long)prev;
 }
@@ -1092,8 +1116,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return 0;
     case FP_NR_getgroups:
         if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
-        if ((long)a0 < 0) return -FP_EINVAL;
-        if (a0 == 0) return 1;
+        {
+            int gidsetsize = (int)a0;
+            if (gidsetsize < 0) return -FP_EINVAL;
+            if (gidsetsize == 0) return 1;
+        }
         if (!a1) return -FP_EFAULT;
         *(uint32_t *)a1 = g_state.gid;
         return 1;
@@ -1769,7 +1796,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
                         (long)s->host1, FP_PATH_MAX - 1);
-        if (n < 0) { res = n; break; }
+        if (n < 0) {
+            /* A closed fd has no /proc entry: report EBADF like fchdir(2),
+             * but only pay for the extra check on this rare path. */
+            if (n == -FP_ENOENT && fp_sc2(FP_NR_fcntl, a0, FP_F_GETFD) < 0)
+                res = -FP_EBADF;
+            else
+                res = n;
+            break;
+        }
         s->host1[n] = '\0';
         /* Only a guest-visible directory may become the cwd: a raw host path
          * leaking through a dirfd would escape the rootfs view. */
@@ -1856,15 +1891,30 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_recvmsg: {
         /* The kernel fills msg_name and any SCM_RIGHTS fds: both are host
          * artifacts that must be rewritten/forgotten before the guest sees
-         * them. */
+         * them.  A pathname AF_UNIX msg_name is detranslated; abstract
+         * addresses pass through unchanged.  Capture the guest buffer
+         * capacity first; after the call msg_namelen is the kernel's address
+         * length, not the capacity. */
         struct fp_msghdr *umsg = (struct fp_msghdr *)a1;
+        uint32_t ncap = (umsg && umsg->msg_name) ? umsg->msg_namelen : 0;
         long r = fp_sc3(FP_NR_recvmsg, a0, a1, a2);
         if (r >= 0 && umsg) {
             sock_rights_forget(umsg);
-            if (umsg->msg_name && umsg->msg_namelen > 2) {
-                uint32_t nlen = umsg->msg_namelen;
-                unix_sock_addr_to_guest((struct fp_sockaddr_un *)umsg->msg_name, &nlen, s);
-                umsg->msg_namelen = nlen;
+            if (umsg->msg_name && umsg->msg_namelen > 2 && ncap > 2) {
+                uint32_t orig_klen = umsg->msg_namelen;
+                struct fp_sockaddr_un kaddr;
+                uint32_t cap = ncap < sizeof(kaddr) ? ncap : (uint32_t)sizeof(kaddr);
+                uint32_t copy_in = orig_klen < cap ? orig_klen : cap;
+                uint32_t nlen = copy_in;
+                fp_memset(&kaddr, 0, sizeof(kaddr));
+                fp_memcpy(&kaddr, umsg->msg_name, copy_in);
+                unix_sock_addr_to_guest(&kaddr, &nlen, s);
+                uint32_t cpy = nlen < ncap ? nlen : ncap;
+                fp_memcpy(umsg->msg_name, &kaddr, cpy);
+                /* Never accept a length derived from a truncated source. */
+                umsg->msg_namelen =
+                    (kaddr.sun_family == 1 && kaddr.sun_path[0] != '\0' &&
+                     orig_klen <= ncap) ? nlen : orig_klen;
             }
         }
         res = r;
