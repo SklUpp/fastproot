@@ -32,15 +32,19 @@ static void die(const char *msg) {
     exit(127);
 }
 
+static void trim_trailing_slashes(char *s) {
+    size_t n = strlen(s);
+    while (n > 1 && s[n - 1] == '/') s[--n] = '\0';
+}
+
 static void normalize_path(const char *in, char *out, size_t out_sz) {
     char tmp[PATH_MAX];
     if (realpath(in, tmp) != NULL) {
         snprintf(out, out_sz, "%s", tmp);
-        return;
+    } else {
+        snprintf(out, out_sz, "%s", in);
+        trim_trailing_slashes(out);
     }
-    snprintf(out, out_sz, "%s", in);
-    size_t n = strlen(out);
-    while (n > 1 && out[n - 1] == '/') out[--n] = '\0';
 }
 
 static void normalize_guest_path(const char *in, char *out, size_t out_sz) {
@@ -49,8 +53,7 @@ static void normalize_guest_path(const char *in, char *out, size_t out_sz) {
     } else {
         snprintf(out, out_sz, "%s", in);
     }
-    size_t n = strlen(out);
-    while (n > 1 && out[n - 1] == '/') out[--n] = '\0';
+    trim_trailing_slashes(out);
 }
 
 static int cmp_bind_desc(const void *a, const void *b) {
@@ -141,7 +144,13 @@ static int install_seccomp(const FpConfig *cfg) {
     int traced[128];
     int n_traced = 0;
 
-    #define ADD_NR(x) traced[n_traced++] = (x)
+    #define ADD_NR(x) do { \
+        if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) { \
+            fprintf(stderr, "fastproot: traced syscall table overflow\n"); \
+            return -1; \
+        } \
+        traced[n_traced++] = (x); \
+    } while (0)
     ADD_NR(FP_NR_newfstatat);
     ADD_NR(FP_NR_openat);
     ADD_NR(FP_NR_statx);
@@ -181,6 +190,9 @@ static int install_seccomp(const FpConfig *cfg) {
     ADD_NR(FP_NR_bind);
     ADD_NR(FP_NR_connect);
     ADD_NR(FP_NR_sendmsg);
+    ADD_NR(FP_NR_accept);
+    ADD_NR(FP_NR_accept4);
+    ADD_NR(FP_NR_recvmsg);
     ADD_NR(FP_NR_getsockname);
     ADD_NR(FP_NR_getpeername);
     ADD_NR(FP_NR_rt_sigprocmask);
@@ -195,6 +207,23 @@ static int install_seccomp(const FpConfig *cfg) {
     ADD_NR(FP_NR_get_robust_list);
     ADD_NR(FP_NR_open_tree);
     ADD_NR(FP_NR_clone3);
+    ADD_NR(FP_NR_io_uring_setup);
+    ADD_NR(FP_NR_io_uring_enter);
+    ADD_NR(FP_NR_io_uring_register);
+    ADD_NR(FP_NR_name_to_handle_at);
+    ADD_NR(FP_NR_open_by_handle_at);
+    ADD_NR(FP_NR_mount);
+    ADD_NR(FP_NR_umount2);
+    ADD_NR(FP_NR_pivot_root);
+    ADD_NR(FP_NR_move_mount);
+    ADD_NR(FP_NR_fsopen);
+    ADD_NR(FP_NR_fsconfig);
+    ADD_NR(FP_NR_fsmount);
+    ADD_NR(FP_NR_fspick);
+    ADD_NR(FP_NR_mount_setattr);
+    ADD_NR(FP_NR_unshare);
+    ADD_NR(FP_NR_setns);
+    ADD_NR(FP_NR_fanotify_mark);
 
     if (cfg->compat_uname) {
         ADD_NR(FP_NR_uname);
@@ -231,37 +260,20 @@ static int install_seccomp(const FpConfig *cfg) {
     /* 3: Load syscall nr */
     bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, nr));
 
-    int early_exec_insns = cfg->svc_patch ? 11 : 0;
     int early_sendto_insns = 6;
     int early_clone_insns = 8;
     int early_fcntl_insns = 5;
     int prctl_insns = 6;
-    /* Distance from start of early_exec to ret_allow */
-    int after_fast_to_allow = early_exec_insns + early_sendto_insns + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns;
+    /* Distance from the first fast_allow insn to ret_allow */
+    int after_fast_to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns;
+    if (after_fast_to_allow + n_fast_allow - 1 > 255) {
+        fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+        return -1;
+    }
     /* Hot native Tier 0 allow list (early exit in <=15 insns) */
     for (int i = 0; i < n_fast_allow; i++) {
         int rem = n_fast_allow - 1 - i;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(rem + after_fast_to_allow), 0, (uint32_t)fast_allow[i]);
-    }
-
-    /* Early mmap/mprotect check: if !(prot & PROT_EXEC), jump straight to ret_allow */
-    if (cfg->svc_patch) {
-        uint32_t ghi = (uint32_t)(cfg->gate_addr >> 32);
-        uint32_t glo = (uint32_t)(cfg->gate_addr & 0xffffffffU);
-        int to_allow_from_3 = 7 + early_sendto_insns + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns;
-        int to_allow_from_9 = 1 + early_sendto_insns + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns;
-        int to_gate_from_10 = early_sendto_insns + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns + 1;
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, FP_NR_mmap);          /* 0 */
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 9, FP_NR_mprotect);      /* 1 -> early_sendto */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[2])); /* 2 */
-        bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, 0, (uint8_t)to_allow_from_3, FP_PROT_EXEC); /* 3 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]) + 4); /* 4 */
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, ghi);                 /* 5 -> 10 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));     /* 6 */
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, glo);                 /* 7 -> 10 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));     /* 8 */
-        bpf_emit(&b, BPF_JMP | BPF_JGT | BPF_K, 0, (uint8_t)to_allow_from_9, 65536);              /* 9 */
-        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate_from_10);    /* 10 -> check_gate */
     }
 
     /* Early sendto check (6 insns): if dest_addr == NULL, allow natively */
@@ -342,6 +354,27 @@ static int install_seccomp(const FpConfig *cfg) {
     return 0;
 }
 
+/* Parse strict decimal "uid" or "uid:gid"; gid defaults to uid. */
+static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
+    if (s[0] < '0' || s[0] > '9') return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long u = strtoul(s, &end, 10);
+    if (end == s || errno == ERANGE || u > UINT32_MAX) return -1;
+    unsigned long g = u;
+    if (*end == ':') {
+        const char *gs = end + 1;
+        if (gs[0] < '0' || gs[0] > '9') return -1;
+        errno = 0;
+        g = strtoul(gs, &end, 10);
+        if (end == gs || errno == ERANGE || g > UINT32_MAX) return -1;
+    }
+    if (*end != '\0') return -1;
+    *uid = (uint32_t)u;
+    *gid = (uint32_t)g;
+    return 0;
+}
+
 static void usage(void) {
     fprintf(stderr,
         "Usage: fastproot [options] [--] [command [args...]]\n"
@@ -349,6 +382,7 @@ static void usage(void) {
         "  -b, --bind=HOST[:GUEST]    Bind host path into guest\n"
         "  -w, --pwd=PATH             Initial guest working directory (default /)\n"
         "  -0, --root-id              Emulate uid/gid 0\n"
+        "  -i, --change-id=UID[:GID]  Emulate uid/gid (gid defaults to uid)\n"
         "  -k, --kernel-release=REL   Emulate uname -r\n"
         "  -L, --link2symlink         Emulate hardlinks via symlinks on EACCES/EPERM\n"
         "      --umask=MODE           Set guest initial umask (octal, e.g. 022)\n"
@@ -411,6 +445,27 @@ int main(int argc, char **argv) {
             snprintf(cli_preload, sizeof(cli_preload), "%s", arg + 10);
         } else if (strcmp(arg, "-0") == 0 || strcmp(arg, "--root-id") == 0) {
             cfg.fake_id0 = 1;
+            cfg.target_uid = 0;
+            cfg.target_gid = 0;
+        } else if (strcmp(arg, "-i") == 0 || strcmp(arg, "--change-id") == 0 ||
+                   strncmp(arg, "--change-id=", 12) == 0) {
+            const char *val;
+            if (arg[1] == 'i') {
+                val = (++i < argc) ? argv[i] : NULL;
+            } else if (arg[11] == '=') {
+                val = arg + 12;
+            } else {
+                val = (++i < argc) ? argv[i] : NULL;
+            }
+            uint32_t uid = 0, gid = 0;
+            if (!val || parse_id_spec(val, &uid, &gid) != 0) {
+                fprintf(stderr, "fastproot: invalid id spec: %s\n", val ? val : "(missing)");
+                usage();
+                return 2;
+            }
+            cfg.fake_id0 = 1;
+            cfg.target_uid = uid;
+            cfg.target_gid = gid;
         } else if (strcmp(arg, "-L") == 0 || strcmp(arg, "--link2symlink") == 0) {
             cfg.link2symlink = 1;
         } else if (strcmp(arg, "--no-svc-patch") == 0) {
@@ -420,8 +475,17 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--no-android-compat") == 0) {
             cfg.android_compat = 0;
         } else if (strncmp(arg, "--umask=", 8) == 0) {
+            const char *s = arg + 8;
+            char *end = NULL;
+            errno = 0;
+            unsigned long m = strtoul(s, &end, 8);
+            if (s[0] < '0' || s[0] > '7' || end == s || *end != '\0' ||
+                errno == ERANGE || m > 0777) {
+                fprintf(stderr, "fastproot: invalid umask: %s\n", s);
+                return 2;
+            }
             cfg.set_umask = 1;
-            cfg.guest_umask = (uint32_t)strtoul(arg + 8, NULL, 8);
+            cfg.guest_umask = (uint32_t)m;
         } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
             cfg.verbose = 1;
         } else if (strcmp(arg, "-r") == 0 || strncmp(arg, "--rootfs=", 9) == 0) {

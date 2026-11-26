@@ -60,6 +60,17 @@ int fp_svc_is_supported_nr(int nr) {
     case FP_NR_dup:
     case FP_NR_dup3:
     case FP_NR_sendmsg:
+    case FP_NR_sendto:
+    case FP_NR_recvmsg:
+    case FP_NR_accept:
+    case FP_NR_accept4:
+    case FP_NR_getsockname:
+    case FP_NR_getpeername:
+    case FP_NR_bind:
+    case FP_NR_connect:
+    case FP_NR_mknodat:
+    case FP_NR_truncate:
+    case FP_NR_brk:
     case FP_NR_close_range:
         return 1;
     default:
@@ -77,6 +88,13 @@ static int svc_movz_x8(uint32_t insn) {
 static int svc_arg_insn(uint32_t insn) {
     if (insn == 0xd503201fU) return 1; /* nop */
     if ((insn & 31U) == 8U) return 0;  /* modifies x8 */
+    /* ldp/ldpsw/ldnp: L=1 pair loads. Rt2 may also clobber x8; with
+     * writeback (pre/post-index) Rn is updated too. */
+    if ((insn & 0x3a400000U) == 0x28400000U) {
+        if (((insn >> 10) & 31U) == 8U) return 0;
+        if (((insn >> 23) & 3U) & 1U && ((insn >> 5) & 31U) == 8U) return 0;
+        return 1;
+    }
     /* mov/sxtw/uxtw/add/sub/ldr/stp/movk/movz */
     if ((insn & 0xffc00000U) == 0x29000000U ||
         (insn & 0xffc00000U) == 0xa9000000U ||
@@ -389,7 +407,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     static FpSvcCache cache_buf;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     size_t nsites = 0;
-    uint32_t cache_flags = g_cfg->fake_id0 ? 1U : 0U;
+    uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) | (2U << 8);
 
     char cache_path[FP_PATH_MAX];
     int has_cache = build_id_cache_path(load_bias, eh, cache_path, sizeof(cache_path));
