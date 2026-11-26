@@ -8,16 +8,12 @@
 /* ARM64 Linux syscall numbers */
 #define FP_NR_setxattr          5
 #define FP_NR_lsetxattr         6
-#define FP_NR_fsetxattr         7
 #define FP_NR_getxattr          8
 #define FP_NR_lgetxattr         9
-#define FP_NR_fgetxattr         10
 #define FP_NR_listxattr         11
 #define FP_NR_llistxattr        12
-#define FP_NR_flistxattr        13
 #define FP_NR_removexattr       14
 #define FP_NR_lremovexattr      15
-#define FP_NR_fremovexattr      16
 #define FP_NR_getcwd            17
 #define FP_NR_fcntl             25
 #define FP_NR_inotify_add_watch 27
@@ -29,15 +25,15 @@
 #define FP_NR_symlinkat         36
 #define FP_NR_linkat            37
 #define FP_NR_renameat          38
+#define FP_NR_umount2           39
+#define FP_NR_mount             40
+#define FP_NR_pivot_root        41
 #define FP_NR_statfs            43
-#define FP_NR_fstatfs           44
 #define FP_NR_truncate          45
-#define FP_NR_ftruncate         46
 #define FP_NR_faccessat         48
 #define FP_NR_chdir             49
 #define FP_NR_fchdir            50
 #define FP_NR_chroot            51
-#define FP_NR_fchmod            52
 #define FP_NR_fchmodat          53
 #define FP_NR_fchownat          54
 #define FP_NR_fchown            55
@@ -56,15 +52,11 @@
 #define FP_NR_newfstatat        79
 #define FP_NR_fstat             80
 #define FP_NR_utimensat         88
-#define FP_NR_exit              93
 #define FP_NR_exit_group        94
 #define FP_NR_set_robust_list   99
 #define FP_NR_get_robust_list   100
+#define FP_NR_unshare           97
 #define FP_NR_clock_gettime     113
-#define FP_NR_kill              129
-#define FP_NR_tkill             130
-#define FP_NR_tgkill            131
-#define FP_NR_sigaltstack       132
 #define FP_NR_rt_sigaction      134
 #define FP_NR_rt_sigprocmask    135
 #define FP_NR_rt_sigreturn      139
@@ -81,12 +73,8 @@
 #define FP_NR_getgroups         158
 #define FP_NR_setgroups         159
 #define FP_NR_uname             160
-#define FP_NR_sethostname       161
-#define FP_NR_setdomainname     162
-#define FP_NR_umask             166
 #define FP_NR_prctl             167
 #define FP_NR_getpid            172
-#define FP_NR_getppid           173
 #define FP_NR_getuid            174
 #define FP_NR_geteuid           175
 #define FP_NR_getgid            176
@@ -94,10 +82,17 @@
 #define FP_NR_gettid            178
 #define FP_NR_bind              200
 #define FP_NR_connect           203
+#define FP_NR_accept            202
 #define FP_NR_getsockname       204
 #define FP_NR_getpeername       205
 #define FP_NR_sendto            206
 #define FP_NR_sendmsg           211
+#define FP_NR_recvmsg           212
+#define FP_NR_accept4           242
+#define FP_NR_name_to_handle_at 264
+#define FP_NR_open_by_handle_at 265
+#define FP_NR_setns             268
+#define FP_NR_fanotify_mark     301
 #define FP_NR_brk               214
 #define FP_NR_munmap            215
 #define FP_NR_clone             220
@@ -108,11 +103,19 @@
 #define FP_NR_madvise           233
 #define FP_MADV_DONTNEED        4
 #define FP_NR_renameat2         276
-#define FP_NR_memfd_create      279
 #define FP_NR_execveat          281
 #define FP_NR_statx             291
 #define FP_NR_rseq              293
 #define FP_NR_open_tree         428
+#define FP_NR_io_uring_setup    425
+#define FP_NR_io_uring_enter    426
+#define FP_NR_io_uring_register 427
+#define FP_NR_move_mount        429
+#define FP_NR_fsopen            430
+#define FP_NR_fsconfig          431
+#define FP_NR_fsmount           432
+#define FP_NR_fspick            433
+#define FP_NR_mount_setattr     442
 #define FP_NR_clone3            435
 #define FP_NR_close_range       436
 #define FP_NR_openat2           437
@@ -120,10 +123,6 @@
 #define FP_NR_futex             98
 #define FP_NR_futex_waitv       449
 #define FP_NR_fchmodat2         452
-#define FP_NR_setxattrat        463
-#define FP_NR_getxattrat        464
-#define FP_NR_listxattrat       465
-#define FP_NR_removexattrat     466
 
 /* Errnos */
 #define FP_EPERM        1
@@ -343,6 +342,16 @@ struct fp_msghdr {
     int           msg_flags;
     int           __pad1;
 };
+
+#define FP_SOL_SOCKET 1
+#define FP_SCM_RIGHTS 1
+
+struct fp_cmsghdr {
+    size_t cmsg_len;
+    int    cmsg_level;
+    int    cmsg_type;
+};
+_Static_assert(sizeof(struct fp_cmsghdr) == 16, "cmsghdr size");
 typedef long (*fp_gate_t)(long a0, long a1, long a2, long a3, long a4, long a5, long nr);
 extern fp_gate_t g_fp_gate;
 

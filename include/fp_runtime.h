@@ -36,8 +36,6 @@ void fp_scratch_release(FpScratch *s);
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s);
-int fp_translate_path_clean(int dirfd, const char *user_path,
-                            char *host_out, char *guest_out, FpScratch *s);
 int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                            char *host_out, char *guest_out, int *special_out,
                            struct fp_stat *st_out, int *st_valid, int *st_rc,
@@ -60,6 +58,7 @@ void fp_virtual_root_set(const char *root);
 int fp_is_virtual_bind_parent(const char *guest_path);
 int fp_guest_to_host(const char *guest_path, char *host_out);
 int fp_detranslate_path(const char *host_path, char *guest_out);
+const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz);
 int fp_is_mountpoint(const char *guest_path);
 int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);

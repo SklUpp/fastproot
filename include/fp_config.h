@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define FP_MAGIC        0x46505254U /* "FPRT" */
-#define FP_VERSION      2U
+#define FP_VERSION      3U
 #define FP_PATH_MAX     4096
 #define FP_MAX_BINDS    128
 #define FP_GATE_ADDR    0x4000000000ULL
@@ -40,6 +40,8 @@ typedef struct {
     uint8_t resolv_override;
     uint32_t real_uid;
     uint32_t real_gid;
+    uint32_t target_uid;
+    uint32_t target_gid;
     uint32_t guest_umask;
     uint32_t rlim_nofile;
     char uts_release[65];
