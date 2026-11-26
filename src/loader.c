@@ -114,7 +114,7 @@ static const char *find_env_val(char *const envp[], const char *key) {
 /* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
 static int resolve_exec_target(const char *user_path, int dirfd, int search_path,
                                char *const orig_argv[], char *const envp[],
-                               char *guest_out, char *host_out,
+                               char *guest_out, char *host_out, int follow,
                                char **prefix_out, int *prefix_cnt, int *consume_argv0,
                                char *arg_pool, size_t pool_sz,
                                FpScratch *s) {
@@ -136,9 +136,10 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
                 fp_memcpy(s->scratch2, p, dlen);
                 s->scratch2[dlen] = '/';
                 fp_strcpy(s->scratch2 + dlen + 1, user_path);
-                if (fp_translate_path(FP_AT_FDCWD, s->scratch2, 1, cur_host, cur_guest, NULL, s) == 0) {
+                if (fp_translate_path(FP_AT_FDCWD, s->scratch2, follow, cur_host, cur_guest, NULL, s) == 0) {
                     struct fp_stat st;
-                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st, 0) == 0 &&
+                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st,
+                               follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0 &&
                         FP_S_ISREG(st.st_mode) &&
                         fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */) == 0) {
                         found = 1;
@@ -151,7 +152,7 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
         }
         if (!found) return -FP_ENOENT;
     } else {
-        int rc = fp_translate_path(dirfd, user_path, 1, cur_host, cur_guest, NULL, s);
+        int rc = fp_translate_path(dirfd, user_path, follow, cur_host, cur_guest, NULL, s);
         if (rc < 0) return rc;
     }
 
@@ -161,8 +162,10 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
 
     for (int depth = 0; depth < 4; depth++) {
         struct fp_stat st;
-        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st, 0);
+        int st_flags = (depth == 0 && !follow) ? FP_AT_SYMLINK_NOFOLLOW : 0;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st, st_flags);
         if (sr < 0) return (int)sr;
+        if (st_flags && FP_S_ISLNK(st.st_mode)) return -FP_ELOOP;
         if (!FP_S_ISREG(st.st_mode)) return -FP_EACCES;
         long xr = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */);
         if (xr < 0) return (int)xr;
@@ -248,26 +251,37 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
     return -FP_ELOOP;
 }
 
+/* Remove FP_PRELOAD_GUEST_PATH entries from any position of a colon-separated
+ * LD_PRELOAD value. Returns the number of entries removed and writes the
+ * remaining list (possibly empty) to out. */
+static int strip_preload_entries(const char *val, char *out, size_t out_sz) {
+    const char *pg = FP_PRELOAD_GUEST_PATH;
+    size_t pglen = fp_strlen(pg);
+    size_t o = 0;
+    int removed = 0, have = 0;
+    const char *p = val;
+    for (;;) {
+        const char *end = fp_strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : fp_strlen(p);
+        if (len == pglen && fp_strncmp(p, pg, pglen) == 0) {
+            removed++;
+        } else if (len > 0 && o + len + (have ? 1 : 0) < out_sz) {
+            if (have) out[o++] = ':';
+            fp_memcpy(out + o, p, len);
+            o += len;
+            have = 1;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    out[o] = '\0';
+    return removed;
+}
+
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags) {
     FpScratch *s = fp_scratch_acquire();
     if (!s) return -FP_ENOMEM;
-
-    char guest_target[FP_PATH_MAX];
-    char host_target[FP_PATH_MAX];
-
-    if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
-        char fdlink[48];
-        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
-        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
-                        (long)s->scratch, FP_PATH_MAX - 1);
-        if (n < 0) { fp_scratch_release(s); return n; }
-        s->scratch[n] = '\0';
-        if (fp_detranslate_path(s->scratch, guest_target) < 0)
-            fp_strcpy(guest_target, s->scratch);
-        user_path = guest_target;
-        dirfd = FP_AT_FDCWD;
-    }
 
     int argc_orig = 0;
     while (argv && argv[argc_orig]) argc_orig++;
@@ -288,12 +302,29 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     char *str_pool  = blk + ptrs_bytes;
     size_t pool_cap = sizeof(blk) - ptrs_bytes;
 
+    if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
+        char fdlink[48];
+        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                        (long)s->scratch, FP_PATH_MAX - 1);
+        if (n < 0) { fp_scratch_release(s); return n; }
+        s->scratch[n] = '\0';
+        if (fp_detranslate_path(s->scratch, s->guest2) < 0)
+            fp_strcpy(s->guest2, s->scratch);
+        /* blk is free until the argv/envp arrays are built; keep the resolved
+         * path there because fp_translate_path reuses every scratch field. */
+        fp_strcpy(blk, s->guest2);
+        user_path = blk;
+        dirfd = FP_AT_FDCWD;
+    }
+
     char *shebang_prefix[16];
     int shebang_cnt = 0;
     int consume_argv0 = 0;
     int search_path = (find_env_val(envp, "__FP_EXE") == NULL) && (g_state.guest_exe[0] == '\0');
     int rc = resolve_exec_target(user_path, dirfd, search_path, argv, envp,
-                                 guest_target, host_target,
+                                 s->guest2, s->host2,
+                                 !(flags & FP_AT_SYMLINK_NOFOLLOW),
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
                                  str_pool, pool_cap / 2, s);
     if (rc < 0) {
@@ -302,15 +333,25 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     }
     size_t pool_off = pool_cap / 2;
 
-    char cur_vroot[FP_PATH_MAX];
-    fp_virtual_root_get(cur_vroot, sizeof(cur_vroot));
-    const char *exec_guest = guest_target;
+    fp_virtual_root_get(s->host2, FP_PATH_MAX);
+    const char *cur_vroot = s->host2;
+    const char *exec_guest = s->guest2;
     if (cur_vroot[1] != '\0') {
         size_t vl = fp_strlen(cur_vroot);
-        if (fp_strncmp(guest_target, cur_vroot, vl) == 0 &&
-            (guest_target[vl] == '/' || guest_target[vl] == '\0'))
-            exec_guest = (guest_target[vl] == '\0') ? "/" : guest_target + vl;
+        if (fp_strncmp(exec_guest, cur_vroot, vl) == 0 &&
+            (exec_guest[vl] == '/' || exec_guest[vl] == '\0'))
+            exec_guest = (exec_guest[vl] == '\0') ? "/" : exec_guest + vl;
     }
+
+    /* s is released before execve: argv/envp must not reference it. */
+    size_t exec_guest_len = fp_strlen(exec_guest) + 1;
+    if (pool_off + exec_guest_len > pool_cap) {
+        fp_scratch_release(s);
+        return -FP_E2BIG;
+    }
+    fp_memcpy(str_pool + pool_off, exec_guest, exec_guest_len);
+    exec_guest = str_pool + pool_off;
+    pool_off += exec_guest_len;
 
     int na = 0;
     new_argv[na++] = g_cfg->loader_path;
@@ -324,7 +365,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         for (int i = 0; i < argc_orig; i++)
             new_argv[na++] = argv[i];
     } else {
-        new_argv[na++] = guest_target;
+        new_argv[na++] = (char *)exec_guest;
     }
     new_argv[na] = NULL;
 
@@ -366,9 +407,8 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     }
 
     char *env_cwd = str_pool + pool_off;
-    char cur_cwd[FP_PATH_MAX];
-    fp_cwd_get(cur_cwd, sizeof(cur_cwd));
-    int cl = fp_snprintf(env_cwd, pool_cap - pool_off, "__FP_CWD=%s", cur_cwd);
+    fp_cwd_get(s->scratch2, FP_PATH_MAX);
+    int cl = fp_snprintf(env_cwd, pool_cap - pool_off, "__FP_CWD=%s", s->scratch2);
     if (cl > 0 && pool_off + (size_t)cl + 1 < pool_cap) {
         new_envp[ne++] = env_cwd;
         pool_off += (size_t)cl + 1;
@@ -604,7 +644,8 @@ static int load_config(char *const envp[]) {
         }
     }
 
-    if (rd != (long)sizeof(FpConfig) || cfg->magic != FP_MAGIC)
+    if (rd != (long)sizeof(FpConfig) || cfg->magic != FP_MAGIC ||
+        cfg->version != FP_VERSION)
         return -FP_EINVAL;
 
     g_cfg = cfg;
@@ -648,6 +689,9 @@ static void init_proc_state(char *const envp[], const char *guest_target) {
             }
             g_state.uid = vals[0]; g_state.euid = g_state.fsuid = vals[1]; g_state.suid = vals[2];
             g_state.gid = vals[3]; g_state.egid = g_state.fsgid = vals[4]; g_state.sgid = vals[5];
+        } else {
+            g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = g_cfg->target_uid;
+            g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = g_cfg->target_gid;
         }
     } else {
         g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = g_cfg->real_uid;
@@ -676,17 +720,19 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                          FP_PROT_READ | FP_PROT_WRITE,
                          FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED_NOREPLACE,
                          -1, 0);
-    if (gp == (long)FP_GATE_ADDR) {
+    if (gp != (long)FP_GATE_ADDR)
+        fp_raw_sc6(FP_NR_exit_group, 126, 0, 0, 0, 0, 0);
+    {
         size_t gate_len = (size_t)(fp_gate_code_end - fp_gate_code);
         fp_memcpy((void *)gp, fp_gate_code, gate_len);
         *(uint64_t *)((char *)gp + FP_GATE_DISPATCH_OFF + 8) =
             (uint64_t)(uintptr_t)fp_preload_dispatch;
         __builtin___clear_cache((char *)gp, (char *)gp + gate_len);
         if (fp_raw_sc6(FP_NR_mprotect, (long)FP_GATE_ADDR, (long)g_page_size,
-                       FP_PROT_READ | FP_PROT_EXEC, 0, 0, 0) == 0) {
-            g_fp_gate = (fp_gate_t)FP_GATE_ADDR;
-            g_gate_addr = FP_GATE_ADDR;
-        }
+                       FP_PROT_READ | FP_PROT_EXEC, 0, 0, 0) != 0)
+            fp_raw_sc6(FP_NR_exit_group, 126, 0, 0, 0, 0, 0);
+        g_fp_gate = (fp_gate_t)FP_GATE_ADDR;
+        g_gate_addr = FP_GATE_ADDR;
     }
 
     /* 2. Arm SIGSYS handler through the gate */
@@ -721,7 +767,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     int consume_argv0 = 0;
     int search_path = (find_env_val(orig_envp, "__FP_EXE") == NULL);
     int rc = resolve_exec_target(raw_target, FP_AT_FDCWD, search_path, raw_argv, orig_envp,
-                                 canon_guest, host_target,
+                                 canon_guest, host_target, 1,
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
                                  shebang_pool, 16384, s);
     if (rc < 0) {
@@ -790,8 +836,10 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     sp_top &= ~15ULL;
 
     /* Build clean guest envp (strip internal __FP_* / FP_CFG_*) and route Tier A LD_PRELOAD */
-    int is_glibc = main_elf.has_interp && (fp_strstr(main_elf.interp, "ld-linux-aarch64") != NULL);
-    int want_preload = is_glibc && g_cfg->use_preload && g_cfg->preload_path[0];
+    int preload_abi = main_elf.has_interp &&
+        (fp_strstr(main_elf.interp, "ld-linux-aarch64") != NULL ||
+         fp_strstr(main_elf.interp, "ld-musl-aarch64") != NULL);
+    int want_preload = preload_abi && g_cfg->use_preload && g_cfg->preload_path[0];
 
     int envc = 0;
     while (orig_envp[envc]) envc++;
@@ -832,16 +880,18 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                         guest_envp[guest_envc++] = (char *)sp_top;
                     }
                 } else {
-                    if (fp_strcmp(val, FP_PRELOAD_GUEST_PATH) == 0)
-                        continue;
-                    if (fp_strncmp(val, FP_PRELOAD_GUEST_PATH ":", pglen + 1) == 0) {
-                        size_t need = 11 + fp_strlen(val + pglen + 1) + 1;
-                        sp_top -= need;
-                        char *nb = (char *)sp_top;
-                        fp_snprintf(nb, need, "LD_PRELOAD=%s", val + pglen + 1);
-                        guest_envp[guest_envc++] = nb;
-                    } else {
+                    size_t need = 11 + fp_strlen(val) + 1;
+                    sp_top -= need;
+                    char *nb = (char *)sp_top;
+                    fp_memcpy(nb, "LD_PRELOAD=", 11);
+                    int removed = strip_preload_entries(val, nb + 11, need - 11);
+                    if (removed == 0) {
+                        sp_top += need;
                         guest_envp[guest_envc++] = orig_envp[i];
+                    } else if (nb[11] == '\0') {
+                        sp_top += need;   /* variable held only our entry */
+                    } else {
+                        guest_envp[guest_envc++] = nb;
                     }
                 }
                 continue;
@@ -873,8 +923,11 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         case AT_ENTRY:  item.a_un.a_val = main_elf.entry; seen_entry = 1; break;
         case AT_BASE:   item.a_un.a_val = interp_base; seen_base = 1; break;
         case AT_EXECFN: item.a_un.a_val = (uint64_t)(uintptr_t)execfn_ptr; seen_execfn = 1; break;
-        case AT_UID: case AT_EUID: case AT_GID: case AT_EGID:
-            if (g_cfg->fake_id0) item.a_un.a_val = 0;
+        case AT_UID: case AT_EUID:
+            if (g_cfg->fake_id0) item.a_un.a_val = g_cfg->target_uid;
+            break;
+        case AT_GID: case AT_EGID:
+            if (g_cfg->fake_id0) item.a_un.a_val = g_cfg->target_gid;
             break;
         case AT_SECURE:
             item.a_un.a_val = 0;
