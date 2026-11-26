@@ -1,4 +1,7 @@
 CC ?= clang
+PREFIX ?= /usr/local
+BINDIR = $(DESTDIR)$(PREFIX)/bin
+LIBEXECDIR = $(DESTDIR)$(PREFIX)/libexec/fastproot
 CFLAGS ?= -O2 -Wall -Wextra -Iinclude
 LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack
@@ -29,6 +32,15 @@ android-jnilibs: all
 	cp -f bin/fastproot bin/jnilibs/arm64-v8a/libfastproot.so
 	cp -f bin/fastproot-loader bin/jnilibs/arm64-v8a/libfastproot_loader.so
 	cp -f bin/libfp_preload.so bin/jnilibs/arm64-v8a/libfp_preload.so
+install: all
+	install -d "$(BINDIR)" "$(LIBEXECDIR)"
+	install -m 755 bin/fastproot "$(BINDIR)/fastproot"
+	install -m 755 bin/fastproot-loader "$(LIBEXECDIR)/fastproot-loader"
+	install -m 755 bin/libfp_preload.so "$(LIBEXECDIR)/libfp_preload.so"
+
+uninstall:
+	rm -f "$(BINDIR)/fastproot" "$(LIBEXECDIR)/fastproot-loader" "$(LIBEXECDIR)/libfp_preload.so"
+	-rmdir "$(LIBEXECDIR)" 2>/dev/null || true
 
 test: all
 	bash tests/run_tests.sh
@@ -39,4 +51,4 @@ golden: all
 clean:
 	rm -rf bin
 
-.PHONY: all test golden clean android-jnilibs
+.PHONY: all install uninstall test golden clean android-jnilibs

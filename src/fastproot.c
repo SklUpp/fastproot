@@ -81,11 +81,17 @@ static void find_loader_and_preload(const char *cli_loader, const char *cli_prel
                 char *sl = strrchr(self, '/');
                 if (sl) {
                     *sl = '\0';
-                    snprintf(loader_out, lsz, "%s/fastproot-loader", self);
-                    if (access(loader_out, X_OK) != 0) {
-                        snprintf(loader_out, lsz, "%s/libfastproot_loader.so", self);
-                        if (access(loader_out, X_OK) != 0)
-                            loader_out[0] = '\0';
+                    static const char *const rels[] = {
+                        "fastproot-loader",
+                        "libfastproot_loader.so",
+                        "../libexec/fastproot/fastproot-loader",
+                    };
+                    for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]); i++) {
+                        snprintf(loader_out, lsz, "%s/%s", self, rels[i]);
+                        if (access(loader_out, X_OK) == 0) {
+                            normalize_path(loader_out, loader_out, lsz);
+                            break;
+                        }
                     }
                 }
             }
@@ -111,9 +117,23 @@ static void find_loader_and_preload(const char *cli_loader, const char *cli_prel
     if (sl) {
         *sl = '\0';
         snprintf(preload_out, psz, "%s/libfp_preload.so", tmp);
-        if (access(preload_out, R_OK) != 0)
-            preload_out[0] = '\0';
+        if (access(preload_out, R_OK) == 0) return;
     }
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (n > 0) {
+        self[n] = '\0';
+        char *ssl = strrchr(self, '/');
+        if (ssl) {
+            *ssl = '\0';
+            snprintf(preload_out, psz, "%s/../libexec/fastproot/libfp_preload.so", self);
+            if (access(preload_out, R_OK) == 0) {
+                normalize_path(preload_out, preload_out, psz);
+                return;
+            }
+        }
+    }
+    preload_out[0] = '\0';
 }
 
 /* Dynamic BPF builder so jump offsets stay exact */

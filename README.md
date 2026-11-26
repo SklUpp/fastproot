@@ -3,30 +3,108 @@
 Беc-`ptrace`, адаптивная замена `PRoot` для `aarch64` Android / Linux.
 Подробное устройство см. в [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
+## Быстрый старт в Termux
+
+1. Установка зависимостей и сборка (нужны `clang`, `make`; `patchelf` опционален):
+```sh
+pkg install -y clang make
+make -C fastproot install   # ставит fastproot в $PREFIX/bin и loader/preload в $PREFIX/libexec/fastproot
+fastproot --probe           # проверка loader, preload, FP_GATE_ADDR и seccomp (JSON)
+```
+2. Запуск уже установленного `proot-distro` rootfs (или любого распакованного `aarch64` Debian/Ubuntu/Alpine):
+```sh
+# Admin-профиль (apt, dpkg, apk — виртуальный root + link2symlink)
+fastproot -0 -L -k 6.6.0-fastproot --umask=022 \
+  -r "$PREFIX/var/lib/proot-distro/installed-rootfs/debian" -w /root /bin/bash
+
+# Dev-профиль (cargo, rustc, npm, node, python — максимальная скорость, без -0 / -L)
+fastproot -r /path/to/rootfs -b /dev -b /proc -b "$PWD:/work" -w /work /usr/bin/env cargo test
+```
+Удаление из `$PREFIX`: `make -C fastproot uninstall`.
+
+## Быстрый старт в собственном Android-приложении (`targetSdk = 28`)
+
+### Почему важно `targetSdk = 28` (`targetSdkVersion = 28`)
+- С Android 10 (API 29, `targetSdk >= 29`) SELinux запрещает `execve()` файлов из приватного хранилища приложения (`app_data_file` — `filesDir`/`cacheDir`), возвращая `EACCES`.
+- При **`targetSdk = 28`** (и `useLegacyPackaging = true` / `android:extractNativeLibs="true"`):
+  1. Сами бинарники `fastproot` лежат в `jniLibs/arm64-v8a/lib*.so` (метка SELinux `apk_data_file` в `nativeLibraryDir`, запуск разрешён на всех версиях Android).
+  2. Распакованные в `filesDir` гостевые утилиты, скрипты и собираемые пользователем бинарники (`gcc`/`cargo`/`node`/`dpkg`) не упираются в блокировку `app_data_file:execute` при прямом запуске или при передаче в `fastproot` — и работают без Termux и root.
+- **Примечание про Google Play vs локальные/sideload APK**: для Google Play (где требуется высокий `targetSdk >= 34`) `libfastproot.so` и `libfastproot_loader.so` всё равно стартуют из `nativeLibraryDir` (`useLegacyPackaging = true`), а гостевые ELF загружаются загрузчиком через `mmap`, но прямой `execve` бинарников из `filesDir` ОС заблокирует — поэтому для агентских, dev- и shell-приложений рекомендуется `targetSdk = 28`.
+
+### 1. Сборка `jniLibs` и размещение в Android-проекте
+```sh
+make -C fastproot android-jnilibs
+cp -r fastproot/bin/jnilibs/arm64-v8a app/src/main/jniLibs/
+```
+В `app/src/main/jniLibs/arm64-v8a/` должны оказаться три файла:
+- `libfastproot.so` (CLI-лаунчер и `seccomp`-супервизор; без `RUNPATH` на Termux)
+- `libfastproot_loader.so` (`static-pie` ELF-загрузчик, 0 `DT_NEEDED`)
+- `libfp_preload.so` (Tier A `LD_PRELOAD` для `glibc` и `musl`, 0 `DT_NEEDED`)
+
+### 2. Конфигурация Gradle и Manifest
+```kotlin
+// app/build.gradle.kts
+android {
+    defaultConfig {
+        targetSdk = 28
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+    }
+}
+```
+```xml
+<!-- AndroidManifest.xml -->
+<application android:extractNativeLibs="true" ...>
+```
+
+### 3. Preflight (`--probe`) и запуск из Kotlin / Rust
+Обязательных `-b /dev -b /proc` передавать не нужно: виртуальные `/dev/{null,zero,full,urandom,random,tty,ptmx,pts/*,fd,stdin,stdout,stderr}`, `/proc/{self/*,thread-self/*,<pid>/*,sys/*,cpuinfo,meminfo,...}`, `/linkerconfig/ld.config.txt` и `/etc/resolv.conf` поднимаются автоматически.
+
+```kotlin
+// Kotlin (preflight + запуск гостя без Termux)
+val fp = File(context.applicationInfo.nativeLibraryDir, "libfastproot.so").absolutePath
+val probe = ProcessBuilder(fp, "--probe").start()
+
+val pb = ProcessBuilder(
+    fp, "-0", "-L", "-k", "6.6.0-fastproot", "--umask=022",
+    "-r", rootfsDir.absolutePath, "-w", "/root",
+    "/bin/sh", "-c", "id && uname -r"
+)
+pb.environment().apply {
+    put("FP_TMP_DIR", context.cacheDir.absolutePath) // кэш .fp-svc-* и сокеты/shm
+    put("FP_DNS", "1.1.1.1 8.8.8.8")                 // DNS из ConnectivityManager
+    put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+}
+val proc = pb.start()
+```
+```rust
+// Rust (tokio::process::Command или std::process::Command в io.ag)
+let mut cmd = std::process::Command::new(native_lib_dir.join("libfastproot.so"));
+cmd.args(["-0", "-L", "--umask=022", "-r", rootfs_path, "-w", "/work", "/bin/sh", "-c", cmdline])
+   .env("FP_TMP_DIR", cache_dir)
+   .env("FP_DNS", dns_list)
+   .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+```
+- Сигналы `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGWINCH` пробрасываются гостю, в дочернем процессе выставлен `PR_SET_PDEATHSIG(SIGKILL)`, временные файлы `.fp-{cfg,ldcfg,resolv,shm}-*` удаляются при отмене.
+
 ## Сборка и тесты
 
 ```sh
-make -C fastproot
-make -C fastproot android-jnilibs
-make -C fastproot test
-make -C fastproot golden
+make -C fastproot                 # бинарники в fastproot/bin/
+make -C fastproot install         # установка в $PREFIX/bin и $PREFIX/libexec/fastproot
+make -C fastproot android-jnilibs # раскладка bin/jnilibs/arm64-v8a/lib*.so для APK
+make -C fastproot test            # быстрый набор (static, sockets, Alpine, Debian, node, cargo)
+make -C fastproot golden          # полный golden-прогон + бенчмарки vs proot
 ```
 Артефакты:
 - `fastproot/bin/fastproot` — CLI-лаунчер и установщик `seccomp` BPF.
 - `fastproot/bin/fastproot-loader` — freestanding `static-pie` ELF-загрузчик и диспетчер (без зависимостей от `libc`).
 - `fastproot/bin/libfp_preload.so` — freestanding Tier A `LD_PRELOAD`-библиотека для `glibc` и `musl` (автоматически подключается/снимается `fastproot-loader` по `PT_INTERP`).
 - `fastproot/bin/jnilibs/arm64-v8a/{libfastproot.so,libfastproot_loader.so,libfp_preload.so}` — готовая раскладка для Android APK (`nativeLibraryDir`, без `RUNPATH` на Termux).
-## Запуск
 
-```sh
-# Dev-профиль (cargo, rustc, npm, node, python — максимальная скорость, без -0 / -L)
-fastproot -r /path/to/rootfs -b /dev -b /proc -w /work /usr/bin/env cargo test
-
-# Admin-профиль (apt / dpkg)
-fastproot -0 -L -k 6.6.0-fastproot --umask=022 -r /path/to/rootfs -b /dev -b /proc -w /root /bin/bash
-```
-
-Поддерживаемые опции:
+## Опции CLI
 - `-r, --rootfs=PATH` — корень гостевой ФС (по умолчанию `/`)
 - `-b, --bind=HOST[:GUEST]` — bind-маунт каталога/файла хоста в гостя (отсутствующие промежуточные каталоги в `rootfs` синтезируются автоматически)
 - `-w, --pwd=PATH` — стартовый рабочий каталог внутри гостя
@@ -42,19 +120,13 @@ fastproot -0 -L -k 6.6.0-fastproot --umask=022 -r /path/to/rootfs -b /dev -b /pr
 - `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`) для старта Android-агента
 - `--version`, `-v, --verbose`, `-h, --help`
 
-## Интеграция в Android APK (Rust agent `io.ag`)
-- Упаковка в `jniLibs/arm64-v8a/` (`useLegacyPackaging = true`): `libfastproot.so` + `libfastproot_loader.so` + `libfp_preload.so` (в `nativeLibraryDir`, метка SELinux `apk_data_file`, `execve` работает на всех API).
-- Переменные среды для Rust-супервизора: `FP_TMP_DIR` / `PROOT_TMP_DIR` (кэш и временные файлы, без зависимости от `/data/data/com.termux`), `FP_DNS` / `FP_RESOLV_CONF` (DNS-серверы из Kotlin `ConnectivityManager`).
-- Работает без обязательных `-b /dev -b /proc` (авто-фолбэк `/dev/{null,zero,full,urandom,random,tty,ptmx,pts/*,fd,stdin,stdout,stderr}` и `/proc/{self/*,thread-self/*,<pid>/*,sys/*,cpuinfo,meminfo,...}`).
-- Проброс `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGWINCH` в гостя + `PR_SET_PDEATHSIG(SIGKILL)` + очистка временных файлов при отмене хода.
-
 ## Проверенные возможности и замеры (`aarch64`, Android Linux `5.4.147`)
 - **Золотой набор (`make -C fastproot golden`)**:
-  - `20,000 × stat()`: `proot 961.33 ms` → `fastproot 57.75 ms` (`--no-svc-patch 59.28 ms`)
-  - `20,000 × stat(ENOENT)`: `proot 850.49 ms` → `fastproot 53.16 ms` (`--no-svc-patch 57.44 ms`)
-  - `20,000 × open()+close()`: `proot 2335.43 ms` → `fastproot 88.88 ms` (`--no-svc-patch 87.36 ms`)
-  - `find /usr` в Debian (`6,038` записей): `proot 392 ms` → `fastproot 72 ms` (`--no-preload 64 ms`; `make test`: `proot 876 ms` → `fastproot 60 ms`)
-  - `cargo test` (2 крейта + `build.rs`, cold / noop): `proot 1422 ms / 253 ms` → `fastproot 1013 ms / 163 ms`
+  - `20,000 × stat()`: `proot 961.33 ms` → `fastproot 58.88 ms` (`--no-svc-patch 60.84 ms`)
+  - `20,000 × stat(ENOENT)`: `proot 1079.94 ms` → `fastproot 57.90 ms` (`--no-svc-patch 54.25 ms`)
+  - `20,000 × open()+close()`: `proot 1942.86 ms` → `fastproot 82.95 ms` (`--no-svc-patch 82.90 ms`)
+  - `find /usr` в Debian (`6,038` записей): `proot 418 ms` → `fastproot 57 ms` (`--no-preload 58 ms`; `make test`: `proot 790 ms` → `fastproot 55 ms`)
+  - `cargo test` (2 крейта + `build.rs`, cold / noop): `proot 1628 ms / 287 ms` → `fastproot 1071 ms / 165 ms`
   - `Android APK jniLibs`: `--probe`, zero-bind `/dev` + `/proc/<pid>` + `FP_DNS`, `SIGTERM` без утечки временных файлов
   - `Alpine (musl)` + `Debian Trixie (glibc)`: Tier A `LD_PRELOAD` для `glibc` и `musl` (`ld-musl-aarch64`), `accept4`/`recvmsg` (`SCM_RIGHTS` + `AF_UNIX`), `-i uid[:gid]`, fail-closed блок (`io_uring_*`, `mount`, `unshare`, `setns`, `open_by_handle_at`, `fanotify_mark`), `_FORTIFY_SOURCE=2` (`__readlink_chk`/`__readlinkat_chk`/`__getcwd_chk`).
   - `rust-agent` паттерны: `l2s` + `open(O_NOFOLLOW)` + `renameat2(RENAME_NOREPLACE)` + `fcntl(F_DUPFD_CLOEXEC)` + 4-thread `fork()+setsid()+execve()`, 8-поточный walk+read по `/data/data/com.termux/files/home/rust-agent` (`200` dirs / `1,172` files): `proot 429.87 ms` → `fastproot 16.06 ms` (**26.8×**), `cargo metadata`: `114 ms` (`native 86 ms`, `proot 127 ms`)

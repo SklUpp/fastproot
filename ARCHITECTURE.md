@@ -102,10 +102,10 @@ fastproot-loader (static PIE, -nostdlib, без зависимости от glib
 
 ## 7. Интеграция в единое Android-приложение (Rust Agent `io.ag`)
 
-1. **Упаковка `jniLibs/arm64-v8a/` (`make -C fastproot android-jnilibs`)**:
+1. **Упаковка `jniLibs/arm64-v8a/` (`make -C fastproot android-jnilibs`) и `targetSdk = 28`**:
    - `libfastproot.so`, `libfastproot_loader.so`, `libfp_preload.so` без `RUNPATH` на Termux (`libc.so` + `libdl.so` только для `libfastproot.so`; 0 `DT_NEEDED` для loader/preload).
-   - `libfastproot.so` ищет `libfastproot_loader.so` рядом с `/proc/self/exe` (в `ApplicationInfo.nativeLibraryDir`, `apk_data_file`), либо через `--loader=`/`FASTPROOT_LOADER`.
-2. **Preflight-проверка и супервизия из Rust (`tokio::process` / `process-wrap` / `portable-pty`)**:
+   - `libfastproot.so` ищет `libfastproot_loader.so` / `fastproot-loader` рядом с `/proc/self/exe` (в `ApplicationInfo.nativeLibraryDir`, `apk_data_file`), в `../libexec/fastproot/` (после `make install` в Termux), либо через `--loader=` / `FASTPROOT_LOADER`.
+   - В `build.gradle.kts` рекомендуется `targetSdk = 28` и `jniLibs.useLegacyPackaging = true` (`android:extractNativeLibs="true"`): на Android 10+ (`targetSdk >= 29`) SELinux запрещает `execve` бинарников из `app_data_file` (`filesDir`/`cacheDir`), тогда как при `targetSdk = 28` распакованный rootfs и пользовательские инструменты работают без `EACCES`.
    - `libfastproot.so --probe` проверяет loader, preload, `FP_GATE_ADDR` и `seccomp` (в форкнутом процессе) и отдаёт JSON.
    - `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGWINCH` пробрасываются гостю, `SIGTTOU`/`SIGTTIN` игнорируются в родителе, в ребёнке ставится `PR_SET_PDEATHSIG(SIGKILL)` (нет зомби даже при `SIGKILL` на лаунчер), временные файлы (`.fp-cfg-*`, `.fp-ldcfg-*`, `.fp-resolv-*`, `.fp-shm-*`) удаляются при выходе; кэш `.fp-svc-*` сохраняется в `FP_TMP_DIR`.
 3. **Среда Android-приложения без Termux**:
