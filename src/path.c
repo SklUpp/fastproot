@@ -79,8 +79,10 @@ void fp_locks_reset_after_fork(void) {
         /* A writer was mid-copy and its thread does not exist in the child: the
          * lock can never be released here, so repair the buffer directly (a CAS
          * would spin forever) and publish it with an even sequence. */
-        char host[FP_PATH_MAX];
-        char guest[FP_PATH_MAX];
+        /* The child is single-threaded after fork, so shared COW buffers are
+         * safe here and keep 2*FP_PATH_MAX off the child's stack. */
+        static char host[FP_PATH_MAX];
+        static char guest[FP_PATH_MAX];
         long n = fp_sc3(FP_NR_getcwd, (long)host, sizeof(host), 0);
         /* fork() does not change the host cwd, so it is a valid source. */
         if (n > 0 && fp_detranslate_path(host, guest) == 0) {
@@ -231,7 +233,7 @@ int fp_is_mountpoint(const char *guest_path) {
  * guest path for it and NULL otherwise; never returns a host-only path, so the
  * caller can keep walking components (which clamps ".." and keeps the
  * /proc/<pid>/root guard). */
-static const char *compat_guest_for_host(const char *h, char *out, size_t out_sz) {
+const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz) {
     static const char *const idents[] = { "/proc", "/dev", "/sys", "/apex", "/linkerconfig" };
     size_t hl = fp_strlen(h);
     for (size_t i = 0; i < sizeof(idents) / sizeof(idents[0]); i++) {
@@ -296,6 +298,12 @@ int fp_is_virtual_bind_parent(const char *guest_path) {
 
 static int g_host_shm_ok = -1;
 
+/* "/dev/shm" itself or a descendant: the only guest prefix whose host side is
+ * overridden wholesale when the host has no usable /dev/shm. */
+static int is_guest_dev_shm(const char *p) {
+    return fp_strncmp(p, "/dev/shm", 8) == 0 && (p[8] == '\0' || p[8] == '/');
+}
+
 int fp_guest_to_host(const char *guest_path, char *host_out) {
     size_t glen = fp_strlen(guest_path);
     uint32_t matched_glen = 0;
@@ -330,7 +338,7 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
         }
     }
     if (g_cfg->android_compat && g_cfg->shm_dir[0] && matched_glen < 8 &&
-        path_is_prefix("/dev/shm", 8, guest_path, glen)) {
+        is_guest_dev_shm(guest_path)) {
         int ok = __atomic_load_n(&g_host_shm_ok, __ATOMIC_RELAXED);
         if (ok < 0) {
             char base[FP_PATH_MAX];
@@ -635,6 +643,43 @@ static int parse_proc_pid(const char *seg, long my_pid) {
     return v == my_pid;
 }
 
+/* Compact a clean-path candidate into `out`, appended to `prefix` (the guest
+ * cwd, or NULL for an absolute input).  Returns the resulting length, or 0 when
+ * the path is unusable (trailing '/', embedded "..", overflow): the caller then
+ * falls back to the component walker. */
+static size_t compact_path(const char *prefix, const char *user_path, char *out) {
+    size_t pos = 0;
+    if (prefix) {
+        pos = fp_strlen(prefix);
+        if (pos == 1 && prefix[0] == '/') pos = 0;
+        if (pos >= FP_PATH_MAX) return 0;
+        if (prefix != out) fp_memcpy(out, prefix, pos);
+    }
+    const char *q = user_path;
+    while (*q) {
+        while (*q == '/') q++;
+        if (*q == '\0') return 0;
+        const char *sl = fp_strchr(q, '/');
+        size_t clen = sl ? (size_t)(sl - q) : fp_strlen(q);
+        if (clen == 1 && q[0] == '.') {
+            if (!sl) return 0;
+            q = sl + 1;
+            continue;
+        }
+        if (clen == 2 && q[0] == '.' && q[1] == '.') return 0;
+        if (pos + 1 + clen >= FP_PATH_MAX) return 0;
+        out[pos++] = '/';
+        fp_memcpy(out + pos, q, clen);
+        pos += clen;
+        if (!sl) break;
+        q = sl + 1;
+        if (*q == '\0') return 0;
+    }
+    if (pos == 0) return 0;
+    out[pos] = '\0';
+    return pos;
+}
+
 /* Check if path is clean (no '.', '..', '//', or '/proc') and try fast parent
  * verification via lock-free dircache or single O_PATH open.
  */
@@ -653,30 +698,7 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     if (user_path[0] != '/') {
         if (dirfd != FP_AT_FDCWD) return 0;
         fp_cwd_get(s->scratch2, FP_PATH_MAX);
-        size_t pos = fp_strlen(s->scratch2);
-        if (pos == 1 && s->scratch2[0] == '/') pos = 0;
-        const char *q = user_path;
-        while (*q) {
-            while (*q == '/') q++;
-            if (*q == '\0') return 0;
-            const char *sl = fp_strchr(q, '/');
-            size_t clen = sl ? (size_t)(sl - q) : fp_strlen(q);
-            if (clen == 1 && q[0] == '.') {
-                if (!sl) return 0;
-                q = sl + 1;
-                continue;
-            }
-            if (clen == 2 && q[0] == '.' && q[1] == '.') return 0;
-            if (pos + 1 + clen >= FP_PATH_MAX) return 0;
-            s->scratch2[pos++] = '/';
-            fp_memcpy(s->scratch2 + pos, q, clen);
-            pos += clen;
-            if (!sl) break;
-            q = sl + 1;
-            if (*q == '\0') return 0;
-        }
-        if (pos == 0) return 0;
-        s->scratch2[pos] = '\0';
+        if (!compact_path(s->scratch2, user_path, s->scratch2)) return 0;
         full_guest = s->scratch2;
     } else {
         int has_dup = 0;
@@ -691,29 +713,7 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
             p = sl + 1;
         }
         if (has_dup) {
-            size_t pos = 0;
-            const char *q = user_path + 1;
-            while (*q) {
-                while (*q == '/') q++;
-                if (*q == '\0') return 0;
-                const char *sl = fp_strchr(q, '/');
-                size_t clen = sl ? (size_t)(sl - q) : fp_strlen(q);
-                if (clen == 1 && q[0] == '.') {
-                    if (!sl) return 0;
-                    q = sl + 1;
-                    continue;
-                }
-                if (clen == 2 && q[0] == '.' && q[1] == '.') return 0;
-                if (pos + 1 + clen >= FP_PATH_MAX) return 0;
-                s->scratch2[pos++] = '/';
-                fp_memcpy(s->scratch2 + pos, q, clen);
-                pos += clen;
-                if (!sl) break;
-                q = sl + 1;
-                if (*q == '\0') return 0;
-            }
-            if (pos == 0) return 0;
-            s->scratch2[pos] = '\0';
+            if (!compact_path(NULL, user_path, s->scratch2)) return 0;
             full_guest = s->scratch2;
         }
     }
@@ -768,7 +768,7 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
                   !(g_cfg->android_compat &&
                     (fp_strcmp(full_guest, "/linkerconfig/ld.config.txt") == 0 ||
                      fp_strcmp(full_guest, "/etc/resolv.conf") == 0 ||
-                     fp_strncmp(full_guest, "/dev/shm", 8) == 0));
+                     is_guest_dev_shm(full_guest)));
     if (g_cfg->android_compat && g_cfg->resolv_override &&
         fp_strcmp(full_guest, "/etc/resolv.conf") == 0)
         return 0;
@@ -784,7 +784,7 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
                 r = fp_sc4(FP_NR_newfstatat, pfd, (long)(last_slash + 1),
                            (long)dst, FP_AT_SYMLINK_NOFOLLOW);
                 fp_fdcache_release(pslot);
-                if (r == -FP_EBADF) {
+                if (r == -FP_EBADF || r == -FP_ENOTDIR) {
                     fdcache_invalidate_slot(pslot);
                 } else {
                     used_pin = 1;
@@ -844,11 +844,6 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
         return 0;
     return try_fast_clean(dirfd, user_path, 0, host_out, guest_out,
                           NULL, NULL, NULL, pinned_dirfd, pinned_slot, base_out, s);
-}
-
-int fp_translate_path_clean(int dirfd, const char *user_path,
-                            char *host_out, char *guest_out, FpScratch *s) {
-    return fp_translate_clean_fd(dirfd, user_path, host_out, guest_out, NULL, NULL, NULL, s);
 }
 
 int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
@@ -911,8 +906,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                  * may be mapped back into guest space.  The component walker
                  * then re-applies ".." clamping and the /proc/<pid>/root
                  * guard, so no host window opens. */
-                const char *mapped = compat_guest_for_host(s->scratch2, s->scratch,
-                                                          FP_PATH_MAX);
+                const char *mapped = fp_compat_guest_for_host(s->scratch2, s->scratch,
+                                                             FP_PATH_MAX);
                 if (!mapped)
                     return -FP_EACCES;
                 fp_strcpy(cur_guest, mapped);
@@ -1070,8 +1065,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
                                 /* Same compat mapping the dirfd argument uses,
                                  * so both spellings of one descriptor agree. */
-                                if (!compat_guest_for_host(s->scratch2, cur_guest,
-                                                           FP_PATH_MAX))
+                                if (!fp_compat_guest_for_host(s->scratch2, cur_guest,
+                                                              FP_PATH_MAX))
                                 return -FP_EACCES;
                             }
                             continue;

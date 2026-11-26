@@ -90,6 +90,29 @@ static long write_readlink_str(const char *str, char *buf, size_t bufsiz) {
     return (long)n;
 }
 
+/* Guest spelling of a host readlink() target: a tracked virtual dir, the
+ * rootfs/bind mapping, or a compat namespace.  NULL when the target is a
+ * non-path string (pipe:[...], socket:[...]) or maps to nothing; the caller
+ * then passes the raw target through unchanged. */
+static const char *host_link_to_guest(const char *host_target, int fd, FpScratch *s) {
+    if (host_target[0] != '/') return NULL;
+    if (fd >= 0 && fp_vdir_guest(fd, s->guest1, FP_PATH_MAX)) return s->guest1;
+    if (fp_detranslate_path(host_target, s->guest1) == 0) return s->guest1;
+    return fp_compat_guest_for_host(host_target, s->guest1, FP_PATH_MAX);
+}
+
+/* Trailing decimal component of a /proc/self/fd/N guest spelling. */
+static int trailing_fd_number(const char *path) {
+    const char *sl = fp_strrchr(path, '/');
+    if (!sl || sl[1] < '0' || sl[1] > '9') return -1;
+    long v = 0;
+    for (const char *q = sl + 1; *q; q++) {
+        if (*q < '0' || *q > '9' || v > 1000000) return -1;
+        v = v * 10 + (*q - '0');
+    }
+    return (int)v;
+}
+
 struct fp_sockaddr_un {
     uint16_t sun_family;
     char sun_path[108];
@@ -150,6 +173,22 @@ static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr
     return r;
 }
 
+/* Rewrite a kernel non-abstract AF_UNIX address back into guest space.  Shared
+ * by accept/recvmsg/getsockname/getpeername so they cannot drift. */
+static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen, FpScratch *s) {
+    if (kaddr->sun_family != 1 || *klen <= 2 || kaddr->sun_path[0] == '\0') return;
+    size_t slen = fp_strnlen(kaddr->sun_path, *klen - 2);
+    fp_memcpy(s->host1, kaddr->sun_path, slen);
+    s->host1[slen] = '\0';
+    if (fp_detranslate_path(s->host1, s->guest1) == 0) {
+        size_t glen = fp_strlen(s->guest1);
+        if (glen < sizeof(kaddr->sun_path)) {
+            fp_memcpy(kaddr->sun_path, s->guest1, glen + 1);
+            *klen = (uint32_t)(2 + glen + 1);
+        }
+    }
+}
+
 static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
                                  uint32_t *addrlen, FpScratch *s) {
     if (!addr || !addrlen) return -FP_EFAULT;
@@ -158,19 +197,7 @@ static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *ad
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
-
-    if (kaddr.sun_family == 1 && klen > 2 && kaddr.sun_path[0] != '\0') {
-        size_t slen = fp_strnlen(kaddr.sun_path, klen - 2);
-        fp_memcpy(s->host1, kaddr.sun_path, slen);
-        s->host1[slen] = '\0';
-        if (fp_detranslate_path(s->host1, s->guest1) == 0) {
-            size_t glen = fp_strlen(s->guest1);
-            if (glen < sizeof(kaddr.sun_path)) {
-                fp_memcpy(kaddr.sun_path, s->guest1, glen + 1);
-                klen = (uint32_t)(2 + glen + 1);
-            }
-        }
-    }
+    unix_sock_addr_to_guest(&kaddr, &klen, s);
     uint32_t cpy = (klen < orig_len) ? klen : orig_len;
     fp_memcpy(addr, &kaddr, cpy);
     *addrlen = klen;
@@ -230,8 +257,12 @@ static int dirfd_is_safe_guest(const char *guest_dir) {
     if (fp_strcmp(guest_dir, "/") == 0) return 0;
     if (fp_strncmp(guest_dir, "/proc", 5) == 0 && (guest_dir[5] == '\0' || guest_dir[5] == '/'))
         return 0;
+    /* /dev/fd/N and /dev/std* are kernel symlink families: a dirfd under /dev
+     * would let the pinned walk reach a host target behind the guest's back. */
+    if (fp_strcmp(guest_dir, "/dev") == 0 || fp_strncmp(guest_dir, "/dev/", 5) == 0)
+        return 0;
     if (g_cfg->android_compat &&
-        (fp_strcmp(guest_dir, "/dev") == 0 || fp_strcmp(guest_dir, "/etc") == 0 ||
+        (fp_strcmp(guest_dir, "/etc") == 0 ||
          fp_strcmp(guest_dir, "/linkerconfig") == 0))
         return 0;
     if (has_bind_children(guest_dir)) return 0;
@@ -383,6 +414,62 @@ static void vdir_alias(int oldfd, int newfd) {
     else vdir_clear(newfd);
 }
 
+/* Forget all guest bookkeeping for an fd number that now names a different
+ * object (accepted, duplicated or SCM_RIGHTS-received descriptor). */
+static void guest_fd_forget(int fd) {
+    if (fd < 0) return;
+    if (fd < FP_DIRFD_SAFE_SZ)
+        __atomic_store_n(&g_dirfd_safe[fd], 0, __ATOMIC_RELAXED);
+    vdir_clear(fd);
+    fp_fdcache_drop_dirfd(fd);
+}
+
+/* accept/accept4: rewrite the returned guest sockaddr; the accepted fd is a
+ * brand-new number with no guest identity of its own. */
+static long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, FpScratch *s) {
+    struct fp_sockaddr_un kaddr;
+    uint32_t klen = sizeof(kaddr);
+    long r;
+    if (uaddr && !uaddrlen) return -FP_EFAULT;
+    if (!uaddr)
+        r = (nr == FP_NR_accept4) ? fp_sc4(nr, sockfd, 0, 0, flags)
+                                  : fp_sc3(nr, sockfd, 0, 0);
+    else if (nr == FP_NR_accept4)
+        r = fp_sc4(nr, sockfd, (long)&kaddr, (long)&klen, flags);
+    else
+        r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
+    if (r < 0) return r;
+    guest_fd_forget((int)r);
+    if (uaddr) {
+        unix_sock_addr_to_guest(&kaddr, &klen, s);
+        uint32_t orig = *(uint32_t *)uaddrlen;
+        uint32_t cpy = (klen < orig) ? klen : orig;
+        fp_memcpy((void *)uaddr, &kaddr, cpy);
+        *(uint32_t *)uaddrlen = klen;
+    }
+    return r;
+}
+
+/* SCM_RIGHTS descriptors arrived from a socket: none of them may inherit a
+ * guest identity, and a stale pin must not survive the number's reuse. */
+static void sock_rights_forget(const struct fp_msghdr *msg) {
+    if (!msg->msg_control || msg->msg_controllen == 0) return;
+    size_t off = 0;
+    while (off + sizeof(struct fp_cmsghdr) <= msg->msg_controllen) {
+        const struct fp_cmsghdr *c =
+            (const struct fp_cmsghdr *)((const char *)msg->msg_control + off);
+        if (c->cmsg_len < sizeof(struct fp_cmsghdr)) break;
+        if (c->cmsg_len > msg->msg_controllen - off) break;
+        if (c->cmsg_level == FP_SOL_SOCKET && c->cmsg_type == FP_SCM_RIGHTS) {
+            size_t n = (c->cmsg_len - sizeof(struct fp_cmsghdr)) / sizeof(int);
+            const int *fds = (const int *)((const char *)c + sizeof(struct fp_cmsghdr));
+            for (size_t i = 0; i < n; i++)
+                guest_fd_forget(fds[i]);
+        }
+        off += (c->cmsg_len + 7UL) & ~7UL;
+    }
+}
+
 static long handle_getdents64(int fd, void *buf, size_t sz) {
     char dir_guest[256];
     int is_syn = 0;
@@ -452,8 +539,6 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
-    char cand_guest[FP_PATH_MAX];
-    char cand_rootfs[FP_PATH_MAX];
     char seen[16][64];
     int nseen = 0;
     struct fp_stat st;
@@ -479,6 +564,13 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         }
     }
 
+    /* The synthetic pass needs two FP_PATH_MAX paths; pay for them only here,
+     * after a real kernel listing came back empty. */
+    FpScratch *s = fp_scratch_acquire();
+    if (!s) return -FP_ENOMEM;
+    char *cand_guest = s->scratch;
+    char *cand_rootfs = s->host2;
+
     uint32_t total_items = g_cfg->nbinds + (g_cfg->android_compat ? 1U : 0U);
     for (uint32_t i = 0; i < total_items && !truncated; i++) {
         const char *bg = (i < g_cfg->nbinds) ? g_cfg->binds[i].guest : "/linkerconfig";
@@ -495,8 +587,8 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (nlen == 0 || nlen >= 64) continue;
 
         int dup = 0;
-        for (int s = 0; s < nseen; s++) {
-            if (fp_strlen(seen[s]) == nlen && fp_memcmp(seen[s], sub, nlen) == 0) {
+        for (int si = 0; si < nseen; si++) {
+            if (fp_strlen(seen[si]) == nlen && fp_memcmp(seen[si], sub, nlen) == 0) {
                 dup = 1;
                 break;
             }
@@ -524,7 +616,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                 r_ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cand_guest,
                                (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0);
             } else if (g_cfg->rootfs_len + fp_strlen(cand_guest) < FP_PATH_MAX) {
-                fp_snprintf(cand_rootfs, sizeof(cand_rootfs), "%s%s", g_cfg->rootfs, cand_guest);
+                fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s%s", g_cfg->rootfs, cand_guest);
                 r_ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cand_rootfs,
                                (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0);
             }
@@ -546,7 +638,18 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     }
 
     vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos);
+    fp_scratch_release(s);
     return (long)out_off;
+}
+
+/* Guest-visible owner of a host file: our real id is presented as the
+ * configured target id under fake_id0; every other owner passes through. */
+static uint32_t guest_owner_uid(uint32_t host_uid) {
+    return (g_cfg->fake_id0 && host_uid == g_cfg->real_uid) ? g_cfg->target_uid : host_uid;
+}
+
+static uint32_t guest_owner_gid(uint32_t host_gid) {
+    return (g_cfg->fake_id0 && host_gid == g_cfg->real_gid) ? g_cfg->target_gid : host_gid;
 }
 
 /* A no-follow walk of /proc/self/{root,cwd,exe} breaks before stat and hands
@@ -570,8 +673,8 @@ static int fill_special_link_stat(int special, struct fp_stat *st, char *tmp, si
     st->st_blksize = 4096;
     st->st_dev = 1;
     st->st_ino = (unsigned long)special;
-    st->st_uid = g_cfg->fake_id0 ? 0 : g_cfg->real_uid;
-    st->st_gid = g_cfg->fake_id0 ? 0 : g_cfg->real_gid;
+    st->st_uid = guest_owner_uid(g_cfg->real_uid);
+    st->st_gid = guest_owner_gid(g_cfg->real_gid);
     return 0;
 }
 
@@ -580,8 +683,8 @@ static void fill_virtual_dir_stat(struct fp_stat *st) {
     st->st_mode = FP_S_IFDIR | 0755;
     st->st_nlink = 2;
     st->st_blksize = 4096;
-    st->st_uid = g_cfg->fake_id0 ? 0 : g_cfg->real_uid;
-    st->st_gid = g_cfg->fake_id0 ? 0 : g_cfg->real_gid;
+    st->st_uid = guest_owner_uid(g_cfg->real_uid);
+    st->st_gid = guest_owner_gid(g_cfg->real_gid);
 }
 
 /* --- MAP_SHARED tracking -------------------------------------------------
@@ -637,7 +740,12 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
         fp_strcmp(guest_path, "/proc/stat") == 0 ||
         fp_strcmp(guest_path, "/proc/uptime") == 0 ||
         fp_strcmp(guest_path, "/proc/version") == 0 ||
-        fp_strcmp(guest_path, "/proc/loadavg") == 0) {
+        fp_strcmp(guest_path, "/proc/loadavg") == 0 ||
+        fp_strcmp(guest_path, "/proc/mounts") == 0 ||
+        fp_strcmp(guest_path, "/proc/filesystems") == 0 ||
+        fp_strcmp(guest_path, "/proc/devices") == 0 ||
+        fp_strcmp(guest_path, "/proc/net") == 0 ||
+        fp_strncmp(guest_path, "/proc/net/", 10) == 0) {
         fp_strcpy(out_host, guest_path);
         return 1;
     }
@@ -670,6 +778,128 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
     return res;
 }
 
+/* openat/openat2 epilogue: resolv.conf override, link2symlink ELOOP retry, then
+ * the shared open_tail bookkeeping. */
+static long open_epilogue(int fl, long mode, int special, FpScratch *s) {
+    long res;
+    if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+        android_compat_host_override(s->guest1, s->host2))
+        res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
+    else
+        res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, fl, mode);
+    if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) &&
+        special == FP_SPECIAL_NONE) {
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                        (long)s->scratch, FP_PATH_MAX - 1);
+        if (n > 0) {
+            s->scratch[n] = '\0';
+            if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                fp_guest_to_host(s->scratch, s->host2) == 0)
+                res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
+        }
+    }
+    return open_tail(res, fl, mode, s);
+}
+
+/* --- fake_id0 credentials -----------------------------------------------
+ * Android's app seccomp blocks set*id and the host kernel would refuse them
+ * anyway; emulate Linux's permission rules on the virtual credentials. */
+static int fake_uid_in_set(uint32_t v) {
+    return v == g_state.uid || v == g_state.euid || v == g_state.suid;
+}
+
+static int fake_gid_in_set(uint32_t v) {
+    return v == g_state.gid || v == g_state.egid || v == g_state.sgid;
+}
+
+static long fake_setuid(long uid) {
+    uint32_t u = (uint32_t)uid;
+    if (u == 0xffffffffU) return -FP_EINVAL;
+    if (g_state.euid != 0 && u != g_state.uid && u != g_state.suid) return -FP_EPERM;
+    g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = u;
+    return 0;
+}
+
+static long fake_setgid(long gid) {
+    uint32_t g = (uint32_t)gid;
+    if (g == 0xffffffffU) return -FP_EINVAL;
+    if (g_state.egid != 0 && g != g_state.gid && g != g_state.sgid) return -FP_EPERM;
+    g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = g;
+    return 0;
+}
+
+static long fake_setreuid(long ruid, long euid) {
+    if (g_state.euid != 0 &&
+        ((ruid != -1 && !fake_uid_in_set((uint32_t)ruid)) ||
+         (euid != -1 && !fake_uid_in_set((uint32_t)euid))))
+        return -FP_EPERM;
+    if (ruid != -1) g_state.uid = (uint32_t)ruid;
+    if (euid != -1) g_state.euid = g_state.fsuid = (uint32_t)euid;
+    g_state.suid = g_state.euid;   /* saved id follows the new effective id */
+    return 0;
+}
+
+static long fake_setregid(long rgid, long egid) {
+    if (g_state.egid != 0 &&
+        ((rgid != -1 && !fake_gid_in_set((uint32_t)rgid)) ||
+         (egid != -1 && !fake_gid_in_set((uint32_t)egid))))
+        return -FP_EPERM;
+    if (rgid != -1) g_state.gid = (uint32_t)rgid;
+    if (egid != -1) g_state.egid = g_state.fsgid = (uint32_t)egid;
+    g_state.sgid = g_state.egid;
+    return 0;
+}
+
+static long fake_setresuid(long ruid, long euid, long suid) {
+    if (g_state.euid != 0 &&
+        ((ruid != -1 && !fake_uid_in_set((uint32_t)ruid)) ||
+         (euid != -1 && !fake_uid_in_set((uint32_t)euid)) ||
+         (suid != -1 && !fake_uid_in_set((uint32_t)suid))))
+        return -FP_EPERM;
+    if (ruid != -1) g_state.uid = (uint32_t)ruid;
+    if (euid != -1) g_state.euid = g_state.fsuid = (uint32_t)euid;
+    if (suid != -1) g_state.suid = (uint32_t)suid;
+    return 0;
+}
+
+static long fake_setresgid(long rgid, long egid, long sgid) {
+    if (g_state.egid != 0 &&
+        ((rgid != -1 && !fake_gid_in_set((uint32_t)rgid)) ||
+         (egid != -1 && !fake_gid_in_set((uint32_t)egid)) ||
+         (sgid != -1 && !fake_gid_in_set((uint32_t)sgid))))
+        return -FP_EPERM;
+    if (rgid != -1) g_state.gid = (uint32_t)rgid;
+    if (egid != -1) g_state.egid = g_state.fsgid = (uint32_t)egid;
+    if (sgid != -1) g_state.sgid = (uint32_t)sgid;
+    return 0;
+}
+
+static long fake_setfsuid(long uid) {
+    uint32_t prev = g_state.fsuid;
+    uint32_t u = (uint32_t)uid;
+    if (u != prev && (g_state.euid == 0 || fake_uid_in_set(u)))
+        g_state.fsuid = u;
+    return (long)prev;   /* setfsuid reports the previous id, never an error */
+}
+
+static long fake_setfsgid(long gid) {
+    uint32_t prev = g_state.fsgid;
+    uint32_t g = (uint32_t)gid;
+    if (g != prev && (g_state.egid == 0 || fake_gid_in_set(g)))
+        g_state.fsgid = g;
+    return (long)prev;
+}
+
+static long fake_setgroups(void) {
+    return g_state.euid == 0 ? 0 : -FP_EPERM;
+}
+
+/* The fd must exist: chown(fd) on a bogus number is EBADF, not a silent 0. */
+static long fake_fchown(long fd) {
+    struct fp_stat st;
+    return fp_sc2(FP_NR_fstat, fd, (long)&st) == 0 ? 0 : -FP_EBADF;
+}
+
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (nr) {
     case FP_NR_open_tree:
@@ -682,12 +912,32 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_set_robust_list:
     case FP_NR_get_robust_list:
     case FP_NR_clone3:
+    /* Namespace/mount, handle, uring and fanotify mediation is not
+     * implemented: fail closed instead of forwarding them to the host. */
+    case FP_NR_io_uring_setup:
+    case FP_NR_io_uring_enter:
+    case FP_NR_io_uring_register:
+    case FP_NR_name_to_handle_at:
+    case FP_NR_open_by_handle_at:
+    case FP_NR_mount:
+    case FP_NR_umount2:
+    case FP_NR_pivot_root:
+    case FP_NR_move_mount:
+    case FP_NR_fsopen:
+    case FP_NR_fsconfig:
+    case FP_NR_fsmount:
+    case FP_NR_fspick:
+    case FP_NR_mount_setattr:
+    case FP_NR_unshare:
+    case FP_NR_setns:
+    case FP_NR_fanotify_mark:
         return -FP_ENOSYS;
 
     case FP_NR_close_range: {
         uint32_t c_first = (uint32_t)a0;
         uint32_t c_last = (uint32_t)a1;
-        fp_dircache_drop_all_fds();
+        if (c_last >= FP_FD_CACHE_MIN)
+            fp_dircache_drop_all_fds();
         if (c_first <= c_last) {
             for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
                 if ((uint32_t)i >= c_first && (uint32_t)i <= c_last)
@@ -738,22 +988,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return r;
     }
 
-    case FP_NR_dup: {
-        long r = fp_sc1(FP_NR_dup, a0);
-        if (r >= 0) {
-            if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
-            vdir_alias((int)a0, (int)r);
-            fp_fdcache_drop_dirfd((int)r);
-        }
-        return r;
-    }
-
+    case FP_NR_dup:
     case FP_NR_dup3: {
-        long r = fp_sc3(FP_NR_dup3, a0, a1, a2);
+        long r = (nr == FP_NR_dup) ? fp_sc1(nr, a0) : fp_sc3(nr, a0, a1, a2);
         if (r >= 0) {
-            if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
+            guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
-            fp_fdcache_drop_dirfd((int)r);
         }
         return r;
     }
@@ -761,9 +1001,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_fcntl: {
         long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
         if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC)) {
-            if (r < FP_DIRFD_SAFE_SZ) __atomic_store_n(&g_dirfd_safe[r], 0, __ATOMIC_RELAXED);
+            guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
-            fp_fdcache_drop_dirfd((int)r);
         }
         return r;
     }
@@ -832,16 +1071,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return fp_sc4(FP_NR_rt_sigaction, a0, (long)act, (long)oldact, a3);
     }
 
-    case FP_NR_mmap: {
-        /* Guest main/ld.so are patched by the loader at exec; shared libraries
-         * are deliberately left alone (see fp_svc_* notes): scanning them at
-         * every mprotect cost more than the avoided traps on real tools. */
-        return fp_sc6(FP_NR_mmap, a0, a1, a2, a3, a4, a5);
-    }
-
-    case FP_NR_mprotect:
-        return fp_sc3(FP_NR_mprotect, a0, a1, a2);
-
     /* fake_id0 syscalls */
     case FP_NR_getuid:  return g_cfg->fake_id0 ? (long)g_state.uid  : fp_sc0(nr);
     case FP_NR_geteuid: return g_cfg->fake_id0 ? (long)g_state.euid : fp_sc0(nr);
@@ -849,67 +1078,51 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
     case FP_NR_getresuid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (a0) *(uint32_t *)a0 = g_state.uid;
-        if (a1) *(uint32_t *)a1 = g_state.euid;
-        if (a2) *(uint32_t *)a2 = g_state.suid;
+        if (!a0 || !a1 || !a2) return -FP_EFAULT;
+        *(uint32_t *)a0 = g_state.uid;
+        *(uint32_t *)a1 = g_state.euid;
+        *(uint32_t *)a2 = g_state.suid;
         return 0;
     case FP_NR_getresgid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (a0) *(uint32_t *)a0 = g_state.gid;
-        if (a1) *(uint32_t *)a1 = g_state.egid;
-        if (a2) *(uint32_t *)a2 = g_state.sgid;
+        if (!a0 || !a1 || !a2) return -FP_EFAULT;
+        *(uint32_t *)a0 = g_state.gid;
+        *(uint32_t *)a1 = g_state.egid;
+        *(uint32_t *)a2 = g_state.sgid;
         return 0;
     case FP_NR_getgroups:
         if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
+        if ((long)a0 < 0) return -FP_EINVAL;
         if (a0 == 0) return 1;
-        if (a1) *(uint32_t *)a1 = g_state.gid;
+        if (!a1) return -FP_EFAULT;
+        *(uint32_t *)a1 = g_state.gid;
         return 1;
     case FP_NR_setuid:
-        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
-        g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = (uint32_t)a0;
-        return 0;
+        return g_cfg->fake_id0 ? fake_setuid(a0) : fp_sc1(nr, a0);
     case FP_NR_setgid:
-        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
-        g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = (uint32_t)a0;
-        return 0;
+        return g_cfg->fake_id0 ? fake_setgid(a0) : fp_sc1(nr, a0);
     case FP_NR_setreuid:
-        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
-        if ((int32_t)a0 != -1) g_state.uid = (uint32_t)a0;
-        if ((int32_t)a1 != -1) g_state.euid = g_state.fsuid = (uint32_t)a1;
-        return 0;
+        return g_cfg->fake_id0 ? fake_setreuid(a0, a1) : fp_sc2(nr, a0, a1);
     case FP_NR_setregid:
-        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
-        if ((int32_t)a0 != -1) g_state.gid = (uint32_t)a0;
-        if ((int32_t)a1 != -1) g_state.egid = g_state.fsgid = (uint32_t)a1;
-        return 0;
+        return g_cfg->fake_id0 ? fake_setregid(a0, a1) : fp_sc2(nr, a0, a1);
     case FP_NR_setresuid:
-        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if ((int32_t)a0 != -1) g_state.uid = (uint32_t)a0;
-        if ((int32_t)a1 != -1) g_state.euid = g_state.fsuid = (uint32_t)a1;
-        if ((int32_t)a2 != -1) g_state.suid = (uint32_t)a2;
-        return 0;
+        return g_cfg->fake_id0 ? fake_setresuid(a0, a1, a2) : fp_sc3(nr, a0, a1, a2);
     case FP_NR_setresgid:
-        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if ((int32_t)a0 != -1) g_state.gid = (uint32_t)a0;
-        if ((int32_t)a1 != -1) g_state.egid = g_state.fsgid = (uint32_t)a1;
-        if ((int32_t)a2 != -1) g_state.sgid = (uint32_t)a2;
-        return 0;
+        return g_cfg->fake_id0 ? fake_setresgid(a0, a1, a2) : fp_sc3(nr, a0, a1, a2);
     case FP_NR_setfsuid:
-        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
-        { uint32_t prev = g_state.fsuid; g_state.fsuid = (uint32_t)a0; return (long)prev; }
+        return g_cfg->fake_id0 ? fake_setfsuid(a0) : fp_sc1(nr, a0);
     case FP_NR_setfsgid:
-        if (!g_cfg->fake_id0) return fp_sc1(nr, a0);
-        { uint32_t prev = g_state.fsgid; g_state.fsgid = (uint32_t)a0; return (long)prev; }
+        return g_cfg->fake_id0 ? fake_setfsgid(a0) : fp_sc1(nr, a0);
     case FP_NR_setgroups:
-        return g_cfg->fake_id0 ? 0 : fp_sc2(nr, a0, a1);
+        return g_cfg->fake_id0 ? fake_setgroups() : fp_sc2(nr, a0, a1);
     case FP_NR_fchown:
-        return g_cfg->fake_id0 ? 0 : fp_sc3(nr, a0, a1, a2);
+        return g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2);
     case FP_NR_fstat: {
         long r = fp_sc2(FP_NR_fstat, a0, a1);
-        if (r == 0 && g_cfg->fake_id0 && a1) {
+        if (r == 0 && a1) {
             struct fp_stat *st = (struct fp_stat *)a1;
-            if (st->st_uid == g_cfg->real_uid) st->st_uid = 0;
-            if (st->st_gid == g_cfg->real_gid) st->st_gid = 0;
+            st->st_uid = guest_owner_uid(st->st_uid);
+            st->st_gid = guest_owner_gid(st->st_gid);
         }
         return r;
     }
@@ -962,10 +1175,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 ((a3 & FP_AT_SYMLINK_NOFOLLOW) ||
                  r == -FP_ENOENT || r == -FP_ENOTDIR ||
                  (r == 0 && a2 && !FP_S_ISLNK(((struct fp_stat *)a2)->st_mode)))) {
-                if (r == 0 && g_cfg->fake_id0 && a2) {
+                if (r == 0 && a2) {
                     struct fp_stat *st = (struct fp_stat *)a2;
-                    if (st->st_uid == g_cfg->real_uid) st->st_uid = 0;
-                    if (st->st_gid == g_cfg->real_gid) st->st_gid = 0;
+                    st->st_uid = guest_owner_uid(st->st_uid);
+                    st->st_gid = guest_owner_gid(st->st_gid);
                 }
                 return r;
             }
@@ -987,10 +1200,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 ((fl & FP_AT_SYMLINK_NOFOLLOW) ||
                  r == -FP_ENOENT || r == -FP_ENOTDIR ||
                  (r == 0 && a4 && !FP_S_ISLNK(((struct fp_statx *)a4)->stx_mode)))) {
-                if (r == 0 && g_cfg->fake_id0 && a4) {
+                if (r == 0 && a4) {
                     struct fp_statx *stx = (struct fp_statx *)a4;
-                    if (stx->stx_uid == g_cfg->real_uid) stx->stx_uid = 0;
-                    if (stx->stx_gid == g_cfg->real_gid) stx->stx_gid = 0;
+                    stx->stx_uid = guest_owner_uid(stx->stx_uid);
+                    stx->stx_gid = guest_owner_gid(stx->stx_gid);
                 }
                 return r;
             }
@@ -1044,7 +1257,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 if (pfd > 0 && bname) {
                     res = fp_sc4(FP_NR_openat, pfd, (long)bname, (long)(fl | FP_O_NOFOLLOW), a3);
                     fp_fdcache_release(pslot);
-                    if (res == -FP_EBADF) {
+                    if (res == -FP_EBADF ||
+                        (res == -FP_ENOTDIR && !(fl & FP_O_DIRECTORY))) {
                         fp_dircache_drop_fd(s->guest2);
                         res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
                     }
@@ -1061,24 +1275,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
-        if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
-            android_compat_host_override(s->guest1, s->host2)) {
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
-        } else {
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, a2, a3);
-        }
-        if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) && special == FP_SPECIAL_NONE) {
-            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                            (long)s->scratch, FP_PATH_MAX - 1);
-            if (n > 0) {
-                s->scratch[n] = '\0';
-                if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                    fp_guest_to_host(s->scratch, s->host2) == 0) {
-                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, a2, a3);
-                }
-            }
-        }
-        res = open_tail(res, (int)a2, a3, s);
+        res = open_epilogue((int)a2, a3, special, s);
         break;
     }
     case FP_NR_openat2: {
@@ -1096,25 +1293,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
-        if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
-            android_compat_host_override(s->guest1, s->host2)) {
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, (long)how->flags, (long)how->mode);
-        } else {
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)how->flags, (long)how->mode);
-        }
-        if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) && special == FP_SPECIAL_NONE) {
-            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                            (long)s->scratch, FP_PATH_MAX - 1);
-            if (n > 0) {
-                s->scratch[n] = '\0';
-                if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                    fp_guest_to_host(s->scratch, s->host2) == 0) {
-                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
-                                 (long)how->flags, (long)how->mode);
-                }
-            }
-        }
-        res = open_tail(res, (int)how->flags, (long)how->mode, s);
+        res = open_epilogue((int)how->flags, (long)how->mode, special, s);
         break;
     }
 
@@ -1175,10 +1354,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 }
             }
         }
-        if (res == 0 && g_cfg->fake_id0 && a2) {
+        if (res == 0 && a2) {
             struct fp_stat *st = (struct fp_stat *)a2;
-            if (st->st_uid == g_cfg->real_uid) st->st_uid = 0;
-            if (st->st_gid == g_cfg->real_gid) st->st_gid = 0;
+            st->st_uid = guest_owner_uid(st->st_uid);
+            st->st_gid = guest_owner_gid(st->st_gid);
         }
         break;
     }
@@ -1228,8 +1407,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     stx->stx_blksize = 4096;
                     stx->stx_nlink = 2;
                     stx->stx_mode = FP_S_IFDIR | 0755;
-                    stx->stx_uid = g_cfg->fake_id0 ? 0 : g_cfg->real_uid;
-                    stx->stx_gid = g_cfg->fake_id0 ? 0 : g_cfg->real_gid;
+                    stx->stx_uid = guest_owner_uid(g_cfg->real_uid);
+                    stx->stx_gid = guest_owner_gid(g_cfg->real_gid);
                     res = 0;
                     break;
                 }
@@ -1251,10 +1430,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 }
             }
         }
-        if (res == 0 && g_cfg->fake_id0 && a4) {
+        if (res == 0 && a4) {
             struct fp_statx *stx = (struct fp_statx *)a4;
-            if (stx->stx_uid == g_cfg->real_uid) stx->stx_uid = 0;
-            if (stx->stx_gid == g_cfg->real_gid) stx->stx_gid = 0;
+            stx->stx_uid = guest_owner_uid(stx->stx_uid);
+            stx->stx_gid = guest_owner_gid(stx->stx_gid);
         }
         break;
     }
@@ -1294,13 +1473,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             long n = fp_sc4(FP_NR_readlinkat, a0, a1, (long)s->scratch, FP_PATH_MAX - 1);
             if (n < 0) { res = n; break; }
             s->scratch[n] = '\0';
-            if (s->scratch[0] == '/' && fp_detranslate_path(s->scratch, s->guest2) == 0) {
-                res = write_readlink_str(s->guest2, (char *)a2, (size_t)a3);
-            } else {
-                size_t cpy = ((size_t)n < (size_t)a3) ? (size_t)n : (size_t)a3;
-                fp_memcpy((void *)a2, s->scratch, cpy);
-                res = (long)cpy;
-            }
+            const char *g = host_link_to_guest(s->scratch, (int)a0, s);
+            res = write_readlink_str(g ? g : s->scratch, (char *)a2, (size_t)a3);
             break;
         }
         int rc = fp_translate_path((int)a0, upath, 0, s->host1, s->guest1, &special, s);
@@ -1327,13 +1501,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                             (long)s->scratch, FP_PATH_MAX - 1);
             if (n < 0) { res = n; break; }
             s->scratch[n] = '\0';
-            if (s->scratch[0] == '/' && fp_detranslate_path(s->scratch, s->guest2) == 0) {
-                res = write_readlink_str(s->guest2, (char *)a2, (size_t)a3);
-            } else {
-                size_t cpy = ((size_t)n < (size_t)a3) ? (size_t)n : (size_t)a3;
-                fp_memcpy((void *)a2, s->scratch, cpy);
-                res = (long)cpy;
-            }
+            int fdnum = trailing_fd_number(s->guest1);
+            const char *g = host_link_to_guest(s->scratch, fdnum, s);
+            res = write_readlink_str(g ? g : s->scratch, (char *)a2, (size_t)a3);
             break;
         }
         if (g_cfg->link2symlink) {
@@ -1489,7 +1659,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_fchownat: {
         const char *upath = (const char *)a1;
         if ((a4 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
-            res = g_cfg->fake_id0 ? 0 : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
+            res = g_cfg->fake_id0 ? fake_fchown(a0)
+                                  : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
             break;
         }
         int follow = !(a4 & FP_AT_SYMLINK_NOFOLLOW);
@@ -1600,10 +1771,17 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                         (long)s->host1, FP_PATH_MAX - 1);
         if (n < 0) { res = n; break; }
         s->host1[n] = '\0';
+        /* Only a guest-visible directory may become the cwd: a raw host path
+         * leaking through a dirfd would escape the rootfs view. */
+        const char *g = NULL;
+        if (fp_detranslate_path(s->host1, s->guest2) == 0)
+            g = s->guest2;
+        else
+            g = fp_compat_guest_for_host(s->host1, s->guest2, FP_PATH_MAX);
+        if (!g) { res = -FP_EACCES; break; }
         long cr = fp_sc1(FP_NR_fchdir, a0);
         if (cr < 0) { res = cr; break; }
-        if (fp_detranslate_path(s->host1, s->guest1) == 0)
-            fp_cwd_set(s->guest1);
+        fp_cwd_set(g);
         res = 0;
         break;
     }
@@ -1615,7 +1793,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, 0);
         if (sr < 0) { res = sr; break; }
         if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
-        if (!g_cfg->fake_id0) { res = -FP_EPERM; break; }
+        if (!(g_cfg->fake_id0 && g_state.euid == 0)) { res = -FP_EPERM; break; }
         fp_virtual_root_set(s->guest1);
         fp_cwd_set(s->guest1);
         fp_memset(g_dirfd_safe, 0, sizeof(g_dirfd_safe));
@@ -1669,6 +1847,29 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_getpeername:
         res = handle_get_sock_name(nr, a0, (struct fp_sockaddr_un *)a1, (uint32_t *)a2, s);
         break;
+
+    case FP_NR_accept:
+    case FP_NR_accept4:
+        res = handle_accept(nr, a0, a1, a2, a3, s);
+        break;
+
+    case FP_NR_recvmsg: {
+        /* The kernel fills msg_name and any SCM_RIGHTS fds: both are host
+         * artifacts that must be rewritten/forgotten before the guest sees
+         * them. */
+        struct fp_msghdr *umsg = (struct fp_msghdr *)a1;
+        long r = fp_sc3(FP_NR_recvmsg, a0, a1, a2);
+        if (r >= 0 && umsg) {
+            sock_rights_forget(umsg);
+            if (umsg->msg_name && umsg->msg_namelen > 2) {
+                uint32_t nlen = umsg->msg_namelen;
+                unix_sock_addr_to_guest((struct fp_sockaddr_un *)umsg->msg_name, &nlen, s);
+                umsg->msg_namelen = nlen;
+            }
+        }
+        res = r;
+        break;
+    }
 
     default:
         res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
