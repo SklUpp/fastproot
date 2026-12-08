@@ -122,6 +122,14 @@ jobs:
           tests/chains.sh
           tests/deep.sh
 
+      - name: Path fuzz (deterministic)
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+        run: |
+          set -euo pipefail
+          bash tests/fuzz/selftest.sh
+          bash tests/fuzz_path.sh --seed 987654321 --cases 400 --runs 1
+
       - name: Fail on any suite failure
         if: failure()
         run: echo "guest tests failed" >&2
