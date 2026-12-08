@@ -15,6 +15,16 @@ for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
 [ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")
 BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
 
+alpine_ready() {
+  [ -f "$ALPINE_ROOTFS/etc/alpine-release" ] && [ -x "$ALPINE_ROOTFS/bin/busybox" ] &&
+    { [ -x "$ALPINE_ROOTFS/bin/sh" ] || [ -L "$ALPINE_ROOTFS/bin/sh" ]; }
+}
+debian_ready() {
+  [ -f "$DEB_ROOTFS/etc/debian_version" ] &&
+    { [ -x "$DEB_ROOTFS/bin/sh" ] || [ -L "$DEB_ROOTFS/bin/sh" ] ||
+      [ -x "$DEB_ROOTFS/usr/bin/sh" ] || [ -L "$DEB_ROOTFS/usr/bin/sh" ]; }
+}
+
 if [ ! -x "$FP" ]; then
   echo "Building fastproot..."
   make -C "$ROOT_DIR"

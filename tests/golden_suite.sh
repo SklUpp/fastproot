@@ -17,6 +17,16 @@ BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
 ZEROBINDS=(-b /dev "${LIBBINDS[@]}")
 RUN_BENCH="${FP_BENCH:-1}"
 
+alpine_ready() {
+  [ -f "$ALPINE_ROOTFS/etc/alpine-release" ] && [ -x "$ALPINE_ROOTFS/bin/busybox" ] &&
+    { [ -x "$ALPINE_ROOTFS/bin/sh" ] || [ -L "$ALPINE_ROOTFS/bin/sh" ]; }
+}
+debian_ready() {
+  [ -f "$DEB_ROOTFS/etc/debian_version" ] &&
+    { [ -x "$DEB_ROOTFS/bin/sh" ] || [ -L "$DEB_ROOTFS/bin/sh" ] ||
+      [ -x "$DEB_ROOTFS/usr/bin/sh" ] || [ -L "$DEB_ROOTFS/usr/bin/sh" ]; }
+}
+
 if [ ! -x "$FP" ]; then
   make -C "$ROOT_DIR"
 fi
