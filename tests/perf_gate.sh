@@ -166,17 +166,27 @@ static void num(long v)
     put(b + i);
 }
 static const char path[] = "/etc/passwd";
+static void die(long code)
+{
+    sc6(94, code, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
 static long once(void)
 {
     long fd = sc6(56, -100, (long)path, 0, 0, 0, 0);
-    if (fd >= 0) sc6(57, fd, 0, 0, 0, 0, 0);
-    return fd;
+    if (fd < 0) return fd;
+    long r = sc6(57, fd, 0, 0, 0, 0, 0);
+    return r == 0 ? 0 : r;
 }
 void _start(void)
 {
-    for (long i = 0; i < 2000; i++) once();
+    /* A failed open/close is not a measurement: refuse to report a number. */
+    if (once() != 0) die(1);
+    for (long i = 0; i < 2000; i++)
+        if (once() != 0) die(2);
     long t0 = ts();
-    for (long i = 0; i < 20000; i++) once();
+    for (long i = 0; i < 20000; i++)
+        if (once() != 0) die(2);
     long t1 = ts();
     num((t1 - t0) / 20000);
     put("\n");
@@ -195,13 +205,21 @@ fi
 
 best_ns=""
 for i in $(seq 1 "$RUNS"); do
-    out=$(guest -b "$TD" "$TD/bench" 2>/dev/null) || out=""
+    rc=0
+    out=$(guest -b "$TD" "$TD/bench" 2>/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "perf_gate: FAIL: benchmark open failed (exit $rc)" >&2
+        fail=1
+        break
+    fi
     case $out in
         '' | *[!0-9]*) continue ;;
     esac
     if [ -z "$best_ns" ] || [ "$out" -lt "$best_ns" ]; then best_ns=$out; fi
 done
-if [ -z "$best_ns" ]; then
+if [ "$fail" -ne 0 ]; then
+    :
+elif [ -z "$best_ns" ]; then
     echo "perf_gate: FAIL: syscall microbench produced no measurement" >&2
     fail=1
 else

@@ -47,10 +47,18 @@ unit:
 
 # Static tooling gates.  Shell scripts gate on findings when shellcheck is
 # installed; the analyzer uses each translation unit's real build flags.
-# ANALYZE_DEBT lists files with known pre-existing findings owned by other
-# workstreams: the gate still fails on findings anywhere else.
-ANALYZE_DEBT ?= src/loader.c src/path.c
-SHELL_LINT_SRCS = tests/*.sh tests/envs/*.sh tests/fuzz/*.sh
+#
+# ANALYZE_BASELINE pins the exact pre-existing analyzer findings owned by other
+# workstreams, keyed by reported file, checker and message.  Line/column are
+# deliberately excluded so ordinary sibling edits do not churn the baseline.
+# Only these exact findings are tolerated; anything else fails, and entries
+# should be deleted once the owning workstream fixes them.
+ANALYZE_BASELINE = \
+	"include/fp_sys.h:core.FixedAddressDereference:Array access (from variable 'd') results in a dereference of a fixed address" \
+	"src/loader.c:core.NullDereference:Array access (from variable 'argv') results in a null pointer dereference" \
+	"src/loader.c:core.FixedAddressDereference:Dereference of a fixed address" \
+	"src/path.c:core.NullDereference:Array access (from variable 'out') results in a null pointer dereference"
+SHELL_LINT_SRCS = tests/*.sh tests/envs/*.sh tests/fuzz/*.sh tests/unit/*.sh
 
 lint:
 	@set -e; \
@@ -67,7 +75,8 @@ lint:
 	fi; \
 	out=$$(mktemp -d "$${TMPDIR:-$${PREFIX:-/tmp}/tmp}/fp-lint.XXXXXX") || exit 1; \
 	trap 'rm -rf "$$out"' EXIT INT TERM; \
-	status=0; findings=0; \
+	printf '%s\n' $(ANALYZE_BASELINE) > "$$out/baseline"; \
+	status=0; new=0; debt=0; \
 	for f in src/*.c; do \
 		case $$f in \
 		src/fastproot.c) flags="$(CFLAGS)";; \
@@ -78,16 +87,19 @@ lint:
 		if ! clang --analyze $$flags -o "$$out/$$(basename "$$f").plist" "$$f" 2>"$$log"; then \
 			echo "lint: analyzer failed on $$f"; cat "$$log"; status=1; continue; \
 		fi; \
-		n=$$(grep -cE 'warning: .* \[[A-Za-z0-9._]+\]$$' "$$log" || true); \
-		if [ "$$n" -gt 0 ]; then \
-			findings=$$((findings + n)); \
-			case " $(ANALYZE_DEBT) " in \
-			*" $$f "*) echo "lint: $$n known analyzer finding(s) in $$f (debt)";; \
-			*) echo "lint: $$n analyzer finding(s) in $$f"; cat "$$log"; status=1;; \
-			esac; \
-		fi; \
+		grep -E 'warning: .* \[[A-Za-z0-9._]+\]$$' "$$log" > "$$out/findings" || true; \
+		while IFS= read -r line; do \
+			fp=$$(printf '%s' "$$line" | sed -E 's/^([^:]+):[0-9]+:[0-9]+: warning: (.*) \[([A-Za-z0-9._]+)\]$$/\1:\3:\2/'); \
+			if grep -Fqx "$$fp" "$$out/baseline"; then \
+				debt=$$((debt + 1)); \
+			else \
+				echo "lint: new analyzer finding in $$f:"; \
+				printf '  %s\n' "$$line"; \
+				new=$$((new + 1)); status=1; \
+			fi; \
+		done < "$$out/findings"; \
 	done; \
-	echo "lint: analyzer findings=$$findings"; \
+	echo "lint: analyzer new findings=$$new, baselined=$$debt"; \
 	exit $$status
 
 perf-gate: all
