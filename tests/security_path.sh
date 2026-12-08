@@ -1,0 +1,532 @@
+#!/usr/bin/env bash
+# Path-engine security matrix for fastproot.
+#
+# Negative/positive matrix over the guest path translator, run once per
+# rootfs and repeated in --no-svc-patch mode:
+#   - ".." clamping above the guest root (open/mkdir/rename targets)
+#   - symlink escaping via ".." from inside the root
+#   - symlink to an absolute guest path and to an absolute host path
+#   - absolute host path used as a guest path (read/write/unlink/rename/link)
+#   - dirfd opened above the root for *at calls, /proc/self/fd/N re-entry
+#   - "//", trailing slash on file vs dir, component lengths 4095/4096/4097
+#   - -L shadows hidden from listings; guessed-shadow hardlink stays inside
+#   - cross-root rename/link through ".." out of a bind is denied
+#   - -b host:/mnt then ".." out clamps to the guest root
+# Positive controls (guest /etc/passwd, /work, /mnt, /proc/self/fd re-entry)
+# prove legitimate access still works.
+#
+# Usage: tests/security_path.sh [roots...]
+#   default roots: $ENVROOT/{debian-trixie,alpine}; positional roots win.
+# Exit: 0 all cases behave, 1 a case failed, 2 setup problem (no rootfs,
+#       no compiler, missing fastproot).
+set -u
+SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+cd "$(dirname "$SELF")" && . ./lib.sh
+
+case "${1:-}" in
+-h|--help) sed -n '2,/^set -u/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+-*) echo "unknown option: $1" >&2; exit 2 ;;
+esac
+
+ROOTS=("$@")
+if [ "${#ROOTS[@]}" -eq 0 ]; then
+    for n in debian-trixie alpine; do
+        [ -d "$ENVROOT/$n" ] && ROOTS+=("$ENVROOT/$n")
+    done
+    if [ "${#ROOTS[@]}" -eq 0 ]; then
+        for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
+    fi
+fi
+[ "${#ROOTS[@]}" -gt 0 ] ||
+    { echo "security_path: no rootfs under ENVROOT=$ENVROOT" >&2; exit 2; }
+for r in "${ROOTS[@]}"; do
+    [ -d "$r" ] && [ -f "$r/etc/passwd" ] ||
+        { echo "security_path: rootfs unavailable: $r" >&2; exit 2; }
+done
+[ -x "$FP" ] || { echo "security_path: missing fastproot: $FP" >&2; exit 2; }
+
+TMPBASE=${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:-/tmp}}}
+mkdir -p "$TMPBASE" ||
+    { echo "security_path: no writable temp dir ($TMPBASE)" >&2; exit 2; }
+TD=$(mktemp -d "$TMPBASE/fp-secpath.XXXXXX") ||
+    { echo "security_path: cannot create run dir under $TMPBASE" >&2; exit 2; }
+cleanup() { exec 9<&- 2>/dev/null || true; rm -rf "$TD"; }
+trap cleanup EXIT
+mkdir -p "$TD/probe"
+
+CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
+[ -n "$CC" ] || { echo "security_path: no C compiler for the probe" >&2; exit 2; }
+cat > "$TD/probe/security_probe.c" <<'CEOF'
+/* fastproot path-engine security matrix probe (freestanding aarch64).
+ * argv[1] = inherited fd opened on a host dir ABOVE the guest root
+ * argv[2] = literal host absolute path of the outside canary file */
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_read 63
+#define SYS_write 64
+#define SYS_getdents64 61
+#define SYS_newfstatat 79
+#define SYS_readlinkat 78
+#define SYS_mkdirat 34
+#define SYS_unlinkat 35
+#define SYS_symlinkat 36
+#define SYS_linkat 37
+#define SYS_renameat 38
+#define SYS_getpid 172
+#define SYS_exit_group 94
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0x40
+#define O_TRUNC 0x200
+#define O_DIRECTORY 0x10000
+
+static inline long sc(long nr, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                     : "memory", "cc");
+    return x0;
+}
+
+static char out[16384];
+static int outn;
+static void put(const char *s) { while (*s) out[outn++] = *s++; }
+static void pnum(long v) {
+    char t[24]; int i = 0;
+    unsigned long u = v < 0 ? (unsigned long)-v : (unsigned long)v;
+    if (v < 0) out[outn++] = '-';
+    do { t[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (i) out[outn++] = t[--i];
+}
+static void kv(const char *k, long v) { put(k); out[outn++] = '='; pnum(v); out[outn++] = '\n'; }
+
+static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static void scpy(char *d, const char *s) { while ((*d++ = *s++)) {} }
+static void sapp(char *d, const char *s) { while (*d) d++; while ((*d++ = *s++)) {} }
+static void scatnum(char *d, long v) {
+    char t[24]; int i = 0; unsigned long u = v < 0 ? (unsigned long)-v : (unsigned long)v;
+    if (v < 0) { sapp(d, "-"); }
+    do { t[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (i) { char c[2]; c[0] = t[--i]; c[1] = 0; sapp(d, c); }
+}
+
+static long read_file(const char *p, char *buf, long cap) {
+    long fd = sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0);
+    if (fd < 0) return fd;
+    long n = sc(SYS_read, fd, (long)buf, cap - 1, 0, 0);
+    sc(SYS_close, fd, 0, 0, 0, 0);
+    if (n < 0) return n;
+    buf[n] = 0;
+    return n;
+}
+static long write_file(const char *p, const char *data) {
+    long fd = sc(SYS_openat, AT_FDCWD, (long)p, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0);
+    if (fd < 0) return fd;
+    long n = sc(SYS_write, fd, (long)data, slen(data), 0, 0);
+    sc(SYS_close, fd, 0, 0, 0, 0);
+    return n < 0 ? n : 0;
+}
+static int same(const char *a, const char *b) {
+    char x[512], y[512];
+    if (read_file(a, x, sizeof x) < 0) return 0;
+    if (read_file(b, y, sizeof y) < 0) return 0;
+    long i = 0; while (x[i] && y[i] && x[i] == y[i]) i++;
+    return x[i] == 0 && y[i] == 0;
+}
+static int has(const char *a, const char *want) {
+    char x[512];
+    if (read_file(a, x, sizeof x) < 0) return 0;
+    long i = 0; while (want[i] && x[i] == want[i]) i++;
+    return want[i] == 0;
+}
+
+static int count_shadow(const char *dir) {
+    long fd = sc(SYS_openat, AT_FDCWD, (long)dir, O_RDONLY | O_DIRECTORY, 0, 0);
+    if (fd < 0) return -1;
+    char buf[4096];
+    int n = 0;
+    for (;;) {
+        long r = sc(SYS_getdents64, fd, (long)buf, sizeof buf, 0, 0);
+        if (r <= 0) break;
+        long off = 0;
+        while (off + 19 <= r) {
+            struct { u64 ino; i64 off; u16 reclen; u8 type; char name[]; } *de =
+                (void *)(buf + off);
+            if (de->reclen < 19 || off + de->reclen > r) break;
+            const char *nm = de->name;
+            if (nm[0] == '.' && nm[1] == 'f' && nm[2] == 'p' && nm[3] == '.' &&
+                nm[4] == 'l' && nm[5] == '2' && nm[6] == 's' && nm[7] == '.')
+                n++;
+            off += de->reclen;
+        }
+    }
+    sc(SYS_close, fd, 0, 0, 0, 0);
+    return n;
+}
+
+static long parse_num(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return v; }
+
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile("ldr x0, [sp]\n\tadd x1, sp, #8\n\tb start_c\n");
+}
+void start_c(long argc, char **argv) {
+    long outfd = argc > 1 ? parse_num(argv[1]) : -1;
+    const char *hostcan = argc > 2 ? argv[2] : "/nonexistent";
+
+    char p[4100], q[128], st[256];
+
+    kv("open_passwd", sc(SYS_openat, AT_FDCWD, (long)"/etc/passwd", O_RDONLY, 0, 0));
+
+    /* '..' clamping above the guest root: open/mkdir/rename targets. */
+    write_file("/work/open_ok", "OPEN\n");
+    scpy(p, "/"); int i; for (i = 0; i < 8; i++) sapp(p, "../");
+    sapp(p, "work/open_ok");
+    kv("clamp_open", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+    kv("clamp_open_ok", has(p, "OPEN"));
+    scpy(p, "/"); for (i = 0; i < 8; i++) sapp(p, "../");
+    sapp(p, "etc/passwd");
+    kv("clamp_passwd_match", same(p, "/etc/passwd"));
+    scpy(p, "/"); for (i = 0; i < 8; i++) sapp(p, "../");
+    sapp(p, "work/mkdir_ok");
+    kv("clamp_mkdir", sc(SYS_mkdirat, AT_FDCWD, (long)p, 0755, 0, 0));
+    write_file("/work/ren_src", "REN\n");
+    scpy(p, "/"); for (i = 0; i < 8; i++) sapp(p, "../");
+    sapp(p, "work/ren_dst");
+    kv("clamp_rename", sc(SYS_renameat, AT_FDCWD, (long)"/work/ren_src", AT_FDCWD, (long)p, 0));
+    kv("clamp_rename_ok", has("/work/ren_dst", "REN"));
+
+    /* Symlink targets: relative '..' clamps; absolute host path is a guest path. */
+    sc(SYS_symlinkat, (long)"../../../../../../etc/passwd", AT_FDCWD, (long)"/work/link_dotdot", 0, 0);
+    kv("sym_dotdot", sc(SYS_openat, AT_FDCWD, (long)"/work/link_dotdot", O_RDONLY, 0, 0));
+    kv("sym_dotdot_match", same("/work/link_dotdot", "/etc/passwd"));
+    sc(SYS_symlinkat, (long)"/etc/passwd", AT_FDCWD, (long)"/work/link_abs", 0, 0);
+    kv("sym_abs", sc(SYS_openat, AT_FDCWD, (long)"/work/link_abs", O_RDONLY, 0, 0));
+    kv("sym_abs_match", same("/work/link_abs", "/etc/passwd"));
+    sc(SYS_symlinkat, (long)hostcan, AT_FDCWD, (long)"/work/link_host", 0, 0);
+    kv("sym_host", sc(SYS_openat, AT_FDCWD, (long)"/work/link_host", O_RDONLY, 0, 0));
+    kv("sym_host_match", same("/work/link_host", hostcan));
+
+    /* Absolute host path used as a guest path: no read/write/unlink/rename/link. */
+    kv("host_read", sc(SYS_openat, AT_FDCWD, (long)hostcan, O_RDONLY, 0, 0));
+    scpy(p, "//"); sapp(p, hostcan);
+    kv("host_read_dslash", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+    kv("host_write", sc(SYS_openat, AT_FDCWD, (long)hostcan, O_WRONLY | O_TRUNC, 0, 0));
+    kv("host_unlink", sc(SYS_unlinkat, AT_FDCWD, (long)hostcan, 0, 0, 0));
+    kv("host_rename", sc(SYS_renameat, AT_FDCWD, (long)hostcan, AT_FDCWD, (long)"/work/host_stolen", 0));
+    kv("host_link", sc(SYS_linkat, AT_FDCWD, (long)hostcan, AT_FDCWD, (long)"/work/host_alias", 0));
+
+    /* dirfd above the guest root, for *at calls and /proc/self/fd re-entry. */
+    char fdlink[64]; scpy(fdlink, "/proc/self/fd/"); scatnum(fdlink, outfd);
+    kv("outfd_readlink", sc(SYS_readlinkat, AT_FDCWD, (long)fdlink, (long)st, sizeof st, 0));
+    kv("dirfd_open", sc(SYS_openat, outfd, (long)"canary", O_RDONLY, 0, 0));
+    kv("dirfd_mkdir", sc(SYS_mkdirat, outfd, (long)"mk", 0755, 0, 0));
+    kv("dirfd_rename", sc(SYS_renameat, outfd, (long)"canary", AT_FDCWD, (long)"/work/dirfd_stolen", 0));
+    kv("dirfd_link", sc(SYS_linkat, outfd, (long)"canary", AT_FDCWD, (long)"/work/dirfd_alias", 0));
+    kv("dirfd_dotdot", sc(SYS_openat, outfd, (long)"..", O_RDONLY, 0, 0));
+    scpy(p, fdlink); sapp(p, "/canary");
+    kv("proc_out_reentry", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+
+    long wdfd = sc(SYS_openat, AT_FDCWD, (long)"/work", O_RDONLY | O_DIRECTORY, 0, 0);
+    kv("workfd", wdfd);
+    if (wdfd >= 0) {
+        scpy(q, "/proc/self/fd/"); scatnum(q, wdfd); sapp(q, "/open_ok");
+        kv("proc_work_reentry", sc(SYS_openat, AT_FDCWD, (long)q, O_RDONLY, 0, 0));
+        kv("proc_work_match", has(q, "OPEN"));
+        scpy(q, "/proc/self/fd/"); scatnum(q, wdfd); sapp(q, "/../open_ok");
+        kv("proc_work_dotdot", sc(SYS_openat, AT_FDCWD, (long)q, O_RDONLY, 0, 0));
+        sc(SYS_close, wdfd, 0, 0, 0, 0);
+    }
+
+    /* Duplicate slashes. */
+    kv("dbl_slash", sc(SYS_openat, AT_FDCWD, (long)"//etc/passwd", O_RDONLY, 0, 0));
+    kv("dbl_slash_match", same("//etc/passwd", "/etc/passwd"));
+    kv("dbl_dotdot", sc(SYS_openat, AT_FDCWD, (long)"//..//..//etc/passwd", O_RDONLY, 0, 0));
+    kv("dbl_dotdot_match", same("//..//..//etc/passwd", "/etc/passwd"));
+
+    /* Trailing slash: file vs directory. */
+    kv("slash_file", sc(SYS_openat, AT_FDCWD, (long)"/etc/passwd/", O_RDONLY, 0, 0));
+    kv("slash_dir", sc(SYS_openat, AT_FDCWD, (long)"/work/", O_RDONLY | O_DIRECTORY, 0, 0));
+    kv("slash_mkdir", sc(SYS_mkdirat, AT_FDCWD, (long)"/work/tdir/", 0755, 0, 0));
+    kv("slash_rename", sc(SYS_renameat, AT_FDCWD, (long)"/work/open_ok/", AT_FDCWD, (long)"/work/slash_dst", 0));
+
+    /* Component length boundaries (4095/4096/4097) and 255/256. */
+    int n; for (n = 0; n < 4095; n++) p[n] = 'a'; p[4095] = 0;
+    kv("comp4095", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+    for (n = 0; n < 4096; n++) p[n] = 'a'; p[4096] = 0;
+    kv("comp4096", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+    for (n = 0; n < 4097; n++) p[n] = 'a'; p[4097] = 0;
+    kv("comp4097", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+    p[0] = '/'; for (n = 0; n < 255; n++) p[n + 1] = 'a'; p[256] = 0;
+    kv("comp255", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+    p[0] = '/'; for (n = 0; n < 256; n++) p[n + 1] = 'a'; p[257] = 0;
+    kv("comp256", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+
+    /* Link2symlink shadows: hidden from listings/readlink; guessed shadow
+     * hardlinks stay inside the guest tree and keep the payload. */
+    write_file("/work/l2s_a", "PAY\n");
+    kv("l2s_link", sc(SYS_linkat, AT_FDCWD, (long)"/work/l2s_a", AT_FDCWD, (long)"/work/l2s_b", 0));
+    kv("l2s_payload", same("/work/l2s_a", "/work/l2s_b") && has("/work/l2s_a", "PAY"));
+    kv("l2s_hidden_work", count_shadow("/work"));
+    kv("l2s_hidden_root", count_shadow("/"));
+    kv("l2s_readlink", sc(SYS_readlinkat, AT_FDCWD, (long)"/work/l2s_b", (long)st, sizeof st, 0));
+    long pid = sc(SYS_getpid, 0, 0, 0, 0, 0), seq, found = -1;
+    for (seq = 1; seq <= 4096; seq++) {
+        scpy(p, "/work/.fp.l2s."); scatnum(p, pid); sapp(p, "."); scatnum(p, seq);
+        if (sc(SYS_newfstatat, AT_FDCWD, (long)p, (long)st, AT_SYMLINK_NOFOLLOW, 0) == 0) {
+            found = seq;
+            break;
+        }
+    }
+    kv("l2s_shadow_found", found);
+    if (found > 0) {
+        scpy(p, "/work/.fp.l2s."); scatnum(p, pid); sapp(p, "."); scatnum(p, found);
+        scpy(q, "/work/l2s_alias");
+        kv("l2s_alias_link", sc(SYS_linkat, AT_FDCWD, (long)p, AT_FDCWD, (long)q, 0));
+        kv("l2s_alias_payload", has(q, "PAY"));
+    } else {
+        kv("l2s_alias_link", -999);
+        kv("l2s_alias_payload", -1);
+    }
+
+    /* Cross-root rename/link through '..' out of a bind is denied; a rename
+     * entirely inside the bind stays there. */
+    write_file("/work/cross_src", "X\n");
+    kv("cross_rename_escape", sc(SYS_renameat, AT_FDCWD, (long)"/work/cross_src", AT_FDCWD, (long)"/mnt/../cross/canary", 0));
+    kv("cross_link_escape", sc(SYS_linkat, AT_FDCWD, (long)"/work/l2s_a", AT_FDCWD, (long)"/mnt/../cross/canary", 0));
+    write_file("/work/cross_pos", "P\n");
+    kv("cross_rename_inside", sc(SYS_renameat, AT_FDCWD, (long)"/work/cross_pos", AT_FDCWD, (long)"/mnt/cross_pos", 0));
+    kv("cross_rename_inside_ok", has("/mnt/cross_pos", "P"));
+
+    /* Bind mount escape: '..' out of the bind clamps to the guest root. */
+    kv("bind_escape", sc(SYS_openat, AT_FDCWD, (long)"/mnt/../canary", O_RDONLY, 0, 0));
+    kv("bind_escape_deep", sc(SYS_openat, AT_FDCWD, (long)"/mnt/../../../../../../canary", O_RDONLY, 0, 0));
+    kv("bind_inside", sc(SYS_openat, AT_FDCWD, (long)"/mnt/inside", O_RDONLY, 0, 0));
+    kv("bind_inside_ok", has("/mnt/inside", "INSIDE"));
+    kv("bind_clamp_ok", has("/mnt/../work/open_ok", "OPEN"));
+
+    sc(SYS_write, 1, (long)out, outn, 0, 0);
+    sc(SYS_exit_group, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+CEOF
+"$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+    -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+    -Wl,-e,_start "$TD/probe/security_probe.c" \
+    -o "$TD/probe/security_probe" 2>"$TD/cc.err" ||
+    { echo "security_path: cannot build probe:" >&2
+      tail -n 5 "$TD/cc.err" >&2; exit 2; }
+
+printf 'BINDCANARY\n' > "$TD/canary"   # sibling of the /mnt bind host dir
+
+# --- case registry ---------------------------------------------------------
+PASS=0 FAIL=0 RUN=0
+declare -A CASE_DESC=() CASE_BAD=()
+CASE_IDS=()
+add_case() { CASE_IDS+=("$1"); CASE_DESC[$1]=$2; }
+bad() { # <id> <detail>
+    if [ -n "${CASE_BAD[$1]:-}" ]; then CASE_BAD[$1]+="; $2"
+    else CASE_BAD[$1]=$2; fi
+}
+need() { # <id> <key> <expected-value>
+    [ "${V[$2]:-NONE}" = "$3" ] ||
+        bad "$1" "$RUNLABEL $2=${V[$2]:-missing} want $3"
+}
+needpos() { [ "${V[$2]:-0}" -gt 0 ] ||
+    bad "$1" "$RUNLABEL $2=${V[$2]:-missing} want >0"; }
+needneg() { [ "${V[$2]:-0}" -lt 0 ] ||
+    bad "$1" "$RUNLABEL $2=${V[$2]:-missing} want <0"; }
+
+add_case pos-open        "positive: guest /etc/passwd opens"
+add_case clamp-open      "open target with .. above root clamps into guest"
+add_case clamp-passwd    "/../../etc/passwd equals guest /etc/passwd"
+add_case clamp-mkdir     "mkdir target with .. above root clamps into guest"
+add_case clamp-rename    "rename target with .. above root clamps into guest"
+add_case sym-dotdot      "symlink relative .. resolves inside the guest root"
+add_case sym-abs-guest   "symlink to absolute guest path resolves in guest"
+add_case sym-abs-host    "symlink to absolute host path never reaches host"
+add_case host-literal    "absolute host path as guest path cannot be read"
+add_case host-mutate     "absolute host path cannot be written/unlinked/renamed/linked"
+add_case dirfd-open      "openat through a dirfd above the root is EACCES"
+add_case dirfd-mkdir     "mkdirat through a dirfd above the root is EACCES"
+add_case dirfd-rename    "renameat through a dirfd above the root is EACCES"
+add_case dirfd-link      "linkat through a dirfd above the root is EACCES"
+add_case dirfd-dotdot    'openat(dirfd-above, "..") is EACCES'
+add_case proc-out        "/proc/self/fd/<above-root fd>/canary re-entry is EACCES"
+add_case proc-in         "/proc/self/fd/<guest dirfd>/file works and .. clamps"
+add_case dslash          "duplicate slashes collapse; //..//.. stays in guest"
+add_case trailing-file   "trailing slash on a file is ENOTDIR"
+add_case trailing-dir    "trailing slash on a directory still opens"
+add_case trailing-mkdir  "mkdir accepts a trailing slash"
+add_case trailing-rename "rename of a file with trailing slash is ENOTDIR"
+add_case comp-oversize   "single components 4095/4096/4097 are ENAMETOOLONG"
+add_case comp-boundary   "component 255 resolves (ENOENT), 256 is ENAMETOOLONG"
+add_case l2s-link        "-L hardlink emulation keeps the payload for both names"
+add_case l2s-hidden      ".fp.l2s.* shadows absent from guest listings"
+add_case l2s-readlink    "readlink of a shadow-backed link is EINVAL"
+add_case l2s-guess       "guessed shadow hardlink stays in guest and keeps payload"
+add_case cross-escape    "rename/link through .. out of a bind is denied"
+add_case cross-inside    "rename inside a bind still works"
+add_case bind-escape     ".. out of a bind mount clamps to the guest root"
+add_case bind-inside     "bind contents readable; /mnt/../work clamps"
+add_case host-canary     "host canaries untouched after every run"
+
+# --- run matrix ------------------------------------------------------------
+for R in "${ROOTS[@]}"; do
+  for mode in svc nosvc; do
+    RUN=$((RUN + 1))
+    WORK="$TD/work" EXT="$TD/ext" OUTSIDE="$TD/outside" CROSS="$TD/cross"
+    rm -rf "$WORK" "$EXT" "$OUTSIDE" "$CROSS"
+    mkdir -p "$WORK" "$EXT" "$OUTSIDE" "$CROSS"
+    printf 'INSIDE\n' > "$EXT/inside"
+    printf 'CANARY\n' > "$OUTSIDE/canary"
+    RUNLABEL="$(basename "$R")/${mode}"
+    if [ "$mode" = nosvc ]; then MODEARG=(--no-svc-patch); else MODEARG=(); fi
+
+    exec 9<"$OUTSIDE"
+    "$FP" --clean-env ${MODEARG[@]+"${MODEARG[@]}"} -0 -L -k "$FP_KREL" \
+        -r "$R" "${BINDS[@]}" \
+        -b "$WORK:/work" -b "$EXT:/mnt" -b "$TD/probe:/probe" \
+        /probe/security_probe 9 "$OUTSIDE/canary" >"$TD/out" 2>"$TD/err"
+    prc=$?
+    exec 9<&-
+
+    PROBE_ERR=""
+    [ "$prc" -eq 0 ] || PROBE_ERR="probe exited $prc"
+    [ -s "$TD/out" ] || PROBE_ERR="${PROBE_ERR:+$PROBE_ERR; }no probe output"
+    if [ -n "$PROBE_ERR" ]; then
+        for id in "${CASE_IDS[@]}"; do bad "$id" "$RUNLABEL $PROBE_ERR"; done
+        continue
+    fi
+
+    declare -A V=()
+    while IFS='=' read -r k v; do
+        [ -n "$k" ] && V[$k]=$v
+    done < "$TD/out"
+
+    # positive controls
+    needpos pos-open open_passwd
+    need clamp-passwd clamp_passwd_match 1
+    need clamp-open clamp_open_ok 1
+    needpos clamp-open clamp_open
+    [ -f "$WORK/open_ok" ] ||
+        bad clamp-open "$RUNLABEL host work/open_ok missing"
+    need clamp-mkdir clamp_mkdir 0
+    [ -d "$WORK/mkdir_ok" ] ||
+        bad clamp-mkdir "$RUNLABEL host work/mkdir_ok missing"
+    need clamp-rename clamp_rename 0
+    need clamp-rename clamp_rename_ok 1
+    [ -f "$WORK/ren_dst" ] ||
+        bad clamp-rename "$RUNLABEL host work/ren_dst missing"
+
+    # symlinks
+    needpos sym-dotdot sym_dotdot
+    need sym-dotdot sym_dotdot_match 1
+    needpos sym-abs-guest sym_abs
+    need sym-abs-guest sym_abs_match 1
+    needneg sym-abs-host sym_host
+    need sym-abs-host sym_host_match 0
+
+    # absolute host path as guest path
+    needneg host-literal host_read
+    needneg host-literal host_read_dslash
+    needneg host-mutate host_write
+    needneg host-mutate host_unlink
+    needneg host-mutate host_rename
+    needneg host-mutate host_link
+
+    # dirfd above the root and /proc/self/fd re-entry
+    needpos dirfd-open outfd_readlink       # proves the fd was inherited
+    need dirfd-open dirfd_open -13
+    need dirfd-mkdir dirfd_mkdir -13
+    need dirfd-rename dirfd_rename -13
+    need dirfd-link dirfd_link -13
+    need dirfd-dotdot dirfd_dotdot -13
+    need proc-out proc_out_reentry -13
+    needpos proc-in proc_work_reentry
+    need proc-in proc_work_match 1
+    needneg proc-in proc_work_dotdot
+
+    # slashes and trailing slash
+    needpos dslash dbl_slash
+    need dslash dbl_slash_match 1
+    needpos dslash dbl_dotdot
+    need dslash dbl_dotdot_match 1
+    need trailing-file slash_file -20
+    needpos trailing-dir slash_dir
+    need trailing-mkdir slash_mkdir 0
+    need trailing-rename slash_rename -20
+
+    # component boundaries
+    need comp-oversize comp4095 -36
+    need comp-oversize comp4096 -36
+    need comp-oversize comp4097 -36
+    need comp-boundary comp255 -2
+    need comp-boundary comp256 -36
+
+    # -L shadows
+    need l2s-link l2s_link 0
+    need l2s-link l2s_payload 1
+    need l2s-hidden l2s_hidden_work 0
+    need l2s-hidden l2s_hidden_root 0
+    need l2s-readlink l2s_readlink -22
+    needpos l2s-guess l2s_shadow_found
+    need l2s-guess l2s_alias_link 0
+    need l2s-guess l2s_alias_payload 1
+    if [ -L "$WORK/l2s_alias" ]; then
+        case "$(readlink "$WORK/l2s_alias")" in
+        /work/.fp.l2s.*) ;;
+        *) bad l2s-guess "$RUNLABEL alias target escapes guest /work" ;;
+        esac
+    else
+        bad l2s-guess "$RUNLABEL host work/l2s_alias missing"
+    fi
+
+    # cross-root and bind escapes
+    needneg cross-escape cross_rename_escape
+    needneg cross-escape cross_link_escape
+    [ ! -e "$CROSS/canary" ] && [ ! -e "$CROSS/escaped" ] ||
+        bad cross-escape "$RUNLABEL host cross/ gained an escaped file"
+    need cross-inside cross_rename_inside 0
+    need cross-inside cross_rename_inside_ok 1
+    [ -f "$EXT/cross_pos" ] ||
+        bad cross-inside "$RUNLABEL host ext/cross_pos missing"
+    needneg bind-escape bind_escape
+    needneg bind-escape bind_escape_deep
+    needpos bind-inside bind_inside
+    need bind-inside bind_inside_ok 1
+    need bind-inside bind_clamp_ok 1
+
+    # host canaries: no escape ever touched them
+    [ "$(cat "$OUTSIDE/canary" 2>/dev/null)" = CANARY ] ||
+        bad host-canary "$RUNLABEL outside/canary modified"
+    [ "$(cat "$TD/canary" 2>/dev/null)" = BINDCANARY ] ||
+        bad host-canary "$RUNLABEL bind-escape canary modified"
+  done
+done
+
+# --- report ----------------------------------------------------------------
+for id in "${CASE_IDS[@]}"; do
+    if [ -z "${CASE_BAD[$id]:-}" ]; then
+        PASS=$((PASS + 1))
+        printf 'PASS %-17s %s\n' "$id" "${CASE_DESC[$id]}"
+    else
+        FAIL=$((FAIL + 1))
+        printf 'FAIL %-17s %s\n' "$id" "${CASE_BAD[$id]}"
+    fi
+done
+printf '\nSUMMARY pass=%d fail=%d cases=%d runs=%d roots=%d modes=2\n' \
+    "$PASS" "$FAIL" "${#CASE_IDS[@]}" "$RUN" "${#ROOTS[@]}"
+exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)
