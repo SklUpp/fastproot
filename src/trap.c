@@ -84,6 +84,7 @@ static long emulate_brk(uintptr_t req) {
 
 static long write_readlink_str(const char *str, char *buf, size_t bufsiz) {
     if (!buf) return -FP_EFAULT;
+    if (bufsiz == 0) return -FP_EINVAL;
     size_t len = fp_strlen(str);
     size_t n = (len < bufsiz) ? len : bufsiz;
     fp_memcpy(buf, str, n);
@@ -198,6 +199,18 @@ static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen
     }
 }
 
+/* Detranslate the kernel address (if AF_UNIX) and copy at most the guest
+ * buffer capacity back, reporting the kernel's real length either way. */
+static void copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
+                               struct fp_sockaddr_storage *kaddr, uint32_t klen, FpScratch *s) {
+    if (kaddr->ss_family == 1)
+        unix_sock_addr_to_guest((struct fp_sockaddr_un *)kaddr, &klen, s);
+    uint32_t cpy = (klen < orig_len) ? klen : orig_len;
+    if (cpy > sizeof(*kaddr)) cpy = (uint32_t)sizeof(*kaddr);
+    fp_memcpy(uaddr, kaddr, cpy);
+    *uaddrlen_out = klen;
+}
+
 static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
                                  uint32_t *addrlen, FpScratch *s) {
     if (!addr || !addrlen) return -FP_EFAULT;
@@ -206,12 +219,7 @@ static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *ad
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
-    if (kaddr.ss_family == 1)
-        unix_sock_addr_to_guest((struct fp_sockaddr_un *)&kaddr, &klen, s);
-    uint32_t cpy = (klen < orig_len) ? klen : orig_len;
-    if (cpy > sizeof(kaddr)) cpy = (uint32_t)sizeof(kaddr);
-    fp_memcpy(addr, &kaddr, cpy);
-    *addrlen = klen;
+    copy_out_sock_addr(addr, orig_len, addrlen, &kaddr, klen, s);
     return 0;
 }
 
@@ -452,15 +460,25 @@ static long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long 
         r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
     guest_fd_forget((int)r);
-    if (uaddr) {
-        if (kaddr.ss_family == 1)
-            unix_sock_addr_to_guest((struct fp_sockaddr_un *)&kaddr, &klen, s);
-        uint32_t orig = *(uint32_t *)uaddrlen;
-        uint32_t cpy = (klen < orig) ? klen : orig;
-        if (cpy > sizeof(kaddr)) cpy = (uint32_t)sizeof(kaddr);
-        fp_memcpy((void *)uaddr, &kaddr, cpy);
-        *(uint32_t *)uaddrlen = klen;
-    }
+    if (uaddr)
+        copy_out_sock_addr((void *)uaddr, *(uint32_t *)uaddrlen, (uint32_t *)uaddrlen,
+                           &kaddr, klen, s);
+    return r;
+}
+
+/* recvfrom: the kernel fills the source sockaddr with a host AF_UNIX path;
+ * detranslate it before the guest sees it. */
+static long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
+                            long uaddrlen, FpScratch *s) {
+    if (!uaddr)
+        return fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, 0, 0);
+    if (!uaddrlen) return -FP_EFAULT;
+    struct fp_sockaddr_storage kaddr;
+    uint32_t klen = sizeof(kaddr);
+    long r = fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, (long)&kaddr, (long)&klen);
+    if (r >= 0)
+        copy_out_sock_addr((void *)uaddr, *(uint32_t *)uaddrlen, (uint32_t *)uaddrlen,
+                           &kaddr, klen, s);
     return r;
 }
 
@@ -553,7 +571,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
-    char seen[16][64];
+    struct { const char *p; size_t n; } seen[FP_MAX_BINDS + 1];
     int nseen = 0;
     struct fp_stat st;
 
@@ -602,17 +620,15 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
         int dup = 0;
         for (int si = 0; si < nseen; si++) {
-            if (fp_strlen(seen[si]) == nlen && fp_memcmp(seen[si], sub, nlen) == 0) {
+            if (seen[si].n == nlen && fp_memcmp(seen[si].p, sub, nlen) == 0) {
                 dup = 1;
                 break;
             }
         }
         if (dup) continue;
-        if (nseen < 16) {
-            fp_memcpy(seen[nseen], sub, nlen);
-            seen[nseen][nlen] = '\0';
-            nseen++;
-        }
+        seen[nseen].p = sub;
+        seen[nseen].n = nlen;
+        nseen++;
 
         if (dlen == 1) {
             cand_guest[0] = '/';
@@ -742,7 +758,9 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
         fp_snprintf(out_host, FP_PATH_MAX, "/proc/self/fd%s", guest_path + 7);
         return 1;
     }
-    if (fp_strcmp(guest_path, "/proc/self") == 0 ||
+    if (fp_strcmp(guest_path, "/proc") == 0 ||
+        fp_strcmp(guest_path, "/proc/sys") == 0 ||
+        fp_strcmp(guest_path, "/proc/self") == 0 ||
         fp_strcmp(guest_path, "/proc/thread-self") == 0 ||
         fp_strncmp(guest_path, "/proc/self/", 11) == 0 ||
         fp_strncmp(guest_path, "/proc/thread-self/", 18) == 0 ||
@@ -766,22 +784,36 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
     return 0;
 }
 
+/* Host path to retry with after a recoverable error, or NULL.  Only the compat
+ * namespace and the virtual-bind-parent tmp_dir fallback translate; mutating
+ * directory ops must never take the tmp_dir path. */
+static const char *compat_fallback_host(long err, const char *guest_path, int need_dir, FpScratch *s) {
+    if (err == -FP_ENOENT || err == -FP_EACCES || err == -FP_EROFS) {
+        if (android_compat_host_override(guest_path, s->host2)) return s->host2;
+    }
+    if (err == -FP_ENOENT && need_dir && fp_is_virtual_bind_parent(guest_path))
+        return g_cfg->tmp_dir;
+    return NULL;
+}
+
 /* Shared tail of every open path: recoverable host errors may be a compat
  * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
  * vdir registration.  Kept in one place so openat's fast/slow paths and
  * openat2 cannot drift. */
 static long open_tail(long res, int fl, long mode, FpScratch *s) {
+    int is_tmpfile = ((fl & FP_O_TMPFILE) == FP_O_TMPFILE);
     int syn = 0;
-    if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EROFS)) {
-        if (android_compat_host_override(s->guest1, s->host2)) {
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
-        } else if (res == -FP_ENOENT && (fl & FP_O_DIRECTORY) &&
-                   fp_is_virtual_bind_parent(s->guest1)) {
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir, fl, mode);
-            syn = 1;
+    if (res < 0) {
+        const char *fb = compat_fallback_host(res, s->guest1,
+                                              !is_tmpfile && (fl & FP_O_DIRECTORY) != 0, s);
+        if (fb) {
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)fb, fl, mode);
+            syn = (fb == g_cfg->tmp_dir);
         }
     }
     if (res >= 0) {
+        /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
+        if (is_tmpfile) return res;
         if (res < FP_DIRFD_SAFE_SZ)
             __atomic_store_n(&g_dirfd_safe[res],
                              (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
@@ -1614,6 +1646,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
 
     case FP_NR_linkat: {
         static volatile uint32_t g_l2s_seq = 0;
+        /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
+         * fd: the old path is a bare fd, so translate only the new path. */
+        if ((a4 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
+            int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+            if (rc < 0) { res = rc; break; }
+            res = fp_sc5(FP_NR_linkat, a0, a1, FP_AT_FDCWD, (long)s->host2, a4);
+            if (res == 0) fp_dircache_invalidate();
+            break;
+        }
         int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
@@ -1727,12 +1768,20 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)fb, a2, a3);
+        }
         break;
     }
     case FP_NR_truncate: {
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc2(FP_NR_truncate, (long)s->host1, a1);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc2(FP_NR_truncate, (long)fb, a1);
+        }
         break;
     }
 
@@ -1740,6 +1789,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc2(FP_NR_statfs, (long)s->host1, a1);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc2(FP_NR_statfs, (long)fb, a1);
+        }
         break;
     }
 
@@ -1748,6 +1801,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_getxattr, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc4(nr, (long)s->host1, a1, a2, a3);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc4(nr, (long)fb, a1, a2, a3);
+        }
         break;
     }
 
@@ -1756,6 +1813,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_setxattr, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc5(nr, (long)s->host1, a1, a2, a3, a4);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc5(nr, (long)fb, a1, a2, a3, a4);
+        }
         break;
     }
 
@@ -1764,6 +1825,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_listxattr, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc3(nr, (long)s->host1, a1, a2);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc3(nr, (long)fb, a1, a2);
+        }
         break;
     }
 
@@ -1772,6 +1837,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_removexattr, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc2(nr, (long)s->host1, a1);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc2(nr, (long)fb, a1);
+        }
         break;
     }
 
@@ -1779,6 +1848,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a1, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc3(FP_NR_inotify_add_watch, a0, (long)s->host1, a2);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc3(FP_NR_inotify_add_watch, a0, (long)fb, a2);
+        }
         break;
     }
 
@@ -1786,10 +1859,16 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         struct fp_stat st;
-        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, 0);
-        if (sr < 0) { res = sr; break; }
+        const char *host = s->host1;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
+        if (sr < 0) {
+            host = compat_fallback_host(sr, s->guest1, 1, s);
+            if (!host) { res = sr; break; }
+            sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
+            if (sr < 0) { res = sr; break; }
+        }
         if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
-        long cr = fp_sc1(FP_NR_chdir, (long)s->host1);
+        long cr = fp_sc1(FP_NR_chdir, (long)host);
         if (cr < 0) { res = cr; break; }
         fp_cwd_set(s->guest1);
         res = 0;
@@ -1839,8 +1918,14 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         struct fp_stat st;
-        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, 0);
-        if (sr < 0) { res = sr; break; }
+        const char *host = s->host1;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
+        if (sr < 0) {
+            host = compat_fallback_host(sr, s->guest1, 1, s);
+            if (!host) { res = sr; break; }
+            sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
+            if (sr < 0) { res = sr; break; }
+        }
         if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
         if (!(g_cfg->fake_id0 && g_state.euid == 0)) { res = -FP_EPERM; break; }
         fp_virtual_root_set(s->guest1);
@@ -1902,6 +1987,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         res = handle_accept(nr, a0, a1, a2, a3, s);
         break;
 
+    case FP_NR_recvfrom:
+        res = handle_recvfrom(a0, a1, a2, a3, a4, a5, s);
+        break;
+
     case FP_NR_recvmsg: {
         /* The kernel fills msg_name and any SCM_RIGHTS fds: both are host
          * artifacts that must be rewritten/forgotten before the guest sees
@@ -1922,12 +2011,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     uint32_t nlen = cap;
                     fp_memset(&kaddr, 0, sizeof(kaddr));
                     fp_memcpy(&kaddr, umsg->msg_name, cap);
-                    unix_sock_addr_to_guest(&kaddr, &nlen, s);
-                    if (kaddr.sun_family == 1 && kaddr.sun_path[0] != '\0') {
-                        uint32_t cpy = nlen < ncap ? nlen : ncap;
-                        fp_memcpy(umsg->msg_name, &kaddr, cpy);
-                        umsg->msg_namelen = nlen;
-                    }
+                    copy_out_sock_addr(umsg->msg_name, ncap, &umsg->msg_namelen,
+                                       (struct fp_sockaddr_storage *)&kaddr, nlen, s);
                 }
             }
         }
