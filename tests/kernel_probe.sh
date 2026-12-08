@@ -4,7 +4,8 @@
 # available guest root, one process per probe so a seccomp SIGSYS kills only
 # that probe. Expected runtime: < 60 s.
 #
-# Usage: bash tests/kernel_probe.sh [--no-build]
+# Usage: bash tests/kernel_probe.sh [--no-build] [--help]
+#   --no-build  never compile; use FPK_BUILD/kernel_probe (required).
 #   FP=/path/to/fastproot  FPK_REPO=...  FPK_BUILD=...  FPK_ENVS="debian-trixie alpine"
 # Output is plain text suitable for pasting into KERNELS.md.
 set -u
@@ -13,6 +14,38 @@ REPO=${FPK_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 FP=${FP:-$REPO/bin/fastproot}
 ROOTS=${FPK_ROOTS:-$REPO/tests/envs/roots}
 SRC=$REPO/tests/envs/kernel_probe.c
+
+KREL=${FPK_KREL:-6.6.0-fastproot}
+ENVS=${FPK_ENVS:-"debian-trixie alpine"}
+HOST_TMP=${TMPDIR:-${PREFIX:-/tmp}/tmp}
+[ -d "$HOST_TMP" ] || HOST_TMP=/tmp
+
+usage() {
+    cat <<'USAGE'
+Usage: bash tests/kernel_probe.sh [--no-build] [--help]
+  --no-build  never compile; requires FPK_BUILD to point at a directory
+              containing a prebuilt kernel_probe binary.
+  --help      print this help.
+Environment: FP, FPK_REPO, FPK_ROOTS, FPK_BUILD, FPK_KREL, FPK_ENVS.
+  FPK_BUILD unset: probe is built once in a private mktemp dir (removed on exit).
+USAGE
+}
+
+NOBUILD=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-build) NOBUILD=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "kernel_probe: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+if [ "$NOBUILD" = 1 ] && [ -z "${FPK_BUILD:-}" ]; then
+    echo "kernel_probe: --no-build requires FPK_BUILD=/dir/containing/kernel_probe." >&2
+    echo "kernel_probe: build once with 'bash tests/kernel_probe.sh', or drop --no-build." >&2
+    exit 1
+fi
+
 # Build in a private temp dir so a read-only checkout works and concurrent
 # runs cannot race on the probe binary. FPK_BUILD keeps an explicit override.
 BUILD=
@@ -29,10 +62,6 @@ else
     BUILD_AUTO=1
 fi
 PROBE=$BUILD/kernel_probe
-KREL=${FPK_KREL:-6.6.0-fastproot}
-ENVS=${FPK_ENVS:-"debian-trixie alpine"}
-HOST_TMP=${TMPDIR:-${PREFIX:-/tmp}/tmp}
-[ -d "$HOST_TMP" ] || HOST_TMP=/tmp
 
 # Bound and deprioritize every probe; a bad syscall must not hang the suite.
 if command -v timeout >/dev/null 2>&1; then TO=(timeout 10); else TO=(); fi
@@ -46,8 +75,14 @@ PROBES="uname auxv openat2 statx faccessat2 fchmodat2 clone3 futex_waitv rseq \
 memfd_create pidfd_open io_uring_setup landlock map_shadow_stack \
 netlink_audit_socket proc_uptime dev_shm hardlink otmpfile odirect"
 
-build_probe() {
-    [ "${1:-}" = "--no-build" ] && return 0
+build_probe() { # $1 = 1 for --no-build
+    if [ "${1:-0}" = 1 ]; then
+        if [ -x "$PROBE" ]; then return 0; fi
+        echo "kernel_probe: --no-build set but '$PROBE' is not executable." >&2
+        echo "kernel_probe: set FPK_BUILD=/dir/containing/kernel_probe (build once with" >&2
+        echo "kernel_probe: 'bash tests/kernel_probe.sh'), or drop --no-build." >&2
+        return 1
+    fi
     mkdir -p "$BUILD" || return 1
     if [ -x "$PROBE" ] && [ "$PROBE" -nt "$SRC" ]; then return 0; fi
     local cc
@@ -125,7 +160,7 @@ main() {
            return 0 ;;
     esac
 
-    build_probe "${1:-}" || { echo "kernel_probe: build failed" >&2; exit 1; }
+    build_probe "$NOBUILD" || { echo "kernel_probe: build failed" >&2; exit 1; }
     [ -x "$PROBE" ] || { echo "kernel_probe: missing $PROBE" >&2; exit 1; }
 
     env_header "native ($arch)"
@@ -139,4 +174,4 @@ main() {
     done
 }
 
-main "$@"
+main

@@ -17,6 +17,7 @@ typedef long i64;
 #define SYS_getpid        172
 #define SYS_linkat        37
 #define SYS_unlinkat      35
+#define SYS_mkdirat       34
 #define SYS_memfd_create  279
 #define SYS_statx         291
 #define SYS_rseq          293
@@ -33,6 +34,7 @@ typedef long i64;
 
 #define AT_FDCWD          (-100)
 #define AT_EMPTY_PATH     0x1000
+#define AT_REMOVEDIR      0x200
 #define O_RDONLY          0
 #define O_WRONLY          1
 #define O_RDWR            2
@@ -112,12 +114,57 @@ static void cat(char *d, const char *s, int cap) {
 
 static char tmpdir[512] = "/tmp";
 
-static void make_name(char *dst, const char *suffix) {
+/* Private per-run directory. Every file the probe creates lives here; nothing
+ * fixed-name is ever opened or truncated in the caller's tmpdir/cwd. */
+static char workdir[512];
+static int workdir_state; /* 0 = not tried, 1 = ready, <0 = -errno */
+
+static void make_name(const char *base, char *dst, const char *suffix) {
     int cap = 512, i = 0, j = 0;
-    while (tmpdir[i] && i < cap - 1) { dst[i] = tmpdir[i]; i++; }
+    while (base[i] && i < cap - 1) { dst[i] = base[i]; i++; }
     if (i && dst[i - 1] == '/') i--;
     while (suffix[j] && i < cap - 1) dst[i++] = suffix[j++];
     dst[i] = 0;
+}
+
+static void build_unique(char *dst, int cap, const char *base,
+                         const char *prefix, int attempt) {
+    int i = 0;
+    while (base[i] && i < cap - 1) { dst[i] = base[i]; i++; }
+    if (i && dst[i - 1] == '/') i--;
+    while (*prefix && i < cap - 1) dst[i++] = *prefix++;
+    u64 v = (u64)sc1(SYS_getpid, 0);
+    char b[24]; int n = 0;
+    if (!v) b[n++] = '0';
+    while (v) { b[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n && i < cap - 1) dst[i++] = b[--n];
+    if (i < cap - 1) dst[i++] = '-';
+    if (i < cap - 1) dst[i++] = (char)('0' + attempt);
+    dst[i] = 0;
+}
+
+static long ensure_workdir(void) {
+    if (workdir_state == 1) return 0;
+    if (workdir_state < 0) return workdir_state;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        build_unique(workdir, 512, tmpdir, "/.fp-probe-", attempt);
+        long r = sc3(SYS_mkdirat, AT_FDCWD, (long)workdir, 0700);
+        if (r == 0) { workdir_state = 1; return 0; }
+        if (r != -17 /* EEXIST */) { workdir_state = (int)r; return r; }
+    }
+    workdir_state = -17;
+    return -17;
+}
+
+static void cleanup_workdir(void) {
+    if (workdir_state != 1) return;
+    char p[512];
+    static const char *names[] = { "/a", "/b", "/tmpfile", "/d", 0 };
+    for (int i = 0; names[i]; i++) {
+        make_name(workdir, p, names[i]);
+        sc3(SYS_unlinkat, AT_FDCWD, (long)p, 0);
+    }
+    sc3(SYS_unlinkat, AT_FDCWD, (long)workdir, AT_REMOVEDIR);
 }
 
 static void probe_uname(void) {
@@ -156,10 +203,12 @@ static void probe_faccessat2(void) {
     report("faccessat2", sc4(SYS_faccessat2, AT_FDCWD, (long)"/", 4 /*R_OK*/, 0));
 }
 static void probe_fchmodat2(void) {
-    /* Nonexistent path: wired -> ENOENT, unwired -> ENOSYS. Never chmod a
-     * pre-existing file (chmod("/") would mutate the host/guest root). */
+    /* Path under a per-run parent that is deliberately never created: wired ->
+     * ENOENT, unwired -> ENOSYS. Creates nothing, so a seccomp SIGSYS here
+     * leaves no directory behind, and no pre-existing path is chmodded. */
     char p[512];
-    make_name(p, "/.fp_probe_fchmodat2_missing");
+    build_unique(p, 512, tmpdir, "/.fp-probe-missing-", 0);
+    cat(p, "/x", 512);
     report("fchmodat2", sc4(SYS_fchmodat2, AT_FDCWD, (long)p, 0755, 0));
 }
 static void probe_clone3(void) {
@@ -209,8 +258,10 @@ static void probe_devshm(void) {
 
 static void probe_hardlink(void) {
     char a[512], b[512];
-    make_name(a, "/.fp_probe_a");
-    make_name(b, "/.fp_probe_b");
+    long de = ensure_workdir();
+    if (de < 0) { report("hardlink", de); return; }
+    make_name(workdir, a, "/a");
+    make_name(workdir, b, "/b");
     long fd = sc4(SYS_openat, AT_FDCWD, (long)a,
                   O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { report("hardlink", fd); return; }
@@ -223,9 +274,10 @@ static void probe_hardlink(void) {
 
 static void probe_otmpfile(void) {
     char dst[512];
-    make_name(dst, "/.fp_probe_tmp");
-    sc3(SYS_unlinkat, AT_FDCWD, (long)dst, 0);
-    long fd = sc4(SYS_openat, AT_FDCWD, (long)tmpdir,
+    long de = ensure_workdir();
+    if (de < 0) { report("otmpfile_open", de); return; }
+    make_name(workdir, dst, "/tmpfile");
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)workdir,
                   O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) { report("otmpfile_open", fd); ps("otmpfile_linkat skipped\n"); return; }
     report("otmpfile_open", 0);
@@ -237,7 +289,9 @@ static void probe_otmpfile(void) {
 
 static void probe_odirect(void) {
     char a[512];
-    make_name(a, "/.fp_probe_d");
+    long de = ensure_workdir();
+    if (de < 0) { report("odirect_open", de); return; }
+    make_name(workdir, a, "/d");
     long fd = sc4(SYS_openat, AT_FDCWD, (long)a,
                   O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { report("odirect_open", fd); return; }
@@ -289,6 +343,7 @@ __attribute__((noreturn)) void probe_start(u64 *sp) {
     if (all || !cmp(which, "hardlink")) probe_hardlink();
     if (all || !cmp(which, "otmpfile")) probe_otmpfile();
     if (all || !cmp(which, "odirect")) probe_odirect();
+    cleanup_workdir();
     flush();
     sc1(94 /* exit_group */, 0);
     for (;;) {}
