@@ -38,6 +38,19 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+positive_int() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 1 ]
+}
+if ! positive_int "$RUNS"; then
+    echo "--runs must be a positive integer (got '$RUNS')" >&2
+    exit 2
+fi
+if ! positive_int "$NCASES"; then
+    echo "--cases must be a positive integer (got '$NCASES')" >&2
+    exit 2
+fi
+
 if [ "${#ROOTS[@]}" -eq 0 ]; then
     if [ -n "${ENVROOT:-}" ] && [ -d "$ENVROOT" ]; then
         for n in debian-trixie alpine; do
@@ -70,9 +83,10 @@ REPRODIR="$FUZZDIR/repro"
 mkdir -p "$REPRODIR"
 TMPBASE=${PROOT_TMP_DIR:-${TMPDIR:-/tmp}}
 mkdir -p "$TMPBASE" || { echo "no writable temp dir ($TMPBASE)" >&2; exit 2; }
-BASE="$TMPBASE/fp_fuzz_path/seed_$SEED"
-rm -rf "$BASE"
-mkdir -p "$BASE"
+BASE=$(mktemp -d "$TMPBASE/fp-fuzz.${SEED}.XXXXXX") || {
+    echo "cannot create run directory under $TMPBASE" >&2; exit 2; }
+# Unique per run: concurrent runs with the same seed never share or delete
+# each other's probes/fixtures; failure artifacts stay in this run's dir.
 HOSTOUT="$BASE/hostout"
 CWD="$BASE/cwd"
 PROBE="$BASE/probe"

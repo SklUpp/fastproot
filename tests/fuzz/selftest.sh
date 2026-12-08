@@ -56,6 +56,19 @@ else
     tail -10 "$WORK/empty.log"
 fi
 
+echo "== negative: --runs 0 must be rejected =="
+ENVROOT="$PARENT" PATH="$PATH" FP="$FP" FP_KREL="$FP_KREL" \
+    bash "$FPROOT_REPO/tests/fuzz_path.sh" --cases 1 --runs 0 \
+    >"$WORK/runs0.log" 2>&1
+R0=$?
+if [ "$R0" -eq 2 ] && ! grep -q '^PASS' "$WORK/runs0.log" \
+   && grep -q 'positive integer' "$WORK/runs0.log"; then
+    note PASS "--runs 0 exits 2 without PASS"
+else
+    bad "--runs 0 produced exit=$R0 (expected 2)"
+    tail -5 "$WORK/runs0.log"
+fi
+
 echo "== CI-like run: no PREFIX/TMPDIR, roots from ENVROOT =="
 ENVM="$WORK/envroot"
 mkdir -p "$ENVM"
