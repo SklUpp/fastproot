@@ -106,9 +106,10 @@ fetch_archive() { # <name> -> path (downloading into CACHE when absent)
     tmp="$CACHE/.$base.part.$$"
     printf 'download %s\n  <- %s\n' "$base" "$url" >&2
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
+            -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+        wget -q --timeout=60 --tries=3 -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
     else
         echo "curl/wget required to download $base" >&2
         return 1

@@ -2,7 +2,7 @@
 set -euo pipefail
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-FP="$ROOT_DIR/bin/fastproot"
+FP="${FP:-$ROOT_DIR/bin/fastproot}"
 # Shared environment roots (tests/envs/prepare_envs.sh, tests/ENVIRONMENTS.md).
 ENVROOT="${ENVROOT:-$ROOT_DIR/tests/envs/roots}"
 ALPINE_ROOTFS="$ENVROOT/alpine"
@@ -21,9 +21,32 @@ if [ ! -x "$FP" ]; then
   make -C "$ROOT_DIR"
 fi
 
-TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fp-golden.XXXXXX")
+TMPBASE="${TMPDIR:-${PREFIX:-/tmp}/tmp}"
+[ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
+[ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE="${HOME:-/tmp}"
+TD=$(mktemp -d "$TMPBASE/fp-golden.XXXXXX")
 HM=""
-trap 'rm -rf "$TD" "${HM:-}"' EXIT
+DEB_SOURCES_BAK=""
+DEB_APT_TOUCHED=0
+cleanup() {
+  set +e
+  if [ "$DEB_APT_TOUCHED" = 1 ]; then
+    if [ -n "$DEB_SOURCES_BAK" ] && [ -f "$DEB_SOURCES_BAK" ]; then
+      cp -p "$DEB_SOURCES_BAK" "$DEB_ROOTFS/etc/apt/sources.list"
+    else
+      rm -f "$DEB_ROOTFS/etc/apt/sources.list"
+    fi
+  fi
+  if [ -n "$DEB_ROOTFS" ]; then
+    rm -rf "$DEB_ROOTFS/tmp/repo" "$DEB_ROOTFS/tmp/pkg" \
+           "$DEB_ROOTFS/tmp/apt-lists" "$DEB_ROOTFS/tmp/apt-cache"
+  fi
+  rm -rf "$TD" "${HM:-}"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pass() { printf "  [PASS] %s\n" "$1"; }
 fail() { printf "  [FAIL] %s\n" "$1" >&2; exit 1; }
@@ -1726,7 +1749,12 @@ out=$(cd "$TD" && env -i PATH=. FP_TMP_DIR="$TD/root/tmp" "$FP" -r "$TD/root" \
 pass "creds/fds + blocked syscalls + accept4/recvmsg + relative PATH + fortify chk"
 
 echo "=== [4/6] Alpine (musl) & Debian (glibc + dpkg + apt-get) ==="
-if [ -f "$ALPINE_ROOTFS/etc/alpine-release" ]; then
+if [ ! -e "$ALPINE_ROOTFS" ]; then
+  echo "  SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
+elif ! alpine_ready; then
+  echo "FAIL: Alpine rootfs at $ALPINE_ROOTFS is incomplete (need etc/alpine-release and bin/sh); rerun tests/envs/prepare_envs.sh --force" >&2
+  exit 1
+else
   # busybox readlink keeps this assertion valid on roots that also ship coreutils.
   out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     "$FP" -0 -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -w / \
@@ -1759,15 +1787,19 @@ if [ -f "$ALPINE_ROOTFS/etc/alpine-release" ]; then
     /bin/sh -c 'LD_PRELOAD=/.fp/libfp_preload.so:/lib/libz.so.1 exec /bin/sh -c "printf %s \"\${LD_PRELOAD-unset}\""')
   [ "$out" = "/lib/libz.so.1" ] || fail "alpine preload mixed strip got: $out"
   pass "Alpine LD_PRELOAD injection/strip + exact-token match"
-else
-  echo "  SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
-if [ -f "$DEB_ROOTFS/etc/debian_version" ]; then
-  SAVED_SOURCES=""
+if [ ! -e "$DEB_ROOTFS" ]; then
+  echo "  SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
+elif ! debian_ready; then
+  echo "FAIL: Debian rootfs at $DEB_ROOTFS is incomplete (need etc/debian_version and bin/sh); rerun tests/envs/prepare_envs.sh --force" >&2
+  exit 1
+else
+  DEB_APT_TOUCHED=1
+  DEB_SOURCES_BAK=""
   if [ -f "$DEB_ROOTFS/etc/apt/sources.list" ]; then
-    SAVED_SOURCES="$TD/sources.list.bak"
-    cp -p "$DEB_ROOTFS/etc/apt/sources.list" "$SAVED_SOURCES"
+    DEB_SOURCES_BAK="$TD/sources.list.bak"
+    cp -p "$DEB_ROOTFS/etc/apt/sources.list" "$DEB_SOURCES_BAK"
   fi
   mkdir -p "$DEB_ROOTFS/dev" "$DEB_ROOTFS/proc" "$DEB_ROOTFS/tmp" \
            "$DEB_ROOTFS/var/cache/apt/archives/partial" "$DEB_ROOTFS/var/lib/apt/lists/partial"
@@ -1811,53 +1843,51 @@ EOF
       echo ""
     } > Packages
     gzip -9c Packages > Packages.gz
+    mkdir -p /tmp/apt-lists/partial /tmp/apt-cache/archives/partial
+    APT_OPTS="-o Dir::State::lists=/tmp/apt-lists -o Dir::Cache=/tmp/apt-cache"
     echo "deb [trusted=yes] file:/tmp/repo ./" > /etc/apt/sources.list
-    apt-get update -qq >/dev/null 2>&1
-    apt-get install -y -qq --no-install-recommends fp-golden-pkg >/dev/null 2>&1
+    apt-get $APT_OPTS update -qq >/dev/null 2>&1
+    apt-get $APT_OPTS install -y -qq --no-install-recommends fp-golden-pkg >/dev/null 2>&1
     /usr/local/bin/fp-golden-bin
-    apt-get remove -y -qq fp-golden-pkg >/dev/null 2>&1
+    apt-get $APT_OPTS remove -y -qq fp-golden-pkg >/dev/null 2>&1
   ')
   [ "$out" = "APT_GOLDEN_OK" ] || fail "apt got: $out"
-  if [ -n "$SAVED_SOURCES" ]; then
-    cp -p "$SAVED_SOURCES" "$DEB_ROOTFS/etc/apt/sources.list"
-  else
-    rm -f "$DEB_ROOTFS/etc/apt/sources.list"
-  fi
-  rm -rf "$DEB_ROOTFS/tmp/repo" "$DEB_ROOTFS/tmp/pkg"
   pass "Debian trixie glibc + env/umask/vdir/shm/resolv/linkerconfig + dpkg/apt-get"
 
-  make -C "$ROOT_DIR" android-jnilibs >/dev/null
-  APK_FP="$ROOT_DIR/bin/jnilibs/arm64-v8a/libfastproot.so"
-  probe_json=$("$APK_FP" --probe)
-  echo "$probe_json" | grep -q '"ok":true' || fail "android probe failed: $probe_json"
-  echo "$probe_json" | grep -q 'libfastproot_loader.so' || fail "android loader missing: $probe_json"
-  mkdir -p "$TD/apktmp"
-  apk_out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    FP_TMP_DIR="$TD/apktmp" FP_DNS="9.9.9.9 1.1.1.1" \
-    "$APK_FP" -r "$DEB_ROOTFS" -0 -L -w /tmp /bin/sh -c '
-    set -e
-    echo ok > /dev/null
-    test -c /dev/urandom
-    head -c 8 /dev/urandom | wc -c | grep -qx 8
-    test -d /proc/self/fd
-    test -r "/proc/$$/stat"
-    test -r "/proc/$$/status"
-    grep -qE "processor|Features|CPU" /proc/cpuinfo
-    grep -q "^nameserver 9.9.9.9$" /etc/resolv.conf
-    echo APK_ZERO_BIND_OK
-  ')
-  [ "$apk_out" = "APK_ZERO_BIND_OK" ] || fail "android zero-bind failed: $apk_out"
-  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    FP_TMP_DIR="$TD/apktmp" "$APK_FP" -r "$DEB_ROOTFS" -0 -L -w /tmp /bin/sleep 30 &
-  spid=$!
-  sleep 0.15
-  kill -TERM "$spid"
-  wait "$spid" || true
-  leaked=$(ls -A "$TD/apktmp" | grep -v '^\.fp-svc-' || true)
-  [ -z "$leaked" ] || fail "SIGTERM leaked temp files: $leaked"
-  pass "Android APK jniLibs (--probe, zero-bind /dev+/proc, FP_DNS, SIGTERM cleanup)"
-else
-  echo "  SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
+  if [ -e /system/bin/linker64 ]; then
+    make -C "$ROOT_DIR" android-jnilibs >/dev/null
+    APK_FP="$ROOT_DIR/bin/jnilibs/arm64-v8a/libfastproot.so"
+    probe_json=$("$APK_FP" --probe)
+    echo "$probe_json" | grep -q '"ok":true' || fail "android probe failed: $probe_json"
+    echo "$probe_json" | grep -q 'libfastproot_loader.so' || fail "android loader missing: $probe_json"
+    mkdir -p "$TD/apktmp"
+    apk_out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      FP_TMP_DIR="$TD/apktmp" FP_DNS="9.9.9.9 1.1.1.1" \
+      "$APK_FP" -r "$DEB_ROOTFS" -0 -L -w /tmp /bin/sh -c '
+      set -e
+      echo ok > /dev/null
+      test -c /dev/urandom
+      head -c 8 /dev/urandom | wc -c | grep -qx 8
+      test -d /proc/self/fd
+      test -r "/proc/$$/stat"
+      test -r "/proc/$$/status"
+      grep -qE "processor|Features|CPU" /proc/cpuinfo
+      grep -q "^nameserver 9.9.9.9$" /etc/resolv.conf
+      echo APK_ZERO_BIND_OK
+    ')
+    [ "$apk_out" = "APK_ZERO_BIND_OK" ] || fail "android zero-bind failed: $apk_out"
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      FP_TMP_DIR="$TD/apktmp" "$APK_FP" -r "$DEB_ROOTFS" -0 -L -w /tmp /bin/sleep 30 &
+    spid=$!
+    sleep 0.15
+    kill -TERM "$spid"
+    wait "$spid" || true
+    leaked=$(ls -A "$TD/apktmp" | grep -v '^\.fp-svc-' || true)
+    [ -z "$leaked" ] || fail "SIGTERM leaked temp files: $leaked"
+    pass "Android APK jniLibs (--probe, zero-bind /dev+/proc, FP_DNS, SIGTERM cleanup)"
+  else
+    echo "  SKIP: Android APK jniLibs test (host has no /system/bin/linker64)"
+  fi
 fi
 
 echo "=== [5/6] Node/npm & Cargo multi-crate workspace (with build.rs) ==="

@@ -115,6 +115,8 @@ jobs:
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
           PREFIX: /usr
+          TMPDIR: ${{ runner.temp }}
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           bash tests/run_tests.sh
@@ -153,6 +155,7 @@ jobs:
 
   debian-tests:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -175,16 +178,29 @@ jobs:
 
       - name: Provision Debian trixie (glibc)
         if: steps.deb-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 25
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
           FP_ENVS_CACHE: ${{ runner.temp }}/envs/cache
-        run: tests/envs/prepare_envs.sh --only debian-trixie --install
+        run: timeout 1800 tests/envs/prepare_envs.sh --only debian-trixie --install
 
       - name: Debian tool matrix and deep tests
+        timeout-minutes: 25
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
         run: |
           set -euo pipefail
           tests/tools_matrix.sh --all
           tests/deep.sh
+
+      - name: Legacy syscall and golden suites (Debian)
+        timeout-minutes: 25
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          PREFIX: /usr
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          bash tests/run_tests.sh
+          bash tests/golden_suite.sh
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-FP="$ROOT_DIR/bin/fastproot"
+FP="${FP:-$ROOT_DIR/bin/fastproot}"
 # Shared environment roots (tests/envs/prepare_envs.sh, tests/ENVIRONMENTS.md).
 ENVROOT="${ENVROOT:-$ROOT_DIR/tests/envs/roots}"
 ALPINE_ROOTFS="$ENVROOT/alpine"
@@ -20,8 +20,15 @@ if [ ! -x "$FP" ]; then
   make -C "$ROOT_DIR"
 fi
 
-TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fp-suite.XXXXXX")
+# $PREFIX/tmp is right on Termux; glibc CI hosts export TMPDIR or have /tmp.
+TMPBASE="${TMPDIR:-${PREFIX:-/tmp}/tmp}"
+[ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
+[ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE="${HOME:-/tmp}"
+TD=$(mktemp -d "$TMPBASE/fp-suite.XXXXXX")
 trap 'rm -rf "$TD"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "[1/10] Static no-libc ELF test (getcwd, openat, execve chain)"
 mkdir -p "$TD/sroot/work" "$TD/sroot/tmp" "$TD/sroot/proc" "$TD/sroot/dev"
@@ -292,7 +299,12 @@ mkdir -p "$LONGDIR" "$SHORTDIR"
   -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work /work/unixsock
 
 echo "[5/10] Alpine (musl + busybox) built-in commands test"
-if [ -f "$ALPINE_ROOTFS/etc/alpine-release" ]; then
+if [ ! -e "$ALPINE_ROOTFS" ]; then
+  echo "SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
+elif ! alpine_ready; then
+  echo "FAIL: Alpine rootfs at $ALPINE_ROOTFS is incomplete (need etc/alpine-release and bin/sh); rerun tests/envs/prepare_envs.sh --force" >&2
+  exit 1
+else
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color \
     "$FP" -0 -L -k 6.6.0-fast -r "$ALPINE_ROOTFS" -b /dev -b /proc -w /tmp \
     /bin/sh -c '
@@ -305,13 +317,19 @@ if [ -f "$ALPINE_ROOTFS/etc/alpine-release" ]; then
       [ "$(cat /tmp/fp_alp/s /tmp/fp_alp/h | wc -l)" -eq 2 ]
       rm -rf /tmp/fp_alp
     '
-else
-  echo "SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
 echo "[6/10] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
-if [ -f "$DEB_ROOTFS/etc/debian_version" ]; then
-  DEB="$DEB_ROOTFS"
+if [ ! -e "$DEB_ROOTFS" ]; then
+  echo "SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
+elif ! debian_ready; then
+  echo "FAIL: Debian rootfs at $DEB_ROOTFS is incomplete (need etc/debian_version and bin/sh); rerun tests/envs/prepare_envs.sh --force" >&2
+  exit 1
+else
+  # Disposable copy: the account/hardlink checks below must not mutate the
+  # shared prepared root.
+  DEB="$TD/deb"
+  cp -a "$DEB_ROOTFS" "$DEB" || { echo "cannot copy $DEB_ROOTFS to $DEB" >&2; exit 1; }
   mkdir -p "$DEB/tmp" "$DEB/dev" "$DEB/proc"
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color HOME=/root \
     "$FP" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w /root \
@@ -336,18 +354,20 @@ if [ -f "$DEB_ROOTFS/etc/debian_version" ]; then
       groupdel fp_probe_grp
       echo "ACCOUNT_TOOLS_OK"
     '
-  PROOT_BIN="$(command -v proot)"
-  t0=$(date +%s%N)
-  n_proot=$(env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
-  t1=$(date +%s%N)
-  echo "find /usr proot:     ms=$(( (t1 - t0) / 1000000 )) entries=$n_proot"
+  PROOT_BIN="$(command -v proot || true)"
+  if [ -n "$PROOT_BIN" ]; then
+    t0=$(date +%s%N)
+    n_proot=$(env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
+    t1=$(date +%s%N)
+    echo "find /usr proot:     ms=$(( (t1 - t0) / 1000000 )) entries=$n_proot"
+  else
+    echo "SKIP: proot baseline not installed"
+  fi
 
   t0=$(date +%s%N)
   n_fp=$(env -i PATH=/usr/bin:/bin "$FP" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
   t1=$(date +%s%N)
   echo "find /usr fastproot: ms=$(( (t1 - t0) / 1000000 )) entries=$n_fp"
-else
-  echo "SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
 echo "[7/10] External dev tools (node/npm & cargo --version) inside fastproot"
