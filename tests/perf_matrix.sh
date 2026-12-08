@@ -13,6 +13,9 @@ set -u
 cd "$(dirname "$0")" && . ./lib.sh
 
 RUNS=3
+case ${1:-} in
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+esac
 if [ "${1:-}" = "--runs" ]; then RUNS=${2:-3}; shift 2; fi
 ROOTS=("$@")
 if [ "${#ROOTS[@]}" -gt 0 ]; then
