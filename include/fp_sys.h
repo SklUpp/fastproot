@@ -86,6 +86,7 @@
 #define FP_NR_getsockname       204
 #define FP_NR_getpeername       205
 #define FP_NR_sendto            206
+#define FP_NR_recvfrom          207
 #define FP_NR_sendmsg           211
 #define FP_NR_recvmsg           212
 #define FP_NR_accept4           242

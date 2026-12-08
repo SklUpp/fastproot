@@ -1087,8 +1087,13 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
         long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
                          (long)&st, FP_AT_SYMLINK_NOFOLLOW);
         if (sr < 0) {
-            if (g_cfg->android_compat && fp_proc_escape_subpath(cur_guest))
-                return -FP_EACCES;
+            if (g_cfg->android_compat) {
+                const char *pc = cur_guest;
+                size_t vl = fp_strlen(vroot);
+                if (vl > 1 && path_is_prefix(vroot, vl, cur_guest, fp_strlen(cur_guest)))
+                    pc = cur_guest + vl;
+                if (fp_proc_escape_subpath(pc)) return -FP_EACCES;
+            }
             if ((sr == -FP_ENOENT || sr == -FP_EACCES) &&
                 (fp_is_virtual_bind_parent(cur_guest) ||
                  (g_cfg->android_compat &&

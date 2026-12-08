@@ -33,9 +33,10 @@ data class ProbeResult(
 /** Runs `fastproot --probe` and parses its JSON preflight report. */
 fun probe(context: Context): ProbeResult {
     val raw = runCatching {
-        ProcessBuilder(binaryPath(context).absolutePath, "--probe")
-            .redirectErrorStream(true)
-            .start()
+        ProcessBuilder(binaryPath(context).absolutePath, "--probe").apply {
+            environment()["FP_TMP_DIR"] = context.cacheDir.absolutePath
+            redirectErrorStream(true)
+        }.start()
             .inputStream.bufferedReader()
             .use { it.readText() }
             .trim()
@@ -62,14 +63,16 @@ fun probe(context: Context): ProbeResult {
 
 /** DNS servers of the active network, or a public fallback. Needs ACCESS_NETWORK_STATE. */
 fun collectDns(context: Context): List<String> {
-    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-    val props = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
-    val addrs = props?.linkAddresses
-        ?.mapNotNull { it.address.hostAddress }
-        ?.map { it.substringBefore('%') } // strip IPv6 zone ids
-        ?.filter { it != "::1" && !it.startsWith("127.") }
-        ?.distinct()
-        .orEmpty()
+    val addrs = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val props = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+        props?.dnsServers
+            ?.mapNotNull { it.hostAddress }
+            ?.map { it.substringBefore('%') } // strip IPv6 zone ids
+            ?.filter { it != "::1" && !it.startsWith("127.") }
+            ?.distinct()
+            .orEmpty()
+    }.getOrDefault(emptyList())
     return addrs.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
 }
 
@@ -99,6 +102,7 @@ fun buildCommand(
     cmd += listOf("-r", rootfsDir.absolutePath)
     cmd += listOf("-w", workDir)
     for (bind in binds) cmd += listOf("-b", bind)
+    cmd += "--"
     cmd += argv
 
     return ProcessBuilder(cmd).apply {
