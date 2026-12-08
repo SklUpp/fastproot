@@ -3,8 +3,18 @@ set -euo pipefail
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FP="$ROOT_DIR/bin/fastproot"
-ALPINE_ROOTFS="$ROOT_DIR/../lkl-probe/rootfs-prep/rootfs"
-DEBIAN_TAR="/data/data/com.termux/files/usr/var/lib/proot-distro/dlcache/debian-trixie-aarch64-pd-v4.37.0.tar.xz"
+# Shared environment roots (tests/envs/prepare_envs.sh, tests/ENVIRONMENTS.md).
+ENVROOT="${ENVROOT:-$ROOT_DIR/tests/envs/roots}"
+ALPINE_ROOTFS="$ENVROOT/alpine"
+DEB_ROOTFS="$ENVROOT/debian-trixie"
+
+# Host shared libraries must be reachable when guest binaries are dynamically
+# linked; on Termux they live at /system, on glibc hosts at /lib + PREFIX.
+LIBBINDS=()
+for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
+[ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")
+BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
+ZEROBINDS=(-b /dev "${LIBBINDS[@]}")
 RUN_BENCH="${FP_BENCH:-1}"
 
 if [ ! -x "$FP" ]; then
@@ -226,7 +236,7 @@ void _start(void) {
 EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
 for mode in "" "--no-svc-patch"; do
-  out=$("$FP" -0 -L $mode -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+  out=$("$FP" -0 -L $mode -r "$TD/root" "${BINDS[@]}" \
         -b "$TD/bind_opt:/opt" -b "$TD/bind_sub:/opt/sub" -w /work /work/edge)
   [ "$out" = "NULL_ENV_CHILD_OK" ] || fail "edge test ($mode) got: $out"
   cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec)
@@ -378,7 +388,7 @@ int main(void) {
 }
 EOF
 clang -O2 "$TD/transports.c" -o "$TD/root/work/transports"
-out=$("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/transports)
+out=$("$FP" -r "$TD/root" "${BINDS[@]}" -w /work /work/transports)
 [ "$out" = "TRANSPORTS_OK" ] || fail "transports got: $out"
 pass "AF_UNIX >108B, socketpair, 2MiB pipe, FIFO, MAP_SHARED"
 
@@ -452,7 +462,7 @@ int main(int argc, char **argv) {
 }
 EOF
 clang -O2 -pthread "$TD/mt_sig.c" -o "$TD/root/work/mt_sig"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/mt_sig)
+out=$("$FP" -0 -r "$TD/root" "${BINDS[@]}" -w /work /work/mt_sig)
 [ "$out" = "MT_SIG_SPAWN_OK" ] || fail "mt_sig got: $out"
 pass "8-thread pthread_sigmask + fchown + SIGUSR1 + vfork/execve"
 
@@ -1235,29 +1245,29 @@ int main(int argc, char **argv) {
 }
 EOF
 clang -O2 -pthread "$TD/rust_edges.c" -o "$TD/root/work/rust_edges"
-out=$("$FP" -0 -L -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges)
+out=$("$FP" -0 -L -r "$TD/root" "${BINDS[@]}" -w /work /work/rust_edges)
 [ "$out" = "RUST_EDGES_OK" ] || fail "rust_edges got: $out"
 pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
 
 echo HOST > "$HOME/.fp_host_marker"
 mkdir -p "$TD/apktmp"
 printf x > "$TD/root/work/bmark"
-out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges procself 3<"$HOME")
+out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -b "$TD/root/work:/virt/b" -w /work /work/rust_edges procself 3<"$HOME")
 rm -f "$HOME/.fp_host_marker"
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges dirents)
+out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -w /work /work/rust_edges dirents)
 [ "$out" = "DIRENTS_OK" ] || fail "tiny-buffer getdents got: $out"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges dupdir)
+out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -b "$TD/root/work:/virt/b" -w /work /work/rust_edges dupdir)
 [ "$out" = "DUPDIR_OK" ] || fail "dup of synthetic dir got: $out"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges fdzero)
+out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -b "$TD/root/work:/virt/b" -w /work /work/rust_edges fdzero)
 [ "$out" = "FDZERO_OK" ] || fail "synthetic dir as fd 0 got: $out"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges vrootfork)
+out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -w /work /work/rust_edges vrootfork)
 [ "$out" = "VROOTFORK_OK" ] || fail "chroot+fork virtual root got: $out"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -b "$TD/root/work:/virt/b" -w /work /work/rust_edges stalevdir)
+out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -b "$TD/root/work:/virt/b" -w /work /work/rust_edges stalevdir)
 [ "$out" = "STALEVIR_OK" ] || fail "closed tracked dir reuse got: $out"
-out=$(FP_TMP_DIR="$TD/root/tmp" "$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges evilelf)
+out=$(FP_TMP_DIR="$TD/root/tmp" "$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -w /work /work/rust_edges evilelf)
 [ "$out" = "EVILELF_OK" ] || fail "crafted ELF headers got: $out"
-out=$("$FP" -0 -r "$TD/root" -b /dev -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/rust_edges forkchdir)
+out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -w /work /work/rust_edges forkchdir)
 [ "$out" = "FORKCHDIR_OK" ] || fail "fork during chdir got: $out"
 pass "zero-bind /proc/self/<sub> + tiny-buffer getdents + low-stack clone"
 
@@ -1645,7 +1655,7 @@ SHORTDIR="$TD/short"
 mkdir -p "$LONGDIR" "$SHORTDIR" "$TD/vp_dir"
 HM=$(mktemp "$HOME/.fp_host_marker.XXXXXX")
 echo HOST > "$HM"
-FPB=("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+FPB=("$FP" -r "$TD/root" "${BINDS[@]}" \
      -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -b "$TD/vp_dir:/vp_parent/child" -w /work)
 
 out=$(FP_TMP_DIR="$TD/root/tmp" "${FPB[@]}" -0 /work/prog blocked)
@@ -1676,7 +1686,7 @@ out=$("${FPB[@]}" -0 /work/prog chk)
 ZROOT="$TD/zroot"
 mkdir -p "$ZROOT/work" "$ZROOT/tmp"
 cp "$TD/root/work/prog" "$ZROOT/work/prog"
-out=$(env -i PATH="$PREFIX/bin:/system/bin" "$FP" -r "$ZROOT" -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work \
+out=$(env -i PATH="$PREFIX/bin:/system/bin" "$FP" -r "$ZROOT" "${LIBBINDS[@]}" -w /work \
   "$PREFIX/bin/sh" -c 'cd /proc && cd /dev/shm && cd /linkerconfig && echo ZERO_BIND_CHDIR_OK')
 [ "$out" = "ZERO_BIND_CHDIR_OK" ] || fail "zero-bind chdir got: $out"
 
@@ -1684,7 +1694,7 @@ BIND20=()
 for n in $(seq -w 1 20); do
   BIND20+=(-b "$SHORTDIR:/vp20/d$n")
 done
-cnt=$("$FP" -r "$ZROOT" "${BIND20[@]}" -b "$PREFIX:$PREFIX" -b /system -b /apex -w / \
+cnt=$("$FP" -r "$ZROOT" "${BIND20[@]}" "${LIBBINDS[@]}" -w / \
   "$PREFIX/bin/ls" -1 /vp20 | wc -l)
 [ "$cnt" = "20" ] || fail "20 synthetic child binds count got: $cnt"
 
@@ -1696,7 +1706,7 @@ if "$FP" -r "$ZROOT" -w /work /work/long_shebang >/dev/null 2>&1; then
 fi
 
 # link2symlink hides .fp.l2s.* in getdents64 and cleans orphan .fp.l2s.* on rmdir
-out=$("$FP" -0 -L -r "$ZROOT" -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work \
+out=$("$FP" -0 -L -r "$ZROOT" "${LIBBINDS[@]}" -w /work \
   "$PREFIX/bin/sh" -c '
     set -e
     mkdir -p /work/l2sd
@@ -1710,16 +1720,17 @@ out=$("$FP" -0 -L -r "$ZROOT" -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work 
 [ "$out" = "L2S_CLEAN_OK" ] || fail "l2s getdents/rmdir got: $out"
 
 out=$(cd "$TD" && env -i PATH=. FP_TMP_DIR="$TD/root/tmp" "$FP" -r "$TD/root" \
-  -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+  "${BINDS[@]}" \
   -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work prog execmarker)
 [ "$out" = "REL_PATH_OK" ] || fail "relative PATH=. execve got: $out"
 pass "creds/fds + blocked syscalls + accept4/recvmsg + relative PATH + fortify chk"
 
 echo "=== [4/6] Alpine (musl) & Debian (glibc + dpkg + apt-get) ==="
-if [ -d "$ALPINE_ROOTFS" ]; then
+if [ -f "$ALPINE_ROOTFS/etc/alpine-release" ]; then
+  # busybox readlink keeps this assertion valid on roots that also ship coreutils.
   out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     "$FP" -0 -k 6.6.0-fp -r "$ALPINE_ROOTFS" -b /dev -b /proc -w / \
-    /bin/sh -c 'echo "$(uname -r):$(id -u):$(readlink /proc/self/exe)"')
+    /bin/sh -c 'echo "$(uname -r):$(id -u):$(busybox readlink /proc/self/exe)"')
   [ "$out" = "6.6.0-fp:0:/bin/busybox" ] || fail "alpine got: $out"
   pass "Alpine musl/busybox"
 
@@ -1748,18 +1759,23 @@ if [ -d "$ALPINE_ROOTFS" ]; then
     /bin/sh -c 'LD_PRELOAD=/.fp/libfp_preload.so:/lib/libz.so.1 exec /bin/sh -c "printf %s \"\${LD_PRELOAD-unset}\""')
   [ "$out" = "/lib/libz.so.1" ] || fail "alpine preload mixed strip got: $out"
   pass "Alpine LD_PRELOAD injection/strip + exact-token match"
+else
+  echo "  SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
-if [ -f "$DEBIAN_TAR" ]; then
-  mkdir -p "$TD/deb"
-  tar -xJf "$DEBIAN_TAR" --strip-components=1 -C "$TD/deb" 2>/dev/null || true
-  mkdir -p "$TD/deb/dev" "$TD/deb/proc" "$TD/deb/tmp" \
-           "$TD/deb/var/cache/apt/archives/partial" "$TD/deb/var/lib/apt/lists/partial"
+if [ -f "$DEB_ROOTFS/etc/debian_version" ]; then
+  SAVED_SOURCES=""
+  if [ -f "$DEB_ROOTFS/etc/apt/sources.list" ]; then
+    SAVED_SOURCES="$TD/sources.list.bak"
+    cp -p "$DEB_ROOTFS/etc/apt/sources.list" "$SAVED_SOURCES"
+  fi
+  mkdir -p "$DEB_ROOTFS/dev" "$DEB_ROOTFS/proc" "$DEB_ROOTFS/tmp" \
+           "$DEB_ROOTFS/var/cache/apt/archives/partial" "$DEB_ROOTFS/var/lib/apt/lists/partial"
 
   mkdir -p "$TD/vbind"
   echo "VDIR_FILE" > "$TD/vbind/v.txt"
   out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    "$FP" --umask=022 -0 -L -k 6.6.0-fp -r "$TD/deb" -b /dev -b /proc -b "$TD/vbind:/vparent/sub" -w /tmp /bin/bash -c '
+    "$FP" --umask=022 -0 -L -k 6.6.0-fp -r "$DEB_ROOTFS" -b /dev -b /proc -b "$TD/vbind:/vparent/sub" -w /tmp /bin/bash -c '
     set -e
     ! env | grep -qE "^(__FP_|FP_CFG_)"
     test "$(umask)" = "0022"
@@ -1802,6 +1818,12 @@ EOF
     apt-get remove -y -qq fp-golden-pkg >/dev/null 2>&1
   ')
   [ "$out" = "APT_GOLDEN_OK" ] || fail "apt got: $out"
+  if [ -n "$SAVED_SOURCES" ]; then
+    cp -p "$SAVED_SOURCES" "$DEB_ROOTFS/etc/apt/sources.list"
+  else
+    rm -f "$DEB_ROOTFS/etc/apt/sources.list"
+  fi
+  rm -rf "$DEB_ROOTFS/tmp/repo" "$DEB_ROOTFS/tmp/pkg"
   pass "Debian trixie glibc + env/umask/vdir/shm/resolv/linkerconfig + dpkg/apt-get"
 
   make -C "$ROOT_DIR" android-jnilibs >/dev/null
@@ -1812,7 +1834,7 @@ EOF
   mkdir -p "$TD/apktmp"
   apk_out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     FP_TMP_DIR="$TD/apktmp" FP_DNS="9.9.9.9 1.1.1.1" \
-    "$APK_FP" -r "$TD/deb" -0 -L -w /tmp /bin/sh -c '
+    "$APK_FP" -r "$DEB_ROOTFS" -0 -L -w /tmp /bin/sh -c '
     set -e
     echo ok > /dev/null
     test -c /dev/urandom
@@ -1826,7 +1848,7 @@ EOF
   ')
   [ "$apk_out" = "APK_ZERO_BIND_OK" ] || fail "android zero-bind failed: $apk_out"
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    FP_TMP_DIR="$TD/apktmp" "$APK_FP" -r "$TD/deb" -0 -L -w /tmp /bin/sleep 30 &
+    FP_TMP_DIR="$TD/apktmp" "$APK_FP" -r "$DEB_ROOTFS" -0 -L -w /tmp /bin/sleep 30 &
   spid=$!
   sleep 0.15
   kill -TERM "$spid"
@@ -1834,6 +1856,8 @@ EOF
   leaked=$(ls -A "$TD/apktmp" | grep -v '^\.fp-svc-' || true)
   [ -z "$leaked" ] || fail "SIGTERM leaked temp files: $leaked"
   pass "Android APK jniLibs (--probe, zero-bind /dev+/proc, FP_DNS, SIGTERM cleanup)"
+else
+  echo "  SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
 echo "=== [5/6] Node/npm & Cargo multi-crate workspace (with build.rs) ==="
@@ -1843,14 +1867,18 @@ printf '#!/usr/bin/env node\nconsole.log("NPM_GOLDEN_OK:" + process.cwd());\n' >
 chmod 755 "$TD/root/work/dep/bin/cli.js"
 printf '{"name":"fp-app","version":"1.0.0","scripts":{"check":"fp-cli"}}\n' > "$TD/root/work/app/package.json"
 
-"$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/app \
-  "$PREFIX/bin/npm" --offline --no-audit --no-fund install ../dep >/dev/null 2>&1
-out=$("$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/app \
-  "$PREFIX/bin/npm" run -s check)
-[ "$out" = "NPM_GOLDEN_OK:/work/app" ] || fail "npm got: $out"
-pass "npm install + npm run (.bin #!/usr/bin/env node)"
+if [ -x "$PREFIX/bin/npm" ]; then
+  "$FP" -r "$TD/root" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work/app \
+    "$PREFIX/bin/npm" --offline --no-audit --no-fund install ../dep >/dev/null 2>&1
+  out=$("$FP" -r "$TD/root" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work/app \
+    "$PREFIX/bin/npm" run -s check)
+  [ "$out" = "NPM_GOLDEN_OK:/work/app" ] || fail "npm got: $out"
+  pass "npm install + npm run (.bin #!/usr/bin/env node)"
+else
+  echo "  SKIP: npm not present at $PREFIX/bin/npm"
+fi
 
-if command -v cargo >/dev/null 2>&1; then
+if [ -x "$PREFIX/bin/cargo" ]; then
   mkdir -p "$TD/root/work/ws/liba/src" "$TD/root/work/ws/app/src"
   cat > "$TD/root/work/ws/Cargo.toml" << 'EOF'
 [workspace]
@@ -1883,9 +1911,11 @@ fn main() { println!("{}", liba::tag()); }
 #[test] fn app_works() { assert_eq!(liba::tag(), "GOLDEN_RS"); }
 EOF
 
-  "$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/ws \
+  "$FP" -r "$TD/root" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work/ws \
     "$PREFIX/bin/cargo" test --quiet
   pass "cargo multi-crate workspace test (with build.rs)"
+else
+  echo "  SKIP: cargo not present at $PREFIX/bin/cargo"
 fi
 
 if [ "$RUN_BENCH" = "1" ] && command -v proot >/dev/null 2>&1; then
@@ -1933,37 +1963,37 @@ EOF
   echo "x" > "$TD/root/work/bench_target"
 
   for m in 0 1 2; do
-    p_out=$(proot -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/bench "$m")
-    f_out=$("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/bench "$m")
-    n_out=$("$FP" --no-svc-patch -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work /work/bench "$m")
+    p_out=$(proot -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m")
+    f_out=$("$FP" -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m")
+    n_out=$("$FP" --no-svc-patch -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m")
     printf "  proot: %-26s | fastproot: %-26s | no-svc: %s\n" "$p_out" "$f_out" "$n_out"
   done
 
-  if [ -d "$TD/deb/usr" ]; then
+  if [ -d "$DEB_ROOTFS/usr" ]; then
     PROOT_BIN="$(command -v proot)"
     t0=$(date +%s%N)
-    env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -w / -r "$TD/deb" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
     t1=$(date +%s%N)
     t2=$(date +%s%N)
-    env -i PATH=/usr/bin:/bin "$FP" -0 -L -w / -r "$TD/deb" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    env -i PATH=/usr/bin:/bin "$FP" -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
     t3=$(date +%s%N)
     t4=$(date +%s%N)
-    env -i PATH=/usr/bin:/bin "$FP" --no-preload -0 -L -w / -r "$TD/deb" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    env -i PATH=/usr/bin:/bin "$FP" --no-preload -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
     t5=$(date +%s%N)
     printf "  find /usr (Debian): proot=%dms | fastproot=%dms | no-preload=%dms\n" \
       "$(((t1 - t0) / 1000000))" "$(((t3 - t2) / 1000000))" "$(((t5 - t4) / 1000000))"
   fi
 
-  if command -v cargo >/dev/null 2>&1; then
+  if [ -x "$PREFIX/bin/cargo" ]; then
     for kind in cold noop; do
       if [ "$kind" = "cold" ]; then rm -rf "$TD/root/work/ws/target"; fi
       t0=$(date +%s%N)
-      proot -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/ws \
+      proot -r "$TD/root" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work/ws \
         "$PREFIX/bin/cargo" test --quiet >/dev/null 2>&1
       t1=$(date +%s%N)
       if [ "$kind" = "cold" ]; then rm -rf "$TD/root/work/ws/target"; fi
       t2=$(date +%s%N)
-      "$FP" -r "$TD/root" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work/ws \
+      "$FP" -r "$TD/root" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work/ws \
         "$PREFIX/bin/cargo" test --quiet >/dev/null 2>&1
       t3=$(date +%s%N)
       printf "  cargo test (%s): proot=%dms | fastproot=%dms\n" \

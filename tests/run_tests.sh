@@ -3,8 +3,17 @@ set -euo pipefail
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FP="$ROOT_DIR/bin/fastproot"
-ALPINE_ROOTFS="$ROOT_DIR/../lkl-probe/rootfs-prep/rootfs"
-DEBIAN_TAR="/data/data/com.termux/files/usr/var/lib/proot-distro/dlcache/debian-trixie-aarch64-pd-v4.37.0.tar.xz"
+# Shared environment roots (tests/envs/prepare_envs.sh, tests/ENVIRONMENTS.md).
+ENVROOT="${ENVROOT:-$ROOT_DIR/tests/envs/roots}"
+ALPINE_ROOTFS="$ENVROOT/alpine"
+DEB_ROOTFS="$ENVROOT/debian-trixie"
+
+# Host shared libraries must be reachable when guest binaries are dynamically
+# linked; on Termux they live at /system, on glibc hosts at /lib + PREFIX.
+LIBBINDS=()
+for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
+[ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")
+BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
 
 if [ ! -x "$FP" ]; then
   echo "Building fastproot..."
@@ -100,7 +109,7 @@ check_rc2 "$FP" -i
 out=$(printf 'echo SHELL_OK\n' | "$FP" -r /)
 [ "$out" = "SHELL_OK" ] || { echo "-r / default shell got: $out" >&2; exit 1; }
 
-FPB=("$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work)
+FPB=("$FP" -r "$TD/sroot" "${BINDS[@]}" -w /work)
 out=$("${FPB[@]}" -i 1000:2000 "$PREFIX/bin/id" -u)
 [ "$out" = 1000 ] || { echo "-i uid got $out" >&2; exit 1; }
 out=$("${FPB[@]}" -i 1000:2000 "$PREFIX/bin/id" -g)
@@ -121,8 +130,7 @@ cat > "$TD/relprog.c" << 'EOF'
 int main(void) { printf("REL_PATH_OK\n"); return 0; }
 EOF
 clang -O2 "$TD/relprog.c" -o "$TD/sroot/work/relprog"
-out=$(cd "$TD" && env -i PATH=. "$FP" -r "$TD/sroot" -b /dev -b /proc \
-  -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work relprog)
+out=$(cd "$TD" && env -i PATH=. "$FP" -r "$TD/sroot" "${BINDS[@]}" -w /work relprog)
 [ "$out" = "REL_PATH_OK" ] || { echo "relative PATH exec got $out" >&2; exit 1; }
 
 # --clean-env strips host pollution while keeping allowlisted UI/locale vars
@@ -132,7 +140,7 @@ clang -shared -fPIC "$TD/noop_preload.c" -o "$TD/noop_preload.so"
 out=$(env -i \
   LD_LIBRARY_PATH=/bad/termux/lib LD_PRELOAD="$TD/noop_preload.so" \
   PREFIX=/bad TMPDIR=/bad TERM=dumb-test \
-  "$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work \
+  "$FP" -r "$TD/sroot" "${BINDS[@]}" -w /work \
   --clean-env "$PREFIX/bin/env")
 grep -qx 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' <<<"$out" \
   || { echo "clean-env PATH wrong: $out" >&2; exit 1; }
@@ -155,7 +163,7 @@ check_rc2 "$FP" --distro=a/b -r "$TD/sroot" /work/static_bin
 check_rc2 "$FP" --distro=.. -r "$TD/sroot" /work/static_bin
 check_rc2 env PREFIX="$PD" "$FP" --distro=nope /work/static_bin
 
-DB=( --distro=mydeb -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex )
+DB=( --distro=mydeb "${BINDS[@]}" )
 out=$(env PREFIX="$PD" "$FP" "${DB[@]}" "$PREFIX/bin/uname" -r)
 [ "$out" = "6.6.0-fastproot" ] || { echo "distro uname got $out" >&2; exit 1; }
 out=$(env PREFIX="$PD" "$FP" "${DB[@]}" "$PREFIX/bin/id" -u)
@@ -280,11 +288,11 @@ printf 'FDPAYLOAD' > "$TD/sroot/work/fd_payload"
 LONGDIR="$TD/$(printf 'x%.0s' {1..80})"
 SHORTDIR="$TD/short"
 mkdir -p "$LONGDIR" "$SHORTDIR"
-"$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
+"$FP" -r "$TD/sroot" "${BINDS[@]}" \
   -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work /work/unixsock
 
 echo "[5/10] Alpine (musl + busybox) built-in commands test"
-if [ -d "$ALPINE_ROOTFS" ]; then
+if [ -f "$ALPINE_ROOTFS/etc/alpine-release" ]; then
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color \
     "$FP" -0 -L -k 6.6.0-fast -r "$ALPINE_ROOTFS" -b /dev -b /proc -w /tmp \
     /bin/sh -c '
@@ -298,16 +306,15 @@ if [ -d "$ALPINE_ROOTFS" ]; then
       rm -rf /tmp/fp_alp
     '
 else
-  echo "SKIP: Alpine rootfs not found at $ALPINE_ROOTFS"
+  echo "SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
 echo "[6/10] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
-if [ -f "$DEBIAN_TAR" ]; then
-  mkdir -p "$TD/deb"
-  tar -xJf "$DEBIAN_TAR" --strip-components=1 -C "$TD/deb" 2>/dev/null
-  mkdir -p "$TD/deb/tmp" "$TD/deb/dev" "$TD/deb/proc"
+if [ -f "$DEB_ROOTFS/etc/debian_version" ]; then
+  DEB="$DEB_ROOTFS"
+  mkdir -p "$DEB/tmp" "$DEB/dev" "$DEB/proc"
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color HOME=/root \
-    "$FP" -0 -L -k 6.6.0-fastproot -r "$TD/deb" -b /dev -b /proc -w /root \
+    "$FP" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w /root \
     /usr/bin/env bash -c '
       set -e
       echo "DEBIAN_ENV_TEST=$(/usr/bin/env | grep -c "^PATH=")"
@@ -331,24 +338,32 @@ if [ -f "$DEBIAN_TAR" ]; then
     '
   PROOT_BIN="$(command -v proot)"
   t0=$(date +%s%N)
-  n_proot=$(env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -k 6.6.0-fastproot -r "$TD/deb" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
+  n_proot=$(env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
   t1=$(date +%s%N)
   echo "find /usr proot:     ms=$(( (t1 - t0) / 1000000 )) entries=$n_proot"
 
   t0=$(date +%s%N)
-  n_fp=$(env -i PATH=/usr/bin:/bin "$FP" -0 -L -k 6.6.0-fastproot -r "$TD/deb" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
+  n_fp=$(env -i PATH=/usr/bin:/bin "$FP" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
   t1=$(date +%s%N)
   echo "find /usr fastproot: ms=$(( (t1 - t0) / 1000000 )) entries=$n_fp"
 else
-  echo "SKIP: Debian tarball not found at $DEBIAN_TAR"
+  echo "SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
 fi
 
 echo "[7/10] External dev tools (node/npm & cargo --version) inside fastproot"
 mkdir -p "$TD/devroot/tmp" "$TD/devroot/work" "$TD/devroot/dev" "$TD/devroot/proc" "$TD/devroot/system" "$TD/devroot/apex" "$TD/devroot/data/data/com.termux/files/usr"
-"$FP" -r "$TD/devroot" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work \
-  "$PREFIX/bin/node" -e "const fs=require('fs'); console.log('NODE_VER=' + process.version + ' WORK=' + fs.existsSync('/work'))"
-"$FP" -r "$TD/devroot" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work \
-  "$PREFIX/bin/cargo" --version
+if [ -x "$PREFIX/bin/node" ]; then
+  "$FP" -r "$TD/devroot" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work \
+    "$PREFIX/bin/node" -e "const fs=require('fs'); console.log('NODE_VER=' + process.version + ' WORK=' + fs.existsSync('/work'))"
+else
+  echo "SKIP: node not present at $PREFIX/bin/node"
+fi
+if [ -x "$PREFIX/bin/cargo" ]; then
+  "$FP" -r "$TD/devroot" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work \
+    "$PREFIX/bin/cargo" --version
+else
+  echo "SKIP: cargo not present at $PREFIX/bin/cargo"
+fi
 
 echo "[8/10] Two-path syscalls, link2symlink nlink and audit socket emulation"
 cat > "$TD/twopath.c" << 'EOF'

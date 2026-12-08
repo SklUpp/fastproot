@@ -109,6 +109,17 @@ jobs:
           sudo tar -xzf /tmp/alpine.tar.gz -C "$RUNNER_TEMP/envs/roots/alpine"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/envs/roots"
 
+      # These need only the fresh minirootfs; keep them ahead of the apk
+      # tool-set install so they stay fast and root-minimal.
+      - name: Legacy syscall and golden suites
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          PREFIX: /usr
+        run: |
+          set -euo pipefail
+          bash tests/run_tests.sh
+          bash tests/golden_suite.sh
+
       - name: Guest tool matrix and chains
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
@@ -139,4 +150,41 @@ jobs:
       - name: Fail on any suite failure
         if: failure()
         run: echo "guest tests failed" >&2
+
+  debian-tests:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make file
+
+      - name: Build
+        run: make clean && make
+
+      # Same proot-distro asset prepare_envs.sh fetches; cache the extracted
+      # root so the apt tool-set install only runs when that script changes.
+      - name: Cache Debian trixie root
+        id: deb-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/envs/roots/debian-trixie
+          key: debian-trixie-arm64-${{ hashFiles('tests/envs/prepare_envs.sh') }}
+
+      - name: Provision Debian trixie (glibc)
+        if: steps.deb-cache.outputs.cache-hit != 'true'
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          FP_ENVS_CACHE: ${{ runner.temp }}/envs/cache
+        run: tests/envs/prepare_envs.sh --only debian-trixie --install
+
+      - name: Debian tool matrix and deep tests
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+        run: |
+          set -euo pipefail
+          tests/tools_matrix.sh --all
+          tests/deep.sh
 

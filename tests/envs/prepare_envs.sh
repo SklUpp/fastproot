@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Idempotent provisioning of tests/envs/roots/{debian-trixie,ubuntu-questing,alpine}.
-# Usage: tests/envs/prepare_envs.sh [--check] [--install] [--force]
+# Usage: tests/envs/prepare_envs.sh [--check] [--install] [--force] [--only NAME]
 #   default: extract missing roots (reusing proot-distro's dlcache), then report
 #   --check: report root/cache/tool status only; no download, no extraction
 #   --install: apt-get/apk install the tool set inside every ready root
 #   --force: replace an existing (possibly incomplete) root, keeping a .old backup
+#   --only NAME: restrict every action to the named root (repeatable)
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 set -u
 cd "$(dirname "$0")/.." && . ./lib.sh
@@ -17,18 +18,36 @@ ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$ALPINE
 NAMES=(debian-trixie ubuntu-questing alpine)
 
 DO_CHECK=0 DO_INSTALL=0 FORCE=0
+ONLY=()
 while [ $# -gt 0 ]; do
     case $1 in
         --check) DO_CHECK=1 ;;
         --install) DO_INSTALL=1 ;;
         --force) FORCE=1 ;;
+        --only)
+            shift
+            [ $# -gt 0 ] || { echo "--only requires a root name" >&2; exit 2; }
+            ONLY+=("$1") ;;
+        --only=*)
+            [ -n "${1#--only=}" ] || { echo "--only requires a root name" >&2; exit 2; }
+            ONLY+=("${1#--only=}") ;;
         -h|--help)
-            sed -n '2,7p' "$SELF" | sed 's/^# \{0,1\}//'
+            sed -n '2,8p' "$SELF" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+if [ "${#ONLY[@]}" -gt 0 ]; then
+    for n in "${ONLY[@]}"; do
+        case " ${NAMES[*]} " in
+            *" $n "*) ;;
+            *) echo "unknown environment: $n (known: ${NAMES[*]})" >&2; exit 2 ;;
+        esac
+    done
+    NAMES=("${ONLY[@]}")
+fi
 
 DEB_PKGS="build-essential curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite3 perl git python3 xz-utils zstd gawk tzdata"
 ALP_PKGS="build-base curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite3 lua5.4 perl git python3 xz zstd gawk tzdata"
