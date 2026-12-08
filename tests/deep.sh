@@ -4,10 +4,14 @@
 # Usage: tests/deep.sh [roots...]
 #   full set runs in admin mode (-0 -L); the heavy subset repeats in plain
 #   (no -0/-L) and --no-svc-patch modes for debian-trixie and alpine.
+STARTDIR=$PWD
 set -u
 cd "$(dirname "$0")" && . ./lib.sh
 
-ROOTS=("$@")
+ROOTS=()
+for _r in "$@"; do
+    case $_r in /*) ROOTS+=("$_r") ;; *) ROOTS+=("$STARTDIR/$_r") ;; esac
+done
 if [ "${#ROOTS[@]}" -eq 0 ]; then
     for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
 fi

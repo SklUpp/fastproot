@@ -3,12 +3,16 @@
 # Usage: tests/tools_matrix.sh [--all] [roots...]
 #   default roots: every prepared dir under tests/envs/roots
 #   --all: also run checks that need the network / large payloads
+STARTDIR=$PWD
 set -u
 cd "$(dirname "$0")" && . ./lib.sh
 
 RUN_NET=0
 [ "${1:-}" = "--all" ] && { RUN_NET=1; shift; }
-ROOTS=("$@")
+ROOTS=()
+for _r in "$@"; do
+    case $_r in /*) ROOTS+=("$_r") ;; *) ROOTS+=("$STARTDIR/$_r") ;; esac
+done
 if [ "${#ROOTS[@]}" -eq 0 ]; then
     for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
 fi
