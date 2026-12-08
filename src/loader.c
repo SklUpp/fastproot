@@ -737,10 +737,11 @@ static int cfg_reject_fd(const char *msg) {
     return CFG_READ_REJECT;
 }
 
-/* Read header + config from an open fd.  Returns CFG_READ_SHORT when the fd
- * is short/unreadable so the caller may still try the FP_CFG_FILE fallback
- * (unchanged historical semantics), CFG_READ_REJECT after a loud rejection
- * for a malformed or mismatched payload (never falls back). */
+/* Read header + config from an open fd.  Returns CFG_READ_SHORT when either
+ * read is short/unreadable so the caller may still try the FP_CFG_FILE
+ * fallback (unchanged historical semantics), CFG_READ_REJECT only after a
+ * loud rejection for a full-size but malformed or mismatched payload (never
+ * falls back). */
 static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg) {
     char msg[176];
     FpCfgHeader h;
@@ -770,9 +771,12 @@ static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg) {
         return cfg_reject_fd(msg);
     }
 
+    /* A short read is fallback-eligible even with a valid header: the
+     * historical contract lets a partial FP_CFG_FD payload be completed from
+     * FP_CFG_FILE.  Only a full-size but wrong config is a hard rejection. */
     rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, sizeof(*cfg), (long)sizeof(h));
     if (rd != (long)sizeof(*cfg))
-        return cfg_reject_fd("truncated config payload");
+        return CFG_READ_SHORT;
     if (cfg->magic != FP_MAGIC)
         return cfg_reject_fd("bad config magic");
     if (cfg->version != FP_VERSION) {

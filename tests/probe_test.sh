@@ -190,6 +190,16 @@ expect_reject "bad-magic FD with valid file available" "bad config magic" \
     env -i __FP_ABI="$ABI" FP_CFG_FD=3 FP_CFG_FILE="$TD/valid.bin" \
     "$LOADER" 3<"$TD/bad_config_magic.bin"
 
+# A *short* FD payload stays fallback-eligible: the valid file completes it.
+for short in short_header short_config; do
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 FP_CFG_FILE="$TD/valid.bin" \
+        __FP_PROBE=1 "$LOADER" 3<"$TD/$short.bin" \
+        >"$TD/$short.fb.out" 2>"$TD/$short.fb.err" ||
+        fail "$short FD did not fall back to a valid FP_CFG_FILE: $(cat "$TD/$short.fb.err")"
+    [ -s "$TD/$short.fb.out" ] ||
+        fail "$short FD fallback produced no feature table"
+done
+
 # --- 4. Launcher/probe argv shape -------------------------------------------
 # The probe child execs the loader as [loader, "probe", NULL]; a 2-word argv
 # (argc == 2) must still enter probe mode instead of tripping the argc < 3
