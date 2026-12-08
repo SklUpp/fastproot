@@ -179,10 +179,10 @@ pick_path() { # <dfd> <dfd-kind> <abs-array-name> <rel-array-name> -> __P
         __P=${__abs[$((RV % ${#__abs[@]}))]}
     elif [ "$kind" = file ]; then
         # A non-directory dirfd must reach the syscall and fail ENOTDIR.  Keep
-        # the operand a plain single component: fastproot resolves dirfd-
-        # relative paths textually, and ".." through a regular-file component
-        # is normalised away instead of yielding ENOTDIR, so those escape
-        # shapes belong to the path-translation fuzzer, not this argument one.
+        # the operand a plain single component: multi-component and ".."-style
+        # relative operands under a non-directory dirfd exercise path-shape
+        # translation (tests/fuzz_path.sh), not syscall argument handling, so
+        # this fuzzer keeps them out of its generation space.
         __P=${SIMPLE_PATHS[$((RV % ${#SIMPLE_PATHS[@]}))]}
     else
         __P=${__rel[$((RV % ${#__rel[@]}))]}
