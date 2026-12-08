@@ -778,7 +778,7 @@ static int fill_special_link_stat(int special, struct fp_stat *st, char *tmp, si
     st->st_mode = FP_S_IFLNK | 0777;
     st->st_nlink = 1;
     st->st_size = (long)fp_strlen(tgt);
-    st->st_blksize = 4096;
+    st->st_blksize = (int)g_page_size;
     st->st_dev = 1;
     st->st_ino = (unsigned long)special;
     st->st_uid = guest_owner_uid(g_cfg->real_uid);
@@ -790,7 +790,7 @@ static void fill_virtual_dir_stat(struct fp_stat *st) {
     fp_memset(st, 0, sizeof(*st));
     st->st_mode = FP_S_IFDIR | 0755;
     st->st_nlink = 2;
-    st->st_blksize = 4096;
+    st->st_blksize = (int)g_page_size;
     st->st_uid = guest_owner_uid(g_cfg->real_uid);
     st->st_gid = guest_owner_gid(g_cfg->real_gid);
 }
@@ -904,11 +904,15 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
 
 /* openat/openat2 epilogue: resolv.conf override, link2symlink ELOOP retry, then
  * the shared open_tail bookkeeping. */
-static long open_epilogue(int fl, long mode, int special, FpScratch *s) {
+static long open_epilogue(int fl, long mode, int special, FpScratch *s,
+                          const struct fp_open_how *open2) {
     long res;
     if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
         android_compat_host_override(s->guest1, s->host2))
         res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
+    else if (open2)
+        res = fp_sc4(FP_NR_openat2, FP_AT_FDCWD, (long)s->host1,
+                     (long)open2, (long)sizeof(*open2));
     else
         res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, fl, mode);
     if (res == -FP_ELOOP && g_cfg->link2symlink && (fl & FP_O_NOFOLLOW) &&
@@ -923,6 +927,83 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s) {
         }
     }
     return open_tail(res, fl, mode, s);
+}
+
+/* statx availability routing.  The supported floor (4.14) has statx, but an
+ * app seccomp filter or an older/permissive host may still deny it; when the
+ * probe says so, synthesize the basic fields from newfstatat. */
+static uint32_t dev_major(unsigned long dev) {
+    return (uint32_t)(((dev >> 8) & 0xfffUL) | ((dev >> 32) & 0xfffff000UL));
+}
+
+static uint32_t dev_minor(unsigned long dev) {
+    return (uint32_t)((dev & 0xffUL) | ((dev >> 12) & 0xffffff00UL));
+}
+
+static void stat_to_statx(const struct fp_stat *st, struct fp_statx *stx) {
+    fp_memset(stx, 0, sizeof(*stx));
+    stx->stx_mask = 0x7ff;   /* STATX_BASIC_STATS */
+    stx->stx_blksize = (uint32_t)st->st_blksize;
+    stx->stx_nlink = st->st_nlink;
+    stx->stx_uid = st->st_uid;
+    stx->stx_gid = st->st_gid;
+    stx->stx_mode = (uint16_t)st->st_mode;
+    stx->stx_ino = st->st_ino;
+    stx->stx_size = (uint64_t)st->st_size;
+    stx->stx_blocks = (uint64_t)st->st_blocks;
+    stx->stx_atime.tv_sec = st->fp_st_atime;
+    stx->stx_atime.tv_nsec = (uint32_t)st->fp_st_atime_nsec;
+    stx->stx_mtime.tv_sec = st->fp_st_mtime;
+    stx->stx_mtime.tv_nsec = (uint32_t)st->fp_st_mtime_nsec;
+    stx->stx_ctime.tv_sec = st->fp_st_ctime;
+    stx->stx_ctime.tv_nsec = (uint32_t)st->fp_st_ctime_nsec;
+    stx->stx_rdev_major = dev_major(st->st_rdev);
+    stx->stx_rdev_minor = dev_minor(st->st_rdev);
+    stx->stx_dev_major = dev_major(st->st_dev);
+    stx->stx_dev_minor = dev_minor(st->st_dev);
+    /* ponytail: no btime/mnt_id/dio alignment; add when a guest needs them. */
+}
+
+/* faccessat2 carries AT_EACCESS/AT_SYMLINK_NOFOLLOW that faccessat cannot;
+ * only downgrade when the probe says the host refuses faccessat2. */
+static long access_host(int use2, const char *path, long mode, long flags) {
+    return use2
+        ? fp_sc4(FP_NR_faccessat2, FP_AT_FDCWD, (long)path, mode, flags)
+        : fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)path, mode);
+}
+
+/* Copy to guest memory through the kernel: an invalid guest pointer must
+ * produce -EFAULT, not a loader SIGSEGV. process_vm_writev on self needs no
+ * privilege; if the host denies it, fail closed rather than write blindly. */
+static long copy_to_guest(void *dst, const void *src, size_t len) {
+    struct { void *base; size_t len; } local = { (void *)src, len };
+    struct { void *base; size_t len; } remote = { dst, len };
+    long pid = fp_sc0(FP_NR_getpid);   /* vfork children differ from g_proc_pid */
+    long r = fp_sc6(FP_NR_process_vm_writev, pid, (long)&local, 1,
+                    (long)&remote, 1, 0);
+    if (r == (long)len) return 0;
+    return r < 0 ? r : -FP_EFAULT;
+}
+
+static long host_statx(int dirfd, const char *path, int flags, uint32_t mask,
+                       struct fp_statx *stx) {
+    if (fp_have(FP_FEAT_STATX))
+        return fp_sc5(FP_NR_statx, dirfd, (long)path, flags, mask, (long)stx);
+    if (!stx) return -FP_EFAULT;
+    /* Same rejection the kernel applies before looking at the path, including
+     * both AT_STATX_SYNC_TYPE bits set (0x6000 is not a valid sync type). */
+    if ((flags & ~(FP_AT_SYMLINK_NOFOLLOW | FP_AT_NO_AUTOMOUNT |
+                   FP_AT_EMPTY_PATH | FP_AT_STATX_SYNC_TYPE)) ||
+        (flags & FP_AT_STATX_SYNC_TYPE) == FP_AT_STATX_SYNC_TYPE ||
+        (mask & FP_STATX_RESERVED))
+        return -FP_EINVAL;
+    struct fp_stat st;
+    long r = fp_sc4(FP_NR_newfstatat, dirfd, (long)path, (long)&st,
+                    flags & (FP_AT_SYMLINK_NOFOLLOW | FP_AT_EMPTY_PATH));
+    if (r < 0) return r;
+    struct fp_statx tmp;
+    stat_to_statx(&st, &tmp);
+    return copy_to_guest(stx, &tmp, sizeof(tmp));
 }
 
 /* --- fake_id0 credentials -----------------------------------------------
@@ -1048,8 +1129,44 @@ static long fake_fchown(long fd) {
     return fp_sc2(FP_NR_fstat, fd, (long)&st) == 0 ? 0 : -FP_EBADF;
 }
 
+/* Documented fail-closed set (KERNELS.md §3, §9.5-9.6): newer introspection and
+ * sandboxing calls whose results expose host state or grant capabilities the
+ * translator does not mediate.  Scoped to this explicit list on purpose:
+ * failing arbitrary unknown nrs closed would break ordinary pass-through.
+ * At most one diagnostic per nr per run, and only under --verbose. */
+static const struct { uint16_t nr; const char *name; } g_enosys_policy[] = {
+    { FP_NR_landlock_create_ruleset, "landlock_create_ruleset" },
+    { FP_NR_landlock_add_rule,       "landlock_add_rule" },
+    { FP_NR_landlock_restrict_self,  "landlock_restrict_self" },
+    { FP_NR_memfd_secret,            "memfd_secret" },
+    { FP_NR_map_shadow_stack,        "map_shadow_stack" },
+    { FP_NR_statmount,               "statmount" },
+    { FP_NR_listmount,               "listmount" },
+};
+static uint32_t g_enosys_warned;
+
+static int enosys_policy(long nr) {
+    for (size_t i = 0; i < sizeof(g_enosys_policy) / sizeof(g_enosys_policy[0]); i++) {
+        if (g_enosys_policy[i].nr != (uint16_t)nr) continue;
+        if (g_cfg && g_cfg->verbose) {
+            uint32_t bit = 1U << i;
+            if (!(__atomic_fetch_or(&g_enosys_warned, bit, __ATOMIC_RELAXED) & bit)) {
+                char msg[128];
+                int n = fp_snprintf(msg, sizeof(msg),
+                                    "fastproot: warning: %s (%d) is not implemented; "
+                                    "returning ENOSYS\n",
+                                    g_enosys_policy[i].name, (int)nr);
+                if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
+    if (enosys_policy(nr)) return -FP_ENOSYS;
     switch (nr) {
     case FP_NR_open_tree:
         /* open_tree(..., 0) mints an O_PATH fd to a host namespace entry that
@@ -1339,7 +1456,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath)) {
-            long r = fp_sc5(FP_NR_statx, dfd, a1, fl | FP_AT_SYMLINK_NOFOLLOW, a3, a4);
+            long r = host_statx(dfd, (const char *)a1, fl | FP_AT_SYMLINK_NOFOLLOW,
+                                (uint32_t)a3, (struct fp_statx *)a4);
             int l2s_skip = (g_cfg->link2symlink && r == 0 && (fl & FP_AT_SYMLINK_NOFOLLOW) &&
                             a4 && FP_S_ISLNK(((struct fp_statx *)a4)->stx_mode));
             if (!l2s_skip &&
@@ -1493,13 +1611,16 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
-        res = open_epilogue((int)a2, a3, special, s);
+        res = open_epilogue((int)a2, a3, special, s, NULL);
         break;
     }
     case FP_NR_openat2: {
         const char *upath = (const char *)a1;
         const struct fp_open_how *how = (const struct fp_open_how *)a2;
         if (!how || a3 < (long)sizeof(*how)) { res = -FP_EINVAL; break; }
+        /* ponytail: RESOLVE_BENEATH/IN_ROOT are refused even when openat2 is
+         * available; the translated path is absolute, so the scoping bits
+         * cannot be preserved. Add dirfd-relative translation to support them. */
         if (how->resolve != 0) { res = -FP_ENOSYS; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
@@ -1511,7 +1632,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
-        res = open_epilogue((int)how->flags, (long)how->mode, special, s);
+        res = open_epilogue((int)how->flags, (long)how->mode, special, s,
+                            fp_have(FP_FEAT_OPENAT2) ? how : NULL);
         break;
     }
 
@@ -1593,9 +1715,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_statx: {
         const char *upath = (const char *)a1;
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
-            res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3, a4);
+            res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
+                             (uint32_t)a3, (struct fp_statx *)a4);
         } else if ((a2 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
-            res = fp_sc5(FP_NR_statx, a0, a1, a2, a3, a4);
+            res = host_statx((int)a0, (const char *)a1, (int)a2,
+                             (uint32_t)a3, (struct fp_statx *)a4);
         } else {
             int follow = !(a2 & FP_AT_SYMLINK_NOFOLLOW);
             int rc = fp_translate_path((int)a0, upath, follow,
@@ -1621,18 +1745,21 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             }
             if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
                 android_compat_host_override(s->guest1, s->host2)) {
-                res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, a2, a3, a4);
+                res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
+                                 (uint32_t)a3, (struct fp_statx *)a4);
             } else {
-                res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host1, a2, a3, a4);
+                res = host_statx(FP_AT_FDCWD, s->host1, (int)a2,
+                                 (uint32_t)a3, (struct fp_statx *)a4);
             }
             if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
                 if (android_compat_host_override(s->guest1, s->host2)) {
-                    res = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, a2, a3, a4);
+                    res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
+                                 (uint32_t)a3, (struct fp_statx *)a4);
                 } else if (fp_is_virtual_bind_parent(s->guest1) && a4) {
                     struct fp_statx *stx = (struct fp_statx *)a4;
                     fp_memset(stx, 0, sizeof(*stx));
                     stx->stx_mask = 0x1f;   /* TYPE|MODE|NLINK|UID|GID */
-                    stx->stx_blksize = 4096;
+                    stx->stx_blksize = (uint32_t)g_page_size;
                     stx->stx_nlink = 2;
                     stx->stx_mode = FP_S_IFDIR | 0755;
                     stx->stx_uid = guest_owner_uid(g_cfg->real_uid);
@@ -1650,7 +1777,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 s->scratch[n] = '\0';
                 if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
                     fp_guest_to_host(s->scratch, s->host2) == 0) {
-                    long rr = fp_sc5(FP_NR_statx, FP_AT_FDCWD, (long)s->host2, 0, a3, a4);
+                    long rr = host_statx(FP_AT_FDCWD, s->host2, 0,
+                                         (uint32_t)a3, (struct fp_statx *)a4);
                     if (rr == 0) {
                         struct fp_statx *stx = (struct fp_statx *)a4;
                         if (stx->stx_nlink < 2) stx->stx_nlink = 2;
@@ -1675,10 +1803,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_faccessat2: {
         const char *upath = (const char *)a1;
         int flags = (nr == FP_NR_faccessat2) ? (int)a3 : 0;
+        int use2 = (nr == FP_NR_faccessat2) && fp_have(FP_FEAT_FACCESSAT2);
         if ((flags & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
-            char fdlink[48];
-            fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
-            res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, a2);
+            if (use2) {
+                res = fp_sc4(FP_NR_faccessat2, a0, a1, a2, a3);
+            } else {
+                char fdlink[48];
+                fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
+                res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, a2);
+            }
             break;
         }
         int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
@@ -1687,13 +1820,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (rc < 0) { res = rc; break; }
         if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
             android_compat_host_override(s->guest1, s->host2)) {
-            res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)s->host2, a2);
+            res = access_host(use2, s->host2, a2, a3);
         } else {
-            res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)s->host1, a2);
+            res = access_host(use2, s->host1, a2, a3);
         }
         if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
             if (android_compat_host_override(s->guest1, s->host2))
-                res = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)s->host2, a2);
+                res = access_host(use2, s->host2, a2, a3);
             else if (fp_is_virtual_bind_parent(s->guest1))
                 res = 0;
         }
@@ -1943,6 +2076,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
+            /* Native fchmodat2 also owns the symlink EOPNOTSUPP case. */
+            res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1, a2, a3);
+            break;
+        }
         if (!follow) {
             struct fp_stat st;
             if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
@@ -2298,6 +2436,11 @@ long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
 long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5, NULL);
 }
+/* Absolute size of the dispatch frame (classic SIGSTKSZ ~8 KiB + slack).
+ * Deliberately not scaled by page size: an active altstack below this cannot
+ * hold the frame on any kernel. */
+#define FP_ALTSTACK_FRAME_MIN 24576
+
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;
     struct fp_ucontext *uc = (struct fp_ucontext *)uctx;
@@ -2366,16 +2509,20 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     }
     /* Normally dispatch stays on the guest alternate stack: while sp is inside
      * it the kernel refuses to reuse it for a nested signal, so our SIGSYS
-     * frame survives. A guest altstack smaller than our peak (an ~8 KiB
-     * SIGSTKSZ crash handler) cannot hold the dispatch, so run on the
-     * interrupted guest stack instead. Disabling the altstack first is not an
+     * frame survives. An active altstack smaller than our absolute dispatch
+     * requirement (classic SIGSTKSZ ~8 KiB + frame) cannot hold it, so run on
+     * the interrupted guest stack instead. The threshold is fixed, not
+     * page-derived: a page-sized lower bound would misclassify a small
+     * altstack on a 16 KiB kernel. Disabling the altstack first is not an
      * option: sigaltstack() returns EPERM while sp is on it. Instead block
      * maskable signals for the duration, so a nested one cannot land on the
      * altstack and overwrite the frame we are about to leave there; the
      * handler's mask is restored by rt_sigreturn. */
     long r;
-    int tight_altstack = uc->uc_stack.ss_size >= 4096 &&
-                         uc->uc_stack.ss_size < 24576;
+    int altstack_active = uc->uc_stack.ss_size != 0 &&
+                          !(uc->uc_stack.ss_flags & FP_SS_DISABLE);
+    int tight_altstack = altstack_active &&
+                         uc->uc_stack.ss_size < FP_ALTSTACK_FRAME_MIN;
     if (tight_altstack) {
         uint64_t all_signals = ~(uint64_t)0;
         fp_sc4(FP_NR_rt_sigprocmask, 0 /* SIG_BLOCK */,

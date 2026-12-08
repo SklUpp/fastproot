@@ -14,7 +14,7 @@ fi
 TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fp-suite.XXXXXX")
 trap 'rm -rf "$TD"' EXIT
 
-echo "[1/8] Static no-libc ELF test (getcwd, openat, execve chain)"
+echo "[1/10] Static no-libc ELF test (getcwd, openat, execve chain)"
 mkdir -p "$TD/sroot/work" "$TD/sroot/tmp" "$TD/sroot/proc" "$TD/sroot/dev"
 cat > "$TD/static.c" << 'EOF'
 #include <stdint.h>
@@ -51,7 +51,7 @@ out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/static_bin)
 expected=$(printf 'STATIC_CWD=/work\nSTATIC_READ_OK')
 [ "$out" = "$expected" ] || { printf "static_bin mismatch:\n%s\n" "$out" >&2; exit 1; }
 
-echo "[2/8] Blocked syscalls fail closed (io_uring/handle/mount/ns/fanotify)"
+echo "[2/10] Blocked syscalls fail closed (io_uring/handle/mount/ns/fanotify)"
 cat > "$TD/blocked.c" << 'EOF'
 static inline long sc(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
@@ -77,7 +77,7 @@ clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/blocked.
 "$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
 "$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
 
-echo "[3/8] CLI flags, change-id credentials, relative PATH exec"
+echo "[3/10] CLI flags, change-id credentials, relative PATH exec"
 check_rc2() {
   set +e
   "$@" >/dev/null 2>&1
@@ -177,7 +177,7 @@ for v in LD_LIBRARY_PATH LD_PRELOAD PREFIX TMPDIR; do
   fi
 done
 
-echo "[4/8] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
+echo "[4/10] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
 cat > "$TD/unixsock.c" << 'EOF'
 #define _GNU_SOURCE
 #include <sys/socket.h>
@@ -283,7 +283,7 @@ mkdir -p "$LONGDIR" "$SHORTDIR"
 "$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
   -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work /work/unixsock
 
-echo "[5/8] Alpine (musl + busybox) built-in commands test"
+echo "[5/10] Alpine (musl + busybox) built-in commands test"
 if [ -d "$ALPINE_ROOTFS" ]; then
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color \
     "$FP" -0 -L -k 6.6.0-fast -r "$ALPINE_ROOTFS" -b /dev -b /proc -w /tmp \
@@ -301,7 +301,7 @@ else
   echo "SKIP: Alpine rootfs not found at $ALPINE_ROOTFS"
 fi
 
-echo "[6/8] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
+echo "[6/10] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
 if [ -f "$DEBIAN_TAR" ]; then
   mkdir -p "$TD/deb"
   tar -xJf "$DEBIAN_TAR" --strip-components=1 -C "$TD/deb" 2>/dev/null
@@ -343,14 +343,14 @@ else
   echo "SKIP: Debian tarball not found at $DEBIAN_TAR"
 fi
 
-echo "[7/8] External dev tools (node/npm & cargo --version) inside fastproot"
+echo "[7/10] External dev tools (node/npm & cargo --version) inside fastproot"
 mkdir -p "$TD/devroot/tmp" "$TD/devroot/work" "$TD/devroot/dev" "$TD/devroot/proc" "$TD/devroot/system" "$TD/devroot/apex" "$TD/devroot/data/data/com.termux/files/usr"
 "$FP" -r "$TD/devroot" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work \
   "$PREFIX/bin/node" -e "const fs=require('fs'); console.log('NODE_VER=' + process.version + ' WORK=' + fs.existsSync('/work'))"
 "$FP" -r "$TD/devroot" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work \
   "$PREFIX/bin/cargo" --version
 
-echo "[8/8] Two-path syscalls, link2symlink nlink and audit socket emulation"
+echo "[8/10] Two-path syscalls, link2symlink nlink and audit socket emulation"
 cat > "$TD/twopath.c" << 'EOF'
 static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
@@ -437,5 +437,15 @@ EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/audit.c" -o "$TD/sroot/work/audit_sock"
 out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/audit_sock)
 [ "$out" = "AUDIT_SOCK_OK" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
+
+echo "[9/10] Runtime syscall feature table matches native probe"
+rc=0
+bash "$ROOT_DIR/tests/features_test.sh" || rc=$?
+[ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
+
+echo "[10/10] Guest syscall coverage (unclassified nr fails; skip without root/strace)"
+rc=0
+bash "$ROOT_DIR/tests/syscall_coverage.sh" || rc=$?
+[ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
 
 echo "ALL_TESTS_PASSED"

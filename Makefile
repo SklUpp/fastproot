@@ -19,9 +19,9 @@ bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h | bin
 	$(CC) $(CFLAGS) src/fastproot.c -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
-bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/trap.c src/svc_patch.c include/fp_config.h include/fp_sys.h include/fp_runtime.h | bin
+bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/trap.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h | bin
 	$(CC) $(LOADER_CFLAGS) $(LOADER_LDFLAGS) \
-		src/loader_entry.S src/loader.c src/path.c src/trap.c src/svc_patch.c -o $@
+		src/loader_entry.S src/loader.c src/path.c src/trap.c src/svc_patch.c src/features.c -o $@
 
 bin/libfp_preload.so: src/preload.c include/fp_config.h include/fp_sys.h | bin
 	$(CC) $(PRELOAD_CFLAGS) $(PRELOAD_LDFLAGS) src/preload.c -o $@

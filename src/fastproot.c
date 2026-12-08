@@ -246,6 +246,15 @@ static int install_seccomp(const FpConfig *cfg) {
     ADD_NR(FP_NR_unshare);
     ADD_NR(FP_NR_setns);
     ADD_NR(FP_NR_fanotify_mark);
+    /* Fail-closed policy nrs: trap them at any non-gate IP even without svc
+     * patching, so a permissive host cannot answer them behind our back. */
+    ADD_NR(FP_NR_landlock_create_ruleset);
+    ADD_NR(FP_NR_landlock_add_rule);
+    ADD_NR(FP_NR_landlock_restrict_self);
+    ADD_NR(FP_NR_memfd_secret);
+    ADD_NR(FP_NR_map_shadow_stack);
+    ADD_NR(FP_NR_statmount);
+    ADD_NR(FP_NR_listmount);
 
     if (cfg->compat_uname) {
         ADD_NR(FP_NR_uname);

@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# Feature-table parity gate.
+#
+# The loader measures host syscall availability at startup (features.c) and
+# routes emulation from it.  This test validates the table structurally against
+# a direct native probe (tests/envs/features_probe.c, the canonical oracle on
+# this device), asserts --no-svc-patch does not change it, and proves every
+# documented fail-closed nr returns ENOSYS with and without svc patching.
+#
+# Self-contained: the probe binary doubles as the guest command, so no distro
+# root is needed.  Exit 0 = PASS, 1 = FAIL, 77 = SKIP (no compiler).
+set -u
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+FP=${FP:-$REPO/bin/fastproot}
+SRC=$REPO/tests/envs/features_probe.c
+FEATURES="openat2 faccessat2 fchmodat2 statx clone3 futex_waitv rseq
+io_uring_setup memfd_create pidfd_open memfd_secret statmount listmount
+landlock_create_ruleset landlock_add_rule landlock_restrict_self map_shadow_stack"
+
+TD=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/fp-features.XXXXXX") || exit 1
+trap 'rm -rf "$TD"' EXIT
+
+CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
+if [ -z "$CC" ]; then
+    echo "features_test: SKIP (no C compiler)"
+    exit 77
+fi
+
+"$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+    -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+    -Wl,-e,_start "$SRC" -o "$TD/probe" 2>/dev/null || {
+    echo "features_test: SKIP (cannot build freestanding probe)" >&2
+    exit 77
+}
+
+mkdir -p "$TD/root"
+cp "$TD/probe" "$TD/root/probe"
+
+norm() { printf '%s\n' "$1" | tr ' ' '\n' | grep -v '^$' | sort; }
+keys() { printf '%s\n' "${1#fastproot: features }" | tr ' ' '\n' |
+         sed -n 's/^\([a-z_][a-z0-9_]*\)=[01]$/\1/p' | sort; }
+fail() { echo "features_test: FAIL: $*" >&2; exit 1; }
+
+native=$("$TD/probe") || fail "native probe failed"
+expkeys=$(printf '%s\n' $FEATURES | sort)
+[ "$(keys "$native")" = "$expkeys" ] ||
+    fail "native oracle table incomplete or malformed: '$native'"
+
+dump() { # loader diagnostics only: guest stdout is not the oracle
+    "$FP" --clean-env "$@" -v -r "$TD/root" /probe 2>&1 >/dev/null |
+        sed -n 's/^fastproot: features //p' | head -1
+}
+
+patched=$(dump)
+unpatched=$(dump --no-svc-patch)
+[ -n "$patched" ] || fail "loader printed no feature table"
+[ -n "$unpatched" ] || fail "loader printed no feature table with --no-svc-patch"
+
+# Compare every field both ways; feature values legitimately differ per host.
+if ! diff -u <(norm "${native#fastproot: features }") <(norm "$patched"); then
+    fail "loader table differs from native probe"
+fi
+if ! diff -u <(norm "$patched") <(norm "$unpatched"); then
+    fail "--no-svc-patch changed feature detection"
+fi
+
+# The probe calls every policy nr once, so verbose mode must name each of the
+# seven fail-closed syscalls exactly once (one diagnostic per nr per run).
+warns=$("$FP" --clean-env -v -r "$TD/root" /probe 2>&1 >/dev/null |
+        sed -n 's/.*warning: \([a-z_]*\) ([0-9]*) is not implemented.*/\1/p')
+[ "$(printf '%s\n' "$warns" | wc -l)" -eq 7 ] ||
+    fail "expected 7 fail-closed diagnostics, got: $(printf '%s ' $warns)"
+[ "$(printf '%s\n' "$warns" | sort -u | wc -l)" -eq 7 ] ||
+    fail "duplicate fail-closed diagnostics: $(printf '%s ' $warns)"
+
+# Exact-ENOSYS check for the policy nrs, independent of the loader's table.
+cat > "$TD/policy.c" <<'CEOF'
+typedef long i64;
+static inline long sc(long n, long a, long b, long c) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+}
+static char b[256]; static int n;
+static void put(const char *s) { while (*s) b[n++] = *s++; }
+static void num(long v) {
+    char t[24]; int i = 0, m = v < 0;
+    unsigned long u = m ? (unsigned long)-v : (unsigned long)v;
+    if (m) b[n++] = '-';
+    do { t[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (i) b[n++] = t[--i];
+}
+static void one(const char *name, long nr, long a, long b2, long c) {
+    put(name); b[n++] = '='; num(sc(nr, a, b2, c)); b[n++] = '\n';
+}
+void _start(void) {
+    one("landlock_create_ruleset", 444, 0, 8, 0);
+    one("landlock_add_rule", 445, 0, 0, 0);
+    one("landlock_restrict_self", 446, 0, 0, 0);
+    one("memfd_secret", 447, 0xffffffffL, 0, 0);
+    one("map_shadow_stack", 453, 0, 0, 0);
+    one("statmount", 457, 0, 0, 0);
+    one("listmount", 458, 0, 0, 0);
+    sc(64, 1, (long)b, n);
+    sc(94, 0, 0, 0);
+    for (;;) {}
+}
+CEOF
+"$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+    -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+    -Wl,-e,_start "$TD/policy.c" -o "$TD/root/policy" 2>/dev/null ||
+    fail "cannot build policy probe"
+
+for mode in "" "--no-svc-patch"; do
+    out=$("$FP" --clean-env ${mode:+"$mode"} -0 -k 6.6.0-fastproot \
+          -r "$TD/root" /policy 2>/dev/null) || fail "policy probe failed ($mode)"
+    [ "$(printf '%s\n' "$out" | wc -l)" -eq 7 ] ||
+        fail "policy probe output ($mode): '$out'"
+    [ "$(printf '%s\n' "$out" | grep -c '=-38$')" -eq 7 ] ||
+        fail "policy nrs not ENOSYS with ${mode:-svc-patch}: '$out'"
+done
+
+# statx fallback conformance: flags 0x2000/0x4000 are valid sync types,
+# 0x6000 (both bits) and unknown bits are EINVAL.  A tiny seccomp launcher
+# forces statx to ENOSYS for the whole tree, so the loader measures statx=0
+# and the synthesizing path (newfstatat + validated copy-to-guest) runs.
+cat > "$TD/statx.c" <<'SEOF'
+static inline long sc(long n, long a, long b, long c, long d, long e) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2),
+                     "r"(x3), "r"(x4) : "memory");
+    return x0;
+}
+static char b[512]; static int n;
+static void put(const char *s) { while (*s) b[n++] = *s++; }
+static void num(long v) {
+    char t[24]; int i = 0, m = v < 0;
+    unsigned long u = m ? (unsigned long)-v : (unsigned long)v;
+    if (m) b[n++] = '-';
+    do { t[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (i) b[n++] = t[--i];
+}
+static char stx[256];
+static void one(const char *name, long flags, long mask) {
+    put(name); b[n++] = '='; num(sc(291, -100, (long)"/", flags, mask, (long)stx));
+    b[n++] = '\n';
+}
+void _start(void) {
+    one("f0", 0, 0x7ff);
+    one("f2000", 0x2000, 0x7ff);
+    one("f4000", 0x4000, 0x7ff);
+    one("f6000", 0x6000, 0x7ff);
+    one("ffff", 0xffff, 0x7ff);
+    one("maskres", 0, 0x80000000L);
+    sc(64, 1, (long)b, n, 0, 0); sc(94, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+SEOF
+cat > "$TD/no_statx.c" <<'NEOF'
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned char u8;
+struct sf { u16 code; u8 jt, jf; u32 k; };
+struct sp { u16 len; void *filter; };
+static inline long sc(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2),
+                     "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+static struct sf filt[] = {
+    { 0x20, 0, 0, 0 },             /* A = seccomp_data.nr */
+    { 0x15, 1, 0, 291 },           /* statx -> ERRNO(ENOSYS), else ALLOW */
+    { 0x06, 0, 0, 0x7fff0000 },
+    { 0x06, 0, 0, 0x00050026 },
+};
+void _start(void) {
+    long *sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+    long argc = sp[0]; char **argv = (char **)(sp + 1);
+    char **envp = argv + argc + 2;
+    struct sp prog = { 4, filt };
+    if (sc(167, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0) < 0 ||
+        sc(167, 22 /* PR_SET_SECCOMP */, 2, (long)&prog, 0, 0, 0) < 0)
+        sc(94, 2, 0, 0, 0, 0, 0);
+    sc(221, (long)argv[1], (long)(argv + 1), (long)envp, 0, 0, 0);
+    sc(94, 2, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+NEOF
+for src in statx no_statx; do
+    "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+        -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+        -Wl,-e,_start "$TD/$src.c" -o "$TD/$src" 2>/dev/null ||
+        fail "cannot build $src probe"
+done
+mkdir -p "$TD/statxroot"
+cp "$TD/statx" "$TD/statxroot/statx"
+
+check_statx() { # <label> <output>
+    printf '%s\n' "$2" | grep -qx 'f0=0'            || fail "statx $1: $2"
+    printf '%s\n' "$2" | grep -qx 'f2000=0'         || fail "statx $1 sync=2000: $2"
+    printf '%s\n' "$2" | grep -qx 'f4000=0'         || fail "statx $1 sync=4000: $2"
+    printf '%s\n' "$2" | grep -qx 'f6000=-22'       || fail "statx $1 sync=6000 not EINVAL: $2"
+    printf '%s\n' "$2" | grep -qx 'ffff=-22'        || fail "statx $1 unknown flags not EINVAL: $2"
+    printf '%s\n' "$2" | grep -qx 'maskres=-22'     || fail "statx $1 reserved mask not EINVAL: $2"
+}
+
+plain=$("$FP" --clean-env --no-svc-patch -0 -k 6.6.0-fastproot \
+        -r "$TD/statxroot" /statx 2>/dev/null) || fail "statx probe (native path) failed"
+check_statx "native-path" "$plain"
+
+fallback_err=$TD/statx.err
+fallback=$("$TD/no_statx" "$FP" --clean-env --no-svc-patch -v -0 \
+           -k 6.6.0-fastproot -r "$TD/statxroot" /statx 2>"$fallback_err") ||
+    fail "statx probe (forced fallback) failed"
+check_statx "fallback" "$fallback"
+grep -q 'features .*statx=0' "$fallback_err" ||
+    fail "forced-fallback run did not measure statx=0"
+
+echo "features_test: PASS (17 features match native probe; 7 policy nrs ENOSYS; statx fallback flags)"

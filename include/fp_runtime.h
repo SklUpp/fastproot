@@ -37,6 +37,34 @@ extern FpProcState g_state;
 extern uint64_t g_gate_addr;
 extern uint64_t g_page_size;
 
+/* Syscall availability measured once at loader startup (features.c).  Bit i
+ * set means the host resolves that nr without ENOSYS/EPERM; emulation and
+ * fallback paths consult fp_have() instead of assuming an Android filter. */
+enum {
+    FP_FEAT_OPENAT2 = 0,
+    FP_FEAT_FACCESSAT2,
+    FP_FEAT_FCHMODAT2,
+    FP_FEAT_STATX,
+    FP_FEAT_CLONE3,
+    FP_FEAT_FUTEX_WAITV,
+    FP_FEAT_RSEQ,
+    FP_FEAT_IO_URING_SETUP,
+    FP_FEAT_MEMFD_CREATE,
+    FP_FEAT_PIDFD_OPEN,
+    FP_FEAT_MEMFD_SECRET,
+    FP_FEAT_STATMOUNT,
+    FP_FEAT_LISTMOUNT,
+    FP_FEAT_LANDLOCK_CREATE_RULESET,
+    FP_FEAT_LANDLOCK_ADD_RULE,
+    FP_FEAT_LANDLOCK_RESTRICT_SELF,
+    FP_FEAT_MAP_SHADOW_STACK,
+    FP_FEAT_COUNT
+};
+extern uint32_t g_features;
+#define fp_have(f) ((g_features >> (uint32_t)(f)) & 1U)
+void fp_features_probe(void);
+void fp_features_dump(void);
+
 /* Scratch slot pool (async-signal-safe, zero heap locks) */
 int fp_scratch_init(void);
 FpScratch *fp_scratch_acquire(void);

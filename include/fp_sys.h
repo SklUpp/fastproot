@@ -134,8 +134,19 @@
 #define FP_NR_openat2           437
 #define FP_NR_faccessat2        439
 #define FP_NR_futex             98
+#define FP_NR_process_vm_writev 271
+#define FP_NR_memfd_create      279
+#define FP_NR_pidfd_open        434
 #define FP_NR_futex_waitv       449
 #define FP_NR_fchmodat2         452
+/* Fail-closed introspection/sandboxing calls (policy table in trap.c). */
+#define FP_NR_landlock_create_ruleset 444
+#define FP_NR_landlock_add_rule       445
+#define FP_NR_landlock_restrict_self  446
+#define FP_NR_memfd_secret            447
+#define FP_NR_map_shadow_stack        453
+#define FP_NR_statmount               457
+#define FP_NR_listmount               458
 
 /* Errnos */
 #define FP_EPERM        1
@@ -185,6 +196,9 @@
 #define FP_AT_REMOVEDIR         0x200
 #define FP_AT_SYMLINK_FOLLOW    0x400
 #define FP_AT_EMPTY_PATH        0x1000
+#define FP_AT_NO_AUTOMOUNT      0x800
+#define FP_AT_STATX_SYNC_TYPE   0x6000
+#define FP_STATX_RESERVED       0x80000000U
 
 #define FP_PROT_NONE    0
 #define FP_PROT_READ    1
@@ -204,6 +218,7 @@
 #define FP_SA_RESTORER  0x04000000UL
 #define FP_SA_ONSTACK   0x08000000UL
 #define FP_SA_NODEFER   0x40000000UL
+#define FP_SS_DISABLE   2
 #define FP_SYS_SECCOMP  1
 
 #define FP_S_IFMT       0170000

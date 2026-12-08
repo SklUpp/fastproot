@@ -817,6 +817,11 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         fp_sc1(FP_NR_exit_group, 126);
     }
 
+    /* Measure the host's syscall surface before any guest code runs; the
+     * translation layer routes emulation/fallback from this table. */
+    fp_features_probe();
+    if (g_cfg->verbose) fp_features_dump();
+
     if (orig_argc < 3) {
         fp_sc1(FP_NR_exit_group, 127);
     }
