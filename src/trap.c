@@ -1135,20 +1135,32 @@ static long fake_fchown(long fd) {
  * translator does not mediate.  Scoped to the FP_TIER_ENOSYS rows on purpose:
  * failing arbitrary unknown nrs closed would break ordinary pass-through.
  * At most one diagnostic per nr per run, and only under --verbose. */
+#define FP_ENOSYS_MAX 32
 static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
 static uint32_t g_enosys_bits[FP_NR_BITMAP_WORDS];
+static const char *g_enosys_labels[FP_ENOSYS_MAX];
+static uint8_t g_enosys_ordinal[FP_NR_BITMAP_WORDS * 32U];
 static uint32_t g_enosys_warned;
 static unsigned g_enosys_bits_ready;
 
 /* Built lazily on the first trapped syscall, before any policy answer depends
- * on it.  Every later call is a bitmap load; the registry walk below runs
- * only on a hit, to recover the diagnostic label.  Release/acquire keeps a
- * concurrent builder from exposing a partially filled bitmap. */
+ * on it.  Every call is then a bitmap load plus an ordinal/label fetch.  The
+ * build uses atomic ORs, so concurrent first-use threads (or a builder
+ * delayed past readiness) cannot lose bits; release/acquire publishes the
+ * completed words. */
 static void enosys_build_bits(void) {
+    unsigned n = 0;
     for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
         const FpNrDesc *d = &g_nr_table[i];
-        if (d->tiers & FP_TIER_ENOSYS)
-            fp_nr_bitmap_set(g_enosys_bits, (unsigned)d->nr);
+        if (!(d->tiers & FP_TIER_ENOSYS)) continue;
+        unsigned nr = (unsigned)d->nr;
+        if (nr >= FP_NR_BITMAP_WORDS * 32U || n >= FP_ENOSYS_MAX) continue;
+        fp_nr_bitmap_set(g_enosys_bits, nr);
+        __atomic_store_n(&g_enosys_ordinal[nr], (uint8_t)(n + 1U),
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&g_enosys_labels[n],
+                         d->enosys ? d->enosys : d->name, __ATOMIC_RELAXED);
+        n++;
     }
     __atomic_store_n(&g_enosys_bits_ready, 1U, __ATOMIC_RELEASE);
 }
@@ -1159,25 +1171,22 @@ static int enosys_policy(long nr) {
     /* Original semantics compared the low 16 bits; keep that alias rule. */
     unsigned key = (uint16_t)nr;
     if (!fp_nr_bitmap_test(g_enosys_bits, key)) return 0; /* fast miss */
-    uint32_t bit = 0;
-    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
-        const FpNrDesc *d = &g_nr_table[i];
-        if (!(d->tiers & FP_TIER_ENOSYS)) continue;
-        if (d->nr != (uint16_t)nr) { bit++; continue; }
-        if (g_cfg && g_cfg->verbose) {
-            uint32_t mask = 1U << bit;
-            if (!(__atomic_fetch_or(&g_enosys_warned, mask, __ATOMIC_RELAXED) & mask)) {
-                char msg[128];
-                int n = fp_snprintf(msg, sizeof(msg),
-                                    "fastproot: warning: %s (%d) is not implemented; "
-                                    "returning ENOSYS\n",
-                                    d->enosys ? d->enosys : d->name, (int)nr);
-                if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
-            }
+    uint8_t ord = __atomic_load_n(&g_enosys_ordinal[key], __ATOMIC_RELAXED);
+    if (!ord) return 0;
+    if (g_cfg && g_cfg->verbose) {
+        uint32_t mask = 1U << (ord - 1U);
+        if (!(__atomic_fetch_or(&g_enosys_warned, mask, __ATOMIC_RELAXED) & mask)) {
+            char msg[128];
+            const char *label = __atomic_load_n(&g_enosys_labels[ord - 1U],
+                                                __ATOMIC_RELAXED);
+            int n = fp_snprintf(msg, sizeof(msg),
+                                "fastproot: warning: %s (%d) is not implemented; "
+                                "returning ENOSYS\n",
+                                label, (int)nr);
+            if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
         }
-        return 1;
     }
-    return 0;
+    return 1;
 }
 
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,

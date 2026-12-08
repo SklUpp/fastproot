@@ -79,19 +79,28 @@ registry_shell() {
             bad=1
         }
     done
-    ep=$(awk '/static int enosys_policy/,/^}/' "$trap_src")
-    if ! printf '%s\n' "$ep" | grep -q fp_nr_bitmap_test; then
+    body() { # <start-pattern>: function text with comments stripped
+        awk -v pat="$1" 'index($0, pat) { inb = 1 }
+                         inb { print }
+                         inb && /^}/ { exit }' "$trap_src" |
+            sed -e 's@/\*.*\*/@@g' -e 's@^[[:space:]]*\*.*$@@'
+    }
+    policy_body=$(body 'static int enosys_policy')
+    build_body=$(body 'static void enosys_build_bits')
+    if ! printf '%s\n' "$policy_body" | grep -q fp_nr_bitmap_test; then
         echo "  FAIL registry-wiring: enosys_policy has no bitmap fast path"
         bad=1
     fi
-    testline=$(printf '%s\n' "$ep" | grep -n fp_nr_bitmap_test | head -1 | cut -d: -f1)
-    loopline=$(printf '%s\n' "$ep" | grep -n 'for (' | head -1 | cut -d: -f1)
-    if [ -z "$testline" ] || [ -z "$loopline" ] || [ "$testline" -ge "$loopline" ]; then
-        echo "  FAIL registry-wiring: enosys_policy scans rows before the bitmap"
+    if printf '%s\n' "$policy_body" | grep -q FP_TIER_ENOSYS; then
+        echo "  FAIL registry-wiring: enosys_policy still walks FP_TIER_ENOSYS"
         bad=1
     fi
-    if ! grep -q FP_TIER_ENOSYS "$trap_src"; then
-        echo "  FAIL registry-wiring: enosys bitmap is not built from the registry"
+    if ! printf '%s\n' "$build_body" | grep -q FP_TIER_ENOSYS; then
+        echo "  FAIL registry-wiring: enosys_build_bits does not read the registry"
+        bad=1
+    fi
+    if printf '%s\n' "$policy_body" | grep -q 'for ('; then
+        echo "  FAIL registry-wiring: enosys_policy still walks rows"
         bad=1
     fi
     if grep -q 'g_enosys_policy\[' "$trap_src"; then

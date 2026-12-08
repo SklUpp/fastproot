@@ -10,6 +10,7 @@
 #include "fp_runtime.h"
 #include "fp_nr_table.h"
 
+#include <pthread.h>
 #include <stddef.h>
 
 /* The real svc-patch predicate is what the matrix case compares against, so
@@ -176,29 +177,35 @@ static void t_traced(void)
     ENDCASE();
 }
 
+/* Literal copy of the pre-registry switch (git 19829c2:src/svc_patch.c):
+ * fchown is the only entry gated on fake_id0, every other nr is always
+ * supported.  Kept independent of FP_TIER_* on purpose. */
+static const int svc_pre_refactor[] = {
+    FP_NR_openat, FP_NR_socket, FP_NR_openat2, FP_NR_newfstatat,
+    FP_NR_statx, FP_NR_faccessat, FP_NR_faccessat2, FP_NR_readlinkat,
+    FP_NR_getdents64, FP_NR_mkdirat, FP_NR_unlinkat, FP_NR_renameat,
+    FP_NR_renameat2, FP_NR_symlinkat, FP_NR_linkat, FP_NR_fchmodat,
+    FP_NR_fchmodat2, FP_NR_fchownat, FP_NR_fchown, FP_NR_utimensat,
+    FP_NR_chroot, FP_NR_statfs, FP_NR_getxattr, FP_NR_lgetxattr,
+    FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_listxattr, FP_NR_llistxattr,
+    FP_NR_removexattr, FP_NR_lremovexattr, FP_NR_inotify_add_watch,
+    FP_NR_chdir, FP_NR_fchdir, FP_NR_getcwd, FP_NR_rseq,
+    FP_NR_set_robust_list, FP_NR_get_robust_list, FP_NR_futex_waitv,
+    FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendto,
+    FP_NR_recvmsg, FP_NR_recvfrom, FP_NR_accept, FP_NR_accept4,
+    FP_NR_getsockname, FP_NR_getpeername, FP_NR_bind, FP_NR_connect,
+    FP_NR_mknodat, FP_NR_truncate, FP_NR_brk, FP_NR_close_range,
+    FP_NR_fstat, FP_NR_getuid, FP_NR_geteuid, FP_NR_getgid,
+    FP_NR_getegid, FP_NR_getresuid, FP_NR_getresgid, FP_NR_getgroups,
+    FP_NR_uname, FP_NR_rt_sigaction, FP_NR_rt_sigprocmask, FP_NR_prctl,
+};
+
 static void t_svc(void)
 {
     CASE("registry-svc");
-    static const int exp[] = {
-        FP_NR_openat, FP_NR_socket, FP_NR_openat2, FP_NR_newfstatat,
-        FP_NR_statx, FP_NR_faccessat, FP_NR_faccessat2, FP_NR_readlinkat,
-        FP_NR_getdents64, FP_NR_mkdirat, FP_NR_unlinkat, FP_NR_renameat,
-        FP_NR_renameat2, FP_NR_symlinkat, FP_NR_linkat, FP_NR_fchmodat,
-        FP_NR_fchmodat2, FP_NR_fchownat, FP_NR_fchown, FP_NR_utimensat,
-        FP_NR_chroot, FP_NR_statfs, FP_NR_getxattr, FP_NR_lgetxattr,
-        FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_listxattr, FP_NR_llistxattr,
-        FP_NR_removexattr, FP_NR_lremovexattr, FP_NR_inotify_add_watch,
-        FP_NR_chdir, FP_NR_fchdir, FP_NR_getcwd, FP_NR_rseq,
-        FP_NR_set_robust_list, FP_NR_get_robust_list, FP_NR_futex_waitv,
-        FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendto,
-        FP_NR_recvmsg, FP_NR_recvfrom, FP_NR_accept, FP_NR_accept4,
-        FP_NR_getsockname, FP_NR_getpeername, FP_NR_bind, FP_NR_connect,
-        FP_NR_mknodat, FP_NR_truncate, FP_NR_brk, FP_NR_close_range,
-        FP_NR_fstat, FP_NR_getuid, FP_NR_geteuid, FP_NR_getgid,
-        FP_NR_getegid, FP_NR_getresuid, FP_NR_getresgid, FP_NR_getgroups,
-        FP_NR_uname, FP_NR_rt_sigaction, FP_NR_rt_sigprocmask, FP_NR_prctl,
-    };
-    check_plain_set("svc", exp, sizeof(exp) / sizeof(exp[0]), FP_TIER_SVC);
+    check_plain_set("svc", svc_pre_refactor,
+                    sizeof(svc_pre_refactor) / sizeof(svc_pre_refactor[0]),
+                    FP_TIER_SVC);
     /* Only fchown is patched conditionally on the fake-id0 feature. */
     EXPECT(lookup(FP_NR_fchown)->tiers & FP_TIER_SVC_FAKE_ID0);
     EXPECT(!(lookup(FP_NR_fstat)->tiers & FP_TIER_SVC_FAKE_ID0));
@@ -255,19 +262,23 @@ static void t_feature(void)
     ENDCASE();
 }
 
+static int in_pre_refactor(int nr)
+{
+    for (size_t i = 0; i < sizeof(svc_pre_refactor) / sizeof(svc_pre_refactor[0]); i++)
+        if (svc_pre_refactor[i] == nr) return 1;
+    return 0;
+}
+
 static void t_svc_matrix(void)
 {
     CASE("registry-svc-matrix");
-    static const FpNrDesc reg[] = { FP_NR_TABLE_ROWS };
     int mismatches[2] = { 0, 0 };
     for (int fake = 0; fake <= 1; fake++) {
         g_cfg->fake_id0 = fake;
         for (int nr = -1; nr <= 512; nr++) {
-            const FpNrDesc *d = 0;
-            for (size_t i = 0; i < sizeof(reg) / sizeof(reg[0]); i++)
-                if (reg[i].nr == nr) { d = &reg[i]; break; }
-            int want = d && (d->tiers & FP_TIER_SVC) &&
-                       (!(d->tiers & FP_TIER_SVC_FAKE_ID0) || fake);
+            /* Independent oracle: the literal pre-refactor switch.  fchown
+             * is the sole fake_id0-gated entry. */
+            int want = in_pre_refactor(nr) && (fake || nr != FP_NR_fchown);
             if (fp_svc_is_supported_nr(nr) != want) {
                 if (mismatches[fake] == 0)
                     printf("  mismatch fake_id0=%d nr=%d (want %d)\n",
@@ -275,10 +286,19 @@ static void t_svc_matrix(void)
                 mismatches[fake]++;
             }
         }
+        g_cfg->fake_id0 = 0;
+    }
+    /* 67 entries with fake_id0, 66 without. */
+    int f0 = 0, f1 = 0;
+    for (int nr = -1; nr <= 512; nr++) {
+        g_cfg->fake_id0 = 0;
+        f0 += fp_svc_is_supported_nr(nr) != 0;
+        g_cfg->fake_id0 = 1;
+        f1 += fp_svc_is_supported_nr(nr) != 0;
     }
     g_cfg->fake_id0 = 0;
-    /* One assertion per config; a stray conditional bit on any row shows up
-     * as a count, not as two hand-picked spot checks. */
+    EXPECT(f0 == 66);
+    EXPECT(f1 == 67);
     EXPECT(mismatches[0] == 0);
     EXPECT(mismatches[1] == 0);
     ENDCASE();
@@ -311,6 +331,48 @@ static void t_enosys_bitmap(void)
     ENDCASE();
 }
 
+static pthread_barrier_t g_stress_barrier;
+static uint32_t g_stress_bits[FP_NR_BITMAP_WORDS];
+
+static void *stress_fill(void *unused)
+{
+    (void)unused;
+    pthread_barrier_wait(&g_stress_barrier);
+    /* Every thread acts as a first-use builder for the same words. */
+    for (int i = 0; i < 2000; i++)
+        fp_nr_bitmap_fill(g_stress_bits, table, TABLE_N, FP_TIER_ENOSYS);
+    return 0;
+}
+
+static void t_bitmap_threads(void)
+{
+    CASE("registry-bitmap-threads");
+    static const int exp[] = {
+        FP_NR_landlock_create_ruleset, FP_NR_landlock_add_rule,
+        FP_NR_landlock_restrict_self, FP_NR_memfd_secret,
+        FP_NR_map_shadow_stack, FP_NR_statmount, FP_NR_listmount,
+    };
+    memset(g_stress_bits, 0, sizeof(g_stress_bits));
+    EXPECT(pthread_barrier_init(&g_stress_barrier, 0, 8) == 0);
+    pthread_t th[8];
+    int created = 0;
+    for (int i = 0; i < 8; i++)
+        if (pthread_create(&th[i], 0, stress_fill, 0) == 0) created++;
+    EXPECT(created == 8);
+    for (int i = 0; i < created; i++)
+        pthread_join(th[i], 0);
+    pthread_barrier_destroy(&g_stress_barrier);
+    int set = 0;
+    for (unsigned w = 0; w < FP_NR_BITMAP_WORDS; w++)
+        set += __builtin_popcount(g_stress_bits[w]);
+    /* A plain |= builder can lose one of these under the barrier race. */
+    EXPECT(set == 7);
+    for (size_t i = 0; i < sizeof(exp) / sizeof(exp[0]); i++)
+        EXPECT(fp_nr_bitmap_test(g_stress_bits, (unsigned)exp[i]) == 1);
+    EXPECT(fp_nr_bitmap_test(g_stress_bits, (unsigned)FP_NR_openat) == 0);
+    ENDCASE();
+}
+
 static void t_path_args(void)
 {
     CASE("registry-path-args");
@@ -333,6 +395,7 @@ int main(void)
     t_svc_matrix();
     t_enosys();
     t_enosys_bitmap();
+    t_bitmap_threads();
     t_feature();
     t_path_args();
     SUMMARY("registry");

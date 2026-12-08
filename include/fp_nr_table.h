@@ -271,13 +271,30 @@ typedef struct {
 static inline void fp_nr_bitmap_set(uint32_t *map, unsigned nr)
 {
     if (nr < FP_NR_BITMAP_WORDS * 32U)
-        map[nr >> 5] |= 1U << (nr & 31U);
+        __atomic_fetch_or(&map[nr >> 5], 1U << (nr & 31U),
+                          __ATOMIC_RELAXED);
 }
 
 static inline int fp_nr_bitmap_test(const uint32_t *map, unsigned nr)
 {
     if (nr >= FP_NR_BITMAP_WORDS * 32U) return 0;
     return (int)((map[nr >> 5] >> (nr & 31U)) & 1U);
+}
+
+/* Idempotent concurrent fill: several threads may race to populate the same
+ * map on first use.  Plain |= is a read-modify-write and can drop a bit set
+ * by a sibling (or overwrite it after readiness); fetch_or only ever sets
+ * bits, so a late builder cannot undo another's work. */
+static inline void fp_nr_bitmap_fill(uint32_t *map, const FpNrDesc *rows,
+                                     size_t count, uint16_t tier)
+{
+    for (size_t i = 0; i < count; i++) {
+        unsigned nr = (unsigned)rows[i].nr;
+        if (!(rows[i].tiers & tier) || nr >= FP_NR_BITMAP_WORDS * 32U)
+            continue;
+        __atomic_fetch_or(&map[nr >> 5], 1U << (nr & 31U),
+                          __ATOMIC_RELAXED);
+    }
 }
 
 #endif /* FP_NR_TABLE_H */
