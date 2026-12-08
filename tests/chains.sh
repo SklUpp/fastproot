@@ -88,10 +88,10 @@ sn() { if [ -n "${TAG:-}" ]; then printf '%s@%s' "$1" "$TAG"; else printf '%s' "
 # ---- scenarios (globals: R, MODE, TAG)
 
 sc_pipe() {
-    if have2 seq sort head tr; then
+    if have2 seq sort sed tr; then
         check_eq_sc "$(sn pipe_seq_sort_head)" "2000 1999 1998 " "$MODE" "$R" \
-            'seq 1 2000 | sort -rn | head -n 3 | tr "\n" " "'
-    else skip "$(sn pipe_seq_sort_head)" "seq/sort/head/tr missing"; fi
+            'seq 1 2000 | sort -rn | sed -n "1,3p" | tr "\n" " "'
+    else skip "$(sn pipe_seq_sort_head)" "seq/sort/sed/tr missing"; fi
 }
 
 sc_gzip_hash() {
