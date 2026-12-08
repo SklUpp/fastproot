@@ -666,14 +666,22 @@ _Static_assert(sizeof(((FpScratch *)0)->stack_pad) >= FP_ALTSTACK_FRAME_MIN,
 FP_ASSERT(blk_sz <= 16384);
 FP_ASSERT(blk_sz + 4096 <= sizeof(s->stack_pad));           /* frame + argv */
 
-/* cwd writer (path.c:162): an odd seq is normal cross-thread contention, so a bare
- * even-seq assert would abort under load. FP_STRICT protocol: add a writer-tid word;
- * store this tid (RELEASE) *before* attempting the odd CAS and refresh it on every
- * retry; clear it after publishing the even value. While spinning on an odd seq, load
- * the owner (ACQUIRE) and assert owner != current tid. This closes the
- * bump-before-tid window: a reentrant writer either sees an even seq (the outer writer
- * has not entered its critical section yet) or sees odd with its own tid (assert).
- * Normal contention sees another thread's tid and does not assert. */
+/* cwd writer (path.c:162): an odd seq alone is normal cross-thread contention, so a
+ * bare even-seq assert would abort under load; a separate owner word written before
+ * the CAS is also wrong, because a contender would overwrite the holder's tid and then
+ * read "odd + own tid" as a false self-reentry (and hide the real one). FP_STRICT
+ * protocol: replace g_cwd_seq with one lock-free 64-bit word
+ * w = seq | (owner_tid << 32) (8-byte aligned, single-copy atomic on aarch64; tid is
+ * nonzero, so owner 0 means "none"). Acquire with one CAS using the loaded even word as
+ * the expected value and w' = (seq+1) | (my_tid << 32): the winning CAS publishes
+ * ownership and the odd seq atomically, and a losing contender writes nothing. Release
+ * stores (seq+2) | 0 with RELEASE. While odd, owner_tid is therefore exactly the
+ * holder: odd with its own tid is a real self-reentry and asserts before spinning;
+ * odd with another tid is normal contention and spins without touching ownership.
+ * Even always implies owner_tid == 0, so no stale identity survives release.
+ * Equivalent alternative: a per-thread reentry depth (increment at entry, assert the
+ * previous depth was 0, decrement on exit), which never touches shared ownership and
+ * detects self-reentry before the spin. */
 
 /* handler gate branch (trap.c:2495) */
 FP_ASSERT(g_cfg && g_cfg->magic == FP_MAGIC && g_cfg->version == FP_VERSION);
@@ -693,8 +701,8 @@ FP_ASSERT(hfd >= FP_FD_CACHE_MIN);
 /* release (path.c:576) */ FP_ASSERT(refs_after >= 0);
 ```
 
-The highest-value ones are the writer-owner check (catches H4 before the hang), the
-distinct-slot check (H11/vfork), and the startup identity set
+The highest-value ones are the atomic holder-in-word check (catches H4 before the
+hang), the distinct-slot check (H11/vfork), and the startup identity set
 (`g_gate_addr`/`g_page_size`/`g_fp_gate`).
 
 ## 7. Trust assumptions and unverified items
