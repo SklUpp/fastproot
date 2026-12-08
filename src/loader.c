@@ -137,13 +137,10 @@ static const char *find_env_val(char *const envp[], const char *key) {
     return NULL;
 }
 
-/* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times.
- * spelling_out receives the candidate string exactly as execvp built it: that
- * is the path the kernel sees, and the spelling the interpreter must get as
- * argv[1] for this script. */
+/* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
 __attribute__((noinline))
 static int search_path_exec(const char *user_path, char *const envp[], int follow,
-                            char *cur_host, char *cur_guest, char *spelling_out,
+                            char *cur_host, char *cur_guest, char *cand_out,
                             FpScratch *s) {
     const char *path_env = find_env_val(envp, "PATH");
     if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
@@ -162,7 +159,7 @@ static int search_path_exec(const char *user_path, char *const envp[], int follo
                            follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0 &&
                     FP_S_ISREG(st.st_mode) &&
                     fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */) == 0) {
-                    fp_strcpy(spelling_out, cand);
+                    if (cand_out) fp_strcpy(cand_out, cand);
                     return 0;
                 }
             }
@@ -182,58 +179,28 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
                                FpScratch *s) {
     char cur_guest[FP_PATH_MAX];
     char cur_host[FP_PATH_MAX];
-    char cand_spelling[FP_PATH_MAX];
-    const char *script_spelling;
     size_t pool_off = 0;
     *prefix_cnt = 0;
     *consume_argv0 = 0;
 
+    char cand_spelling[FP_PATH_MAX];
     if (search_path && user_path[0] != '/' && fp_strchr(user_path, '/') == NULL && dirfd == FP_AT_FDCWD) {
         int rc = search_path_exec(user_path, envp, follow, cur_host, cur_guest,
                                   cand_spelling, s);
         if (rc < 0) return rc;
-        script_spelling = cand_spelling;
     } else {
         int rc = fp_translate_path(dirfd, user_path, follow, cur_host, cur_guest, NULL, s);
         if (rc < 0) return rc;
-        script_spelling = user_path;
-        if (dirfd != FP_AT_FDCWD && user_path[0] != '/') {
-            /* Native has no filename string for an execveat descriptor-relative
-             * exec: bprm->filename is the literal path relative to dirfd. Give
-             * the interpreter a descriptor spelling it can reopen, validated
-             * first. Order (usability beats letter-exactness; no host or -L
-             * shadow name may reach argv):
-             *   1. /proc/self/fd/<dirfd>/<user_path>, only when dirfd survives
-             *      exec (!FD_CLOEXEC) and the guest path engine resolves it;
-             *   2. the resolved guest path, unless the -L walker produced an
-             *      internal /.fp.l2s.<pid>.<seq> backing name;
-             *   3. the raw user_path (usable when cwd is the dirfd target).
-             * Validation goes through fp_translate_path, not a raw faccessat:
-             * an -L backing symlink stores a guest-absolute target that only
-             * the guest engine can follow, and the interpreter opens the
-             * spelling through that same engine. */
-            int fdst = (int)fp_sc3(FP_NR_fcntl, dirfd, FP_F_GETFD, 0);
-            int proc_ok = 0;
-            if (fdst >= 0 && !(fdst & FP_FD_CLOEXEC)) {
-                int pn = fp_snprintf(cand_spelling, FP_PATH_MAX, "/proc/self/fd/%d/%s",
-                                     dirfd, user_path);
-                if (pn > 0 && (size_t)pn < FP_PATH_MAX) {
-                    /* cur_host is reused as scratch here and restored below. */
-                    if (fp_translate_path(FP_AT_FDCWD, cand_spelling, 1, cur_host,
-                                          NULL, NULL, s) == 0 &&
-                        fp_sc4(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1, 0) == 0)
-                        proc_ok = 1;
-                    rc = fp_translate_path(dirfd, user_path, follow, cur_host,
-                                           cur_guest, NULL, s);
-                    if (rc < 0) return rc;
-                }
-            }
-            if (proc_ok)
-                script_spelling = cand_spelling;
-            else if (fp_strstr(cur_guest, "/.fp.l2s.") == NULL)
-                script_spelling = cur_guest;
-        }
     }
+
+    /* The interpreter's argv[1] is the path the kernel would have seen:
+     * the execve path spelling for direct calls, the candidate built from
+     * PATH for execvp-style lookups (native passes that candidate), and
+     * the resolved guest path when no filename string was supplied. */
+    const char *script_spelling =
+        (dirfd != FP_AT_FDCWD) ? cur_guest :
+        (search_path && user_path[0] != '/' && fp_strchr(user_path, '/') == NULL)
+            ? cand_spelling : user_path;
 
     char *script_guest_saved = NULL;
     char *interp_chain[12];
@@ -309,10 +276,6 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
                 pool_off += olen;
             }
 
-            /* The kernel hands the interpreter the filename string it was
-             * given, not the resolved target (relative stays relative, ".."
-             * and symlinked components keep their spelling). For nested
-             * levels that string is the parent's shebang interpreter path. */
             char *saved_script = arg_pool + pool_off;
             fp_memcpy(saved_script, script_spelling, slen);
             pool_off += slen;
@@ -328,7 +291,7 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
 
             int rc = fp_translate_path(FP_AT_FDCWD, saved_interp, 1, cur_host, cur_guest, NULL, s);
             if (rc < 0) return rc;
-            script_spelling = saved_interp;
+            script_spelling = saved_interp;   /* nested: native passes the shebang string */
             continue;
         }
         return -FP_ENOEXEC;
@@ -393,30 +356,12 @@ static int add_internal_env(char **new_envp, int ne_cap, int *ne,
     return 0;
 }
 
-/* FD_CLOEXEC mutation helper: returns 0 or a negative errno. Call sites must
- * handle failure (an unrecoverable flag state is reported, never ignored). */
-static int fd_cloexec_set(int fd, int flags) {
-    return (int)fp_sc3(FP_NR_fcntl, fd, FP_F_SETFD, flags);
-}
-
-/* Keyed one-shot diagnostics: warn once per distinct/expanded condition set,
- * so {host} then {host,cloexec-clear-failed} both warn but repeats do not. */
-static unsigned exec_diag_mask;
-static void exec_diag(unsigned key, const char *msg) {
-    static const char prefix[] = "fastproot: ";
-    if (!key || (exec_diag_mask & key) == key) return;
-    exec_diag_mask |= key;
-    fp_sc3(FP_NR_write, 2, (long)prefix, (long)(sizeof(prefix) - 1));
-    fp_sc3(FP_NR_write, 2, (long)msg, (long)fp_strlen(msg));
-    fp_sc3(FP_NR_write, 2, (long)"\n", 1);
-}
-
 __attribute__((noinline))
 static long exec_build_and_run(char *const argv[], char *const envp[],
                                int argc_orig, int envc_orig,
                                const char *exec_guest, const char *cur_vroot,
                                char *shebang_prefix[], int shebang_cnt, int consume_argv0,
-                               const char *cwd_buf, int clear_cloexec_fd, FpScratch *s) {
+                               const char *cwd_buf, FpScratch *s) {
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
     size_t shebang_bytes = 0;
     for (int i = 0; i < shebang_cnt; i++)
@@ -521,23 +466,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     /* The slot is not referenced by argv/envp: release it before execve so a
      * successful exec (which never returns) cannot leak it in a shared mm. */
     fp_scratch_release(s);
-    /* AT_EMPTY_PATH descriptor spelling was chosen assuming this fd survives
-     * the exec: clear FD_CLOEXEC only here, immediately before the exec, and
-     * put it back if execve fails. Every earlier failure returned before this
-     * point, so the guest never observes a mutated descriptor. */
-    if (clear_cloexec_fd >= 0) {
-        int cr = fd_cloexec_set(clear_cloexec_fd, 0);
-        if (cr < 0) return cr;
-    }
-    long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
-    if (er < 0 && clear_cloexec_fd >= 0) {
-        /* Do not hand the guest back a descriptor whose flags we changed. */
-        if (fd_cloexec_set(clear_cloexec_fd, FP_FD_CLOEXEC) < 0) {
-            exec_diag(16u, "execveat: restore-failed (fd flags unrecoverable)");
-            return -FP_EACCES;
-        }
-    }
-    return er;
+    return fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
 }
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
@@ -552,71 +481,15 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
 
     char *arg_pool = s->stack_pad;
     size_t arg_pool_sz = sizeof(s->stack_pad);
-    int clear_cloexec_fd = -1;
     if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
-        /* execveat(fd, "", AT_EMPTY_PATH): no filename string exists, so the
-         * descriptor's resolved guest path is the spelling to hand the
-         * interpreter as argv[1]. If that path is a host path (detranslate
-         * failed) or carries a -L /.fp.l2s.<pid>.<seq> backing name, use the
-         * descriptor spelling instead. Deviation from native: when the fd is
-         * FD_CLOEXEC, clear it (F_SETFD, 0) so exactly this one descriptor
-         * survives the exec. Clearing is only *tested* here and undone at
-         * once; the real clear happens in exec_build_and_run immediately
-         * before execve and is reverted if that exec fails, so no failure
-         * path leaves the guest's fd flags changed. */
         char fdlink[48];
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
                         (long)s->scratch, FP_PATH_MAX - 1);
         if (n < 0) { fp_scratch_release(s); return n; }
         s->scratch[n] = '\0';
-        int det = fp_detranslate_path(s->scratch, s->guest2);
-        if (det < 0 || fp_strstr(s->guest2, "/.fp.l2s.") != NULL) {
-            int fdst = (int)fp_sc3(FP_NR_fcntl, dirfd, FP_F_GETFD, 0);
-            int fd_ok = (fdst >= 0 && !(fdst & FP_FD_CLOEXEC));
-            if (fdst >= 0 && (fdst & FP_FD_CLOEXEC)) {
-                /* Probe: can this fd stay open across exec? Undo immediately;
-                 * the real clear is deferred to just before execve. If the
-                 * undo fails the fd flags are unrecoverable: report it and do
-                 * not use the /proc/self/fd spelling (fd_ok stays 0). */
-                if (fp_sc3(FP_NR_fcntl, dirfd, FP_F_SETFD, 0) == 0) {
-                    if (fd_cloexec_set(dirfd, FP_FD_CLOEXEC) == 0) {
-                        clear_cloexec_fd = dirfd;
-                        fd_ok = 1;
-                    } else {
-                        exec_diag(8u,
-                            "execveat AT_EMPTY_PATH: probe-undo-failed (fd flags unrecoverable)");
-                    }
-                }
-            }
-            if (fd_ok) {
-                int pn = fp_snprintf(s->guest2, FP_PATH_MAX, "/proc/self/fd/%d", dirfd);
-                if (pn <= 0 || (size_t)pn >= FP_PATH_MAX) {
-                    fp_scratch_release(s);
-                    return -FP_ENAMETOOLONG;
-                }
-            } else {
-                /* No safe spelling: resolved guest path only if it is neither
-                 * a host path nor a shadow name; otherwise fail closed with a
-                 * per-condition one-shot diagnostic. */
-                int host = (det < 0);
-                int shad = !host && fp_strstr(s->guest2, "/.fp.l2s.") != NULL;
-                int cfail = (fdst >= 0) && ((fdst & FP_FD_CLOEXEC) != 0);
-                if (host || shad) {
-                    unsigned key = (host ? 1u : 0u) | (shad ? 2u : 0u) |
-                                   (cfail ? 4u : 0u);
-                    char msg[160];
-                    int ml = fp_snprintf(msg, sizeof(msg),
-                                         "execveat AT_EMPTY_PATH: refusing exec (%s%s%s)",
-                                         host ? "host-path " : "",
-                                         shad ? "shadow-name " : "",
-                                         cfail ? "cloexec-clear-failed" : "");
-                    if (ml > 0) exec_diag(key, msg);
-                    fp_scratch_release(s);
-                    return -FP_EACCES;
-                }
-            }
-        }
+        if (fp_detranslate_path(s->scratch, s->guest2) < 0)
+            fp_strcpy(s->guest2, s->scratch);
         size_t glen = fp_strlen(s->guest2) + 1;
         if (glen >= arg_pool_sz) { fp_scratch_release(s); return -FP_ENAMETOOLONG; }
         fp_memcpy(s->stack_pad, s->guest2, glen);
@@ -653,7 +526,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     return exec_build_and_run(argv, envp, argc_orig, envc_orig,
                               exec_guest, cur_vroot,
                               shebang_prefix, shebang_cnt, consume_argv0,
-                              s->scratch2, clear_cloexec_fd, s);
+                              s->scratch2, s);
 }
 
 typedef struct {
