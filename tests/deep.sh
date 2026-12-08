@@ -139,10 +139,10 @@ case $n in ''|*[!0-9]*) exit 9;; esac
 echo x >> "$f"
 exec /bin/sh /work/deep/exec_ladder.sh $((n - 1))
 EOF
-    # binary with more direct svc sites than MAX_SVC_SITES (2048)
+    # binary with more supported svc sites than MAX_SVC_SITES (2048..8192)
     python3 - "$R/work/deep/svccap.c" <<'PY'
 import sys
-n = 2600
+n = 8500
 out = ["""static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
     register long x0 __asm__("x0") = a;
