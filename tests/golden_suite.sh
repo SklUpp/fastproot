@@ -268,7 +268,8 @@ void _start(void) {
     }
     if (sc3(51 /* chroot */, (long)"/work", 0, 0) != 0) sc3(94, 12, 0, 0);
     const char *av[] = { "/chroot_exec", 0 };
-    sc3(221 /* execve */, (long)"/chroot_exec", (long)av, 0);
+    char *ev[] = { 0 };
+    sc3(221 /* execve */, (long)"/chroot_exec", (long)av, (long)ev);
     sc3(94, 13, 0, 0);
 }
 EOF
@@ -282,11 +283,7 @@ for mode in "" "--no-svc-patch"; do
     fail "edge test ($mode) exited $rc"
   fi
   [ "$out" = "NULL_ENV_CHILD_OK" ] || fail "edge test ($mode) got: $out"
-  if [ "${FP_SKIP_CHROOT_EXEC:-0}" = 1 ]; then
-    # Known limitation on non-Android hosts: nested execve inside the virtual
-    # chroot returns EFAULT there (see LIMITATIONS.md). The target works.
-    echo "  [SKIP] chroot exec ($mode): FP_SKIP_CHROOT_EXEC=1"
-  elif cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec 2>&1); then
+  if cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec 2>&1); then
     [ "$cout" = "CHROOT_EXEC_OK" ] || fail "chroot exec test ($mode) got: $cout"
   else
     rc=$?
