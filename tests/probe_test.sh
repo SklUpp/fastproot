@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Launch-ABI gate + `--probe` JSON contract.
+#
+# Proves three things the launcher/loader pair must keep invariant:
+#   1. `fastproot --probe` prints one line of valid JSON that still carries all
+#      legacy fields plus cfg_abi, tiers{bpf,preload,svc} and the loader-measured
+#      feature table as "name=0/1" tokens.
+#   2. A launcher/loader disagreement (wrong __FP_ABI, wrong header ABI,
+#      version, size or magic, truncated payload) is rejected with exec-style
+#      status 126 and a loud diagnostic - never a crash or a half-trusted run.
+#   3. The FP_CFG_FILE fallback still loads the same versioned payload.
+#
+# Self-contained: builds a tiny payload writer against include/fp_config.h.
+# Exit 0 = PASS, 1 = FAIL, 77 = SKIP (no compiler / not aarch64).
+set -u
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+FP=${FP:-$REPO/bin/fastproot}
+LOADER=${LOADER:-$REPO/bin/fastproot-loader}
+CC=${CC:-cc}
+
+fail() { echo "probe_test: FAIL: $*" >&2; exit 1; }
+note() { echo "probe_test: $*"; }
+
+case $(uname -m) in
+aarch64 | arm64) ;;
+*) note "SKIP: aarch64 only (uname -m=$(uname -m))"; exit 77 ;;
+esac
+command -v "$CC" >/dev/null 2>&1 || { note "SKIP: no C compiler ($CC)"; exit 77; }
+[ -x "$FP" ] || fail "missing $FP (run make first)"
+[ -x "$LOADER" ] || fail "missing $LOADER (run make first)"
+
+TD=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/fp-probe.XXXXXX") || fail "mktemp"
+trap 'rm -rf "$TD"' EXIT
+
+ABI=$(sed -n 's/^#define[[:space:]][[:space:]]*FP_LAUNCH_ABI[[:space:]][[:space:]]*\([0-9][0-9]*\)U\{0,1\}.*/\1/p' \
+    "$REPO/include/fp_config.h")
+[ -n "$ABI" ] || fail "cannot read FP_LAUNCH_ABI from fp_config.h"
+
+cat >"$TD/mkcfg.c" <<'CEOF'
+#include "fp_config.h"
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    const char *mode = argv[2];
+    FpCfgHeader h = {
+        .magic = FP_CFG_HDR_MAGIC,
+        .abi = FP_LAUNCH_ABI,
+        .version = FP_VERSION,
+        .size = (uint32_t)FP_CFG_PAYLOAD_SIZE,
+    };
+    FpConfig c;
+    memset(&c, 0, sizeof(c));
+    c.magic = FP_MAGIC;
+    c.version = FP_VERSION;
+    c.gate_addr = FP_GATE_ADDR;
+    c.page_size = 4096;
+    c.trap_tag = FP_TRAP_TAG;
+
+    if (strcmp(mode, "bad_header_abi") == 0) h.abi++;
+    else if (strcmp(mode, "bad_header_version") == 0) h.version++;
+    else if (strcmp(mode, "bad_header_size") == 0) h.size--;
+    else if (strcmp(mode, "bad_header_magic") == 0) h.magic++;
+    else if (strcmp(mode, "short_header") != 0 &&
+             strcmp(mode, "short_config") != 0 &&
+             strcmp(mode, "valid") != 0) return 2;
+
+    int fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 3;
+    if (strcmp(mode, "short_header") == 0) {
+        if (write(fd, &h, 8) != 8) return 4;
+        close(fd);
+        return 0;
+    }
+    if (write(fd, &h, sizeof(h)) != (ssize_t)sizeof(h)) return 4;
+    ssize_t n = (strcmp(mode, "short_config") == 0)
+                    ? (ssize_t)(sizeof(c) / 2)
+                    : (ssize_t)sizeof(c);
+    if (write(fd, &c, (size_t)n) != n) return 4;
+    close(fd);
+    return 0;
+}
+CEOF
+
+"$CC" -std=gnu11 -I"$REPO/include" -o "$TD/mkcfg" "$TD/mkcfg.c" ||
+    fail "cannot build payload writer"
+mk() { "$TD/mkcfg" "$TD/$1.bin" "$2" || fail "mkcfg $1 $2"; }
+mk valid valid
+mk bad_header_abi bad_header_abi
+mk bad_header_version bad_header_version
+mk bad_header_size bad_header_size
+mk bad_header_magic bad_header_magic
+mk short_header short_header
+mk short_config short_config
+
+# --- 1. --probe: one-line JSON, legacy fields intact, new fields sane --------
+out=$("$FP" --probe 2>"$TD/probe.err")
+rc=$?
+[ "$rc" -eq 0 ] || fail "probe rc=$rc: $(cat "$TD/probe.err")"
+case $out in
+*$'\n'*) fail "probe output is not a single line" ;;
+esac
+
+has() { case $out in *"$1"*) ;; *) fail "probe JSON missing $1: $out" ;; esac; }
+has '"ok":true'
+has '"abi":"aarch64"'
+has '"cfg_abi":'"$ABI"
+has '"page_size":'
+has '"loader":"'
+has '"preload":"'
+has '"gate_ok":'
+has '"seccomp_ok":'
+printf '%s\n' "$out" |
+    grep -Eq '"tiers":\{"bpf":[01],"preload":[01],"svc":[01]\}' ||
+    fail "malformed tiers object: $out"
+
+feats=${out#*\"features\":\"}
+feats=${feats%%\"*}
+[ -n "$feats" ] || fail "features string is empty: $out"
+bad=$(printf '%s\n' "$feats" | tr ' ' '\n' |
+      grep -vE '^[a-z_][a-z0-9_]*=[01]$' || true)
+[ -z "$bad" ] || fail "malformed feature tokens: $bad"
+exp=$(grep -c 'FP_TIER_FEATURE_PROBE' "$REPO/include/fp_nr_table.h")
+exp=$((exp - 1)) # drop the FP_TIER_FEATURE_PROBE #define line
+got=$(printf '%s\n' "$feats" | tr ' ' '\n' | grep -c .)
+[ "$got" -eq "$exp" ] || fail "features has $got tokens, registry probes $exp"
+
+# --- 2. Launch ABI mismatches: rc 126, loud, no crash ------------------------
+expect_reject() { # <desc> <expected-stderr-substring> <env...> -- <file>
+    local desc=$1 want=$2
+    shift 2
+    local rc
+    "$@" >/dev/null 2>"$TD/e"; rc=$?
+    [ "$rc" -eq 126 ] || fail "$desc: rc=$rc (want 126): $(cat "$TD/e")"
+    grep -q '^fastproot: launch config rejected:' "$TD/e" ||
+        fail "$desc: no diagnostic: $(cat "$TD/e")"
+    grep -q "$want" "$TD/e" || fail "$desc: diagnostic lacks '$want': $(cat "$TD/e")"
+    note "rejected: $desc"
+}
+
+expect_reject "env ABI mismatch" "__FP_ABI=" \
+    env -i __FP_ABI=$((ABI + 1)) FP_CFG_FD=3 "$LOADER" 3<"$TD/valid.bin"
+expect_reject "env ABI non-decimal" "is not a decimal ABI" \
+    env -i __FP_ABI="${ABI}x" FP_CFG_FD=3 "$LOADER" 3<"$TD/valid.bin"
+expect_reject "env ABI missing" "__FP_ABI is missing" \
+    env -i FP_CFG_FD=3 "$LOADER" 3<"$TD/valid.bin"
+expect_reject "header ABI mismatch" "header ABI" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 "$LOADER" 3<"$TD/bad_header_abi.bin"
+expect_reject "header version mismatch" "header version" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 "$LOADER" 3<"$TD/bad_header_version.bin"
+expect_reject "header size mismatch" "header size" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 "$LOADER" 3<"$TD/bad_header_size.bin"
+expect_reject "header magic mismatch" "bad header magic" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 "$LOADER" 3<"$TD/bad_header_magic.bin"
+expect_reject "truncated header" "truncated" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 "$LOADER" 3<"$TD/short_header.bin"
+expect_reject "truncated config" "truncated" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 "$LOADER" 3<"$TD/short_config.bin"
+
+# --- 3. FP_CFG_FILE fallback keeps working with the versioned payload --------
+env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/valid.bin" __FP_PROBE=1 \
+    "$LOADER" >"$TD/file.out" 2>"$TD/file.err" ||
+    fail "FP_CFG_FILE fallback rejected a valid payload: $(cat "$TD/file.err")"
+direct=$(cat "$TD/file.out")
+[ -n "$direct" ] || fail "FP_CFG_FILE probe printed no feature table"
+bad=$(printf '%s\n' "$direct" | tr ' ' '\n' |
+      grep -vE '^[a-z_][a-z0-9_]*=[01]$' || true)
+[ -z "$bad" ] || fail "FP_CFG_FILE feature table malformed: $bad"
+names_probe=$(printf '%s\n' "$feats" | tr ' ' '\n' | cut -d= -f1 | sort)
+names_file=$(printf '%s\n' "$direct" | tr ' ' '\n' | cut -d= -f1 | sort)
+[ "$names_probe" = "$names_file" ] ||
+    fail "--probe features disagree with loader measurement"
+
+expect_reject "file fallback with bad header" "header ABI" \
+    env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/bad_header_abi.bin" __FP_PROBE=1 "$LOADER"
+expect_reject "file fallback truncated" "truncated" \
+    env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/short_config.bin" __FP_PROBE=1 "$LOADER"
+
+echo "probe_test: PASS (probe JSON shape, $exp features, ABI mismatch rejection, file fallback)"

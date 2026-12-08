@@ -282,6 +282,110 @@ static int install_seccomp(const FpConfig *cfg) {
     return 0;
 }
 
+/* Header + config payload shared by FP_CFG_FD and FP_CFG_FILE.  The loader
+ * rejects the run unless this header's ABI/version/size match its own. */
+static int write_cfg_payload(int fd, const FpConfig *cfg) {
+    FpCfgHeader h = {
+        .magic = FP_CFG_HDR_MAGIC,
+        .abi = FP_LAUNCH_ABI,
+        .version = FP_VERSION,
+        .size = (uint32_t)FP_CFG_PAYLOAD_SIZE,
+    };
+    if (write(fd, &h, sizeof(h)) != (ssize_t)sizeof(h)) return -1;
+    if (write(fd, cfg, sizeof(*cfg)) != (ssize_t)sizeof(*cfg)) return -1;
+    return 0;
+}
+
+/* Map the seccomp gate page at FP_GATE_ADDR and make it RX.  Both the real
+ * launch path and the --probe measurement child need the exact same page. */
+static void *map_gate_page(const FpConfig *cfg) {
+    void *gp = mmap((void *)cfg->gate_addr, (size_t)cfg->page_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (gp == MAP_FAILED) return NULL;
+    static const uint32_t gate_insns[3] = {
+        0xaa0603e8U, /* mov x8, x6 */
+        0xd4000001U, /* svc #0 */
+        0xd65f03c0U  /* ret */
+    };
+    memcpy(gp, gate_insns, sizeof(gate_insns));
+    __builtin___clear_cache((char *)gp, (char *)gp + sizeof(gate_insns));
+    if (mprotect(gp, (size_t)cfg->page_size, PROT_READ | PROT_EXEC) != 0) {
+        munmap(gp, (size_t)cfg->page_size);
+        return NULL;
+    }
+    return gp;
+}
+
+/* Measure the runtime feature table in a real loader child (the table is only
+ * meaningful under the installed seccomp filter).  The child never resolves
+ * or executes a guest; the launcher-side temp config is unlinked before the
+ * fork, so --probe leaves no artifact and touches no rootfs.  Returns 0 with
+ * `feat` filled on success. */
+static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz) {
+    feat[0] = '\0';
+    if (!cfg->loader_path[0] || !cfg->tmp_dir[0]) return -1;
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/.fp-probe-cfg-%d.bin",
+             cfg->tmp_dir, (int)getpid());
+    int cfd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (cfd < 0) return -1;
+    int wr = write_cfg_payload(cfd, cfg);
+    unlink(path); /* keep the fd; --probe must not leave files behind */
+    if (wr != 0) { close(cfd); return -1; }
+
+    char fd_env[32], abi_env[16];
+    snprintf(fd_env, sizeof(fd_env), "%d", cfd);
+    snprintf(abi_env, sizeof(abi_env), "%u", (unsigned)FP_LAUNCH_ABI);
+    setenv("FP_CFG_FD", fd_env, 1);
+    unsetenv("FP_CFG_FILE");
+    setenv(FP_ABI_ENV, abi_env, 1);
+    setenv(FP_PROBE_ENV, "1", 1);
+
+    int p[2];
+    if (pipe(p) != 0) { close(cfd); return -1; }
+    pid_t c = fork();
+    if (c < 0) {
+        close(p[0]); close(p[1]); close(cfd);
+        return -1;
+    }
+    if (c == 0) {
+        close(p[0]);
+        if (dup2(p[1], STDOUT_FILENO) < 0) _exit(126);
+        close(p[1]);
+        void *gp = map_gate_page(cfg);
+        if (!gp) _exit(126);
+        if (install_seccomp(cfg) != 0) _exit(1);
+        char *pargv[2] = { cfg->loader_path, (char *)"probe" };
+        extern char **environ;
+        ((fp_gate_t)gp)((long)cfg->loader_path, (long)pargv,
+                        (long)environ, 0, 0, 0, FP_NR_execve);
+        _exit(127);
+    }
+    close(p[1]);
+
+    size_t n = 0;
+    while (n + 1 < feat_sz) {
+        ssize_t r = read(p[0], feat + n, feat_sz - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    feat[n] = '\0';
+    close(p[0]);
+
+    int status = 0;
+    while (waitpid(c, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    close(cfd);
+    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+        return -1;
+    while (n > 0 && (feat[n - 1] == '\n' || feat[n - 1] == ' '))
+        feat[--n] = '\0';
+    return n > 0 ? 0 : -1;
+}
+
 /* Parse strict decimal "uid" or "uid:gid"; gid defaults to uid. */
 static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
     if (s[0] < '0' || s[0] > '9') return -1;
@@ -321,7 +425,10 @@ static void usage(FILE *out) {
         "      --no-svc-patch         Disable binary svc #0 patching (SIGSYS-only)\n"
         "      --no-preload           Disable Tier A glibc LD_PRELOAD fastpath\n"
         "      --no-android-compat    Disable virtual /linkerconfig, /dev, /proc, resolv.conf stubs\n"
-        "      --probe                Run Tier 1 runtime preflight check (JSON) and exit\n"
+        "      --probe                Print one-line preflight JSON and exit:\n"
+        "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
+        "                             gate_ok, seccomp_ok, tiers {bpf,preload,svc},\n"
+        "                             features (loader-measured name=0/1 list)\n"
         "      --version              Print version and exit\n"
         "  -v, --verbose              Verbose logging\n"
         "  -h, --help                 Show this help\n");
@@ -536,36 +643,6 @@ int main(int argc, char **argv) {
     if (!cfg.use_preload)
         cfg.preload_path[0] = '\0';
 
-    if (do_probe) {
-        void *gp = mmap((void *)cfg.gate_addr, (size_t)cfg.page_size,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        int gate_ok = (gp != MAP_FAILED);
-        if (gate_ok) {
-            if (mprotect(gp, (size_t)cfg.page_size, PROT_READ | PROT_EXEC) != 0)
-                gate_ok = 0;
-            munmap(gp, (size_t)cfg.page_size);
-        }
-        int seccomp_ok = 0;
-        pid_t ppid = fork();
-        if (ppid == 0) {
-            _exit(install_seccomp(&cfg) == 0 ? 0 : 1);
-        } else if (ppid > 0) {
-            int pst = 1;
-            waitpid(ppid, &pst, 0);
-            seccomp_ok = WIFEXITED(pst) && WEXITSTATUS(pst) == 0;
-        }
-        int ok = gate_ok && seccomp_ok && cfg.loader_path[0] != '\0';
-        printf("{\"ok\":%s,\"abi\":\"aarch64\",\"page_size\":%llu,\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,\"seccomp_ok\":%s}\n",
-               ok ? "true" : "false",
-               (unsigned long long)cfg.page_size,
-               cfg.loader_path,
-               cfg.preload_path,
-               gate_ok ? "true" : "false",
-               seccomp_ok ? "true" : "false");
-        return ok ? 0 : 1;
-    }
-
     char rootfs_tmp[PATH_MAX];
     const char *tmp = getenv("FP_TMP_DIR");
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("PROOT_TMP_DIR");
@@ -577,6 +654,36 @@ int main(int argc, char **argv) {
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = "/data/data/com.termux/files/usr/tmp";
     if (access(tmp, W_OK | X_OK) != 0) tmp = "/tmp";
     normalize_path(tmp, cfg.tmp_dir, sizeof(cfg.tmp_dir));
+
+    if (do_probe) {
+        void *gp = map_gate_page(&cfg);
+        int gate_ok = (gp != NULL);
+        if (gp) munmap(gp, (size_t)cfg.page_size);
+
+        /* Runtime features are only meaningful under the installed filter, so
+         * run the loader itself; it exits right after measuring.  A mismatch
+         * exits 126 with a diagnostic on stderr. */
+        char feats[512];
+        int feat_ok = probe_measure_features(&cfg, feats, sizeof(feats)) == 0;
+        int seccomp_ok = feat_ok;
+
+        int ok = gate_ok && seccomp_ok && cfg.loader_path[0] != '\0';
+        printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
+               "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
+               "\"seccomp_ok\":%s,\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
+               "\"features\":\"%s\"}\n",
+               ok ? "true" : "false",
+               (unsigned)FP_LAUNCH_ABI,
+               (unsigned long long)cfg.page_size,
+               cfg.loader_path,
+               cfg.preload_path,
+               gate_ok ? "true" : "false",
+               seccomp_ok ? "true" : "false",
+               cfg.preload_path[0] != '\0' ? 1 : 0,
+               cfg.svc_patch ? 1 : 0,
+               feats);
+        return ok ? 0 : 1;
+    }
 
     if (cfg.android_compat) {
         snprintf(cfg.linkerconfig_file, sizeof(cfg.linkerconfig_file),
@@ -655,7 +762,7 @@ int main(int argc, char **argv) {
     snprintf(cfg.cfg_file, sizeof(cfg.cfg_file), "%s/.fp-cfg-%d.bin", cfg.tmp_dir, (int)getpid());
     int cfd = open(cfg.cfg_file, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (cfd < 0) die("create cfg_file");
-    if (write(cfd, &cfg, sizeof(cfg)) != (ssize_t)sizeof(cfg)) die("write cfg_file");
+    if (write_cfg_payload(cfd, &cfg) != 0) die("write cfg_file");
     struct sigaction sa_fwd, sa_ign;
     memset(&sa_fwd, 0, sizeof(sa_fwd));
     sa_fwd.sa_handler = forward_signal;
@@ -688,11 +795,14 @@ int main(int argc, char **argv) {
         sigaction(SIGTTIN, &sa_dfl, NULL);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         char fd_env[32], file_env[PATH_MAX + 16], cwd_env[PATH_MAX + 16];
+        char abi_env[16];
         snprintf(fd_env, sizeof(fd_env), "%d", cfd);
         snprintf(file_env, sizeof(file_env), "%s", cfg.cfg_file);
         snprintf(cwd_env, sizeof(cwd_env), "%s", init_cwd);
+        snprintf(abi_env, sizeof(abi_env), "%u", (unsigned)FP_LAUNCH_ABI);
         setenv("FP_CFG_FD", fd_env, 1);
         setenv("FP_CFG_FILE", file_env, 1);
+        setenv(FP_ABI_ENV, abi_env, 1);
         setenv("__FP_CWD", cwd_env, 1);
         extern char **environ;
         char *clean_envp[16];
@@ -713,6 +823,7 @@ int main(int argc, char **argv) {
         } while (0)
             FP_EADD("FP_CFG_FD", fd_env);
             FP_EADD("FP_CFG_FILE", cfg.cfg_file);
+            FP_EADD(FP_ABI_ENV, abi_env);
             FP_EADD("__FP_CWD", init_cwd);
             FP_EADD("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
             FP_EADD("HOME", (cfg.fake_id0 && cfg.target_uid == 0) ? "/root" : "/");
@@ -775,22 +886,9 @@ int main(int argc, char **argv) {
             guest_argv[2] = (char *)default_cmd;
         }
         guest_argv[2 + guest_argc] = NULL;
-        void *gp = mmap((void *)cfg.gate_addr, (size_t)cfg.page_size,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (gp == MAP_FAILED) {
-            perror("fastproot: mmap gate");
-            _exit(126);
-        }
-        static const uint32_t gate_insns[3] = {
-            0xaa0603e8U, /* mov x8, x6 */
-            0xd4000001U, /* svc #0 */
-            0xd65f03c0U  /* ret */
-        };
-        memcpy(gp, gate_insns, sizeof(gate_insns));
-        __builtin___clear_cache((char *)gp, (char *)gp + sizeof(gate_insns));
-        if (mprotect(gp, (size_t)cfg.page_size, PROT_READ | PROT_EXEC) != 0) {
-            perror("fastproot: mprotect gate");
+        void *gp = map_gate_page(&cfg);
+        if (!gp) {
+            perror("fastproot: map gate");
             _exit(126);
         }
         fp_gate_t gate = (fp_gate_t)gp;

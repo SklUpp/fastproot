@@ -16,6 +16,25 @@
 #define FP_SCRATCH_SLOTS 128
 #define FP_PRELOAD_GUEST_PATH "/.fp/libfp_preload.so"
 
+/* Launcher -> loader launch ABI.  The launcher exports __FP_ABI in the
+ * environment and writes an FpCfgHeader immediately before the FpConfig
+ * payload on FP_CFG_FD (and on FP_CFG_FILE, which carries the same bytes).
+ * Bump FP_LAUNCH_ABI whenever the payload layout or launch semantics change:
+ * the loader refuses to consume any config field unless its own constant, the
+ * environment value and the header all agree. */
+#define FP_LAUNCH_ABI    1U
+#define FP_ABI_ENV       "__FP_ABI"
+#define FP_PROBE_ENV     "__FP_PROBE"
+#define FP_CFG_HDR_MAGIC 0x46504348U /* "FPCH" */
+
+typedef struct {
+    uint32_t magic;   /* FP_CFG_HDR_MAGIC */
+    uint32_t abi;     /* FP_LAUNCH_ABI */
+    uint32_t version; /* FP_VERSION */
+    uint32_t size;    /* sizeof(FpCfgHeader) + sizeof(FpConfig) */
+} FpCfgHeader;
+_Static_assert(sizeof(FpCfgHeader) == 16, "FpCfgHeader must stay 4x u32 wide");
+
 typedef struct {
     char host[FP_PATH_MAX];
     char guest[FP_PATH_MAX];
@@ -57,6 +76,8 @@ typedef struct {
     uint32_t nbinds;
     FpBind binds[FP_MAX_BINDS];
 } FpConfig;
+
+#define FP_CFG_PAYLOAD_SIZE (sizeof(FpCfgHeader) + sizeof(FpConfig))
 
 typedef struct {
     char guest_exe[FP_PATH_MAX];

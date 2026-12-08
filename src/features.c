@@ -69,26 +69,36 @@ void fp_features_probe(void) {
     g_features = have;
 }
 
-/* One verbose line so a device probe and the tests can compare the table. */
-void fp_features_dump(void) {
-    char buf[512];
+/* The measured table as one space-separated "name=0/1" line.  Single
+ * formatter for both the verbose diagnostic and the --probe JSON so the two
+ * can never disagree about order or spelling. */
+int fp_features_format(char *buf, size_t size) {
+    if (size == 0) return 0;
     size_t off = 0;
-    int n = fp_snprintf(buf, sizeof(buf), "fastproot: features");
-    if (n <= 0) return;
-    off = (size_t)n;
     uint32_t bit = 0;
-    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]) &&
-                       off + 40 < sizeof(buf);
-         i++) {
+    int first = 1;
+    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
         const FpNrDesc *d = &g_nr_table[i];
         if (!(d->tiers & FP_TIER_FEATURE_PROBE)) continue;
         if (bit >= FP_FEAT_COUNT) break;
-        n = fp_snprintf(buf + off, sizeof(buf) - off, " %s=%u",
-                        d->name, fp_have(bit));
-        if (n <= 0) break;
+        int n = fp_snprintf(buf + off, size - off, "%s%s=%u",
+                            first ? "" : " ", d->name, fp_have(bit));
+        if (n <= 0 || (size_t)n >= size - off) break;
         off += (size_t)n;
+        first = 0;
         bit++;
     }
-    if (off + 1 < sizeof(buf)) buf[off++] = '\n';
-    fp_sc3(FP_NR_write, 2, (long)buf, (long)off);
+    return (int)off;
+}
+
+/* One verbose line so a device probe and the tests can compare the table. */
+void fp_features_dump(void) {
+    char body[512];
+    char buf[560];
+    int bl = fp_features_format(body, sizeof(body));
+    if (bl <= 0) return;
+    int n = fp_snprintf(buf, sizeof(buf), "fastproot: features %s\n", body);
+    if (n <= 0) return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    fp_sc3(FP_NR_write, 2, (long)buf, (long)len);
 }

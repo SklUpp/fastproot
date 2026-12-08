@@ -429,6 +429,8 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                 fp_strncmp(envp[i], "__FP_CWD=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_ROOT=", 10) == 0 ||
                 fp_strncmp(envp[i], "__FP_IDS=", 9) == 0 ||
+                fp_strncmp(envp[i], "__FP_ABI=", 9) == 0 ||
+                fp_strncmp(envp[i], "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FILE=", 12) == 0)
                 continue;
@@ -443,6 +445,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     if (!erc && g_cfg_file[0])
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "FP_CFG_FILE=%s", g_cfg_file);
+    if (!erc)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               FP_ABI_ENV "=%u", (unsigned)FP_LAUNCH_ABI);
     if (!erc)
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_EXE=%s", exec_guest_copy);
@@ -696,11 +701,100 @@ static void self_relocate(uintptr_t load_bias, const Elf64_Dyn *dyn) {
     }
 }
 
+/* A launch-config problem must never degrade into a silent 126 or a
+ * partially-trusted struct: name the exact invariant that failed. */
+static int cfg_reject(const char *msg) {
+    char buf[320];
+    int n = fp_snprintf(buf, sizeof(buf), "fastproot: launch config rejected: %s\n", msg);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        fp_sc3(FP_NR_write, 2, (long)buf, (long)len);
+    }
+    return -FP_EINVAL;
+}
+
+/* Strict decimal; junk or overflow is not a valid ABI value even when its
+ * numeric prefix would happen to match. */
+static int parse_abi_value(const char *s, uint32_t *out) {
+    if (!s || s[0] < '0' || s[0] > '9') return -1;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10 + (uint64_t)(*p - '0');
+        if (v > 0xffffffffULL) return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* Read header + config from an open fd.  Returns 0 on success, -1 when the
+ * fd is short/unreadable so the caller may still try the FP_CFG_FILE
+ * fallback (unchanged historical semantics), -2 after a loud rejection for a
+ * malformed or mismatched payload (never falls back). */
+static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg) {
+    char msg[176];
+    FpCfgHeader h;
+    long rd = fp_sc4(FP_NR_pread64, fd, (long)&h, sizeof(h), 0);
+    if (rd != (long)sizeof(h)) return -1;
+
+    if (h.magic != FP_CFG_HDR_MAGIC)
+        return cfg_reject("bad header magic");
+    if (h.abi != FP_LAUNCH_ABI) {
+        fp_snprintf(msg, sizeof(msg), "header ABI %u, loader ABI %u",
+                    h.abi, (unsigned)FP_LAUNCH_ABI);
+        return cfg_reject(msg);
+    }
+    if (h.abi != env_abi) {
+        fp_snprintf(msg, sizeof(msg), FP_ABI_ENV "=%u, header ABI %u",
+                    env_abi, h.abi);
+        return cfg_reject(msg);
+    }
+    if (h.version != FP_VERSION) {
+        fp_snprintf(msg, sizeof(msg), "header version %u, loader version %u",
+                    h.version, (unsigned)FP_VERSION);
+        return cfg_reject(msg);
+    }
+    if (h.size != (uint32_t)FP_CFG_PAYLOAD_SIZE) {
+        fp_snprintf(msg, sizeof(msg), "header size %u, expected %u",
+                    h.size, (unsigned)FP_CFG_PAYLOAD_SIZE);
+        return cfg_reject(msg);
+    }
+
+    rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, sizeof(*cfg), (long)sizeof(h));
+    if (rd != (long)sizeof(*cfg))
+        return cfg_reject("truncated config payload");
+    if (cfg->magic != FP_MAGIC)
+        return cfg_reject("bad config magic");
+    if (cfg->version != FP_VERSION) {
+        fp_snprintf(msg, sizeof(msg), "config version %u, loader version %u",
+                    cfg->version, (unsigned)FP_VERSION);
+        return cfg_reject(msg);
+    }
+    return 0;
+}
+
 static int load_config(char *const envp[]) {
     const char *fd_str = find_env_val(envp, "FP_CFG_FD");
     const char *file_str = find_env_val(envp, "FP_CFG_FILE");
+    const char *abi_str = find_env_val(envp, FP_ABI_ENV);
     if (file_str && fp_strlen(file_str) < FP_PATH_MAX)
         fp_strcpy(g_cfg_file, file_str);
+
+    /* Check the environment before any payload byte is trusted. */
+    if (!abi_str)
+        return cfg_reject(FP_ABI_ENV " is missing");
+    uint32_t env_abi = 0;
+    if (parse_abi_value(abi_str, &env_abi) != 0) {
+        char msg[128];
+        fp_snprintf(msg, sizeof(msg), FP_ABI_ENV "=%s is not a decimal ABI", abi_str);
+        return cfg_reject(msg);
+    }
+    if (env_abi != FP_LAUNCH_ABI) {
+        char msg[128];
+        fp_snprintf(msg, sizeof(msg), FP_ABI_ENV "=%u, loader ABI %u",
+                    env_abi, (unsigned)FP_LAUNCH_ABI);
+        return cfg_reject(msg);
+    }
 
     long cfg_p = fp_sc6(FP_NR_mmap, 0, (long)sizeof(FpConfig),
                         FP_PROT_READ | FP_PROT_WRITE,
@@ -708,37 +802,46 @@ static int load_config(char *const envp[]) {
     if (cfg_p < 0) return (int)cfg_p;
     FpConfig *cfg = (FpConfig *)cfg_p;
 
-    long rd = -1;
+    int rc = -1;
+    int fd_used = -1;
+    int attempted = 0;
     if (fd_str) {
         int cfd = (int)parse_dec(fd_str);
         if (cfd >= 0) {
-            rd = fp_sc4(FP_NR_pread64, cfd, (long)cfg, sizeof(FpConfig), 0);
-            if (rd == (long)sizeof(FpConfig) && cfg->magic == FP_MAGIC)
-                g_cfg_fd = cfd;
+            attempted = 1;
+            rc = cfg_read_fd(cfd, env_abi, cfg);
+            if (rc == 0) fd_used = cfd;
+            if (rc == -2) return -FP_EINVAL;
         }
     }
-    if (rd != (long)sizeof(FpConfig) && file_str) {
+    /* FP_CFG_FILE stays the fallback when the fd payload is absent or short;
+     * it carries the same header+config bytes and gets the same checks. */
+    if (rc != 0 && file_str) {
         long ffd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)file_str,
                           FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (ffd >= 0) {
-            size_t got = 0;
-            while (got < sizeof(FpConfig)) {
-                long r = fp_sc3(FP_NR_read, ffd, (long)((char *)cfg + got),
-                                (long)(sizeof(FpConfig) - got));
-                if (r <= 0) break;
-                got += (size_t)r;
-            }
+            attempted = 1;
+            rc = cfg_read_fd((int)ffd, env_abi, cfg);
             fp_sc1(FP_NR_close, ffd);
-            rd = (long)got;
+            if (rc == -2) return -FP_EINVAL;
         }
     }
 
-    if (rd != (long)sizeof(FpConfig) || cfg->magic != FP_MAGIC ||
-        cfg->version != FP_VERSION)
-        return -FP_EINVAL;
+    if (rc != 0)
+        return cfg_reject(attempted ? "truncated config payload"
+                                    : "no config payload (FP_CFG_FD/FP_CFG_FILE)");
 
     g_cfg = cfg;
+    g_cfg_fd = fd_used;
     return 0;
+}
+
+/* Explicit runtime-measurement mode used by `fastproot --probe`: validate the
+ * config, measure the syscall table under the installed seccomp filter, print
+ * it, and exit before any guest path resolution. */
+static int probe_mode_requested(char *const envp[]) {
+    const char *p = find_env_val(envp, FP_PROBE_ENV);
+    return p && p[0] == '1' && p[1] == '\0';
 }
 static void init_proc_state(char *const envp[], const char *guest_target) {
     fp_memset(&g_state, 0, sizeof(g_state));
@@ -835,6 +938,15 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
      * translation layer routes emulation/fallback from this table. */
     fp_features_probe();
     if (g_cfg->verbose) fp_features_dump();
+
+    if (probe_mode_requested(orig_envp)) {
+        char feat[512];
+        static const char nl = '\n';
+        int fl = fp_features_format(feat, sizeof(feat));
+        if (fl > 0) fp_sc3(FP_NR_write, 1, (long)feat, (long)fl);
+        fp_sc3(FP_NR_write, 1, (long)&nl, 1);
+        fp_sc1(FP_NR_exit_group, 0);
+    }
 
     if (orig_argc < 3) {
         fp_sc1(FP_NR_exit_group, 127);
@@ -956,6 +1068,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_CWD=", 9) == 0 ||
                 fp_strncmp(ev, "__FP_ROOT=", 10) == 0 ||
                 fp_strncmp(ev, "__FP_IDS=", 9) == 0 ||
+                fp_strncmp(ev, "__FP_ABI=", 9) == 0 ||
+                fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FILE=", 12) == 0)
                 continue;
