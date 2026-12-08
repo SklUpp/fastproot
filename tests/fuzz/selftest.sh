@@ -14,11 +14,18 @@ if [ "${1:-}" = "" ] && [ ! -d "$PARENT" ]; then
     done
 fi
 [ -d "$PARENT" ] || { echo "missing ENVROOT: $PARENT" >&2; exit 2; }
-ROOT="$PARENT/debian-trixie"
-[ -d "$ROOT" ] || { echo "missing $ROOT" >&2; exit 2; }
+ROOT=""
+for cand in debian-trixie alpine ubuntu-questing; do
+    [ -d "$PARENT/$cand" ] && { ROOT="$PARENT/$cand"; break; }
+done
+[ -n "$ROOT" ] || { echo "no rootfs under $PARENT (need debian-trixie, alpine or ubuntu-questing)" >&2; exit 2; }
 
 FUZZDIR="$FPROOT_REPO/tests/fuzz"
-WORK=$(mktemp -d "${PROOT_TMP_DIR:-${TMPDIR:-/tmp}}/fpselftest.XXXXXX") || exit 2
+if [ -n "${PROOT_TMP_DIR:-}" ]; then TMPB=$PROOT_TMP_DIR
+elif [ -n "${TMPDIR:-}" ]; then TMPB=$TMPDIR
+elif [ -n "${PREFIX:-}" ]; then TMPB=$PREFIX/tmp
+else TMPB=/tmp; fi
+WORK=$(mktemp -d "$TMPB/fpselftest.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT
 FAIL=0
 note() { printf '%s %s\n' "$1" "$2"; }
@@ -66,10 +73,14 @@ if env -u PREFIX -u TMPDIR PROOT_TMP_DIR="$WORK/tmp" ENVROOT="$ENVM" \
        PATH="$PATH" FP="$FP" FP_KREL="$FP_KREL" \
        bash "$FPROOT_REPO/tests/fuzz_path.sh" --cases 5 --runs 1 \
        >"$WORK/ci.log" 2>&1; then
-    if grep -q 'debian-trixie' "$WORK/ci.log" && grep -q 'alpine' "$WORK/ci.log"; then
+    missing=""
+    for d in "$ENVM"/*/; do
+        grep -q "$(basename "$d")" "$WORK/ci.log" || missing="$missing $(basename "$d")"
+    done
+    if [ -z "$missing" ]; then
         note PASS "ENVROOT-selected default roots ran without PREFIX/TMPDIR"
     else
-        bad "ENVROOT default roots were not selected"
+        bad "ENVROOT default roots not selected:$missing"
         tail -20 "$WORK/ci.log"
     fi
 else
