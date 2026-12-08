@@ -295,8 +295,10 @@ sc_exec_ladder() {
 }
 
 sc_svc_cap() {
-    local t="${FP_TMP_DIR:-${PROOT_TMP_DIR:-${TMPDIR:-$PREFIX/tmp}}}"
-    rm -f "$t"/.fp-svc-* 2>/dev/null
+    local t="${FP_TMP_DIR:-${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:-/tmp}/tmp}}}"
+    # fastproot picks tmp_dir from FP_TMP_DIR/PROOT_TMP_DIR/TMPDIR/hardcoded/rootfs/tmp;
+    # clear both the resolved host dir and the rootfs tmp fallback.
+    rm -f "$t"/.fp-svc-* "$R/tmp"/.fp-svc-* 2>/dev/null
     check svc_cap_sites_warn run_mode "$MODE" "$R" \
         'cd /work/deep && gcc -O1 -static -nostdlib -fPIE -Wl,-pie -Wl,--no-dynamic-linker -o sc svccap.c &&
          out=$(./sc 2>&1) &&

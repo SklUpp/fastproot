@@ -4,7 +4,7 @@
 set -u
 cd "$(dirname "$0")" && . ./lib.sh
 R=${1:-$ENVROOT/debian-trixie}
-TD=$(mktemp -d "${TMPDIR:-$PREFIX/tmp}/fpbench.XXXXXX")
+TD=$(mktemp -d "${TMPDIR:-/tmp}/fpbench.XXXXXX")
 trap 'rm -rf "$TD"' EXIT
 clang -O2 -fno-builtin -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker \
     -o "$TD/bench" "$PWD/syscall_bench.c" || exit 2
