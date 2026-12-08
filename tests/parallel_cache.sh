@@ -65,6 +65,12 @@ WORK=$(mktemp -d "$TMPBASE/fp-parcache.XXXXXX") || {
 COPYDIR=$(mktemp -d "$ROOT/tmp/fp-parcache.XXXXXX") || {
     printf 'prerequisite: rootfs /tmp is not writable: %s\n' "$ROOT" >&2
     rm -rf "$WORK"; exit 2; }
+
+cleanup() { [ -n "${COPYDIR:-}" ] && rm -rf "$COPYDIR"; [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
 CACHE="$WORK/cache"
 mkdir -p "$CACHE"
 # The start gate is a hard prerequisite: without FIFOs the workers cannot be
@@ -73,11 +79,6 @@ FIFO_PROBE="$WORK/.fifo-probe"
 mkfifo "$FIFO_PROBE" 2>/dev/null || {
     printf 'prerequisite: cannot create a FIFO under %s\n' "$WORK" >&2; exit 2; }
 rm -f "$FIFO_PROBE"
-
-cleanup() { [ -n "${COPYDIR:-}" ] && rm -rf "$COPYDIR"; [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
 
 # Keep the cache out of the shared host/proot tmp dir for the whole run.
 export FP_TMP_DIR="$CACHE" PROOT_TMP_DIR="$CACHE"
