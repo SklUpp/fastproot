@@ -268,21 +268,29 @@ void _start(void) {
     }
     if (sc3(51 /* chroot */, (long)"/work", 0, 0) != 0) sc3(94, 12, 0, 0);
     const char *av[] = { "/chroot_exec", 0 };
-    sc3(221 /* execve */, (long)"/chroot_exec", (long)av, 0);
+    long er = sc3(221 /* execve */, (long)"/chroot_exec", (long)av, 0);
+    char msg[32] = "EXEC_FAIL errno=?\n";
+    msg[17] = (char)('0' + ((-er) / 10) % 10);
+    msg[18] = (char)('0' + ((-er) % 10));
+    sc3(64 /* write */, 2, (long)msg, 20);
     sc3(94, 13, 0, 0);
 }
 EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
 for mode in "" "--no-svc-patch"; do
   # Keep the status: `out=$(...)` under `set -e` would abort silently.
-  if ! out=$("$FP" -0 -L $mode -r "$TD/root" "${BINDS[@]}" \
-        -b "$TD/bind_opt:/opt" -b "$TD/bind_sub:/opt/sub" -w /work /work/edge); then
+  if out=$("$FP" -0 -L $mode -r "$TD/root" "${BINDS[@]}" \
+        -b "$TD/bind_opt:/opt" -b "$TD/bind_sub:/opt/sub" -w /work /work/edge); then :; else
     rc=$?
     printf 'edge run failed rc=%s out=%q\n' "$rc" "$out" >&2
     fail "edge test ($mode) exited $rc"
   fi
   [ "$out" = "NULL_ENV_CHILD_OK" ] || fail "edge test ($mode) got: $out"
-  cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec)
+  if cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec 2>&1); then :; else
+    rc=$?
+    printf 'chroot exec failed rc=%s out=%q\n' "$rc" "$cout" >&2
+    fail "chroot exec test ($mode) exited $rc"
+  fi
   [ "$cout" = "CHROOT_EXEC_OK" ] || fail "chroot exec test ($mode) got: $cout"
   rm -f "$TD/root/work/loop_a" "$TD/root/work/loop_b" "$TD/root/work/abs_link" "$TD/root/work"/.fp.l2s.*
 done
