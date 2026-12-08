@@ -81,11 +81,14 @@ typedef unsigned char u8;
 #define SYS_exit_group 94
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_EMPTY_PATH 0x1000
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_CREAT 0x40
 #define O_TRUNC 0x200
-#define O_DIRECTORY 0x10000
+#define O_DIRECTORY 0x4000
+#define O_NOFOLLOW 0x8000
+#define O_PATH 0x200000
 
 static inline long sc(long nr, long a0, long a1, long a2, long a3, long a4) {
     register long x8 __asm__("x8") = nr;
@@ -103,6 +106,7 @@ static inline long sc(long nr, long a0, long a1, long a2, long a3, long a4) {
 
 static char out[16384];
 static int outn;
+static unsigned long stbuf[32];   /* aligned struct stat scratch */
 static void put(const char *s) { while (*s) out[outn++] = *s++; }
 static void pnum(long v) {
     char t[24]; int i = 0;
@@ -260,6 +264,42 @@ void start_c(long argc, char **argv) {
     kv("filefd_dot", sc(SYS_openat, filefd, (long)".", O_RDONLY, 0, 0));
     kv("filefd_dotx", sc(SYS_openat, filefd, (long)"./dst", O_RDONLY, 0, 0));
 
+    /* An O_PATH|O_NOFOLLOW fd names a symlink, not its target, so it is not a
+     * directory even when the target is one: dot-leading operands are ENOTDIR
+     * for both a symlink to a file and a symlink to a directory. */
+    sc(SYS_symlinkat, (long)"open_ok", AT_FDCWD, (long)"/work/lnk_file", 0, 0);
+    sc(SYS_mkdirat, AT_FDCWD, (long)"/work/lnk_tdir", 0755, 0, 0);
+    sc(SYS_symlinkat, (long)"lnk_tdir", AT_FDCWD, (long)"/work/lnk_dir", 0, 0);
+    long sffd = sc(SYS_openat, AT_FDCWD, (long)"/work/lnk_file",
+                   O_PATH | O_NOFOLLOW, 0, 0);
+    long sfdfd = sc(SYS_openat, AT_FDCWD, (long)"/work/lnk_dir",
+                    O_PATH | O_NOFOLLOW, 0, 0);
+    kv("symfd_file_open", sffd);
+    kv("symfd_dir_open", sfdfd);
+    /* AT_EMPTY_PATH stat names the descriptor itself: the symlink inode. */
+    kv("symfd_file_stat", sffd >= 0 ? sc(SYS_newfstatat, sffd, (long)"",
+                                         (long)stbuf, AT_EMPTY_PATH, 0) : -999);
+    kv("symfd_file_islnk", sffd >= 0
+         ? (((((unsigned int *)stbuf)[4]) & 0170000) == 0120000) : -1);
+    kv("symfd_dir_stat", sfdfd >= 0 ? sc(SYS_newfstatat, sfdfd, (long)"",
+                                        (long)stbuf, AT_EMPTY_PATH, 0) : -999);
+    kv("symfd_dir_islnk", sfdfd >= 0
+         ? (((((unsigned int *)stbuf)[4]) & 0170000) == 0120000) : -1);
+    if (sffd >= 0) {
+        kv("symfd_file_dot", sc(SYS_openat, sffd, (long)".", O_RDONLY, 0, 0));
+        kv("symfd_file_dotdot", sc(SYS_openat, sffd, (long)"..", O_RDONLY, 0, 0));
+        kv("symfd_file_dotx", sc(SYS_openat, sffd, (long)"./dst", O_RDONLY, 0, 0));
+        kv("symfd_file_dotdotx", sc(SYS_openat, sffd, (long)"../dst", O_RDONLY, 0, 0));
+        sc(SYS_close, sffd, 0, 0, 0, 0);
+    }
+    if (sfdfd >= 0) {
+        kv("symfd_dir_dot", sc(SYS_openat, sfdfd, (long)".", O_RDONLY, 0, 0));
+        kv("symfd_dir_dotdot", sc(SYS_openat, sfdfd, (long)"..", O_RDONLY, 0, 0));
+        kv("symfd_dir_dotx", sc(SYS_openat, sfdfd, (long)"./dst", O_RDONLY, 0, 0));
+        kv("symfd_dir_dotdotx", sc(SYS_openat, sfdfd, (long)"../dst", O_RDONLY, 0, 0));
+        sc(SYS_close, sfdfd, 0, 0, 0, 0);
+    }
+
     long wdfd = sc(SYS_openat, AT_FDCWD, (long)"/work", O_RDONLY | O_DIRECTORY, 0, 0);
     kv("workfd", wdfd);
     if (wdfd >= 0) {
@@ -394,6 +434,9 @@ add_case dirfd-dotdot    'openat(dirfd-above, "..") is EACCES'
 add_case filedfd-dotdot  'openat(regular-file dirfd, "../dst") is ENOTDIR'
 add_case filedfd-dot     'openat(regular-file dirfd, ".") is ENOTDIR'
 add_case filedfd-dotx    'openat(regular-file dirfd, "./dst") is ENOTDIR'
+add_case symfd-file      'openat(O_PATH symlink-to-file dirfd, dot operands) is ENOTDIR'
+add_case symfd-dir       'openat(O_PATH symlink-to-dir dirfd, dot operands) is ENOTDIR'
+add_case symfd-stat      'AT_EMPTY_PATH stat of an O_PATH symlink fd reports S_IFLNK'
 add_case proc-out        "/proc/self/fd/<above-root fd>/canary re-entry is EACCES"
 add_case proc-in         "/proc/self/fd/<guest dirfd>/file works and .. clamps"
 add_case dslash          "duplicate slashes collapse; //..//.. stays in guest"
@@ -495,6 +538,22 @@ for R in "${ROOTS[@]}"; do
     need filedfd-dotdot filefd_dotdot_read NONE
     need filedfd-dot filefd_dot -20
     need filedfd-dotx filefd_dotx -20
+    # O_PATH|O_NOFOLLOW fds name the symlink itself: not a directory even when
+    # the target is one, so native rejects every dot-leading operand.
+    needpos symfd-file symfd_file_open
+    need symfd-file symfd_file_dot -20
+    need symfd-file symfd_file_dotdot -20
+    need symfd-file symfd_file_dotx -20
+    need symfd-file symfd_file_dotdotx -20
+    needpos symfd-dir symfd_dir_open
+    need symfd-dir symfd_dir_dot -20
+    need symfd-dir symfd_dir_dotdot -20
+    need symfd-dir symfd_dir_dotx -20
+    need symfd-dir symfd_dir_dotdotx -20
+    need symfd-stat symfd_file_stat 0
+    need symfd-stat symfd_file_islnk 1
+    need symfd-stat symfd_dir_stat 0
+    need symfd-stat symfd_dir_islnk 1
     need proc-out proc_out_reentry -13
     needpos proc-in proc_work_reentry
     need proc-in proc_work_match 1
