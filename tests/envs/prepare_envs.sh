@@ -8,6 +8,7 @@
 #   --only NAME: restrict every action to the named root (repeatable)
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 set -u
+PREFIX="${PREFIX:-}"
 cd "$(dirname "$0")/.." && . ./lib.sh
 
 CACHE="${FP_ENVS_CACHE:-$FPROOT_REPO/tests/envs/cache}"
@@ -60,10 +61,18 @@ base_name() { # <name> -> archive basename
     esac
 }
 
-url_for() { # <name>
+url_for() { # <name>: primary (dlcache-compatible) URL
     case $1 in
         alpine) echo "$ALPINE_URL" ;;
         *) echo "https://github.com/termux/proot-distro/releases/download/${PD_VER}/$(base_name "$1")" ;;
+    esac
+}
+
+alt_url_for() { # <name>: fallback URL when the pinned release tag is gone
+    case $1 in
+        debian-trixie) echo "https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-aarch64-pd-v4.29.0.tar.xz" ;;
+        ubuntu-questing) echo "https://github.com/termux/proot-distro/releases/download/v4.30.1/ubuntu-questing-aarch64-pd-v4.30.1.tar.xz" ;;
+        *) ;;
     esac
 }
 
@@ -102,18 +111,22 @@ fetch_archive() { # <name> -> path (downloading into CACHE when absent)
 
     mkdir -p "$CACHE" || return 1
     base=$(base_name "$name")
-    url=$(url_for "$name")
     tmp="$CACHE/.$base.part.$$"
-    printf 'download %s\n  <- %s\n' "$base" "$url" >&2
-    if command -v curl >/dev/null 2>&1; then
-        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
-            -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q --timeout=60 --tries=3 -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
-    else
-        echo "curl/wget required to download $base" >&2
-        return 1
-    fi
+    local ok=0 url
+    for url in $(url_for "$name") $(alt_url_for "$name"); do
+        printf 'download %s\n  <- %s\n' "$base" "$url" >&2
+        if command -v curl >/dev/null 2>&1; then
+            curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
+                -o "$tmp" "$url" && { ok=1; break; }
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q --timeout=60 --tries=3 -O "$tmp" "$url" && { ok=1; break; }
+        else
+            echo "curl/wget required to download $base" >&2
+            return 1
+        fi
+        rm -f "$tmp"
+    done
+    [ "$ok" = 1 ] || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$CACHE/$base" || return 1
     echo "$CACHE/$base"
 }

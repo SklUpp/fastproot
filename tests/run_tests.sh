@@ -163,11 +163,16 @@ grep -qx 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' <<<
   || { echo "clean-env PATH wrong: $out" >&2; exit 1; }
 grep -qx 'HOME=/' <<<"$out" || { echo "clean-env HOME wrong" >&2; exit 1; }
 grep -qx 'TERM=dumb-test' <<<"$out" || { echo "clean-env dropped TERM" >&2; exit 1; }
-for v in LD_LIBRARY_PATH LD_PRELOAD PREFIX TMPDIR; do
+for v in LD_LIBRARY_PATH PREFIX TMPDIR; do
   if grep -q "^$v=" <<<"$out"; then
     echo "clean-env leaked $v" >&2; exit 1
   fi
 done
+# Tier A injects its own guest preload into dynamic binaries; the host value
+# must not survive, and that is the only acceptable LD_PRELOAD line.
+lp=$(grep '^LD_PRELOAD=' <<<"$out" || true)
+[ -z "$lp" ] || [ "$lp" = "LD_PRELOAD=/.fp/libfp_preload.so" ] \
+  || { echo "clean-env leaked host LD_PRELOAD: $lp" >&2; exit 1; }
 
 # --distro: invalid names / missing guest / valid fake proot-distro install
 PD="$TD/pd"
@@ -196,11 +201,14 @@ out=$(env PREFIX="$PD" LD_LIBRARY_PATH=/bad LD_PRELOAD="$TD/noop_preload.so" TMP
 grep -qx 'HOME=/root' <<<"$out" || { echo "distro clean HOME wrong: $out" >&2; exit 1; }
 grep -qx 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' <<<"$out" \
   || { echo "distro clean PATH wrong" >&2; exit 1; }
-for v in LD_LIBRARY_PATH LD_PRELOAD PREFIX TMPDIR; do
+for v in LD_LIBRARY_PATH PREFIX TMPDIR; do
   if grep -q "^$v=" <<<"$out"; then
     echo "distro clean-env leaked $v" >&2; exit 1
   fi
 done
+lp=$(grep '^LD_PRELOAD=' <<<"$out" || true)
+[ -z "$lp" ] || [ "$lp" = "LD_PRELOAD=/.fp/libfp_preload.so" ] \
+  || { echo "distro clean-env leaked host LD_PRELOAD: $lp" >&2; exit 1; }
 
 echo "[4/10] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
 cat > "$TD/unixsock.c" << 'EOF'
