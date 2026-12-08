@@ -14,6 +14,15 @@ LIBBINDS=()
 for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
 [ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")
 BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
+BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
+
+# Copy a prepared rootfs without device nodes (non-root cannot mknod; /dev is bound).
+fp_copy_root() {
+    rm -rf "$2"
+    mkdir -p "$2" || return 1
+    ( cd "$1" && tar -cf - --exclude='./dev' . ) | ( cd "$2" && tar -xf - ) || return 1
+    mkdir -p "$2/dev" || return 1
+}
 
 alpine_ready() {
   [ -f "$ALPINE_ROOTFS/etc/alpine-release" ] && [ -x "$ALPINE_ROOTFS/bin/busybox" ] &&

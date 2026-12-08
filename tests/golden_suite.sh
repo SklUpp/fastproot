@@ -57,6 +57,7 @@ cleanup() {
   fi
   rm -rf "$TD" "${HM:-}"
 }
+trap 'echo "golden failed at line $LINENO (rc $?)" >&2' ERR
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
