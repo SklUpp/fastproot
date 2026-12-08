@@ -278,7 +278,10 @@ static inline void fp_nr_bitmap_set(uint32_t *map, unsigned nr)
 static inline int fp_nr_bitmap_test(const uint32_t *map, unsigned nr)
 {
     if (nr >= FP_NR_BITMAP_WORDS * 32U) return 0;
-    return (int)((map[nr >> 5] >> (nr & 31U)) & 1U);
+    /* Paired with the relaxed fetch_or writers: a late builder racing this
+     * load must not be a data race (readiness ordering is acquire/release). */
+    uint32_t word = __atomic_load_n(&map[nr >> 5], __ATOMIC_RELAXED);
+    return (int)((word >> (nr & 31U)) & 1U);
 }
 
 /* Idempotent concurrent fill: several threads may race to populate the same
