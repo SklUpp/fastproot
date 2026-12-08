@@ -133,7 +133,8 @@ CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml
 - `-0, --root-id` — эмуляция `uid=0/gid=0`
 - `-i, --change-id=UID[:GID]` — эмуляция произвольных `UID`/`GID` (`GID` по умолчанию равен `UID`)
 - `-k, --kernel-release=REL` — эмуляция `utsname.release` без отключения vDSO
-- `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (без флага первая такая ошибка печатает в `stderr` подсказку включить `-L` — `dpkg`/`apt` иначе падают с невнятным `Permission denied`) (через скрытый `.fp.l2s.*` с сохранением данных после `unlink`, прозрачным `lstat`, фильтрацией `.fp.l2s.*` в `getdents64` и очисткой на `rmdir`)
+- `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (без флага первая такая ошибка печатает в `stderr` подсказку включить `-L` — `dpkg`/`apt` иначе падают с невнятным `Permission denied`) (через скрытый `.fp.l2s.*` с сохранением данных после `unlink`, прозрачным `lstat`/`stat` (включая `st_nlink=2`), фильтрацией `.fp.l2s.*` в `getdents64` и очисткой на `rmdir`)
+- `useradd`/`groupadd`/`adduser`/`dpkg --configure` с postinst-скриптами работают как в обычном дистрибутиве: Android запрещает `NETLINK_AUDIT` сокеты и настоящие hardlink, поэтому `socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT)` заменяется на route-сокет, а `-L` отдаёт `nlink=2` для эмулированных hardlink (протокол блокировок `shadow`, иначе `useradd: lock file already used`)
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен

@@ -887,6 +887,7 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
         return -FP_EFAULT;
     if (user_path[0] == '\0')
         return -FP_ENOENT;
+    s->l2s_hit = 0;
 
     size_t ulen = fp_strlen(user_path);
     if (ulen >= FP_PATH_MAX)
@@ -1151,6 +1152,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
             if (ln < 0)
                 return (int)ln;
             s->scratch2[ln] = '\0';
+            if (fp_strstr(s->scratch2, "/.fp.l2s.") != NULL)
+                s->l2s_hit = 1;
 
             if (s->scratch2[0] == '/') {
                 fp_strcpy(cur_guest, vroot);

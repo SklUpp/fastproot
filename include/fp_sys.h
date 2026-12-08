@@ -25,6 +25,12 @@
 #define FP_NR_symlinkat         36
 #define FP_NR_linkat            37
 #define FP_NR_renameat          38
+#define FP_NR_socket            198
+#define FP_AF_NETLINK           16
+#define FP_NETLINK_ROUTE        0
+#define FP_NETLINK_AUDIT        9
+#define FP_SOCK_RAW             3
+#define FP_SOCK_TYPE_MASK       0xf
 #define FP_NR_umount2           39
 #define FP_NR_mount             40
 #define FP_NR_pivot_root        41

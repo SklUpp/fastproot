@@ -1571,6 +1571,16 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     }
                 }
             }
+        } else if (res == 0 && g_cfg->link2symlink && s->l2s_hit && a2 &&
+                   ((struct fp_stat *)a2)->st_nlink < 2 &&
+                   FP_S_ISREG(((struct fp_stat *)a2)->st_mode) &&
+                   special == FP_SPECIAL_NONE) {
+            /* A followed stat through a link2symlink backing file must look
+             * like a real hardlink: shadow's useradd checks
+             * stat(lock).st_nlink == 2 and aborts("lock file already used")
+             * otherwise, which breaks every dpkg maintainer script that
+             * creates a system user. */
+            ((struct fp_stat *)a2)->st_nlink = 2;
         }
         if (res == 0 && a2) {
             struct fp_stat *st = (struct fp_stat *)a2;
@@ -1647,6 +1657,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     }
                 }
             }
+        }
+        if (res == 0 && g_cfg->link2symlink && s->l2s_hit && a4 &&
+            ((struct fp_statx *)a4)->stx_nlink < 2) {
+            struct fp_statx *stx = (struct fp_statx *)a4;
+            if (FP_S_ISREG(stx->stx_mode)) stx->stx_nlink = 2;
         }
         if (res == 0 && a4) {
             struct fp_statx *stx = (struct fp_statx *)a4;
@@ -2221,6 +2236,18 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         break;
     }
 
+    case FP_NR_socket:
+        /* Android denies NETLINK_AUDIT to app uids, so useradd/adduser and any
+         * maintainer script that creates a system user abort with "Cannot open
+         * audit interface". Hand back a route netlink socket: bind/setsockopt
+         * keep working and audit records are simply not logged. */
+        if (a0 == FP_AF_NETLINK && (a1 & FP_SOCK_TYPE_MASK) == FP_SOCK_RAW &&
+            a2 == FP_NETLINK_AUDIT) {
+            res = fp_sc3(FP_NR_socket, a0, a1, FP_NETLINK_ROUTE);
+            break;
+        }
+        res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
+        break;
     default:
         res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
         break;

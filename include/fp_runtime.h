@@ -26,6 +26,9 @@ typedef struct {
      * destination would clobber an already translated source. */
     char xhost1[FP_PATH_MAX];
     char xguest1[FP_PATH_MAX];
+    /* Set by the walker when the final symlink resolved through a link2symlink
+     * backing file, so a followed stat can report it as a real hardlink. */
+    uint32_t l2s_hit;
     char stack_pad[32768];
 } FpScratch;
 

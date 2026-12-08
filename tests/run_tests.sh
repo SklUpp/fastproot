@@ -317,6 +317,17 @@ if [ -f "$DEBIAN_TAR" ]; then
       apt --version
       ldd /bin/ls | grep -E "vdso|libc\.so\.6"
       seq 1 100 | awk "{s+=\$1} END {print \"AWK_SUM=\" s}"
+      # link2symlink must look like a real hardlink: useradd verifies
+      # its lock with stat(lock).st_nlink == 2
+      cd /root && rm -f hl hl2 && echo x > hl && ln hl hl2 && [ "$(stat -c %h hl2)" = 2 ] && echo "L2S_NLINK_OK"
+      stat -c %h hl | grep -qx 2 && echo "L2S_NLINK_ORIG_OK"
+      # Android denies NETLINK_AUDIT; fastproot substitutes a route socket so
+      # account management and maintainer scripts that create users work
+      useradd -r -M -s /usr/sbin/nologin fp_probe && getent passwd fp_probe | cut -d: -f1-3
+      userdel fp_probe
+      groupadd -r fp_probe_grp && getent group fp_probe_grp | cut -d: -f1-3
+      groupdel fp_probe_grp
+      echo "ACCOUNT_TOOLS_OK"
     '
   PROOT_BIN="$(command -v proot)"
   t0=$(date +%s%N)
@@ -339,7 +350,7 @@ mkdir -p "$TD/devroot/tmp" "$TD/devroot/work" "$TD/devroot/dev" "$TD/devroot/pro
 "$FP" -r "$TD/devroot" -b /dev -b /proc -b /system -b /apex -b "$PREFIX:$PREFIX" -b "$PREFIX/tmp:/tmp" -w /work \
   "$PREFIX/bin/cargo" --version
 
-echo "[8/8] Two-path syscalls keep both translated paths (apk/dpkg style)"
+echo "[8/8] Two-path syscalls, link2symlink nlink and audit socket emulation"
 cat > "$TD/twopath.c" << 'EOF'
 static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
@@ -395,5 +406,36 @@ out=$("$FP" -r "$TD/sroot" -b /dev -b /proc /no/such/guest/bin 2>&1) || rc=$?
 [ "$rc" = 127 ] || { echo "missing guest command rc=$rc" >&2; exit 1; }
 grep -q "cannot execute '/no/such/guest/bin'" <<<"$out" \
   || { echo "missing exec diagnostic: $out" >&2; exit 1; }
+
+#!/bin/sh
+cat > "$TD/audit.c" << 'EOF'
+static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5) : "memory","cc");
+    return x0;
+}
+struct sockaddr_nl { unsigned short nl_family; unsigned short nl_pad; unsigned int nl_pid; unsigned int nl_groups; };
+void _start(void) {
+    /* Android refuses NETLINK_AUDIT to app uids; useradd and every maintainer
+     * script that creates a system user would abort without the substitute. */
+    long fd = sc6(198 /*socket*/, 16 /*AF_NETLINK*/, 3 /*SOCK_RAW*/, 9 /*NETLINK_AUDIT*/, 0, 0, 0);
+    if (fd < 0) sc6(94, 1, 0, 0, 0, 0, 0);
+    struct sockaddr_nl sa = { .nl_family = 16, .nl_pid = 0 };
+    if (sc6(200 /*bind*/, fd, (long)&sa, sizeof sa, 0, 0, 0) != 0) sc6(94, 2, 0, 0, 0, 0, 0);
+    sc6(57 /*close*/, fd, 0, 0, 0, 0, 0);
+    sc6(64 /*write*/, 1, (long)"AUDIT_SOCK_OK\n", 15, 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+EOF
+clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/audit.c" -o "$TD/sroot/work/audit_sock"
+out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/audit_sock)
+[ "$out" = "AUDIT_SOCK_OK" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
 
 echo "ALL_TESTS_PASSED"

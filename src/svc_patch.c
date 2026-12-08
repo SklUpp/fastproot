@@ -19,6 +19,7 @@ typedef struct {
 int fp_svc_is_supported_nr(int nr) {
     switch (nr) {
     case FP_NR_openat:
+    case FP_NR_socket:
     case FP_NR_openat2:
     case FP_NR_newfstatat:
     case FP_NR_statx:

@@ -213,6 +213,7 @@ static int install_seccomp(const FpConfig *cfg) {
     ADD_NR(FP_NR_accept);
     ADD_NR(FP_NR_accept4);
     ADD_NR(FP_NR_recvmsg);
+    ADD_NR(FP_NR_socket);
     ADD_NR(FP_NR_recvfrom);
     ADD_NR(FP_NR_getsockname);
     ADD_NR(FP_NR_getpeername);
