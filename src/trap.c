@@ -118,6 +118,12 @@ struct fp_sockaddr_un {
     char sun_path[108];
 };
 
+struct __attribute__((aligned(8))) fp_sockaddr_storage {
+    uint16_t ss_family;
+    char __data[126];
+};
+_Static_assert(sizeof(struct fp_sockaddr_storage) == 128, "sockaddr_storage");
+
 static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long addrlen,
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
                                   int *pin_fd_out, FpScratch *s) {
@@ -196,12 +202,14 @@ static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *ad
                                  uint32_t *addrlen, FpScratch *s) {
     if (!addr || !addrlen) return -FP_EFAULT;
     uint32_t orig_len = *addrlen;
-    struct fp_sockaddr_un kaddr;
+    struct fp_sockaddr_storage kaddr;
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
-    unix_sock_addr_to_guest(&kaddr, &klen, s);
+    if (kaddr.ss_family == 1)
+        unix_sock_addr_to_guest((struct fp_sockaddr_un *)&kaddr, &klen, s);
     uint32_t cpy = (klen < orig_len) ? klen : orig_len;
+    if (cpy > sizeof(kaddr)) cpy = (uint32_t)sizeof(kaddr);
     fp_memcpy(addr, &kaddr, cpy);
     *addrlen = klen;
     return 0;
@@ -431,7 +439,7 @@ static void guest_fd_forget(int fd) {
 /* accept/accept4: rewrite the returned guest sockaddr; the accepted fd is a
  * brand-new number with no guest identity of its own. */
 static long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, FpScratch *s) {
-    struct fp_sockaddr_un kaddr;
+    struct fp_sockaddr_storage kaddr;
     uint32_t klen = sizeof(kaddr);
     long r;
     if (uaddr && !uaddrlen) return -FP_EFAULT;
@@ -445,9 +453,11 @@ static long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long 
     if (r < 0) return r;
     guest_fd_forget((int)r);
     if (uaddr) {
-        unix_sock_addr_to_guest(&kaddr, &klen, s);
+        if (kaddr.ss_family == 1)
+            unix_sock_addr_to_guest((struct fp_sockaddr_un *)&kaddr, &klen, s);
         uint32_t orig = *(uint32_t *)uaddrlen;
         uint32_t cpy = (klen < orig) ? klen : orig;
+        if (cpy > sizeof(kaddr)) cpy = (uint32_t)sizeof(kaddr);
         fp_memcpy((void *)uaddr, &kaddr, cpy);
         *(uint32_t *)uaddrlen = klen;
     }
@@ -845,26 +855,30 @@ static long fake_setgid(long gid) {
 static long fake_setreuid(long ruid, long euid) {
     uint32_t ru = (uint32_t)ruid;
     uint32_t eu = (uint32_t)euid;
+    uint32_t old_uid = g_state.uid;
     if (g_state.euid != 0 &&
         ((ru != 0xffffffffU && !fake_uid_in_set(ru)) ||
          (eu != 0xffffffffU && !fake_uid_in_set(eu))))
         return -FP_EPERM;
     if (ru != 0xffffffffU) g_state.uid = ru;
     if (eu != 0xffffffffU) g_state.euid = g_state.fsuid = eu;
-    g_state.suid = g_state.euid;   /* saved id follows the new effective id */
+    if (ru != 0xffffffffU || (eu != 0xffffffffU && eu != old_uid))
+        g_state.suid = g_state.euid;
     return 0;
 }
 
 static long fake_setregid(long rgid, long egid) {
     uint32_t rg = (uint32_t)rgid;
     uint32_t eg = (uint32_t)egid;
+    uint32_t old_gid = g_state.gid;
     if (g_state.egid != 0 &&
         ((rg != 0xffffffffU && !fake_gid_in_set(rg)) ||
          (eg != 0xffffffffU && !fake_gid_in_set(eg))))
         return -FP_EPERM;
     if (rg != 0xffffffffU) g_state.gid = rg;
     if (eg != 0xffffffffU) g_state.egid = g_state.fsgid = eg;
-    g_state.sgid = g_state.egid;
+    if (rg != 0xffffffffU || (eg != 0xffffffffU && eg != old_gid))
+        g_state.sgid = g_state.egid;
     return 0;
 }
 
@@ -1902,19 +1916,19 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             sock_rights_forget(umsg);
             if (umsg->msg_name && umsg->msg_namelen > 2 && ncap > 2) {
                 uint32_t orig_klen = umsg->msg_namelen;
-                struct fp_sockaddr_un kaddr;
-                uint32_t cap = ncap < sizeof(kaddr) ? ncap : (uint32_t)sizeof(kaddr);
-                uint32_t copy_in = orig_klen < cap ? orig_klen : cap;
-                uint32_t nlen = copy_in;
-                fp_memset(&kaddr, 0, sizeof(kaddr));
-                fp_memcpy(&kaddr, umsg->msg_name, copy_in);
-                unix_sock_addr_to_guest(&kaddr, &nlen, s);
-                uint32_t cpy = nlen < ncap ? nlen : ncap;
-                fp_memcpy(umsg->msg_name, &kaddr, cpy);
-                /* Never accept a length derived from a truncated source. */
-                umsg->msg_namelen =
-                    (kaddr.sun_family == 1 && kaddr.sun_path[0] != '\0' &&
-                     orig_klen <= ncap) ? nlen : orig_klen;
+                if (orig_klen <= ncap) {
+                    struct fp_sockaddr_un kaddr;
+                    uint32_t cap = orig_klen < sizeof(kaddr) ? orig_klen : (uint32_t)sizeof(kaddr);
+                    uint32_t nlen = cap;
+                    fp_memset(&kaddr, 0, sizeof(kaddr));
+                    fp_memcpy(&kaddr, umsg->msg_name, cap);
+                    unix_sock_addr_to_guest(&kaddr, &nlen, s);
+                    if (kaddr.sun_family == 1 && kaddr.sun_path[0] != '\0') {
+                        uint32_t cpy = nlen < ncap ? nlen : ncap;
+                        fp_memcpy(umsg->msg_name, &kaddr, cpy);
+                        umsg->msg_namelen = nlen;
+                    }
+                }
             }
         }
         res = r;
