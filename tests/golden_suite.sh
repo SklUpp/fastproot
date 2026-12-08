@@ -267,12 +267,28 @@ void _start(void) {
         sc3(94, 0, 0, 0);
     }
     if (sc3(51 /* chroot */, (long)"/work", 0, 0) != 0) sc3(94, 12, 0, 0);
+    /* Probe the target and cwd before exec: the CI-only EFAULT needs data. */
+    char stbuf[128];
+    long st = sc4(79 /* newfstatat */, -100, (long)"/chroot_exec", (long)stbuf, 0);
+    long cw = sc3(17 /* getcwd */, (long)cwd, sizeof(cwd), 0);
+    char dbg[48] = "PRE stat=?? cwd=?? rc=??\n";
+    dbg[9] = (char)('0' + ((-st) / 10) % 10);
+    dbg[10] = (char)('0' + ((-st) % 10));
+    dbg[16] = (char)('0' + (cw / 10) % 10);
+    dbg[17] = (char)('0' + (cw % 10));
     const char *av[] = { "/chroot_exec", 0 };
     long er = sc3(221 /* execve */, (long)"/chroot_exec", (long)av, 0);
-    char msg[32] = "EXEC_FAIL errno=?\n";
-    msg[17] = (char)('0' + ((-er) / 10) % 10);
-    msg[18] = (char)('0' + ((-er) % 10));
-    sc3(64 /* write */, 2, (long)msg, 20);
+    long er2 = -999;
+    dbg[23] = (char)('0' + ((-er) / 10) % 10);
+    dbg[24] = (char)('0' + ((-er) % 10));
+    sc3(64 /* write */, 2, (long)dbg, 26);
+    /* Second attempt with an explicit empty environment. */
+    char *ev[] = { 0 };
+    er2 = sc3(221, (long)"/chroot_exec", (long)av, (long)ev);
+    char msg[32] = "EXEC2 errno=??\n";
+    msg[14] = (char)('0' + ((-er2) / 10) % 10);
+    msg[15] = (char)('0' + ((-er2) % 10));
+    sc3(64 /* write */, 2, (long)msg, 17);
     sc3(94, 13, 0, 0);
 }
 EOF
