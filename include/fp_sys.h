@@ -149,6 +149,7 @@
 #define FP_ERANGE       34
 #define FP_ENAMETOOLONG 36
 #define FP_ENOSYS       38
+#define FP_ENOTEMPTY    39
 #define FP_ELOOP        40
 #define FP_EOPNOTSUPP   95
 /* Open / AT flags (ARM64) */

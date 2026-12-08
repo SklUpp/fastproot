@@ -1,6 +1,6 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
-
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FP="$ROOT_DIR/bin/fastproot"
 ALPINE_ROOTFS="$ROOT_DIR/../lkl-probe/rootfs-prep/rootfs"
@@ -97,6 +97,8 @@ check_rc2 "$FP" --change-id= -r "$TD/sroot" /work/static_bin
 check_rc2 "$FP" --change-id -1 -r "$TD/sroot" /work/static_bin
 check_rc2 "$FP" -i
 "$FP" --umask=022 -r "$TD/sroot" -b /dev -b /proc -w /work /work/static_bin >/dev/null
+out=$(printf 'echo SHELL_OK\n' | "$FP" -r /)
+[ "$out" = "SHELL_OK" ] || { echo "-r / default shell got: $out" >&2; exit 1; }
 
 FPB=("$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work)
 out=$("${FPB[@]}" -i 1000:2000 "$PREFIX/bin/id" -u)
@@ -247,7 +249,30 @@ int main(void) {
     printf("UNIX_SOCK=%s\n", buf);
     close(got); close(pfd); close(acc); close(cfd); close(srv);
     unlink(cli_path); unlink(srv_path);
-    return strcmp(buf, "PING") == 0 && strcmp(peer.sun_path, cli_path) == 0 ? 0 : 1;
+    if (strcmp(buf, "PING") != 0 || strcmp(peer.sun_path, cli_path) != 0) return 1;
+
+    int d1 = socket(AF_UNIX, SOCK_DGRAM, 0), d2 = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (d1 < 0 || d2 < 0) { perror("dgram"); return 1; }
+    struct sockaddr_un da1 = {0}, da2 = {0}, dpeer = {0};
+    da1.sun_family = AF_UNIX; strcpy(da1.sun_path, "/tmp/fp_d1.sock");
+    da2.sun_family = AF_UNIX; strcpy(da2.sun_path, "/short/fp_d2.sock");
+    unlink(da1.sun_path); unlink(da2.sun_path);
+    if (bind(d1, (struct sockaddr *)&da1, sizeof(da1)) != 0 ||
+        bind(d2, (struct sockaddr *)&da2, sizeof(da2)) != 0) { perror("bind dgram"); return 1; }
+    if (sendto(d2, "DG", 2, 0, (struct sockaddr *)&da1, sizeof(da1)) != 2) { perror("sendto"); return 1; }
+    socklen_t dlen = sizeof(dpeer);
+    char db[4] = {0};
+    if (recvfrom(d1, db, sizeof(db), 0, (struct sockaddr *)&dpeer, &dlen) != 2) { perror("recvfrom"); return 1; }
+    int dp[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dp) != 0) { perror("socketpair"); return 1; }
+    if (send(dp[0], "SP", 2, 0) != 2) { perror("send sp"); return 1; }
+    struct sockaddr_un speer;
+    memset(&speer, 0xaa, sizeof(speer));
+    socklen_t splen = sizeof(speer);
+    if (recvfrom(dp[1], db, sizeof(db), 0, (struct sockaddr *)&speer, &splen) != 2) { perror("recvfrom sp"); return 1; }
+    close(dp[0]); close(dp[1]); close(d1); close(d2);
+    unlink(da1.sun_path); unlink(da2.sun_path);
+    return strcmp(dpeer.sun_path, "/short/fp_d2.sock") == 0 ? 0 : 1;
 }
 EOF
 clang -O2 "$TD/unixsock.c" -o "$TD/sroot/work/unixsock"

@@ -133,7 +133,7 @@ CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml
 - `-0, --root-id` — эмуляция `uid=0/gid=0`
 - `-i, --change-id=UID[:GID]` — эмуляция произвольных `UID`/`GID` (`GID` по умолчанию равен `UID`)
 - `-k, --kernel-release=REL` — эмуляция `utsname.release` без отключения vDSO
-- `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (через скрытый `.fp.l2s.*` с сохранением данных после `unlink` и прозрачным `lstat`)
+- `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (через скрытый `.fp.l2s.*` с сохранением данных после `unlink`, прозрачным `lstat`, фильтрацией `.fp.l2s.*` в `getdents64` и очисткой на `rmdir`)
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
@@ -146,15 +146,15 @@ CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml
 
 ## Проверенные возможности и замеры (`aarch64`, Android Linux `5.4.147`)
 - **Золотой набор (`make -C fastproot golden`)**:
-  - `20,000 × stat()`: `proot 961.33 ms` → `fastproot 58.88 ms` (`--no-svc-patch 60.84 ms`)
-  - `20,000 × stat(ENOENT)`: `proot 1079.94 ms` → `fastproot 57.90 ms` (`--no-svc-patch 54.25 ms`)
-  - `20,000 × open()+close()`: `proot 1942.86 ms` → `fastproot 82.95 ms` (`--no-svc-patch 82.90 ms`)
-  - `find /usr` в Debian (`6,038` записей): `proot 418 ms` → `fastproot 57 ms` (`--no-preload 58 ms`; `make test`: `proot 790 ms` → `fastproot 55 ms`)
-  - `cargo test` (2 крейта + `build.rs`, cold / noop): `proot 1628 ms / 287 ms` → `fastproot 1071 ms / 165 ms`
+  - `20,000 × stat()`: `proot 874.94 ms` → `fastproot 65.40 ms` (`--no-svc-patch 68.60 ms`)
+  - `20,000 × stat(ENOENT)`: `proot 1195.68 ms` → `fastproot 54.09 ms` (`--no-svc-patch 58.07 ms`)
+  - `20,000 × open()+close()`: `proot 1672.62 ms` → `fastproot 90.71 ms` (`--no-svc-patch 92.31 ms`)
+  - `find /usr` в Debian (`6,038` записей): `proot 435 ms` → `fastproot 61 ms` (`--no-preload 67 ms`; `make test`: `proot 785 ms` → `fastproot 53 ms`)
+  - `cargo test` (2 крейта + `build.rs`, cold / noop): `proot 1431 ms / 283 ms` → `fastproot 1152 ms / 165 ms`
   - `Android APK jniLibs`: `--probe`, zero-bind `/dev` + `/proc/<pid>` + `FP_DNS`, `SIGTERM` без утечки временных файлов
-  - `Alpine (musl)` + `Debian Trixie (glibc)`: Tier A `LD_PRELOAD` для `glibc` и `musl` (`ld-musl-aarch64`), `accept4`/`recvmsg` (`SCM_RIGHTS` + `AF_UNIX`), `-i uid[:gid]`, fail-closed блок (`io_uring_*`, `mount`, `unshare`, `setns`, `open_by_handle_at`, `fanotify_mark`), `_FORTIFY_SOURCE=2` (`__readlink_chk`/`__readlinkat_chk`/`__getcwd_chk`).
-  - `rust-agent` паттерны: `l2s` + `open(O_NOFOLLOW)` + `renameat2(RENAME_NOREPLACE)` + `fcntl(F_DUPFD_CLOEXEC)` + 4-thread `fork()+setsid()+execve()`, 8-поточный walk+read по `/data/data/com.termux/files/home/rust-agent` (`200` dirs / `1,172` files): `proot 429.87 ms` → `fastproot 16.06 ms` (**26.8×**), `cargo metadata`: `114 ms` (`native 86 ms`, `proot 127 ms`)
-- **Debian Trixie (`glibc`) внутри `fastproot`**: `apt-get update` + `apt-get install python3 git jq sqlite3 file curl`, `python3.13` (`subprocess.run` / `os.posix_spawn` через эмуляцию `close_range` на Linux `< 5.9`), `git init/add/commit/gc/log`, `curl` HTTPS (`HTTP/2 200` без `-b resolv.conf`), `jq`, `sqlite3`, `file`, `perl`, `openssl`, `dpkg-query`.
+  - `Alpine (musl)` + `Debian Trixie (glibc)` + `Ubuntu 25.10 (Questing)`: Tier A `LD_PRELOAD` для `glibc` и `musl` (`ld-musl-aarch64`), `accept4`/`recvfrom`/`recvmsg` (`SCM_RIGHTS` + `AF_UNIX`), `O_TMPFILE` + `linkat(AT_EMPTY_PATH)`, `creat`/`creat64`, `-i uid[:gid]`, `--clean-env`, `--distro=NAME`, fail-closed блок (`io_uring_*`, `mount`, `unshare`, `setns`, `open_by_handle_at`, `fanotify_mark`), `_FORTIFY_SOURCE=2`.
+  - `rust-agent` паттерны: `l2s` (`git gc --prune=now`, `git fsck --strict`, `rmdir`) + `open(O_NOFOLLOW)` + `renameat2(RENAME_NOREPLACE)` + `fcntl(F_DUPFD_CLOEXEC)` + `UnixDatagram::recv_from` + 4-thread `fork()+setsid()+execve()`, 8-поточный walk+read по `/data/data/com.termux/files/home/rust-agent` (`200` dirs / `1,172` files): `proot 429.87 ms` → `fastproot 16.06 ms` (**26.8×**), `cargo metadata`: `114 ms` (`native 86 ms`, `proot 127 ms`)
+- **Инструменты внутри `fastproot`**: Debian Trixie (`apt-get`, `dpkg`, `python3.13`, `git gc/fsck`, `curl`, `jq`, `sqlite3`, `file`, `perl`, `openssl`), Ubuntu 25.10 (`apt 3.1.6`, `dpkg 1.22.21`, zero-bind + `--clean-env` + `--no-preload` + `--no-svc-patch`), Termux `node v24.22.2`, `rustc`/`cargo 1.99.1` (`UnixDatagram::recv_from`).
 
 ## Troubleshooting
 - **`CANNOT LINK EXECUTABLE`** — в гостя протекли переменные хоста (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `LIBRARY_PATH` и т.п.). Запускайте с `--clean-env` (или `env -i fastproot ...`); обёртка `contrib/android/Fastproot.kt` делает это через `cleanEnv = true`.

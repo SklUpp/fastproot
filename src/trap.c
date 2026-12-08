@@ -505,6 +505,35 @@ static void sock_rights_forget(const struct fp_msghdr *msg) {
     }
 }
 
+/* Hide internal .fp.l2s.* backing files from directory listings when -L is
+ * active (prevents tools like git gc/fsck from tripping over backing files). */
+static long read_dents_filtered(int fd, void *buf, size_t sz) {
+    for (;;) {
+        long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+        if (r <= 0 || !g_cfg->link2symlink) return r;
+        size_t off = 0, out = 0;
+        int moved = 0;
+        while (off + 20 <= (size_t)r) {
+            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + off);
+            size_t rl = de->d_reclen;
+            if (rl < 20 || off + rl > (size_t)r) break;
+            if (rl >= 28 && de->d_name[0] == '.' && fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) {
+                moved = 1;
+            } else {
+                if (moved) {
+                    char *dst = (char *)buf + out;
+                    const char *src = (const char *)de;
+                    for (size_t k = 0; k < rl; k++) dst[k] = src[k];
+                }
+                out += rl;
+            }
+            off += rl;
+        }
+        if (!moved) return r;
+        if (out > 0) return (long)out;
+    }
+}
+
 static long handle_getdents64(int fd, void *buf, size_t sz) {
     char dir_guest[256];
     int is_syn = 0;
@@ -535,7 +564,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     }
 
     if (!dir_guest[0]) {
-        long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+        long r = read_dents_filtered(fd, buf, sz);
         if (r < 0) { vdir_clear(fd); return r; }
         return r;
     }
@@ -546,7 +575,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         uint64_t dev = 0, ino = 0;
         if (vdir_fd_identity(fd, &dev, &ino) != 0 || dev != slot_dev || ino != slot_ino) {
             vdir_clear(fd);
-            return fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+            return read_dents_filtered(fd, buf, sz);
         }
     }
     if (!is_syn && (kernel_eof || already_done)) {
@@ -563,7 +592,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     }
     if (already_done) return 0;
     if (!is_syn && !kernel_eof) {
-        long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
+        long r = read_dents_filtered(fd, buf, sz);
         if (r < 0) { vdir_clear(fd); return r; }
         if (r > 0) return r;
         kernel_eof = 1;
@@ -1084,7 +1113,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
              (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << a0))) ||
             (a0 >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))
             return handle_getdents64((int)a0, (void *)a1, (size_t)a2);
-        return fp_sc3(FP_NR_getdents64, a0, a1, a2);
+        return read_dents_filtered((int)a0, (void *)a1, (size_t)a2);
 
     case FP_NR_brk:
         return emulate_brk((uintptr_t)a0);
@@ -1591,9 +1620,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 res = -FP_EINVAL;
                 break;
             }
-            size_t cpy = ((size_t)n < (size_t)a3) ? (size_t)n : (size_t)a3;
-            fp_memcpy((void *)a2, s->scratch, cpy);
-            res = (long)cpy;
+            res = write_readlink_str(s->scratch, (char *)a2, (size_t)a3);
             break;
         }
         res = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1, a2, a3);
@@ -1612,6 +1639,47 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
         res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
+        if (res == -FP_ENOTEMPTY && g_cfg->link2symlink && (a2 & FP_AT_REMOVEDIR)) {
+            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
+                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_NOFOLLOW, 0);
+            if (dfd >= 0) {
+                int only_l2s = 1, any_l2s = 0;
+                for (;;) {
+                    long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
+                    if (dn < 0) { only_l2s = 0; break; }
+                    if (dn == 0) break;
+                    size_t off = 0;
+                    while (off + 20 <= (size_t)dn) {
+                        struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
+                        size_t rl = de->d_reclen;
+                        if (rl < 20 || off + rl > (size_t)dn) { only_l2s = 0; break; }
+                        if (fp_strcmp(de->d_name, ".") != 0 && fp_strcmp(de->d_name, "..") != 0) {
+                            if (rl >= 28 && fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) any_l2s = 1;
+                            else { only_l2s = 0; break; }
+                        }
+                        off += rl;
+                    }
+                    if (!only_l2s) break;
+                }
+                if (only_l2s && any_l2s && fp_sc3(FP_NR_lseek, dfd, 0, 0) == 0) {
+                    for (;;) {
+                        long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
+                        if (dn <= 0) break;
+                        size_t off = 0;
+                        while (off + 20 <= (size_t)dn) {
+                            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
+                            size_t rl = de->d_reclen;
+                            if (rl < 20 || off + rl > (size_t)dn) break;
+                            if (rl >= 28 && fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0)
+                                fp_sc3(FP_NR_unlinkat, dfd, (long)de->d_name, 0);
+                            off += rl;
+                        }
+                    }
+                    res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
+                }
+                fp_sc1(FP_NR_close, dfd);
+            }
+        }
         if (res == 0) fp_dircache_invalidate();
         break;
     }

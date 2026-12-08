@@ -1,6 +1,6 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
-
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FP="$ROOT_DIR/bin/fastproot"
 ALPINE_ROOTFS="$ROOT_DIR/../lkl-probe/rootfs-prep/rootfs"
@@ -1374,6 +1374,9 @@ static int mode_chroot_root(void) {
     check(f >= 0, "open under virtual root");
     char b[16] = {0};
     check(read(f, b, 5) == 5 && memcmp(b, "HELLO", 5) == 0, "read under chroot");
+    errno = 0;
+    check(open("/proc/1/root/etc/hosts", O_RDONLY) == -1 && errno != 0,
+          "proc/1/root blocked under chroot");
     close(f);
     printf("CHROOT_ROOT_OK\n");
     return 0;
@@ -1408,6 +1411,28 @@ static int mode_paths(void) {
     check(n > 0, "readlinkat(empty path)");
     lb[n] = '\0';
     check(strcmp(lb, "/work/fd_payload") == 0, "empty-path readlink is guest name");
+    errno = 0;
+    check(readlinkat(AT_FDCWD, "/proc/self/exe", lb, 0) == -1 && errno == EINVAL,
+          "readlinkat(bufsz=0) EINVAL");
+    int cfd = creat("/work/creat_file", 0600);
+    check(cfd >= 0, "creat()");
+    close(cfd);
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | O_DIRECTORY)
+#endif
+    int tf = open("/work", O_TMPFILE | O_RDWR, 0600);
+    check(tf >= 0, "open O_TMPFILE");
+    char tdb[256];
+    errno = 0;
+    check(syscall(SYS_getdents64, tf, tdb, sizeof tdb) == -1 && errno == ENOTDIR,
+          "O_TMPFILE not registered as dirfd");
+    errno = 0;
+    check(syscall(SYS_linkat, tf, "", AT_FDCWD, NULL, AT_EMPTY_PATH) == -1 && errno == EFAULT,
+          "linkat(AT_EMPTY_PATH) translates dst");
+    close(tf);
+    errno = 0;
+    check(open("/vp_parent", O_TMPFILE | O_RDWR, 0600) == -1 && errno == ENOENT,
+          "O_TMPFILE does not trigger virtual-bind-parent fallback");
     close(sfd);
     int m = open("/proc/mounts", O_RDONLY);
     check(m >= 0, "open /proc/mounts");
@@ -1482,6 +1507,29 @@ static int mode_sock(void) {
     errno = 0;
     long dr = syscall(SYS_getdents64, got, dbuf, sizeof dbuf);
     check(dr == -1 && errno == ENOTDIR, "stale vdir identity forgotten");
+    int d1 = socket(AF_UNIX, SOCK_DGRAM, 0), d2 = socket(AF_UNIX, SOCK_DGRAM, 0);
+    check(d1 >= 0 && d2 >= 0, "dgram sockets");
+    struct sockaddr_un da1, da2, dpeer;
+    unix_addr(&da1, "/tmp/fp_gs_d1.sock");
+    unix_addr(&da2, "/short/fp_gs_d2.sock");
+    unlink(da1.sun_path); unlink(da2.sun_path);
+    check(bind(d1, (struct sockaddr *)&da1, sizeof da1) == 0 &&
+          bind(d2, (struct sockaddr *)&da2, sizeof da2) == 0, "bind dgram");
+    check(sendto(d2, "D", 1, 0, (struct sockaddr *)&da1, sizeof da1) == 1, "sendto dgram");
+    memset(&dpeer, 0xaa, sizeof dpeer);
+    socklen_t dlen = sizeof dpeer;
+    char dg_ch = 0;
+    check(recvfrom(d1, &dg_ch, 1, 0, (struct sockaddr *)&dpeer, &dlen) == 1 &&
+          strcmp(dpeer.sun_path, "/short/fp_gs_d2.sock") == 0, "recvfrom AF_UNIX guest path");
+    int dp[2];
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, dp) == 0, "dgram socketpair");
+    check(send(dp[0], "S", 1, 0) == 1, "send dgram socketpair");
+    memset(&dpeer, 0x55, sizeof dpeer);
+    dlen = sizeof dpeer;
+    check(recvfrom(dp[1], &dg_ch, 1, 0, (struct sockaddr *)&dpeer, &dlen) == 1,
+          "recvfrom connected socketpair");
+    close(dp[0]); close(dp[1]); close(d1); close(d2);
+    unlink(da1.sun_path); unlink(da2.sun_path);
     close(got); close(payload); close(sv[0]); close(sv[1]);
 
     /* accept4 with a 4-byte sockaddr buffer against a guard page. */
@@ -1594,11 +1642,11 @@ printf 'FDPAYLOAD\n' > "$TD/root/work/fd_payload"
 ln -sf "$TD/root/work/fd_payload" "$TD/root/work/emp_host_link"
 LONGDIR="$TD/$(printf 'x%.0s' {1..80})"
 SHORTDIR="$TD/short"
-mkdir -p "$LONGDIR" "$SHORTDIR"
+mkdir -p "$LONGDIR" "$SHORTDIR" "$TD/vp_dir"
 HM=$(mktemp "$HOME/.fp_host_marker.XXXXXX")
 echo HOST > "$HM"
 FPB=("$FP" -r "$TD/root" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
-     -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work)
+     -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -b "$TD/vp_dir:/vp_parent/child" -w /work)
 
 out=$(FP_TMP_DIR="$TD/root/tmp" "${FPB[@]}" -0 /work/prog blocked)
 [ "$out" = "BLOCKED_OK" ] || fail "blocked syscalls got: $out"
@@ -1622,6 +1670,44 @@ out=$("${FPB[@]}" -0 /work/prog sock)
 
 out=$("${FPB[@]}" -0 /work/prog chk)
 [ "$out" = "CHK_OK" ] || fail "fortify chk symbols got: $out"
+
+
+# Zero-bind compat chdir (/proc, /dev/shm, /linkerconfig) & >16 synthetic child binds
+ZROOT="$TD/zroot"
+mkdir -p "$ZROOT/work" "$ZROOT/tmp"
+cp "$TD/root/work/prog" "$ZROOT/work/prog"
+out=$(env -i PATH="$PREFIX/bin:/system/bin" "$FP" -r "$ZROOT" -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work \
+  "$PREFIX/bin/sh" -c 'cd /proc && cd /dev/shm && cd /linkerconfig && echo ZERO_BIND_CHDIR_OK')
+[ "$out" = "ZERO_BIND_CHDIR_OK" ] || fail "zero-bind chdir got: $out"
+
+BIND20=()
+for n in $(seq -w 1 20); do
+  BIND20+=(-b "$SHORTDIR:/vp20/d$n")
+done
+cnt=$("$FP" -r "$ZROOT" "${BIND20[@]}" -b "$PREFIX:$PREFIX" -b /system -b /apex -w / \
+  "$PREFIX/bin/ls" -1 /vp20 | wc -l)
+[ "$cnt" = "20" ] || fail "20 synthetic child binds count got: $cnt"
+
+# Over-long #! shebang (>255 bytes) must fail with ENOEXEC (non-zero exit), not truncate
+printf '#!/%0260d/sh\n' 0 > "$ZROOT/work/long_shebang"
+chmod +x "$ZROOT/work/long_shebang"
+if "$FP" -r "$ZROOT" -w /work /work/long_shebang >/dev/null 2>&1; then
+  fail "over-long shebang unexpectedly succeeded"
+fi
+
+# link2symlink hides .fp.l2s.* in getdents64 and cleans orphan .fp.l2s.* on rmdir
+out=$("$FP" -0 -L -r "$ZROOT" -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work \
+  "$PREFIX/bin/sh" -c '
+    set -e
+    mkdir -p /work/l2sd
+    echo X > /work/l2sd/a
+    ln /work/l2sd/a /work/l2sd/b
+    if ls -la /work/l2sd | grep -q "\.fp\.l2s\."; then exit 1; fi
+    rm /work/l2sd/a /work/l2sd/b
+    rmdir /work/l2sd
+    echo L2S_CLEAN_OK
+  ')
+[ "$out" = "L2S_CLEAN_OK" ] || fail "l2s getdents/rmdir got: $out"
 
 out=$(cd "$TD" && env -i PATH=. FP_TMP_DIR="$TD/root/tmp" "$FP" -r "$TD/root" \
   -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex \
