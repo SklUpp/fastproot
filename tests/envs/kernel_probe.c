@@ -1,0 +1,302 @@
+/* Freestanding aarch64 Linux syscall/page-size probe.
+ * Runs on any Linux arm64 kernel (Android/bionic included) without libc:
+ *   clang --target=aarch64-linux-gnu -O2 -static -nostdlib -ffreestanding \
+ *         -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+ *         -Wl,-e,_start tests/envs/kernel_probe.c -o kernel_probe
+ * Output: "key value" lines, one probe per line; errno printed as number.
+ * Usage: kernel_probe [writable-dir]   (default /tmp)
+ */
+typedef unsigned long u64;
+typedef long i64;
+
+#define SYS_openat        56
+#define SYS_close         57
+#define SYS_read          63
+#define SYS_write         64
+#define SYS_uname         160
+#define SYS_getpid        172
+#define SYS_linkat        37
+#define SYS_unlinkat      35
+#define SYS_memfd_create  279
+#define SYS_statx         291
+#define SYS_rseq          293
+#define SYS_pidfd_open    434
+#define SYS_clone3        435
+#define SYS_openat2       437
+#define SYS_faccessat2    439
+#define SYS_landlock_create_ruleset 444
+#define SYS_futex_waitv   449
+#define SYS_fchmodat2     452
+#define SYS_map_shadow_stack 453
+#define SYS_io_uring_setup 425
+#define SYS_socket        198
+
+#define AT_FDCWD          (-100)
+#define AT_EMPTY_PATH     0x1000
+#define O_RDONLY          0
+#define O_WRONLY          1
+#define O_RDWR            2
+#define O_CREAT           0100
+#define O_TRUNC           01000
+#define O_DIRECTORY       040000
+#define O_CLOEXEC         02000000
+#define O_TMPFILE         020040000
+#define O_DIRECT          0200000
+#define AF_NETLINK        16
+#define NETLINK_AUDIT     9
+#define SOCK_RAW          3
+
+static char out[4096];
+static int outn;
+
+static void flush(void) {
+    {
+        register long x8 __asm__("x8") = SYS_write;
+        register long x0 __asm__("x0") = 1;
+        register long x1 __asm__("x1") = (long)out;
+        register long x2 __asm__("x2") = outn;
+        __asm__ volatile("svc #0" : "+r"(x0)
+                         : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    }
+    outn = 0;
+}
+static void pc(char c) { if (outn >= (int)sizeof(out) - 2) flush(); out[outn++] = c; }
+static void ps(const char *s) { while (*s) pc(*s++); }
+static void pn(u64 v) {
+    char b[24]; int n = 0;
+    if (!v) { pc('0'); return; }
+    while (v) { b[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n) pc(b[--n]);
+}
+static void pnl(void) { pc('\n'); flush(); }
+
+static long sc6(long nr, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+static long sc1(long nr, long a) { return sc6(nr, a, 0, 0, 0, 0, 0); }
+static long sc2(long nr, long a, long b) { return sc6(nr, a, b, 0, 0, 0, 0); }
+static long sc3(long nr, long a, long b, long c) { return sc6(nr, a, b, c, 0, 0, 0); }
+static long sc4(long nr, long a, long b, long c, long d) { return sc6(nr, a, b, c, d, 0, 0); }
+static long sc5(long nr, long a, long b, long c, long d, long e) { return sc6(nr, a, b, c, d, e, 0); }
+
+static void report(const char *name, long r) {
+    ps(name);
+    if (r < 0) { ps(" errno="); pn((u64)(-r)); }
+    else { ps(" ok"); }
+    pnl();
+}
+static void report_val(const char *name, long r) {
+    ps(name);
+    if (r < 0) { ps(" errno="); pn((u64)(-r)); }
+    else { ps(" ok val="); pn((u64)r); }
+    pnl();
+}
+
+static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
+static void cat(char *d, const char *s, int cap) {
+    int i = 0, j = 0;
+    while (d[i]) i++;
+    while (s[j] && i < cap - 1) d[i++] = s[j++];
+    d[i] = 0;
+}
+
+static char tmpdir[512] = "/tmp";
+
+static void make_name(char *dst, const char *suffix) {
+    int cap = 512, i = 0, j = 0;
+    while (tmpdir[i] && i < cap - 1) { dst[i] = tmpdir[i]; i++; }
+    if (i && dst[i - 1] == '/') i--;
+    while (suffix[j] && i < cap - 1) dst[i++] = suffix[j++];
+    dst[i] = 0;
+}
+
+static void probe_uname(void) {
+    char u[390];
+    long r = sc2(SYS_uname, (long)u, 0);
+    ps("uname");
+    if (r < 0) { ps(" errno="); pn((u64)(-r)); pnl(); return; }
+    ps(" sysname="); ps(u);            /* 6 x 65-byte fields */
+    ps(" release=");  ps(u + 130);
+    ps(" machine=");  ps(u + 260);
+    pnl();
+}
+
+static void probe_auxv(u64 *auxv) {
+    ps("auxv_pagesz");
+    for (u64 *a = auxv; a[0] != 0; a += 2) {
+        if (a[0] == 6) { ps(" "); pn(a[1]); pnl(); return; }
+    }
+    ps(" absent"); pnl();
+}
+
+static void probe_openat2(void) {
+    /* struct open_how {u64 flags, mode, resolve}; resolve=0 keeps it 5.4-safe. */
+    u64 how[3] = {0, 0, 0};
+    long r = sc4(SYS_openat2, AT_FDCWD, (long)"/", (long)how, sizeof(how));
+    if (r >= 0) { report("openat2", 0); sc1(SYS_close, r); }
+    else report("openat2", r);
+}
+
+static void probe_statx(void) {
+    char st[256];
+    long r = sc5(SYS_statx, AT_FDCWD, (long)"/", 0, 0x7ff, (long)st);
+    report("statx", r);
+}
+static void probe_faccessat2(void) {
+    report("faccessat2", sc4(SYS_faccessat2, AT_FDCWD, (long)"/", 4 /*R_OK*/, 0));
+}
+static void probe_fchmodat2(void) {
+    /* Nonexistent path: wired -> ENOENT, unwired -> ENOSYS. Never chmod a
+     * pre-existing file (chmod("/") would mutate the host/guest root). */
+    char p[512];
+    make_name(p, "/.fp_probe_fchmodat2_missing");
+    report("fchmodat2", sc4(SYS_fchmodat2, AT_FDCWD, (long)p, 0755, 0));
+}
+static void probe_clone3(void) {
+    report("clone3", sc2(SYS_clone3, 0, 0)); /* NULL+size0 -> EINVAL if wired */
+}
+static void probe_futex_waitv(void) {
+    report("futex_waitv", sc5(SYS_futex_waitv, 0, 0, 0, 0, 0));
+}
+static void probe_rseq(void) {
+    report("rseq", sc4(SYS_rseq, 0, 0, 0, 0));
+}
+static void probe_memfd(void) {
+    long r = sc2(SYS_memfd_create, (long)"fp_probe", 0);
+    if (r >= 0) { report("memfd_create", 0); sc1(SYS_close, r); }
+    else report("memfd_create", r);
+}
+static void probe_pidfd(void) {
+    long r = sc2(SYS_pidfd_open, sc1(SYS_getpid, 0), 0);
+    if (r >= 0) { report("pidfd_open", 0); sc1(SYS_close, r); }
+    else report("pidfd_open", r);
+}
+static void probe_io_uring(void) {
+    report("io_uring_setup", sc2(SYS_io_uring_setup, 1, 0));
+}
+static void probe_landlock(void) {
+    report_val("landlock_create_ruleset", sc3(SYS_landlock_create_ruleset, 0, 0, 1));
+}
+static void probe_shadow_stack(void) {
+    report("map_shadow_stack", sc3(SYS_map_shadow_stack, 0, 4096, 0));
+}
+static void probe_netlink(void) {
+    report("netlink_audit_socket", sc3(SYS_socket, AF_NETLINK, SOCK_RAW | O_CLOEXEC, NETLINK_AUDIT));
+}
+static void probe_uptime(void) {
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)"/proc/uptime", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) { report("proc_uptime", fd); return; }
+    char b[64];
+    long r = sc3(SYS_read, fd, (long)b, sizeof(b));
+    sc1(SYS_close, fd);
+    report("proc_uptime", r > 0 ? 0 : r);
+}
+static void probe_devshm(void) {
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)"/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd >= 0) { report("dev_shm", 0); sc1(SYS_close, fd); }
+    else report("dev_shm", fd);
+}
+
+static void probe_hardlink(void) {
+    char a[512], b[512];
+    make_name(a, "/.fp_probe_a");
+    make_name(b, "/.fp_probe_b");
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)a,
+                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { report("hardlink", fd); return; }
+    sc1(SYS_close, fd);
+    long r = sc5(SYS_linkat, AT_FDCWD, (long)a, AT_FDCWD, (long)b, 0);
+    report("hardlink", r);
+    sc3(SYS_unlinkat, AT_FDCWD, (long)a, 0);
+    sc3(SYS_unlinkat, AT_FDCWD, (long)b, 0);
+}
+
+static void probe_otmpfile(void) {
+    char dst[512];
+    make_name(dst, "/.fp_probe_tmp");
+    sc3(SYS_unlinkat, AT_FDCWD, (long)dst, 0);
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)tmpdir,
+                  O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) { report("otmpfile_open", fd); ps("otmpfile_linkat skipped\n"); return; }
+    report("otmpfile_open", 0);
+    long r = sc5(SYS_linkat, fd, (long)"", AT_FDCWD, (long)dst, AT_EMPTY_PATH);
+    report("otmpfile_linkat", r);
+    sc1(SYS_close, fd);
+    sc3(SYS_unlinkat, AT_FDCWD, (long)dst, 0);
+}
+
+static void probe_odirect(void) {
+    char a[512];
+    make_name(a, "/.fp_probe_d");
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)a,
+                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { report("odirect_open", fd); return; }
+    sc1(SYS_close, fd);
+    long d = sc4(SYS_openat, AT_FDCWD, (long)a, O_RDONLY | O_DIRECT | O_CLOEXEC, 0);
+    if (d >= 0) { report("odirect", 0); sc1(SYS_close, d); }
+    else report("odirect", d);
+    sc3(SYS_unlinkat, AT_FDCWD, (long)a, 0);
+}
+
+static int cmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+__attribute__((noreturn)) void probe_start(u64 *sp) {
+    u64 argc = sp[0];
+    char **argv = (char **)&sp[1];
+    char **envp = argv + argc + 1;
+    while (*envp) envp++;
+    u64 *auxv = (u64 *)(envp + 1);
+
+    if (argc > 1 && argv[1] && argv[1][0]) {
+        int i = 0;
+        while (argv[1][i] && i < (int)sizeof(tmpdir) - 1) { tmpdir[i] = argv[1][i]; i++; }
+        tmpdir[i] = 0;
+    }
+    (void)slen;
+
+    const char *which = (argc > 2 && argv[2]) ? argv[2] : "all";
+    int all = (which[0] == 'a' && which[1] == 'l' && which[2] == 'l');
+    if (all || !cmp(which, "uname")) probe_uname();
+    if (all || !cmp(which, "auxv")) probe_auxv(auxv);
+    if (all || !cmp(which, "openat2")) probe_openat2();
+    if (all || !cmp(which, "statx")) probe_statx();
+    if (all || !cmp(which, "faccessat2")) probe_faccessat2();
+    if (all || !cmp(which, "fchmodat2")) probe_fchmodat2();
+    if (all || !cmp(which, "clone3")) probe_clone3();
+    if (all || !cmp(which, "futex_waitv")) probe_futex_waitv();
+    if (all || !cmp(which, "rseq")) probe_rseq();
+    if (all || !cmp(which, "memfd_create")) probe_memfd();
+    if (all || !cmp(which, "pidfd_open")) probe_pidfd();
+    if (all || !cmp(which, "io_uring_setup")) probe_io_uring();
+    if (all || !cmp(which, "landlock")) probe_landlock();
+    if (all || !cmp(which, "map_shadow_stack")) probe_shadow_stack();
+    if (all || !cmp(which, "netlink_audit_socket")) probe_netlink();
+    if (all || !cmp(which, "proc_uptime")) probe_uptime();
+    if (all || !cmp(which, "dev_shm")) probe_devshm();
+    if (all || !cmp(which, "hardlink")) probe_hardlink();
+    if (all || !cmp(which, "otmpfile")) probe_otmpfile();
+    if (all || !cmp(which, "odirect")) probe_odirect();
+    flush();
+    sc1(94 /* exit_group */, 0);
+    for (;;) {}
+}
+
+__asm__(
+".global _start\n"
+"_start:\n"
+"  mov x0, sp\n"
+"  bl probe_start\n"
+"1: b 1b\n");
