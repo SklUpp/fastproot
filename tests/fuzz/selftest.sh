@@ -86,9 +86,16 @@ if env -u PREFIX -u TMPDIR PROOT_TMP_DIR="$WORK/tmp" ENVROOT="$ENVM" \
        PATH="$PATH" FP="$FP" FP_KREL="$FP_KREL" \
        bash "$FPROOT_REPO/tests/fuzz_path.sh" --cases 5 --runs 1 \
        >"$WORK/ci.log" 2>&1; then
+    # Mirror fuzz_path.sh selection: the two canonical roots when present,
+    # otherwise every rootfs under ENVROOT.
+    exp=""
+    for cand in debian-trixie alpine; do
+        [ -d "$ENVM/$cand" ] && exp="$exp $cand"
+    done
+    [ -z "$exp" ] && for d in "$ENVM"/*/; do exp="$exp $(basename "$d")"; done
     missing=""
-    for d in "$ENVM"/*/; do
-        grep -q "$(basename "$d")" "$WORK/ci.log" || missing="$missing $(basename "$d")"
+    for name in $exp; do
+        grep -q "$name" "$WORK/ci.log" || missing="$missing $name"
     done
     if [ -z "$missing" ]; then
         note PASS "ENVROOT-selected default roots ran without PREFIX/TMPDIR"
