@@ -360,6 +360,10 @@ EOF
 }
 
 sc_svc_cap() {
+    if [ "${FP_DEEP_HEAVY:-0}" != 1 ]; then
+        skip svc_cap "FP_DEEP_HEAVY=1 (nightly) builds the 8500-site fixture"
+        return
+    fi
     local t="${FP_TMP_DIR:-${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:-/tmp}/tmp}}}"
     # fastproot picks tmp_dir from FP_TMP_DIR/PROOT_TMP_DIR/TMPDIR/hardcoded/rootfs/tmp;
     # clear both the resolved host dir and the rootfs tmp fallback.

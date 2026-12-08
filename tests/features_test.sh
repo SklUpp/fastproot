@@ -37,7 +37,12 @@ fi
 mkdir -p "$TD/root"
 cp "$TD/probe" "$TD/root/probe"
 
-norm() { printf '%s\n' "$1" | tr ' ' '\n' | grep -v '^$' | sort; }
+# Policy nrs are fail-closed by design: the loader reports them unavailable even
+# when the host supports them, so exclude them from native parity and assert
+# their ENOSYS behavior separately below.
+POLICY_NRS='landlock_create_ruleset|landlock_add_rule|landlock_restrict_self|memfd_secret|map_shadow_stack|statmount|listmount'
+norm() { printf '%s\n' "$1" | tr ' ' '\n' | grep -v '^$' |
+         grep -vE "^(${POLICY_NRS})=[01]$" | sort; }
 keys() { printf '%s\n' "${1#fastproot: features }" | tr ' ' '\n' |
          sed -n 's/^\([a-z_][a-z0-9_]*\)=[01]$/\1/p' | sort; }
 fail() { echo "features_test: FAIL: $*" >&2; exit 1; }

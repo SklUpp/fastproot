@@ -14,7 +14,14 @@ for _r in "$@"; do
     case $_r in /*) ROOTS+=("$_r") ;; *) ROOTS+=("$STARTDIR/$_r") ;; esac
 done
 if [ "${#ROOTS[@]}" -eq 0 ]; then
-    for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
+    # Managed roots only: suites like apps_matrix leave disposable copies behind
+    # (e.g. debian-upgrade) that lack the tool set.
+    for _n in debian-trixie ubuntu-questing alpine; do
+        [ -d "$ENVROOT/$_n" ] && ROOTS+=("$ENVROOT/$_n")
+    done
+    if [ "${#ROOTS[@]}" -eq 0 ]; then
+        for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
+    fi
 fi
 [ "${#ROOTS[@]}" -gt 0 ] || { echo "no rootfs under $ENVROOT" >&2; exit 2; }
 

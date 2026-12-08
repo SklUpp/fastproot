@@ -137,12 +137,28 @@ extract_root() { # <name> <archive>
     tmp="$ENVROOT/.$name.extract.$$"
     rm -rf "$tmp"; mkdir -p "$tmp" || return 1
     printf 'extract %s (strip=%s)\n' "$src" "$strip" >&2
+    local tar_cmd=(tar) fell_back=0
+    if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        tar_cmd=(sudo tar)
+    fi
     case $src in
-        *.tar.xz) tar -xJf "$src" --strip-components="$strip" -C "$tmp" ;;
-        *.tar.gz|*.tgz) tar -xzf "$src" --strip-components="$strip" -C "$tmp" ;;
+        *.tar.xz) "${tar_cmd[@]}" -xJf "$src" --strip-components="$strip" -C "$tmp" ;;
+        *.tar.gz|*.tgz) "${tar_cmd[@]}" -xzf "$src" --strip-components="$strip" -C "$tmp" ;;
         *) echo "unknown archive type: $src" >&2; rm -rf "$tmp"; return 1 ;;
     esac
-    if [ $? -ne 0 ]; then rm -rf "$tmp"; return 1; fi
+    if [ $? -ne 0 ]; then
+        # Non-root hosts cannot mknod dev/*; the guest binds /dev anyway.
+        rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+        case $src in
+            *.tar.xz) tar -xJf "$src" --strip-components="$strip" -C "$tmp" --exclude='dev/*' ;;
+            *.tar.gz|*.tgz) tar -xzf "$src" --strip-components="$strip" -C "$tmp" --exclude='dev/*' ;;
+        esac || { rm -rf "$tmp"; return 1; }
+        mkdir -p "$tmp/dev" || { rm -rf "$tmp"; return 1; }
+        fell_back=1
+    fi
+    if [ "$fell_back" = 0 ] && [ "${tar_cmd[0]}" = sudo ]; then
+        sudo chown -R "$(id -u):$(id -g)" "$tmp" || true
+    fi
 
     if [ -e "$dest" ]; then
         if [ "$FORCE" = 1 ]; then
