@@ -47,8 +47,12 @@ for name in $(cut -d' ' -f1 "$TD/policy"); do
     grep -q "FP_NR_$name" "$REPO/include/fp_sys.h" ||
         { echo "syscall_coverage: FAIL policy nr $name missing from fp_sys.h" >&2; exit 1; }
 done
+# The fail-closed policy moved to the shared registry/policy TU; accept any
+# of the implementation homes, but require the ENOSYS tier to exist.
+{ grep -q "FP_TIER_ENOSYS" "$REPO/include/fp_nr_table.h" &&
+  grep -q "enosys" "$REPO/src/nr_policy.c"; } ||
 grep -q "static int enosys_policy" "$REPO/src/trap.c" ||
-    { echo "syscall_coverage: FAIL explicit ENOSYS table missing from trap.c" >&2; exit 1; }
+    { echo "syscall_coverage: FAIL explicit ENOSYS policy missing (registry/nr_policy/trap)" >&2; exit 1; }
 
 lookup() { # <file> <name>
     awk -v n="$2" '$1 == n { print $2; found = 1; exit } END { exit !found }' "$1"
