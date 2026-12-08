@@ -501,8 +501,13 @@ for R in "${ROOTS[@]}"; do
     if [ "${V[l2s_link]:-x}" != 0 ]; then
         bad l2s-guess "$RUNLABEL link rc=${V[l2s_link]:-missing}"
     elif [ -e "$WORK/l2s_a" ] && [ -e "$WORK/l2s_b" ] &&
+         [ -f "$WORK/l2s_a" ] && [ -f "$WORK/l2s_b" ] &&
          [ ! -L "$WORK/l2s_a" ] && [ ! -L "$WORK/l2s_b" ]; then
-        L2S_NATIVE_SEEN=1   # host lstat: real hardlink, so -L made no shadow
+        if [ "$WORK/l2s_a" -ef "$WORK/l2s_b" ]; then
+            L2S_NATIVE_SEEN=1   # host: same dev+ino, a real hardlink
+        else
+            bad l2s-guess "$RUNLABEL link pair exists but is not one inode"
+        fi
     else
         L2S_SHADOW_SEEN=1
         needpos l2s-guess l2s_shadow_found
