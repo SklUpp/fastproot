@@ -13,8 +13,12 @@ run for this document.
 **Terminology.**
 
 - *process image* — statics, the scratch pool, the gate page. Destroyed by `execve`.
-- *kernel state* — fd table, host cwd, uid/gid, umask, seccomp filter, signal
-  dispositions, alternate stack. Survives `execve` of the loader.
+- *kernel state* — fd table, host cwd, uid/gid, umask, seccomp filter. Survives
+  `execve` of the loader.
+- *kernel state reset by exec* — caught signal dispositions revert to default (ignored
+  ones stay ignored) and the alternate signal stack is disabled. The loader reinstalls
+  its SIGSYS handler on every exec (`src/loader.c:828`); it never installs an altstack.
+  Kernel semantics [I].
 - *exec* always means `execve` of `cfg.loader_path`, not the loader's initial
   `fp_jump_to_guest` (`src/loader_entry.S:47-52`). The initial guest handoff is a jump
   in the same address space; only a guest `execve` re-runs the loader
@@ -33,9 +37,12 @@ The loader has three state lifetimes, and most bugs come from confusing them:
    cwd, ids, umask, seccomp filter. The loader re-derives *its view* of the path state
    from `__FP_*` environment entries that it wrote on the way out
    (`src/loader.c:446-459`).
-3. **Host artifacts that outlive the process.** `FP_CFG_FILE`, the shm directory, the
-   svc-patch cache. They are removed by the launcher after it reaps its *direct* child
-   (`src/fastproot.c:811-834`), not by the loader.
+3. **Host artifacts that outlive the process.** `FP_CFG_FILE`, `linkerconfig_file`,
+   `resolv_file` and the shm directory contents are removed by the launcher after it
+   reaps its *direct* child (`src/fastproot.c:814-834`), not by the loader. The
+   `.fp-svc-<build-id>` cache under `tmp_dir` is **not** in that cleanup list and
+   persists until `tmp_dir` is removed externally (`src/svc_patch.c:402`, created at
+   `:491-516`, read at `:424-462`).
 
 ## 2. Quick matrix
 
@@ -69,10 +76,12 @@ The loader has three state lifetimes, and most bugs come from confusing them:
 - Readers: every dispatch path, plus the handler's already-gated branch which reads
   `g_cfg->real_uid/real_gid` (`src/trap.c:2500`).
 - Signal context: yes, read-only. Safe because it is never freed and never mutated.
-- Survives exec: no. Each loader start re-reads `FP_CFG_FD` (pread) or `FP_CFG_FILE`
-  (`src/loader.c:711-733`) and checks size, magic, version (`src/loader.c:736-737`).
-  The file is the source of truth at launch; the fd is the fallback after the file is
-  unlinked.
+- Survives exec: no. Each loader start tries `FP_CFG_FD` first with `pread`
+  (`src/loader.c:711-719`); the file is opened only when that fd read did not return a
+  full struct (`src/loader.c:720-733`). A full-size read with a bad magic/version is
+  rejected with `FP_EINVAL` (`src/loader.c:736-738`) and is **not** retried from the file.
+  At launch the fd (if it holds a full, magic-valid struct) wins; the file covers an
+  absent or stale fd, not a corrupt one.
 - Visible to vfork child: yes, shared read-only.
 - Invariants:
   1. `g_cfg != NULL` before any guest syscall is dispatched. The handler is armed
@@ -92,24 +101,33 @@ The loader has three state lifetimes, and most bugs come from confusing them:
   `O_CLOEXEC`**, writes the whole struct (`src/fastproot.c:655-658`), exports the fd
   number and path in the environment (`src/fastproot.c:690-696`), then closes only its
   own copy after `fork` (`src/fastproot.c:811-812`).
-- Consumer: `load_config` prefers `pread(fd, sizeof(FpConfig), 0)`
-  (`src/loader.c:711-719`); on any failure it opens `FP_CFG_FILE` read-only with
-  `O_CLOEXEC` and reads the full size (`src/loader.c:720-733`).
+- Consumer: `load_config` tries `pread(fd, sizeof(FpConfig), 0)` first
+  (`src/loader.c:711-719`); it opens `FP_CFG_FILE` only when the fd is absent, is not a
+  valid number, or the pread is short (`src/loader.c:720-733`). A full-size fd read
+  with the wrong magic/version fails the load outright with `FP_EINVAL`
+  (`src/loader.c:736-738`); the file is not consulted.
 - Re-export: on every guest `execve`, the loader strips both variables from the guest
   environment (`src/loader.c:428-434`, `src/loader.c:955-961`) and re-adds them from
-  `g_cfg_fd`/`g_cfg_file` (`src/loader.c:439-445`). `g_cfg_fd` is only set when the
-  pread succeeded, so a process that lost the descriptor silently degrades to the file.
+  `g_cfg_fd`/`g_cfg_file` (`src/loader.c:439-445`). `g_cfg_fd` is set only when the
+  pread returned a full struct with valid magic (`src/loader.c:716-717`; the version is
+  checked later), so a process that lost the descriptor degrades to the file only on a
+  short/failed fd read.
 - Signal context: read-only; `g_cfg_fd`/`g_cfg_file` are statics written only by
   `load_config` at startup.
 - Survives exec: exactly as kernel fd + environment; not as process memory.
-- Visible to vfork child: yes (shared memory), but the fd table is *copied* at vfork
-  (no `CLONE_FILES`), so a child close does not affect the parent [I].
+- Visible to vfork child: yes (shared memory). The loader forwards the caller's clone
+  flags verbatim (`src/trap.c:1539`); a stock `vfork` carries no `CLONE_FILES`, so the
+  fd table is normally a copy, but `CLONE_FILES` is neither required nor cleared — if
+  the caller includes it, the child shares the fd table and a child close affects the
+  parent. Kernel semantics [I]; flag handling code-verified.
 - Invariants:
-  1. For any future exec of the loader, either the inherited fd is still valid or the
-     file still exists. If both are gone, the loader exits 126
-     (`src/loader.c:830-832`).
-  2. The descriptor is not authoritative: it is accepted on `magic`/`version`/size
-     alone (`src/loader.c:716`, `:736`), and its number can be recycled by the guest.
+  1. For any future exec of the loader, either the inherited fd yields a full,
+     magic-valid struct or the file is readable at full size. If neither holds, the
+     loader exits 126 (`src/loader.c:830-832`). A stale fd that produces a full-size
+     garbage struct is a hard failure, not a fallback (`src/loader.c:736-738`).
+  2. Validation is `magic`/`version`/size only (`src/loader.c:716`, `:736-737`); the
+     fd number can be recycled by the guest, and `g_cfg_fd` is retained on a full
+     pread with valid magic even before the version check.
   3. The file must not be unlinked while any descendant may still exec through the
      loader. The launcher satisfies this only for its direct child
      (`src/fastproot.c:814-818`); see hazard H6.
@@ -191,10 +209,13 @@ The loader has three state lifetimes, and most bugs come from confusing them:
   (`src/loader.c:824`). Used by the handler's "already-gated syscall" test
   (`src/trap.c:2495`) and svc-patch address filtering (`src/svc_patch.c:286`).
 - Gate page: mapped `MAP_FIXED_NOREPLACE` at `FP_GATE_ADDR`, filled from
-  `fp_gate_code`, its literal patched with `fp_preload_dispatch`, then made RX
-  (`src/loader.c:807-822`; code `src/loader_entry.S:26-36`). Preload reaches the same
-  second entry point at `FP_GATE_ADDR + 64` (`include/fp_config.h:10-11`,
-  `src/preload.c:10-16`).
+  `fp_gate_code`, then made RX (`src/loader.c:807-822`; code `src/loader_entry.S:26-36`).
+  It has two entry points with different semantics: offset 0 executes
+  `mov x8,x6; svc #0; ret` directly (no dispatch; used by `fp_sc*`), and offset
+  `FP_GATE_DISPATCH_OFF` (64) is a `ldr/br` slot whose literal is patched to
+  `fp_preload_dispatch` (`src/loader.c:817-818`, `include/fp_config.h:11`,
+  `src/loader_entry.S:31-35`). Preload enters the patched slot
+  (`src/preload.c:10-16`); the two entries are not interchangeable (see §4).
 - Writers: loader startup only. Readers: everything.
 - Signal context: read-only, yes.
 - Survives exec: no; re-mapped each exec.
@@ -363,9 +384,11 @@ use of the same slot):
   but `chroot` writes the virtual root, the cwd and `g_dirfd_safe` unconditionally
   (`src/trap.c:2310-2312`); the parent restores them from the snapshot after the child
   execs (`src/trap.c:1566-1569`).
-- Invariants: after startup, `g_state.guest_cwd` is mutated only by the seqlock writer;
-  the virtual root is never partially published. `fp_cwd_set` has **no** self-re-entry
-  escape (see H4).
+- Invariants: after startup, `g_state.guest_cwd` is mutated only by the seqlock writer.
+  `fp_virtual_root_set` normally publishes a complete slot under `g_vroot_wlock`, but
+  it deliberately bypasses the lock on provable self-re-entry and after the bounded
+  spin expires; that path may expose a torn publish (`src/path.c:205-230`, comment at
+  `:216-219`). `fp_cwd_set` has **no** self-re-entry escape (see H4).
 
 ### 3.13 vfork state: `g_vfork_active`, `g_proc_pid`, snapshot, altstack
 
@@ -450,16 +473,17 @@ use of the same slot):
 |---|---|---|---|---|
 | `fp_sigsys_handler` (`src/trap.c:2469`) | async signal (SA_SIGINFO, SA_NODEFER, SA_ONSTACK) | yes | guest altstack, or guest stack when the altstack is tight (`src/trap.c:2546-2564`) | all loader state, via `dispatch_syscall` |
 | `fp_svc_dispatch` (`src/trap.c:2443`) | normal call from a Tier B relay (`src/svc_patch.c:117-133`, `src/loader_entry.S:55-103`) | **no** | `stk->stack_pad` (`src/trap.c:2447-2451`) | all loader state |
-| `fp_preload_dispatch` (`src/trap.c:2461`) | normal call from the injected DSO through the gate page (`src/preload.c:10-16`) | **no** | guest stack | all loader state |
+| `fp_preload_dispatch` (`src/trap.c:2461`) | normal call into the gate's offset-64 dispatch slot from the injected DSO (`src/preload.c:10-16`, `src/loader_entry.S:31-35`) | **no** | guest stack | all loader state |
 | SIGSEGV | **not intercepted** | — | guest disposition | guest handler code only; it can re-enter dispatch with its own `svc` |
 | SIGCHLD | **not intercepted** | — | guest disposition | same |
 | vfork hooks | inside SIGSYS dispatch (clone) and on parent resume | yes | dispatch stack / guest stack | see 3.13 |
 
 Consequences of "no `ucontext`": the clone demotion test is `!uc`
-(`src/trap.c:1513`), so the Tier B and preload paths always take fork semantics for
-`CLONE_VM|CLONE_VFORK`. `clone` is not in the svc-patch set (`src/svc_patch.c:29-98`)
-and preload does not wrap it, so an ordinary libc `vfork` still arrives through SIGSYS
-with a `ucontext`; only a guest calling the gate page directly gets fork semantics.
+(`src/trap.c:1513`), so the Tier B path and the gate's offset-64 dispatch slot always
+take fork semantics for `CLONE_VM|CLONE_VFORK`. `clone` is not in the svc-patch set
+(`src/svc_patch.c:29-98`) and preload does not wrap it, so an ordinary libc `vfork`
+still arrives through SIGSYS with a `ucontext`. A guest calling the gate page's raw
+offset-0 entry executes its syscall directly and never reaches dispatch at all.
 
 SIGSEGV/SIGCHLD facts (verified by grep over `src/` and `include/`):
 
@@ -576,15 +600,30 @@ nest another dispatch before the outer one returns. With 128 slots the failure m
 a guest-visible `-ENOMEM` (`src/trap.c:1586-1587`), not corruption — but there is no
 diagnostic and no distinction from a real allocation failure.
 
-**H12. SIGSYS integrity depends on the guest not using the gate/svc directly.**
+**H12. SIGSYS integrity depends on the guest not using the raw gate entry.**
 `rt_sigprocmask`/`rt_sigaction` virtualization strips the SIGSYS bit
 (`src/trap.c:1337-1366`) so the guest cannot block or replace the interception
-mechanism. A direct call to the gate page bypasses dispatch entirely (gate IP is
-`SECCOMP_RET_ALLOW`, `src/fastproot.c:263-272`), so a trusted guest that calls
-`gate(..., rt_sigprocmask, mask-with-SIGSYS)` or installs its own kernel SIGSYS action
-disables translation for subsequent traced syscalls (which then fail `ENOSYS` under
-`RET_TRAP` [I]). This is consistent with the documented "not a security boundary"
-model, but it is a real state-integrity assumption.
+mechanism. Calling the gate's offset-64 dispatch slot is safe in that respect: it
+reaches `dispatch_syscall`, which performs the stripping. But the gate page's raw
+offset-0 entry (`mov x8,x6; svc #0; ret`, `src/loader_entry.S:27-29`) executes any
+syscall at the gate IP, which the launcher's filter allows
+(`src/fastproot.c:263-272`). A trusted guest that uses that entry for
+`rt_sigprocmask`/`rt_sigaction`, or for any traced nr, bypasses dispatch and can block
+or replace SIGSYS; subsequent traced syscalls then fail `ENOSYS` under `RET_TRAP` [I].
+This is consistent with the documented "not a security boundary" model, but it is a
+real state-integrity assumption.
+
+**H13. Non-directory dirfd is normalized lexically and escapes.** For a relative path
+with a dirfd, `fp_translate_path_stat` seeds the walker with the dirfd's own target
+(`src/path.c:914-944`) and then applies lexical `.`/`..` handling (`src/path.c:978-984`,
+`pop_component` at `:649-664`) without checking that the fd names a directory. Linux
+fails every relative lookup on a non-directory dirfd with `ENOTDIR` [I], but the loader
+drops `.` and pops `..` off the fd target: `openat(file_fd, "../sibling")` resolves
+against the regular file's parent and can open the sibling instead of failing.
+Required invariant: **a non-directory dirfd plus a leading `.`/`..` component must
+yield `ENOTDIR`**; the dirfd branch must verify the target is a directory before any
+lexical normalization. Confirmed bug; this document records the required contract and
+changes no code.
 
 ## 6. Proposed `FP_STRICT` debug assertions (not implemented)
 
@@ -595,8 +634,12 @@ they can run in the handler. Suggested guard: `#ifdef FP_STRICT`.
 ```c
 /* pool (trap.c) */
 _Static_assert(FP_SCRATCH_SLOTS > 2, "vfork needs stk+vs while nested");
-_Static_assert(offsetof(FpScratch, stack_pad) + sizeof(((FpScratch *)0)->stack_pad)
-               == sizeof(FpScratch), "stack_pad must be last");
+_Static_assert(offsetof(FpScratch, stack_pad) +
+               sizeof(((FpScratch *)0)->stack_pad) <= sizeof(FpScratch),
+               "stack_pad must fit");
+_Static_assert(sizeof(FpScratch) - (offsetof(FpScratch, stack_pad) +
+               sizeof(((FpScratch *)0)->stack_pad)) < __alignof__(FpScratch),
+               "only trailing padding after stack_pad");
 _Static_assert(sizeof(((FpScratch *)0)->guest2) >= sizeof(struct fp_vfork_hdr),
                "vfork header must fit guest2");
 /* acquire */  FP_ASSERT(s->in_use == 1); FP_ASSERT(in_pool(s));
@@ -614,8 +657,10 @@ _Static_assert(sizeof(((FpScratch *)0)->stack_pad) >= FP_ALTSTACK_FRAME_MIN,
 FP_ASSERT(blk_sz <= 16384);
 FP_ASSERT(blk_sz + 4096 <= sizeof(s->stack_pad));           /* frame + argv */
 
-/* cwd writer (path.c:162) */
-FP_ASSERT((__atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED) & 1U) == 0);
+/* cwd writer (path.c:162): an odd seq is normal cross-thread contention, so a bare
+ * even-seq assert would abort under load. Under FP_STRICT, record the writer tid next
+ * to g_cwd_seq and, while spinning on an odd seq, assert the owner is not the current
+ * tid; that catches the self-re-entry hang (H4) without false positives. */
 
 /* handler gate branch (trap.c:2495) */
 FP_ASSERT(g_cfg && g_cfg->magic == FP_MAGIC && g_cfg->version == FP_VERSION);
@@ -635,8 +680,8 @@ FP_ASSERT(hfd >= FP_FD_CACHE_MIN);
 /* release (path.c:576) */ FP_ASSERT(refs_after >= 0);
 ```
 
-The highest-value ones are the cwd-writer even-sequence check (catches H4 before the
-hang), the distinct-slot check (H11/vfork), and the startup identity set
+The highest-value ones are the writer-owner check (catches H4 before the hang), the
+distinct-slot check (H11/vfork), and the startup identity set
 (`g_gate_addr`/`g_page_size`/`g_fp_gate`).
 
 ## 7. Trust assumptions and unverified items
