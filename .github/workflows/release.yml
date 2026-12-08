@@ -25,6 +25,14 @@ jobs:
 
       # `make test` targets Termux ($PREFIX, /data/data/...); only run its
       # portable successor here: staged install + preflight + static smoke.
+      - name: Verify jniLibs payload
+        run: |
+          set -euo pipefail
+          ls bin/jnilibs/arm64-v8a/*.so | wc -l | grep -qx 3
+          for f in bin/jnilibs/arm64-v8a/*.so; do
+            file "$f" | grep -q 'ELF 64-bit LSB.*ARM aarch64' || { echo "not aarch64 ELF: $f" >&2; exit 1; }
+          done
+
       - name: Install to staging prefix
         run: make DESTDIR="$PWD/stage" PREFIX=/usr install
 

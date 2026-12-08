@@ -1,6 +1,10 @@
 #ifndef FP_SYS_H
 #define FP_SYS_H
 
+#if !defined(__aarch64__)
+#error "fastproot targets aarch64 Linux only; this build would produce a non-functional loader"
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdarg.h>
