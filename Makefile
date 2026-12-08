@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 BINDIR = $(DESTDIR)$(PREFIX)/bin
 LIBEXECDIR = $(DESTDIR)$(PREFIX)/libexec/fastproot
 CFLAGS ?= -O2 -Wall -Wextra -Iinclude
-LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only
+LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so

@@ -262,7 +262,53 @@ static int has_bind_children(const char *guest_dir) {
 #define FP_DIRFD_SAFE_SZ 1024
 static volatile uint32_t g_vdir_high_count = 0;
 static uint8_t g_dirfd_safe[FP_DIRFD_SAFE_SZ];
+static int g_proc_pid;
+static volatile uint32_t g_vfork_active;
 
+int fp_in_vfork_child(void) {
+    if (__atomic_load_n(&g_vfork_active, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    return (int)fp_sc0(FP_NR_getpid) != g_proc_pid;
+}
+
+/* A vfork child runs translated syscalls in the parent's mm (CLONE_VM), so
+ * chroot/setuid/prctl(dumpable) inside it would silently rewrite the frozen
+ * parent's state. Snapshot before clone, restore once the parent resumes (it
+ * is suspended for the child's whole life, so the restore is race-free).
+ * The snapshot lives in the vfork scratch slot's string fields; the child's
+ * alternate stack is the separate stack_pad span above them. */
+struct fp_vfork_hdr {
+    uint32_t id[8];
+    uint32_t umask;
+    uint8_t dumpable;
+    uint8_t pad[3];
+};
+
+static void vfork_snapshot(FpScratch *vs) {
+    struct fp_vfork_hdr *h = (struct fp_vfork_hdr *)(void *)vs->guest2;
+    h->id[0] = g_state.uid;   h->id[1] = g_state.euid;
+    h->id[2] = g_state.suid;  h->id[3] = g_state.fsuid;
+    h->id[4] = g_state.gid;   h->id[5] = g_state.egid;
+    h->id[6] = g_state.sgid;  h->id[7] = g_state.fsgid;
+    h->umask = g_state.umask;
+    h->dumpable = g_state.dumpable;
+    fp_virtual_root_get(vs->host1, FP_PATH_MAX);
+    fp_cwd_get(vs->guest1, FP_PATH_MAX);
+    fp_memcpy(vs->scratch, g_dirfd_safe, sizeof(g_dirfd_safe));
+}
+
+static void vfork_restore(const FpScratch *vs) {
+    const struct fp_vfork_hdr *h = (const struct fp_vfork_hdr *)(const void *)vs->guest2;
+    g_state.uid = h->id[0];   g_state.euid = h->id[1];
+    g_state.suid = h->id[2];  g_state.fsuid = h->id[3];
+    g_state.gid = h->id[4];   g_state.egid = h->id[5];
+    g_state.sgid = h->id[6];  g_state.fsgid = h->id[7];
+    g_state.umask = h->umask;
+    g_state.dumpable = h->dumpable;
+    fp_virtual_root_set(vs->host1);
+    fp_cwd_set(vs->guest1);
+    fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
+}
 static int is_clean_single_component(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '/') return 0;
     if (s[0] == '.' && (s[1] == '\0' || (s[1] == '.' && s[2] == '\0'))) return 0;
@@ -438,7 +484,7 @@ static void vdir_alias(int oldfd, int newfd) {
 /* Forget all guest bookkeeping for an fd number that now names a different
  * object (accepted, duplicated or SCM_RIGHTS-received descriptor). */
 static void guest_fd_forget(int fd) {
-    if (fd < 0) return;
+    if (fd < 0 || fp_in_vfork_child()) return;
     if (fd < FP_DIRFD_SAFE_SZ)
         __atomic_store_n(&g_dirfd_safe[fd], 0, __ATOMIC_RELAXED);
     vdir_clear(fd);
@@ -845,7 +891,7 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
     }
     if (res >= 0) {
         /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
-        if (is_tmpfile) return res;
+        if (is_tmpfile || fp_in_vfork_child()) return res;
         if (res < FP_DIRFD_SAFE_SZ)
             __atomic_store_n(&g_dirfd_safe[res],
                              (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
@@ -1002,7 +1048,8 @@ static long fake_fchown(long fd) {
     return fp_sc2(FP_NR_fstat, fd, (long)&st) == 0 ? 0 : -FP_EBADF;
 }
 
-static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                            struct fp_ucontext *uc) {
     switch (nr) {
     case FP_NR_open_tree:
         /* open_tree(..., 0) mints an O_PATH fd to a host namespace entry that
@@ -1038,17 +1085,20 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_close_range: {
         uint32_t c_first = (uint32_t)a0;
         uint32_t c_last = (uint32_t)a1;
-        if (c_last >= FP_FD_CACHE_MIN)
-            fp_dircache_drop_all_fds();
-        if (c_first <= c_last) {
-            for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
-                if ((uint32_t)i >= c_first && (uint32_t)i <= c_last)
-                    __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
-            }
-            for (int i = 0; i < FP_MAX_VDIRS; i++) {
-                int vfd = __atomic_load_n(&g_vdirs[i].fd, __ATOMIC_RELAXED);
-                if (vfd >= 0 && (uint32_t)vfd >= c_first && (uint32_t)vfd <= c_last)
-                    vdir_clear(vfd);
+        int in_vfork = fp_in_vfork_child();
+        if (!in_vfork) {
+            if (c_last >= FP_FD_CACHE_MIN)
+                fp_dircache_drop_all_fds();
+            if (c_first <= c_last) {
+                for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
+                    if ((uint32_t)i >= c_first && (uint32_t)i <= c_last)
+                        __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
+                }
+                for (int i = 0; i < FP_MAX_VDIRS; i++) {
+                    int vfd = __atomic_load_n(&g_vdirs[i].fd, __ATOMIC_RELAXED);
+                    if (vfd >= 0 && (uint32_t)vfd >= c_first && (uint32_t)vfd <= c_last)
+                        vdir_clear(vfd);
+                }
             }
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
@@ -1093,7 +1143,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_dup:
     case FP_NR_dup3: {
         long r = (nr == FP_NR_dup) ? fp_sc1(nr, a0) : fp_sc3(nr, a0, a1, a2);
-        if (r >= 0) {
+        if (r >= 0 && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
         }
@@ -1102,7 +1152,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
 
     case FP_NR_fcntl: {
         long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
-        if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC)) {
+        if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
         }
@@ -1232,24 +1282,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return r;
     }
 
-    case FP_NR_getcwd: {
-        char *buf = (char *)a0;
-        size_t size = (size_t)a1;
-        if (!buf) return -FP_EFAULT;
-        char cwd[FP_PATH_MAX], out[FP_PATH_MAX];
-        fp_cwd_get(cwd, sizeof(cwd));
-        fp_vroot_strip(cwd, out, sizeof(out));
-        size_t len = fp_strlen(out) + 1;
-        if (size < len) return -FP_ERANGE;
-        fp_memcpy(buf, out, len);
-        return (long)len;
-    }
 
     case FP_NR_openat: {
         int dfd = (int)a0;
         const char *upath = (const char *)a1;
         int fl = (int)a2;
         if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+            !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             !(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
             ((fl & FP_O_TMPFILE) != FP_O_TMPFILE) &&
@@ -1271,6 +1310,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int dfd = (int)a0;
         const char *upath = (const char *)a1;
         if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+            !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath)) {
             long r = fp_sc4(FP_NR_newfstatat, dfd, a1, a2, a3 | FP_AT_SYMLINK_NOFOLLOW);
@@ -1296,6 +1336,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const char *upath = (const char *)a1;
         int fl = (int)a2;
         if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+            !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath)) {
             long r = fp_sc5(FP_NR_statx, dfd, a1, fl | FP_AT_SYMLINK_NOFOLLOW, a3, a4);
@@ -1316,17 +1357,77 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         break;
     }
     case FP_NR_clone: {
-        long r = fp_sc5(FP_NR_clone, a0, a1, a2, a3, a4);
-        if (r == 0 && !(a0 & FP_CLONE_VM)) {
-            __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_sigact_lock, 0U, __ATOMIC_RELEASE);
-            fp_locks_reset_after_fork();
-            for (int i = 0; i < FP_MAX_VDIRS; i++)
-                __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-            if (g_scratch_pool) {
-                for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
-                    __atomic_store_n(&g_scratch_pool[i].in_use, 0U, __ATOMIC_RELEASE);
+        long cflags = a0;
+        int is_vfork = ((cflags & (FP_CLONE_VM | FP_CLONE_VFORK)) == (FP_CLONE_VM | FP_CLONE_VFORK)) &&
+                       !(cflags & FP_CLONE_THREAD);
+        FpScratch *vs = is_vfork ? fp_scratch_acquire() : NULL;
+        /* A vfork child resumes on the caller's stack, below the frozen
+         * parent's frame. That is only safe when the parent's kernel frame
+         * sits on an alternate stack big enough for our handler; without one
+         * (SS_DISABLE, < 16 KiB, or no scratch slot) the child would clobber
+         * the parent's resume state. fork() is a conforming vfork()
+         * implementation, so fall back to it. */
+        if (is_vfork && (!vs || !uc || uc->uc_stack.ss_size < 24576)) {
+            cflags &= ~(long)(FP_CLONE_VM | FP_CLONE_VFORK);
+            if (vs) fp_scratch_release(vs);
+            vs = NULL;
+            is_vfork = 0;
+        }
+        int is_clone_vm = (cflags & FP_CLONE_VM) != 0;
+        void *saved_sp = NULL;
+        size_t saved_size = 0;
+        int saved_flags = 0;
+        if (is_vfork) {
+            __atomic_add_fetch(&g_vfork_active, 1U, __ATOMIC_SEQ_CST);
+            vfork_snapshot(vs);
+            /* aarch64 rt_sigreturn re-installs uc_stack, so point it at a
+             * child-private altstack before the vfork child returns.
+             * Otherwise the child's later SIGSYS frames overwrite the
+             * blocked parent's sigframe on the shared gsignal stack and
+             * the parent resumes at the child's pc. The parent restores
+             * uc_stack once clone returns (after the child execs). */
+            saved_sp = uc->uc_stack.ss_sp;
+            saved_flags = uc->uc_stack.ss_flags;
+            saved_size = uc->uc_stack.ss_size;
+            uc->uc_stack.ss_sp = vs->stack_pad;
+            uc->uc_stack.ss_flags = 0;
+            uc->uc_stack.ss_size = sizeof(vs->stack_pad);
+        }
+        long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
+        if (r == 0) {
+            if (!is_vfork && is_clone_vm && !(cflags & FP_CLONE_SIGHAND)) {
+                /* No vfork handshake carries uc_stack: keep this clone child
+                 * off the parent's shared altstack. */
+                struct fp_k_sigaction sa;
+                fp_memset(&sa, 0, sizeof(sa));
+                sa.sa_handler_fn = (void *)fp_sigsys_handler;
+                sa.sa_flags = FP_SA_SIGINFO | FP_SA_NODEFER | FP_SA_RESTORER;
+                sa.sa_restorer = (void *)fp_rt_sigreturn_trampoline;
+                fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&sa, 0, 8);
             }
+            if (!(cflags & FP_CLONE_VM)) {
+                g_proc_pid = (int)fp_sc0(FP_NR_getpid);
+                __atomic_store_n(&g_vfork_active, 0U, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_sigact_lock, 0U, __ATOMIC_RELEASE);
+                fp_locks_reset_after_fork();
+                for (int i = 0; i < FP_MAX_VDIRS; i++)
+                    __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+                if (g_scratch_pool) {
+                    for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
+                        __atomic_store_n(&g_scratch_pool[i].in_use, 0U, __ATOMIC_RELEASE);
+                }
+            }
+        } else {
+            if (is_vfork) {
+                uc->uc_stack.ss_sp = saved_sp;
+                uc->uc_stack.ss_flags = saved_flags;
+                uc->uc_stack.ss_size = saved_size;
+                vfork_restore(vs);
+                __atomic_sub_fetch(&g_vfork_active, 1U, __ATOMIC_SEQ_CST);
+            }
+            if (vs)
+                fp_scratch_release(vs);
         }
         return r;
     }
@@ -1346,6 +1447,18 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     int special = FP_SPECIAL_NONE;
 
     switch (nr) {
+    case FP_NR_getcwd: {
+        char *buf = (char *)a0;
+        size_t size = (size_t)a1;
+        if (!buf) { res = -FP_EFAULT; break; }
+        fp_cwd_get(s->host1, FP_PATH_MAX);
+        fp_vroot_strip(s->host1, s->guest1, FP_PATH_MAX);
+        size_t len = fp_strlen(s->guest1) + 1;
+        if (size < len) { res = -FP_ERANGE; break; }
+        fp_memcpy(buf, s->guest1, len);
+        res = (long)len;
+        break;
+    }
     case FP_NR_openat: {
         const char *upath = (const char *)a1;
         int fl = (int)a2;
@@ -1585,9 +1698,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, 0, s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
         if (special == FP_SPECIAL_PROC_EXE) {
-            char exe[FP_PATH_MAX];
-            fp_vroot_strip(g_state.guest_exe, exe, sizeof(exe));
-            res = write_readlink_str(exe, (char *)a2, (size_t)a3);
+            fp_vroot_strip(g_state.guest_exe, s->host1, FP_PATH_MAX);
+            res = write_readlink_str(s->host1, (char *)a2, (size_t)a3);
             break;
         }
         if (special == FP_SPECIAL_PROC_ROOT) {
@@ -1595,10 +1707,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             break;
         }
         if (special == FP_SPECIAL_PROC_CWD) {
-            char cwd[FP_PATH_MAX];
             fp_cwd_get(s->scratch, FP_PATH_MAX);
-            fp_vroot_strip(s->scratch, cwd, sizeof(cwd));
-            res = write_readlink_str(cwd, (char *)a2, (size_t)a3);
+            fp_vroot_strip(s->scratch, s->host1, FP_PATH_MAX);
+            res = write_readlink_str(s->host1, (char *)a2, (size_t)a3);
             break;
         }
         if (special == FP_SPECIAL_PROC_FD) {
@@ -1941,7 +2052,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
         long cr = fp_sc1(FP_NR_chdir, (long)host);
         if (cr < 0) { res = cr; break; }
-        fp_cwd_set(s->guest1);
+        if (!fp_in_vfork_child()) fp_cwd_set(s->guest1);
         res = 0;
         break;
     }
@@ -1952,7 +2063,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX)) {
             long cr = fp_sc1(FP_NR_fchdir, a0);
             if (cr < 0) { res = cr; break; }
-            fp_cwd_set(s->guest1);
+            if (!fp_in_vfork_child()) fp_cwd_set(s->guest1);
             res = 0;
             break;
         }
@@ -1980,7 +2091,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (!g) { res = -FP_EACCES; break; }
         long cr = fp_sc1(FP_NR_fchdir, a0);
         if (cr < 0) { res = cr; break; }
-        fp_cwd_set(g);
+        if (!fp_in_vfork_child()) fp_cwd_set(g);
         res = 0;
         break;
     }
@@ -2100,15 +2211,46 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     return res;
 }
 
+long fp_dispatch_raw(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5, NULL);
+}
+
+long fp_dispatch_raw_uc(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                        struct fp_ucontext *uc) {
+    return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5, uc);
+}
+
+extern long fp_dispatch_on_stack(long nr, long a0, long a1, long a2,
+                                 long a3, long a4, long a5, uintptr_t new_sp);
+extern long fp_dispatch_on_stack_uc(long nr, long a0, long a1, long a2,
+                                    long a3, long a4, long a5,
+                                    uintptr_t new_sp, struct fp_ucontext *uc);
+/* A vfork child returns from its clone while the frozen parent still sleeps
+ * inside fp_sc5 on the dispatch stack; the child must not release it. */
+static int dispatch_child_keeps_stack(uint64_t flags, long r) {
+    return r == 0 && (flags & FP_CLONE_VFORK) && !(flags & FP_CLONE_THREAD);
+}
+
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
     (void)resume_pc;
+    FpScratch *stk = fp_scratch_acquire();
+    if (stk) {
+        uintptr_t new_sp = ((uintptr_t)(stk->stack_pad + sizeof(stk->stack_pad))) & ~15ULL;
+        long r = fp_dispatch_on_stack((long)regs[8],
+                                      (long)regs[0], (long)regs[1], (long)regs[2],
+                                      (long)regs[3], (long)regs[4], (long)regs[5],
+                                      new_sp);
+        if (!((long)regs[8] == FP_NR_clone && dispatch_child_keeps_stack(regs[0], r)))
+            fp_scratch_release(stk);
+        return r;
+    }
     return dispatch_syscall((long)regs[8],
                             (long)regs[0], (long)regs[1], (long)regs[2],
-                            (long)regs[3], (long)regs[4], (long)regs[5]);
+                            (long)regs[3], (long)regs[4], (long)regs[5], NULL);
 }
 
 long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
-    return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5);
+    return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5, NULL);
 }
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;
@@ -2176,17 +2318,39 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         uc->regs[0] = 0;
         return;
     }
-    long r = dispatch_syscall(nr,
-                              (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
-                              (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5]);
+    /* Normally dispatch stays on the guest alternate stack: while sp is inside
+     * it the kernel refuses to reuse it for a nested signal, so our SIGSYS
+     * frame survives. A guest altstack smaller than our peak (an ~8 KiB
+     * SIGSTKSZ crash handler) cannot hold the dispatch, so disable it for this
+     * call and run on the interrupted guest stack instead; rt_sigreturn then
+     * reinstalls uc_stack from the saved frame. */
+    long r;
+    int tight_altstack = uc->uc_stack.ss_size >= 4096 &&
+                         uc->uc_stack.ss_size < 24576;
+    if (tight_altstack) {
+        struct fp_stack_t off;
+        fp_memset(&off, 0, sizeof(off));
+        off.ss_flags = FP_SS_DISABLE;
+        fp_sc2(FP_NR_sigaltstack, (long)&off, 0);
+        uintptr_t gsp = (uintptr_t)uc->sp & ~(uintptr_t)15;
+        r = fp_dispatch_on_stack_uc(nr,
+                                    (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
+                                    (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5],
+                                    gsp, uc);
+    } else {
+        r = dispatch_syscall(nr,
+                             (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
+                             (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5], uc);
+    }
     uc->regs[0] = (uint64_t)r;
 }
 
 void fp_trap_init(void) {
+    g_proc_pid = (int)fp_sc0(FP_NR_getpid);
     struct fp_k_sigaction sa;
     fp_memset(&sa, 0, sizeof(sa));
     sa.sa_handler_fn = (void *)fp_sigsys_handler;
-    sa.sa_flags = FP_SA_SIGINFO | FP_SA_NODEFER | FP_SA_RESTORER;
+    sa.sa_flags = FP_SA_SIGINFO | FP_SA_NODEFER | FP_SA_RESTORER | FP_SA_ONSTACK;
     sa.sa_restorer = (void *)fp_rt_sigreturn_trampoline;
     sa.sa_mask = 0;
     fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&sa, 0, 8);

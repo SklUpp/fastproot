@@ -308,10 +308,9 @@ static int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
     }
-    /* Early clone check (8 insns): trap only fork-like clone (child_stack == 0,
-     * both words) to reset post-fork locks.  clone() with any explicit stack,
-     * high or low, must stay native: the kernel switches the child's SP itself,
-     * which an emulated return through the SIGSYS handler cannot reproduce. */
+    /* Early clone check (8 insns): trap fork/vfork (!(flags & CLONE_THREAD) &&
+     * child_stack == 0, both words) so post-fork/vfork state is isolated.
+     * clone() with CLONE_THREAD or any explicit stack stays native. */
     {
         int to_allow_from_js = 5 + early_fcntl_insns + n_traced + prctl_insns;
         int to_allow_from_hi = 3 + early_fcntl_insns + n_traced + prctl_insns;
@@ -319,7 +318,7 @@ static int install_seccomp(const FpConfig *cfg) {
         int to_gate = early_fcntl_insns + n_traced + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_clone);                    /* 0 */
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));     /* 1 */
-        bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, (uint8_t)to_allow_from_js, 0, FP_CLONE_VM);     /* 2 */
+        bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, (uint8_t)to_allow_from_js, 0, FP_CLONE_THREAD); /* 2 */
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]) + 4); /* 3 */
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, (uint8_t)to_allow_from_hi, 0);       /* 4 */
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));     /* 5 */

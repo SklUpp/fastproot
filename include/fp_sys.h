@@ -57,6 +57,7 @@
 #define FP_NR_get_robust_list   100
 #define FP_NR_unshare           97
 #define FP_NR_clock_gettime     113
+#define FP_NR_sigaltstack       132
 #define FP_NR_rt_sigaction      134
 #define FP_NR_rt_sigprocmask    135
 #define FP_NR_rt_sigreturn      139
@@ -98,6 +99,11 @@
 #define FP_NR_munmap            215
 #define FP_NR_clone             220
 #define FP_CLONE_VM             0x00000100UL
+#define FP_CLONE_FS             0x00000200UL
+#define FP_CLONE_FILES          0x00000400UL
+#define FP_CLONE_SIGHAND        0x00000800UL
+#define FP_CLONE_VFORK          0x00004000UL
+#define FP_CLONE_THREAD         0x00010000UL
 #define FP_NR_execve            221
 #define FP_NR_mmap              222
 #define FP_NR_mprotect          226
@@ -190,7 +196,9 @@
 #define FP_SIG_SETMASK  2
 #define FP_SA_SIGINFO   0x00000004UL
 #define FP_SA_RESTORER  0x04000000UL
+#define FP_SA_ONSTACK   0x08000000UL
 #define FP_SA_NODEFER   0x40000000UL
+#define FP_SS_DISABLE   2
 #define FP_SYS_SECCOMP  1
 
 #define FP_S_IFMT       0170000
@@ -319,6 +327,12 @@ struct fp_ucontext {
 _Static_assert(offsetof(struct fp_ucontext, regs) == 184, "ucontext regs offset");
 _Static_assert(offsetof(struct fp_ucontext, pc) == 440, "ucontext pc offset");
 
+struct fp_stack_t {
+    void  *ss_sp;
+    int    ss_flags;
+    int    pad;
+    size_t ss_size;
+};
 struct fp_linux_dirent64 {
     uint64_t d_ino;
     int64_t  d_off;

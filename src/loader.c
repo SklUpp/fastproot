@@ -112,6 +112,37 @@ static const char *find_env_val(char *const envp[], const char *key) {
 }
 
 /* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
+__attribute__((noinline))
+static int search_path_exec(const char *user_path, char *const envp[], int follow,
+                            char *cur_host, char *cur_guest, FpScratch *s) {
+    const char *path_env = find_env_val(envp, "PATH");
+    if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
+    const char *p = path_env;
+    while (*p) {
+        const char *col = fp_strchr(p, ':');
+        size_t dlen = col ? (size_t)(col - p) : fp_strlen(p);
+        if (dlen > 0 && dlen + 1 + fp_strlen(user_path) < FP_PATH_MAX) {
+            char cand[FP_PATH_MAX];
+            fp_memcpy(cand, p, dlen);
+            cand[dlen] = '/';
+            fp_strcpy(cand + dlen + 1, user_path);
+            if (fp_translate_path(FP_AT_FDCWD, cand, follow, cur_host, cur_guest, NULL, s) == 0) {
+                struct fp_stat st;
+                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st,
+                           follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                    FP_S_ISREG(st.st_mode) &&
+                    fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */) == 0) {
+                    return 0;
+                }
+            }
+        }
+        if (!col) break;
+        p = col + 1;
+    }
+    return -FP_ENOENT;
+}
+
+__attribute__((noinline))
 static int resolve_exec_target(const char *user_path, int dirfd, int search_path,
                                char *const orig_argv[], char *const envp[],
                                char *guest_out, char *host_out, int follow,
@@ -125,36 +156,8 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
     *consume_argv0 = 0;
 
     if (search_path && user_path[0] != '/' && fp_strchr(user_path, '/') == NULL && dirfd == FP_AT_FDCWD) {
-        const char *path_env = find_env_val(envp, "PATH");
-        if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
-        int found = 0;
-        const char *p = path_env;
-        while (*p) {
-            const char *col = fp_strchr(p, ':');
-            size_t dlen = col ? (size_t)(col - p) : fp_strlen(p);
-            if (dlen > 0 && dlen + 1 + fp_strlen(user_path) < FP_PATH_MAX) {
-                /* Dedicated stack buffer: fp_translate_path reuses every
-                 * FpScratch field, so s->scratch2 would be clobbered before
-                 * it is read for relative PATH entries (e.g. PATH=.). */
-                char cand[FP_PATH_MAX];
-                fp_memcpy(cand, p, dlen);
-                cand[dlen] = '/';
-                fp_strcpy(cand + dlen + 1, user_path);
-                if (fp_translate_path(FP_AT_FDCWD, cand, follow, cur_host, cur_guest, NULL, s) == 0) {
-                    struct fp_stat st;
-                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st,
-                               follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                        FP_S_ISREG(st.st_mode) &&
-                        fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */) == 0) {
-                        found = 1;
-                        break;
-                    }
-                }
-            }
-            if (!col) break;
-            p = col + 1;
-        }
-        if (!found) return -FP_ENOENT;
+        int rc = search_path_exec(user_path, envp, follow, cur_host, cur_guest, s);
+        if (rc < 0) return rc;
     } else {
         int rc = fp_translate_path(dirfd, user_path, follow, cur_host, cur_guest, NULL, s);
         if (rc < 0) return rc;
@@ -313,87 +316,59 @@ static int add_internal_env(char **new_envp, int ne_cap, int *ne,
     return 0;
 }
 
-long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
-                        int dirfd, int flags) {
-    FpScratch *s = fp_scratch_acquire();
-    if (!s) return -FP_ENOMEM;
-
-    int argc_orig = 0;
-    while (argv && argv[argc_orig]) argc_orig++;
-    int envc_orig = 0;
-    while (envp && envp[envc_orig]) envc_orig++;
-
-    /* argv/envp arrays live on the handler stack: a vfork/posix_spawn child
-     * shares the parent's mm, so an anonymous mapping here would leak one VMA
-     * into the long-lived parent on every successful spawn. */
-    __attribute__((aligned(16))) char blk[24576];
+__attribute__((noinline))
+static long exec_build_and_run(char *const argv[], char *const envp[],
+                               int argc_orig, int envc_orig,
+                               const char *exec_guest, const char *cur_vroot,
+                               char *shebang_prefix[], int shebang_cnt, int consume_argv0,
+                               const char *cwd_buf, FpScratch *s) {
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
-    if (ptrs_bytes + (FP_PATH_MAX / 2) > sizeof(blk)) {
-        fp_scratch_release(s);
-        return -FP_E2BIG;
-    }
-    char **new_argv = (char **)blk;
-    char **new_envp = new_argv + (argc_orig + 24);
-    /* Slots reserved for new_envp by ptrs_bytes: envp the caller passed minus
-     * filtered entries + up to 6 internal vars + NULL fits within 24 spare. */
-    int ne_cap = envc_orig + 24;
-    char *str_pool  = blk + ptrs_bytes;
-    size_t pool_cap = sizeof(blk) - ptrs_bytes;
-
-    if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
-        char fdlink[48];
-        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
-        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
-                        (long)s->scratch, FP_PATH_MAX - 1);
-        if (n < 0) { fp_scratch_release(s); return n; }
-        s->scratch[n] = '\0';
-        if (fp_detranslate_path(s->scratch, s->guest2) < 0)
-            fp_strcpy(s->guest2, s->scratch);
-        /* blk is free until the argv/envp arrays are built; keep the resolved
-         * path there because fp_translate_path reuses every scratch field. */
-        fp_strcpy(blk, s->guest2);
-        user_path = blk;
-        dirfd = FP_AT_FDCWD;
-    }
-
-    char *shebang_prefix[16];
-    int shebang_cnt = 0;
-    int consume_argv0 = 0;
-    int search_path = (find_env_val(envp, "__FP_EXE") == NULL) && (g_state.guest_exe[0] == '\0');
-    int rc = resolve_exec_target(user_path, dirfd, search_path, argv, envp,
-                                 s->guest2, s->host2,
-                                 !(flags & FP_AT_SYMLINK_NOFOLLOW),
-                                 shebang_prefix, &shebang_cnt, &consume_argv0,
-                                 str_pool, pool_cap / 2, s);
-    if (rc < 0) {
-        fp_scratch_release(s);
-        return rc;
-    }
-    size_t pool_off = pool_cap / 2;
-
-    fp_virtual_root_get(s->host2, FP_PATH_MAX);
-    const char *cur_vroot = s->host2;
-    const char *exec_guest = s->guest2;
-    if (cur_vroot[1] != '\0') {
-        size_t vl = fp_strlen(cur_vroot);
-        if (fp_strncmp(exec_guest, cur_vroot, vl) == 0 &&
-            (exec_guest[vl] == '/' || exec_guest[vl] == '\0'))
-            exec_guest = (exec_guest[vl] == '\0') ? "/" : exec_guest + vl;
-    }
-
-    /* s is released before execve: argv/envp must not reference it. */
+    size_t shebang_bytes = 0;
+    for (int i = 0; i < shebang_cnt; i++)
+        shebang_bytes += fp_strlen(shebang_prefix[i]) + 1;
     size_t exec_guest_len = fp_strlen(exec_guest) + 1;
-    if (pool_off + exec_guest_len > pool_cap) {
+    size_t cwd_len = fp_strlen(cwd_buf);
+    size_t vroot_len = (cur_vroot[1] != '\0') ? fp_strlen(cur_vroot) : 0;
+    size_t str_need = exec_guest_len + shebang_bytes + cwd_len + vroot_len
+                      /* second exec path copy for __FP_EXE=, plus the
+                       * FP_CFG_FD/FP_CFG_FILE/__FP_IDS entries and prefixes */
+                      + exec_guest_len + fp_strlen(g_cfg_file) + 384;
+    size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
+    /* The block must live on the stack: execve() reads argv/envp after the
+     * scratch slot is released (a slot could be reused by another thread
+     * mid-exec). The cap keeps the SIGSYS handler inside a 32 KiB gsignal
+     * altstack; guests with a smaller altstack dispatch on their own stack. */
+    if (blk_sz > 16384) {
         fp_scratch_release(s);
         return -FP_E2BIG;
     }
+    char blk[blk_sz];
+    char **new_argv = (char **)(((uintptr_t)blk + 15) & ~(uintptr_t)15);
+    size_t align_adj = (size_t)((char *)new_argv - blk);
+    if (align_adj + ptrs_bytes + str_need > blk_sz) {
+        fp_scratch_release(s);
+        return -FP_E2BIG;
+    }
+    char **new_envp = new_argv + (argc_orig + 24);
+    int ne_cap = envc_orig + 24;
+    char *str_pool  = (char *)new_argv + ptrs_bytes;
+    size_t pool_cap = blk_sz - align_adj - ptrs_bytes;
+    size_t pool_off = 0;
+
     fp_memcpy(str_pool + pool_off, exec_guest, exec_guest_len);
-    exec_guest = str_pool + pool_off;
+    const char *exec_guest_copy = str_pool + pool_off;
     pool_off += exec_guest_len;
+
+    for (int i = 0; i < shebang_cnt; i++) {
+        size_t sl = fp_strlen(shebang_prefix[i]) + 1;
+        fp_memcpy(str_pool + pool_off, shebang_prefix[i], sl);
+        shebang_prefix[i] = str_pool + pool_off;
+        pool_off += sl;
+    }
 
     int na = 0;
     new_argv[na++] = g_cfg->loader_path;
-    new_argv[na++] = (char *)exec_guest;
+    new_argv[na++] = (char *)exec_guest_copy;
     if (shebang_cnt > 0) {
         for (int i = 0; i < shebang_cnt; i++)
             new_argv[na++] = shebang_prefix[i];
@@ -403,7 +378,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         for (int i = 0; i < argc_orig; i++)
             new_argv[na++] = argv[i];
     } else {
-        new_argv[na++] = (char *)exec_guest;
+        new_argv[na++] = (char *)exec_guest_copy;
     }
     new_argv[na] = NULL;
 
@@ -428,13 +403,12 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     if (!erc && g_cfg_file[0])
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "FP_CFG_FILE=%s", g_cfg_file);
-    fp_cwd_get(s->scratch2, FP_PATH_MAX);
     if (!erc)
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
-                               "__FP_EXE=%s", exec_guest);
+                               "__FP_EXE=%s", exec_guest_copy);
     if (!erc)
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
-                               "__FP_CWD=%s", s->scratch2);
+                               "__FP_CWD=%s", cwd_buf);
     if (!erc && cur_vroot[1] != '\0')
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_ROOT=%s", cur_vroot);
@@ -452,8 +426,67 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     /* The slot is not referenced by argv/envp: release it before execve so a
      * successful exec (which never returns) cannot leak it in a shared mm. */
     fp_scratch_release(s);
-    long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
-    return er;
+    return fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
+}
+
+long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
+                        int dirfd, int flags) {
+    FpScratch *s = fp_scratch_acquire();
+    if (!s) return -FP_ENOMEM;
+
+    int argc_orig = 0;
+    while (argv && argv[argc_orig]) argc_orig++;
+    int envc_orig = 0;
+    while (envp && envp[envc_orig]) envc_orig++;
+
+    char *arg_pool = s->stack_pad;
+    size_t arg_pool_sz = sizeof(s->stack_pad);
+    if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
+        char fdlink[48];
+        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                        (long)s->scratch, FP_PATH_MAX - 1);
+        if (n < 0) { fp_scratch_release(s); return n; }
+        s->scratch[n] = '\0';
+        if (fp_detranslate_path(s->scratch, s->guest2) < 0)
+            fp_strcpy(s->guest2, s->scratch);
+        size_t glen = fp_strlen(s->guest2) + 1;
+        if (glen >= arg_pool_sz) { fp_scratch_release(s); return -FP_ENAMETOOLONG; }
+        fp_memcpy(s->stack_pad, s->guest2, glen);
+        user_path = s->stack_pad;
+        arg_pool = s->stack_pad + glen;
+        arg_pool_sz -= glen;
+        dirfd = FP_AT_FDCWD;
+    }
+
+    char *shebang_prefix[16];
+    int shebang_cnt = 0;
+    int consume_argv0 = 0;
+    int search_path = (find_env_val(envp, "__FP_EXE") == NULL) && (g_state.guest_exe[0] == '\0');
+    int rc = resolve_exec_target(user_path, dirfd, search_path, argv, envp,
+                                 s->guest2, s->host2,
+                                 !(flags & FP_AT_SYMLINK_NOFOLLOW),
+                                 shebang_prefix, &shebang_cnt, &consume_argv0,
+                                 arg_pool, arg_pool_sz, s);
+    if (rc < 0) {
+        fp_scratch_release(s);
+        return rc;
+    }
+
+    fp_virtual_root_get(s->host2, FP_PATH_MAX);
+    const char *cur_vroot = s->host2;
+    const char *exec_guest = s->guest2;
+    if (cur_vroot[1] != '\0') {
+        size_t vl = fp_strlen(cur_vroot);
+        if (fp_strncmp(exec_guest, cur_vroot, vl) == 0 &&
+            (exec_guest[vl] == '/' || exec_guest[vl] == '\0'))
+            exec_guest = (exec_guest[vl] == '\0') ? "/" : exec_guest + vl;
+    }
+    fp_cwd_get(s->scratch2, FP_PATH_MAX);
+    return exec_build_and_run(argv, envp, argc_orig, envc_orig,
+                              exec_guest, cur_vroot,
+                              shebang_prefix, shebang_cnt, consume_argv0,
+                              s->scratch2, s);
 }
 
 typedef struct {

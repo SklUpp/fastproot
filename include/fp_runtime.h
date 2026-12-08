@@ -14,12 +14,14 @@
 typedef struct {
     volatile uint32_t in_use;
     uint32_t pad;
+    uint64_t pad2;
     char host1[FP_PATH_MAX];
     char guest1[FP_PATH_MAX];
     char host2[FP_PATH_MAX];
     char guest2[FP_PATH_MAX];
     char scratch[FP_PATH_MAX];
     char scratch2[FP_PATH_MAX];
+    char stack_pad[32768];
 } FpScratch;
 
 extern FpConfig *g_cfg;
@@ -64,6 +66,7 @@ int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
+int fp_in_vfork_child(void);
 /* Trap & dispatch (trap.c) */
 void fp_trap_init(void);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);

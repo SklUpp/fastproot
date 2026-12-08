@@ -101,3 +101,40 @@ fp_svc_entry:
     add     sp, sp, #256
     br      x16
 .size fp_svc_entry, .-fp_svc_entry
+
+.p2align 4
+.global fp_dispatch_on_stack
+.type fp_dispatch_on_stack, %function
+fp_dispatch_on_stack:
+    /* x0..x6 = nr, a0..a5; x7 = new_sp (16-byte aligned) */
+    stp     x29, x30, [sp, #-32]!
+    str     x19, [sp, #16]
+    mov     x29, sp
+    mov     x19, sp
+    mov     sp, x7
+    bl      fp_dispatch_raw
+    mov     sp, x19
+    ldr     x19, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+.size fp_dispatch_on_stack, .-fp_dispatch_on_stack
+
+.p2align 4
+.global fp_dispatch_on_stack_uc
+.type fp_dispatch_on_stack_uc, %function
+fp_dispatch_on_stack_uc:
+    /* x0..x6 = nr, a0..a5; x7 = new_sp; [sp] = ucontext (9th argument).
+     * fp_dispatch_raw_uc takes 8 arguments, so ucontext goes in x7. */
+    ldr     x8, [sp]
+    stp     x29, x30, [sp, #-32]!
+    str     x19, [sp, #16]
+    mov     x29, sp
+    mov     x19, sp
+    mov     sp, x7
+    mov     x7, x8
+    bl      fp_dispatch_raw_uc
+    mov     sp, x19
+    ldr     x19, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+.size fp_dispatch_on_stack_uc, .-fp_dispatch_on_stack_uc

@@ -116,7 +116,29 @@ void fp_locks_reset_after_fork(void) {
  * copied instead of hanging the guest. */
 #define FP_SEQ_SPIN 4096
 
+__attribute__((noinline))
+static int vfork_cwd_get(char *out, size_t out_sz) {
+    FpScratch *s = fp_scratch_acquire();
+    if (!s) return 0;
+    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/cwd",
+                    (long)s->host1, FP_PATH_MAX - 1);
+    int ok = 0;
+    if (n > 0) {
+        s->host1[n] = '\0';
+        if (fp_detranslate_path(s->host1, s->guest1) == 0) {
+            size_t len = fp_strnlen(s->guest1, out_sz - 1);
+            fp_memcpy(out, s->guest1, len);
+            out[len] = '\0';
+            ok = 1;
+        }
+    }
+    fp_scratch_release(s);
+    return ok;
+}
+
 void fp_cwd_get(char *out, size_t out_sz) {
+    if (fp_in_vfork_child() && vfork_cwd_get(out, out_sz))
+        return;
     for (int spins = 0;; spins++) {
         uint32_t s1 = __atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE);
         if (s1 & 1U) {
@@ -152,6 +174,11 @@ void fp_cwd_set(const char *cwd) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
     fp_strcpy(g_state.guest_cwd, cwd);
     __atomic_store_n(&g_cwd_seq, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+}
+
+static int fp_vroot_is_root(void) {
+    uint32_t idx = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
+    return g_vroot_slot[idx][1] == '\0';
 }
 
 void fp_virtual_root_get(char *out, size_t out_sz) {
@@ -304,6 +331,21 @@ static int is_guest_dev_shm(const char *p) {
     return fp_strncmp(p, "/dev/shm", 8) == 0 && (p[8] == '\0' || p[8] == '/');
 }
 
+__attribute__((noinline))
+static int probe_host_shm(const char *guest_path, const char *host_out, size_t glen) {
+    struct fp_stat st;
+    if (fp_strcmp(guest_path, "/dev/shm") == 0) {
+        return (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host_out, (long)&st, 0) == 0 &&
+                FP_S_ISDIR(st.st_mode)) ? 1 : 0;
+    }
+    char base[FP_PATH_MAX];
+    size_t cut = fp_strlen(host_out) - (glen - 8);
+    if (cut >= sizeof(base)) cut = sizeof(base) - 1;
+    fp_memcpy(base, host_out, cut);
+    base[cut] = '\0';
+    return (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)base, (long)&st, 0) == 0 &&
+            FP_S_ISDIR(st.st_mode)) ? 1 : 0;
+}
 int fp_guest_to_host(const char *guest_path, char *host_out) {
     size_t glen = fp_strlen(guest_path);
     uint32_t matched_glen = 0;
@@ -341,18 +383,7 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
         is_guest_dev_shm(guest_path)) {
         int ok = __atomic_load_n(&g_host_shm_ok, __ATOMIC_RELAXED);
         if (ok < 0) {
-            char base[FP_PATH_MAX];
-            struct fp_stat st;
-            if (fp_strcmp(guest_path, "/dev/shm") == 0) {
-                ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host_out, (long)&st, 0) == 0 &&
-                      FP_S_ISDIR(st.st_mode)) ? 1 : 0;
-            } else {
-                size_t cut = fp_strlen(host_out) - (glen - 8);
-                fp_memcpy(base, host_out, cut);
-                base[cut] = '\0';
-                ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)base, (long)&st, 0) == 0 &&
-                      FP_S_ISDIR(st.st_mode)) ? 1 : 0;
-            }
+            ok = probe_host_shm(guest_path, host_out, glen);
             __atomic_store_n(&g_host_shm_ok, ok, __ATOMIC_RELAXED);
         }
         if (ok == 0) {
@@ -437,6 +468,7 @@ static int dircache_lookup(const char *guest_dir, char *host_out) {
 }
 
 static void dircache_store(const char *guest_dir, const char *host_dir) {
+    if (fp_in_vfork_child()) return;
     size_t n = fp_strlen(guest_dir);
     if (n >= FP_PATH_MAX || fp_strlen(host_dir) >= FP_PATH_MAX)
         return;
@@ -489,7 +521,7 @@ static void fdcache_reclaim_poisoned(FpFdEntry *e) {
 
 static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_out) {
     if (slot_out) *slot_out = -1;
-    if (!g_cfg || g_cfg->rlim_nofile < 4096) return -1;
+    if (!g_cfg || g_cfg->rlim_nofile < 4096 || fp_in_vfork_child()) return -1;
     size_t n = fp_strlen(guest_dir);
     if (n == 0 || n >= FP_PATH_MAX) return -1;
     uint32_t h = fnv1a(guest_dir, n);
@@ -547,7 +579,7 @@ void fp_fdcache_release(int slot) {
 }
 
 static void fdcache_invalidate_slot(int slot) {
-    if (slot < 0 || slot >= FP_FD_CACHE_SZ) return;
+    if (slot < 0 || slot >= FP_FD_CACHE_SZ || fp_in_vfork_child()) return;
     FpFdEntry *e = &g_fdcache[slot];
     if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0) return;
     fdcache_reclaim_poisoned(e);
@@ -572,8 +604,8 @@ void fp_dircache_drop_all_fds(void) {
 
 void fp_vroot_strip(const char *in, char *out, size_t out_sz) {
     if (!in) in = "/";
-    char vroot[FP_PATH_MAX];
-    fp_virtual_root_get(vroot, sizeof(vroot));
+    uint32_t idx = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
+    const char *vroot = g_vroot_slot[idx];
     const char *p = in;
     if (vroot[1] != '\0') {
         size_t vl = fp_strlen(vroot);
@@ -586,7 +618,7 @@ void fp_vroot_strip(const char *in, char *out, size_t out_sz) {
 }
 
 void fp_fdcache_drop_dirfd(int fd) {
-    if (fd < FP_FD_CACHE_MIN)
+    if (fd < FP_FD_CACHE_MIN || fp_in_vfork_child())
         return;
     for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
         FpFdEntry *e = &g_fdcache[i];
@@ -838,9 +870,7 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
         return 0;
     if (fp_strlen(user_path) >= FP_PATH_MAX)
         return 0;
-    char vroot[FP_PATH_MAX];
-    fp_virtual_root_get(vroot, sizeof(vroot));
-    if (vroot[1] != '\0')
+    if (!fp_vroot_is_root())
         return 0;
     return try_fast_clean(dirfd, user_path, 0, host_out, guest_out,
                           NULL, NULL, NULL, pinned_dirfd, pinned_slot, base_out, s);
@@ -862,14 +892,10 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
     if (ulen >= FP_PATH_MAX)
         return -FP_ENAMETOOLONG;
 
-    if (dirfd == FP_AT_FDCWD || user_path[0] == '/') {
-        char vroot[FP_PATH_MAX];
-        fp_virtual_root_get(vroot, sizeof(vroot));
-        if (vroot[1] == '\0' &&
-            try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
-                           st_out, st_valid, st_rc, NULL, NULL, NULL, s))
-            return 0;
-    }
+    if ((dirfd == FP_AT_FDCWD || user_path[0] == '/') && fp_vroot_is_root() &&
+        try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
+                       st_out, st_valid, st_rc, NULL, NULL, NULL, s))
+        return 0;
 
     char *rem = s->scratch;
     char *cur_guest = s->guest2;
