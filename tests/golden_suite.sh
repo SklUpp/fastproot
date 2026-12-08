@@ -47,10 +47,6 @@ cleanup() {
       rm -f "$DEB_ROOTFS/etc/apt/sources.list"
     fi
   fi
-  if [ -n "$DEB_ROOTFS" ]; then
-    rm -rf "$DEB_ROOTFS/tmp/repo" "$DEB_ROOTFS/tmp/pkg" \
-           "$DEB_ROOTFS/tmp/apt-lists" "$DEB_ROOTFS/tmp/apt-cache"
-  fi
   rm -rf "$TD" "${HM:-}"
 }
 trap cleanup EXIT
@@ -1805,19 +1801,18 @@ elif ! debian_ready; then
   echo "FAIL: Debian rootfs at $DEB_ROOTFS is incomplete (need etc/debian_version and bin/sh); rerun tests/envs/prepare_envs.sh --force" >&2
   exit 1
 else
-  DEB_APT_TOUCHED=1
-  DEB_SOURCES_BAK=""
-  if [ -f "$DEB_ROOTFS/etc/apt/sources.list" ]; then
-    DEB_SOURCES_BAK="$TD/sources.list.bak"
-    cp -p "$DEB_ROOTFS/etc/apt/sources.list" "$DEB_SOURCES_BAK"
-  fi
-  mkdir -p "$DEB_ROOTFS/dev" "$DEB_ROOTFS/proc" "$DEB_ROOTFS/tmp" \
-           "$DEB_ROOTFS/var/cache/apt/archives/partial" "$DEB_ROOTFS/var/lib/apt/lists/partial"
+  # Per-run host scratch bound at a private guest path: the shared root's /tmp
+  # is never touched, and the EXIT trap removes only $TD.
+  GSCRATCH="$TD/gscratch"
+  mkdir -p "$GSCRATCH" "$TD/fptmp"
+  chmod 755 "$GSCRATCH"
+  GBIND=(-b "$GSCRATCH:/tmp/fp-golden")
 
   mkdir -p "$TD/vbind"
   echo "VDIR_FILE" > "$TD/vbind/v.txt"
   out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    "$FP" --umask=022 -0 -L -k 6.6.0-fp -r "$DEB_ROOTFS" -b /dev -b /proc -b "$TD/vbind:/vparent/sub" -w /tmp /bin/bash -c '
+    FP_TMP_DIR="$TD/fptmp" \
+    "$FP" --umask=022 -0 -L -k 6.6.0-fp -r "$DEB_ROOTFS" -b /dev -b /proc "${GBIND[@]}" -b "$TD/vbind:/vparent/sub" -w /tmp /bin/bash -c '
     set -e
     ! env | grep -qE "^(__FP_|FP_CFG_)"
     test "$(umask)" = "0022"
@@ -1829,18 +1824,34 @@ else
     test -d /dev/shm
     touch /dev/shm/shm_ok && test -f /dev/shm/shm_ok && rm /dev/shm/shm_ok
     test -r /etc/resolv.conf
-    mkdir -p /tmp/repo /tmp/pkg/DEBIAN /tmp/pkg/usr/local/bin
-    cat > /tmp/pkg/DEBIAN/control << "EOF"
+    echo DEB_ENV_OK
+  ')
+  [ "$out" = "DEB_ENV_OK" ] || fail "debian env checks got: $out"
+  pass "Debian trixie glibc + env/umask/vdir/shm/resolv/linkerconfig"
+
+  # Package install/remove mutates the dpkg database: run it on a disposable
+  # copy of the prepared root, never on the shared root.
+  DEB_COPY="$TD/deb"
+  cp -a "$DEB_ROOTFS" "$DEB_COPY" || fail "cannot copy $DEB_ROOTFS to $DEB_COPY"
+  mkdir -p "$DEB_COPY/tmp" "$DEB_COPY/dev" "$DEB_COPY/proc"
+  out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    FP_TMP_DIR="$TD/fptmp" \
+    "$FP" -0 -L -k 6.6.0-fp -r "$DEB_COPY" -b /dev -b /proc "${GBIND[@]}" -w /tmp /bin/bash -c '
+    set -e
+    umask 022
+    mkdir -p /tmp/fp-golden/pkg/DEBIAN /tmp/fp-golden/pkg/usr/local/bin /tmp/fp-golden/repo \
+             /tmp/fp-golden/lists/partial /tmp/fp-golden/cache/archives/partial
+    cat > /tmp/fp-golden/pkg/DEBIAN/control << "EOF"
 Package: fp-golden-pkg
 Version: 1.0.0
 Architecture: arm64
 Maintainer: fp <fp@example.com>
 Description: fastproot golden apt test
 EOF
-    printf "#!/bin/sh\necho APT_GOLDEN_OK\n" > /tmp/pkg/usr/local/bin/fp-golden-bin
-    chmod 755 /tmp/pkg/usr/local/bin/fp-golden-bin
-    dpkg-deb -b /tmp/pkg /tmp/repo/fp-golden-pkg_1.0.0_arm64.deb >/dev/null
-    cd /tmp/repo
+    printf "#!/bin/sh\necho APT_GOLDEN_OK\n" > /tmp/fp-golden/pkg/usr/local/bin/fp-golden-bin
+    chmod 755 /tmp/fp-golden/pkg/usr/local/bin/fp-golden-bin
+    dpkg-deb -b /tmp/fp-golden/pkg /tmp/fp-golden/repo/fp-golden-pkg_1.0.0_arm64.deb >/dev/null
+    cd /tmp/fp-golden/repo
     SIZE=$(stat -c%s fp-golden-pkg_1.0.0_arm64.deb)
     MD5=$(md5sum fp-golden-pkg_1.0.0_arm64.deb | awk "{print \$1}")
     SHA256=$(sha256sum fp-golden-pkg_1.0.0_arm64.deb | awk "{print \$1}")
@@ -1853,16 +1864,40 @@ EOF
       echo ""
     } > Packages
     gzip -9c Packages > Packages.gz
-    mkdir -p /tmp/apt-lists/partial /tmp/apt-cache/archives/partial
-    APT_OPTS="-o Dir::State::lists=/tmp/apt-lists -o Dir::Cache=/tmp/apt-cache"
-    echo "deb [trusted=yes] file:/tmp/repo ./" > /etc/apt/sources.list
+    APT_OPTS="-o Dir::State::lists=/tmp/fp-golden/lists -o Dir::Cache=/tmp/fp-golden/cache"
+    echo "deb [trusted=yes] file:/tmp/fp-golden/repo ./" > /etc/apt/sources.list
     apt-get $APT_OPTS update -qq >/dev/null 2>&1
     apt-get $APT_OPTS install -y -qq --no-install-recommends fp-golden-pkg >/dev/null 2>&1
     /usr/local/bin/fp-golden-bin
     apt-get $APT_OPTS remove -y -qq fp-golden-pkg >/dev/null 2>&1
   ')
   [ "$out" = "APT_GOLDEN_OK" ] || fail "apt got: $out"
-  pass "Debian trixie glibc + env/umask/vdir/shm/resolv/linkerconfig + dpkg/apt-get"
+  pass "Debian trixie dpkg/apt install+remove (disposable copy)"
+
+  # Shared root: apt update/lists only. Arm restoration only after a readable
+  # backup exists; a failed/short backup leaves the original untouched.
+  DEB_SOURCES_BAK=""
+  DEB_APT_TOUCHED=0
+  if [ -f "$DEB_ROOTFS/etc/apt/sources.list" ]; then
+    DEB_SOURCES_BAK="$TD/sources.list.bak"
+    if ! cp -p "$DEB_ROOTFS/etc/apt/sources.list" "$DEB_SOURCES_BAK" ||
+       [ ! -f "$DEB_SOURCES_BAK" ]; then
+      DEB_SOURCES_BAK=""
+      fail "cannot back up $DEB_ROOTFS/etc/apt/sources.list"
+    fi
+  fi
+  DEB_APT_TOUCHED=1
+  out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    FP_TMP_DIR="$TD/fptmp" \
+    "$FP" -0 -L -k 6.6.0-fp -r "$DEB_ROOTFS" -b /dev -b /proc "${GBIND[@]}" -w /tmp /bin/bash -c '
+    set -e
+    echo "deb [trusted=yes] file:/tmp/fp-golden/repo ./" > /etc/apt/sources.list
+    apt-get -o Dir::State::lists=/tmp/fp-golden/lists -o Dir::Cache=/tmp/fp-golden/cache \
+      update -qq >/dev/null 2>&1
+    echo APT_UPDATE_OK
+  ')
+  [ "$out" = "APT_UPDATE_OK" ] || fail "in-place apt update got: $out"
+  pass "Debian trixie in-place apt update (lists in per-run scratch)"
 
   if [ -e /system/bin/linker64 ]; then
     make -C "$ROOT_DIR" android-jnilibs >/dev/null
