@@ -1,0 +1,112 @@
+package dev.fastproot.android
+
+import android.content.Context
+import android.net.ConnectivityManager
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * Thin, dependency-free wrapper for the fastproot binaries shipped in an APK's
+ * `jniLibs/arm64-v8a` (see README: minSdk >= 23, targetSdk = 28,
+ * `useLegacyPackaging = true`, `android:extractNativeLibs="true"`).
+ *
+ * Drop this file into an app as-is; it only needs the Android SDK.
+ */
+
+private const val DEFAULT_PATH =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+fun binaryPath(context: Context): File =
+    File(context.applicationInfo.nativeLibraryDir, "libfastproot.so")
+
+data class ProbeResult(
+    val ok: Boolean,
+    val abi: String,
+    val pageSize: Int,
+    val loader: String,
+    val preload: String,
+    val gateOk: Boolean,
+    val seccompOk: Boolean,
+    val rawJson: String,
+)
+
+/** Runs `fastproot --probe` and parses its JSON preflight report. */
+fun probe(context: Context): ProbeResult {
+    val raw = runCatching {
+        ProcessBuilder(binaryPath(context).absolutePath, "--probe")
+            .redirectErrorStream(true)
+            .start()
+            .inputStream.bufferedReader()
+            .use { it.readText() }
+            .trim()
+            .lineSequence()
+            .last { it.startsWith("{") }
+    }.getOrNull() ?: return ProbeResult(false, "unknown", 0, "", "", false, false, "")
+
+    return runCatching {
+        val json = JSONObject(raw)
+        ProbeResult(
+            ok = json.optBoolean("ok"),
+            abi = json.optString("abi", "unknown"),
+            pageSize = json.optInt("page_size"),
+            loader = json.optString("loader"),
+            preload = json.optString("preload"),
+            gateOk = json.optBoolean("gate_ok"),
+            seccompOk = json.optBoolean("seccomp_ok"),
+            rawJson = raw,
+        )
+    }.getOrElse {
+        ProbeResult(false, "unknown", 0, "", "", false, false, raw)
+    }
+}
+
+/** DNS servers of the active network, or a public fallback. Needs ACCESS_NETWORK_STATE. */
+fun collectDns(context: Context): List<String> {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    val props = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+    val addrs = props?.linkAddresses
+        ?.mapNotNull { it.address.hostAddress }
+        ?.map { it.substringBefore('%') } // strip IPv6 zone ids
+        ?.filter { it != "::1" && !it.startsWith("127.") }
+        ?.distinct()
+        .orEmpty()
+    return addrs.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+}
+
+/**
+ * Builds a fully configured [ProcessBuilder] for the guest command [argv].
+ * Defaults: no fake root, no link2symlink, umask 022, `/` as cwd.
+ */
+fun buildCommand(
+    context: Context,
+    rootfsDir: File,
+    argv: List<String> = listOf("/bin/sh"),
+    fakeRoot: Boolean = false,
+    link2symlink: Boolean = false,
+    kernelRelease: String? = null,
+    umask: String? = "022",
+    cleanEnv: Boolean = false,
+    workDir: String = "/",
+    binds: List<String> = emptyList(),
+    dns: List<String> = collectDns(context),
+): ProcessBuilder {
+    val cmd = mutableListOf(binaryPath(context).absolutePath)
+    if (fakeRoot) cmd += "-0"
+    if (link2symlink) cmd += "-L"
+    if (kernelRelease != null) cmd += listOf("-k", kernelRelease)
+    if (umask != null) cmd += "--umask=$umask"
+    if (cleanEnv) cmd += "--clean-env"
+    cmd += listOf("-r", rootfsDir.absolutePath)
+    cmd += listOf("-w", workDir)
+    for (bind in binds) cmd += listOf("-b", bind)
+    cmd += argv
+
+    return ProcessBuilder(cmd).apply {
+        environment().apply {
+            clear() // leak nothing from the app process into the guest
+            put("FP_TMP_DIR", context.cacheDir.absolutePath)
+            put("FP_DNS", dns.joinToString(" "))
+            put("PATH", DEFAULT_PATH)
+        }
+    }
+}

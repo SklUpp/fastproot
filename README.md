@@ -14,7 +14,11 @@ fastproot --probe           # проверка loader, preload, FP_GATE_ADDR и 
 2. Запуск уже установленного `proot-distro` rootfs (или любого распакованного `aarch64` Debian/Ubuntu/Alpine):
 ```sh
 # Admin-профиль (apt, dpkg, apk — виртуальный root + link2symlink)
-fastproot -0 -L -k 6.6.0-fastproot --umask=022 \
+fastproot --clean-env --distro=debian -0 -L -k 6.6.0-fastproot --umask=022 \
+  -w /root /bin/bash
+
+# То же с явным путём к rootfs вместо --distro=NAME
+fastproot --clean-env -0 -L -k 6.6.0-fastproot --umask=022 \
   -r "$PREFIX/var/lib/proot-distro/installed-rootfs/debian" -w /root /bin/bash
 
 # Dev-профиль (cargo, rustc, npm, node, python — максимальная скорость, без -0 / -L)
@@ -79,6 +83,22 @@ pb.environment().apply {
 }
 val proc = pb.start()
 ```
+
+Готовая обёртка без внешних зависимостей — [`contrib/android/Fastproot.kt`](./contrib/android/Fastproot.kt) (`probe()`, `collectDns()`, `buildCommand()`; JSON парсится через `org.json` из Android SDK):
+
+```kotlin
+import dev.fastproot.android.*
+
+val preflight = probe(context)   // data class ProbeResult + rawJson
+if (preflight.ok) {
+    buildCommand(
+        context, rootfsDir,
+        argv = listOf("/bin/sh", "-c", "id && uname -r"),
+        fakeRoot = true, link2symlink = true,
+        kernelRelease = "6.6.0-fastproot", cleanEnv = true,
+    ).start()
+}
+```
 ```rust
 // Rust (tokio::process::Command или std::process::Command в io.ag)
 let mut cmd = std::process::Command::new(native_lib_dir.join("libfastproot.so"));
@@ -104,6 +124,8 @@ make -C fastproot golden          # полный golden-прогон + бенч�
 - `fastproot/bin/libfp_preload.so` — freestanding Tier A `LD_PRELOAD`-библиотека для `glibc` и `musl` (автоматически подключается/снимается `fastproot-loader` по `PT_INTERP`).
 - `fastproot/bin/jnilibs/arm64-v8a/{libfastproot.so,libfastproot_loader.so,libfp_preload.so}` — готовая раскладка для Android APK (`nativeLibraryDir`, без `RUNPATH` на Termux).
 
+CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml) на `ubuntu-24.04-arm` (тег `v*` или ручной запуск) собирает `fastproot-termux-arm64.tar.gz` (`bin/fastproot` + `libexec/fastproot/*`), `fastproot-android-jnilibs-arm64-v8a.zip` (`arm64-v8a/lib*.so`) и `SHA256SUMS.txt`, прогоняет staged `make install` + `--probe` + static-ELF smoke через `--clean-env`, затем прикладывает файлы к GitHub Release.
+
 ## Опции CLI
 - `-r, --rootfs=PATH` — корень гостевой ФС (по умолчанию `/`)
 - `-b, --bind=HOST[:GUEST]` — bind-маунт каталога/файла хоста в гостя (отсутствующие промежуточные каталоги в `rootfs` синтезируются автоматически)
@@ -113,6 +135,8 @@ make -C fastproot golden          # полный golden-прогон + бенч�
 - `-k, --kernel-release=REL` — эмуляция `utsname.release` без отключения vDSO
 - `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (через скрытый `.fp.l2s.*` с сохранением данных после `unlink` и прозрачным `lstat`)
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
+- `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
+- `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
 - `--loader=PATH`, `--preload=PATH` — явные пути к загрузчику и preload-библиотеке (плюс `FASTPROOT_LOADER`/`FASTPROOT_PRELOAD`)
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
 - `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`/`musl`
@@ -131,3 +155,9 @@ make -C fastproot golden          # полный golden-прогон + бенч�
   - `Alpine (musl)` + `Debian Trixie (glibc)`: Tier A `LD_PRELOAD` для `glibc` и `musl` (`ld-musl-aarch64`), `accept4`/`recvmsg` (`SCM_RIGHTS` + `AF_UNIX`), `-i uid[:gid]`, fail-closed блок (`io_uring_*`, `mount`, `unshare`, `setns`, `open_by_handle_at`, `fanotify_mark`), `_FORTIFY_SOURCE=2` (`__readlink_chk`/`__readlinkat_chk`/`__getcwd_chk`).
   - `rust-agent` паттерны: `l2s` + `open(O_NOFOLLOW)` + `renameat2(RENAME_NOREPLACE)` + `fcntl(F_DUPFD_CLOEXEC)` + 4-thread `fork()+setsid()+execve()`, 8-поточный walk+read по `/data/data/com.termux/files/home/rust-agent` (`200` dirs / `1,172` files): `proot 429.87 ms` → `fastproot 16.06 ms` (**26.8×**), `cargo metadata`: `114 ms` (`native 86 ms`, `proot 127 ms`)
 - **Debian Trixie (`glibc`) внутри `fastproot`**: `apt-get update` + `apt-get install python3 git jq sqlite3 file curl`, `python3.13` (`subprocess.run` / `os.posix_spawn` через эмуляцию `close_range` на Linux `< 5.9`), `git init/add/commit/gc/log`, `curl` HTTPS (`HTTP/2 200` без `-b resolv.conf`), `jq`, `sqlite3`, `file`, `perl`, `openssl`, `dpkg-query`.
+
+## Troubleshooting
+- **`CANNOT LINK EXECUTABLE`** — в гостя протекли переменные хоста (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `LIBRARY_PATH` и т.п.). Запускайте с `--clean-env` (или `env -i fastproot ...`); обёртка `contrib/android/Fastproot.kt` делает это через `cleanEnv = true`.
+- **`EACCES` при запуске на Android 10+** — SELinux запрещает `execve` из `app_data_file`. Нужны `targetSdk = 28`, `packaging { jniLibs { useLegacyPackaging = true } }`, `android:extractNativeLibs="true"`, а бинарники — в `jniLibs/arm64-v8a` (`nativeLibraryDir`).
+- **`ENOEXEC`** — гостевая программа собрана под 32-bit `armhf`. `fastproot` поддерживает только `aarch64`; ставьте arm64 rootfs (`proot-distro install --architecture aarch64 <name>` или arm64-образ).
+- **`--distro=NAME`: rootfs не найден** — `proot-distro` не установлен или дистрибутив не развёрнут: `pkg install proot-distro && proot-distro install NAME`, либо укажите `-r /path/to/rootfs` вручную.

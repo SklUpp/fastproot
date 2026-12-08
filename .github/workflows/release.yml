@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make patchelf zip
+
+      - name: Build
+        run: make clean && make && make android-jnilibs
+
+      # `make test` targets Termux ($PREFIX, /data/data/...); only run its
+      # portable successor here: staged install + preflight + static smoke.
+      - name: Install to staging prefix
+        run: make DESTDIR="$PWD/stage" PREFIX=/usr install
+
+      - name: Probe staged install
+        run: |
+          ./stage/usr/bin/fastproot --probe | tee probe.json
+          grep -q '"ok":true' probe.json
+          ./stage/usr/bin/fastproot --help | grep -q -- '--distro'
+          ./stage/usr/bin/fastproot --help | grep -q -- '--clean-env'
+
+      - name: Static ELF smoke test
+        run: |
+          cat > /tmp/true-aarch64.S <<'EOF'
+          .global _start
+          _start:
+              mov x0, #0
+              mov x8, #93
+              svc #0
+          EOF
+          clang -nostdlib -static -fPIE -Wl,-e,_start \
+              -o /tmp/true-aarch64 /tmp/true-aarch64.S
+          file /tmp/true-aarch64
+          ./stage/usr/bin/fastproot --clean-env /tmp/true-aarch64
+
+      - name: Package release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/termux/fastproot-termux-arm64/bin
+          mkdir -p dist/termux/fastproot-termux-arm64/libexec/fastproot
+          cp bin/fastproot dist/termux/fastproot-termux-arm64/bin/
+          cp bin/fastproot-loader dist/termux/fastproot-termux-arm64/libexec/fastproot/
+          cp bin/libfp_preload.so dist/termux/fastproot-termux-arm64/libexec/fastproot/
+          tar -C dist/termux -czf dist/fastproot-termux-arm64.tar.gz fastproot-termux-arm64
+
+          mkdir -p dist/jnilibs/arm64-v8a
+          cp bin/jnilibs/arm64-v8a/*.so dist/jnilibs/arm64-v8a/
+          (cd dist/jnilibs && zip -r ../fastproot-android-jnilibs-arm64-v8a.zip arm64-v8a)
+
+          cd dist
+          sha256sum fastproot-termux-arm64.tar.gz \
+                      fastproot-android-jnilibs-arm64-v8a.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastproot-arm64
+          path: |
+            dist/fastproot-termux-arm64.tar.gz
+            dist/fastproot-android-jnilibs-arm64-v8a.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/fastproot-termux-arm64.tar.gz
+            dist/fastproot-android-jnilibs-arm64-v8a.zip
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
