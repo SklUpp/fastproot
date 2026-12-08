@@ -396,8 +396,8 @@ static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
     return 0;
 }
 
-static void usage(void) {
-    fprintf(stderr,
+static void usage(FILE *out) {
+    fprintf(out,
         "Usage: fastproot [options] [--] [command [args...]]\n"
         "  -r, --rootfs=PATH          Guest rootfs directory (default /)\n"
         "  -b, --bind=HOST[:GUEST]    Bind host path into guest\n"
@@ -459,7 +459,7 @@ int main(int argc, char **argv) {
             break;
         }
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
-            usage();
+            usage(stdout);
             return 0;
         } else if (strcmp(arg, "--version") == 0) {
             printf("fastproot 0.1.0 (aarch64)\n");
@@ -488,7 +488,7 @@ int main(int argc, char **argv) {
             uint32_t uid = 0, gid = 0;
             if (!val || parse_id_spec(val, &uid, &gid) != 0) {
                 fprintf(stderr, "fastproot: invalid id spec: %s\n", val ? val : "(missing)");
-                usage();
+                usage(stderr);
                 return 2;
             }
             cfg.fake_id0 = 1;
@@ -520,24 +520,24 @@ int main(int argc, char **argv) {
             cfg.verbose = 1;
         } else if (strcmp(arg, "-r") == 0 || strncmp(arg, "--rootfs=", 9) == 0) {
             const char *val = (arg[1] == 'r') ? (++i < argc ? argv[i] : NULL) : arg + 9;
-            if (!val) { usage(); return 2; }
+            if (!val) { usage(stderr); return 2; }
             normalize_path(val, cfg.rootfs, sizeof(cfg.rootfs));
             cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
             have_rootfs = 1;
         } else if (strcmp(arg, "-w") == 0 || strncmp(arg, "--pwd=", 6) == 0) {
             const char *val = (arg[1] == 'w') ? (++i < argc ? argv[i] : NULL) : arg + 6;
-            if (!val) { usage(); return 2; }
+            if (!val) { usage(stderr); return 2; }
             normalize_guest_path(val, init_cwd, sizeof(init_cwd));
             have_pwd = 1;
         } else if (strcmp(arg, "-k") == 0 || strncmp(arg, "--kernel-release=", 17) == 0) {
             const char *val = (arg[1] == 'k') ? (++i < argc ? argv[i] : NULL) : arg + 17;
-            if (!val) { usage(); return 2; }
+            if (!val) { usage(stderr); return 2; }
             cfg.compat_uname = 1;
             snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", val);
             have_uname = 1;
         } else if (strcmp(arg, "-b") == 0 || strncmp(arg, "--bind=", 7) == 0) {
             const char *val = (arg[1] == 'b') ? (++i < argc ? argv[i] : NULL) : arg + 7;
-            if (!val) { usage(); return 2; }
+            if (!val) { usage(stderr); return 2; }
             if (cfg.nbinds >= FP_MAX_BINDS) {
                 fprintf(stderr, "fastproot: too many binds\n");
                 return 2;
@@ -546,7 +546,7 @@ int main(int argc, char **argv) {
             char hraw[PATH_MAX], graw[PATH_MAX];
             if (col) {
                 size_t hl = (size_t)(col - val);
-                if (hl == 0 || hl >= sizeof(hraw)) { usage(); return 2; }
+                if (hl == 0 || hl >= sizeof(hraw)) { usage(stderr); return 2; }
                 memcpy(hraw, val, hl);
                 hraw[hl] = '\0';
                 snprintf(graw, sizeof(graw), "%s", col + 1);
@@ -574,7 +574,7 @@ int main(int argc, char **argv) {
             distro = val;
         } else {
             fprintf(stderr, "fastproot: unknown option: %s\n", arg);
-            usage();
+            usage(stderr);
             return 2;
         }
     }
