@@ -87,3 +87,42 @@ jobs:
             dist/fastproot-android-jnilibs-arm64-v8a.zip
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
+
+  guest-tests:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make file
+
+      - name: Build
+        run: make clean && make
+
+      - name: Fetch Alpine minirootfs
+        run: |
+          curl -fsSL -o /tmp/alpine.tar.gz \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz
+          mkdir -p "$RUNNER_TEMP/envs/roots/alpine"
+          sudo tar -xzf /tmp/alpine.tar.gz -C "$RUNNER_TEMP/envs/roots/alpine"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/envs/roots"
+
+      - name: Guest tool matrix and chains
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+        run: |
+          set -euo pipefail
+          FP="$PWD/bin/fastproot"
+          R="$ENVROOT/alpine"
+          "$FP" --clean-env -0 -L -r "$R" -b /dev -b /proc -b /sys \
+            /bin/sh -c 'export PATH=/usr/bin:/bin:/sbin; apk add --no-cache build-base curl wget openssl rsync openssh-client vim file strace procps coreutils findutils grep sed gawk tar xz zstd sqlite lua5.4 perl git python3 bash >/dev/null'
+          tests/tools_matrix.sh --all
+          tests/chains.sh
+          tests/deep.sh
+
+      - name: Fail on any suite failure
+        if: failure()
+        run: echo "guest tests failed" >&2
+
