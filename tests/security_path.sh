@@ -50,7 +50,7 @@ mkdir -p "$TMPBASE" ||
     { echo "security_path: no writable temp dir ($TMPBASE)" >&2; exit 2; }
 TD=$(mktemp -d "$TMPBASE/fp-secpath.XXXXXX") ||
     { echo "security_path: cannot create run dir under $TMPBASE" >&2; exit 2; }
-cleanup() { exec 9<&- 2>/dev/null || true; rm -rf "$TD"; }
+cleanup() { exec 9<&- 8<&- 2>/dev/null || true; rm -rf "$TD"; }
 trap cleanup EXIT
 mkdir -p "$TD/probe"
 
@@ -191,6 +191,7 @@ __attribute__((naked)) void _start(void) {
 void start_c(long argc, char **argv) {
     long outfd = argc > 1 ? parse_num(argv[1]) : -1;
     const char *hostcan = argc > 2 ? argv[2] : "/nonexistent";
+    long filefd = argc > 3 ? parse_num(argv[3]) : -1;
 
     char p[4100], q[128], st[256];
 
@@ -244,6 +245,20 @@ void start_c(long argc, char **argv) {
     kv("dirfd_dotdot", sc(SYS_openat, outfd, (long)"..", O_RDONLY, 0, 0));
     scpy(p, fdlink); sapp(p, "/canary");
     kv("proc_out_reentry", sc(SYS_openat, AT_FDCWD, (long)p, O_RDONLY, 0, 0));
+
+    /* A non-directory dirfd with dot-leading relative operands: the kernel is
+     * ENOTDIR before any path is touched, so the translator must not fold
+     * "../dst" lexically and open the sibling payload. */
+    long r = sc(SYS_openat, filefd, (long)"../dst", O_RDONLY, 0, 0);
+    kv("filefd_dotdot", r);
+    if (r >= 0) {
+        char b[8];
+        long rn = sc(SYS_read, r, (long)b, 1, 0, 0);
+        kv("filefd_dotdot_read", rn > 0 ? b[0] : (rn < 0 ? rn : -1));
+        sc(SYS_close, r, 0, 0, 0, 0);
+    }
+    kv("filefd_dot", sc(SYS_openat, filefd, (long)".", O_RDONLY, 0, 0));
+    kv("filefd_dotx", sc(SYS_openat, filefd, (long)"./dst", O_RDONLY, 0, 0));
 
     long wdfd = sc(SYS_openat, AT_FDCWD, (long)"/work", O_RDONLY | O_DIRECTORY, 0, 0);
     kv("workfd", wdfd);
@@ -376,6 +391,9 @@ add_case dirfd-mkdir     "mkdirat through a dirfd above the root is EACCES"
 add_case dirfd-rename    "renameat through a dirfd above the root is EACCES"
 add_case dirfd-link      "linkat through a dirfd above the root is EACCES"
 add_case dirfd-dotdot    'openat(dirfd-above, "..") is EACCES'
+add_case filedfd-dotdot  'openat(regular-file dirfd, "../dst") is ENOTDIR'
+add_case filedfd-dot     'openat(regular-file dirfd, ".") is ENOTDIR'
+add_case filedfd-dotx    'openat(regular-file dirfd, "./dst") is ENOTDIR'
 add_case proc-out        "/proc/self/fd/<above-root fd>/canary re-entry is EACCES"
 add_case proc-in         "/proc/self/fd/<guest dirfd>/file works and .. clamps"
 add_case dslash          "duplicate slashes collapse; //..//.. stays in guest"
@@ -404,17 +422,21 @@ for R in "${ROOTS[@]}"; do
     mkdir -p "$WORK" "$EXT" "$OUTSIDE" "$CROSS"
     printf 'INSIDE\n' > "$EXT/inside"
     printf 'CANARY\n' > "$OUTSIDE/canary"
+    printf 'ESCAPED\n' > "$WORK/dst"    # sibling "../dst" would name
+    printf 'DFILE\n' > "$WORK/dfile"    # host target of the regular-file fd
     RUNLABEL="$(basename "$R")/${mode}"
     if [ "$mode" = nosvc ]; then MODEARG=(--no-svc-patch); else MODEARG=(); fi
 
     exec 9<"$OUTSIDE"
+    exec 8<"$WORK/dfile"
     "$FP" --clean-env ${MODEARG[@]+"${MODEARG[@]}"} -0 -L -k "$FP_KREL" \
         -r "$R" "${BINDS[@]}" \
         -b "$WORK:/work" -b "$EXT:/mnt" -b "$TD/probe:/probe" \
         -b "$TD/gfile:/open_ok" \
-        /probe/security_probe 9 "$OUTSIDE/canary" >"$TD/out" 2>"$TD/err"
+        /probe/security_probe 9 "$OUTSIDE/canary" 8 >"$TD/out" 2>"$TD/err"
     prc=$?
     exec 9<&-
+    exec 8<&-
 
     PROBE_ERR=""
     [ "$prc" -eq 0 ] || PROBE_ERR="probe exited $prc"
@@ -467,6 +489,12 @@ for R in "${ROOTS[@]}"; do
     need dirfd-rename dirfd_rename -13
     need dirfd-link dirfd_link -13
     need dirfd-dotdot dirfd_dotdot -13
+    # A regular-file dirfd with a dot-leading relative operand: native is
+    # ENOTDIR, and the sibling payload "../dst" must never be opened.
+    need filedfd-dotdot filefd_dotdot -20
+    need filedfd-dotdot filefd_dotdot_read NONE
+    need filedfd-dot filefd_dot -20
+    need filedfd-dotx filefd_dotx -20
     need proc-out proc_out_reentry -13
     needpos proc-in proc_work_reentry
     need proc-in proc_work_match 1

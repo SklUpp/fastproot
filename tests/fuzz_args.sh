@@ -171,20 +171,16 @@ choose_dfd() { # <case-dir> -> __D, __DK
     __DK=${DFD_NAMES[$k]}
     DFD_COUNT[$__DK]=$(( ${DFD_COUNT[$__DK]:-0} + 1 ))
 }
-pick_path() { # <dfd> <dfd-kind> <abs-array-name> <rel-array-name> -> __P
-    local d=$1 kind=$2
-    local -n __abs=$3 __rel=$4
+pick_path() { # <dfd> <abs-array-name> <rel-array-name> -> __P
+    local d=$1
+    local -n __abs=$2 __rel=$3
     rnd_pick
     if [ "$d" = "-" ]; then
         __P=${__abs[$((RV % ${#__abs[@]}))]}
-    elif [ "$kind" = file ]; then
-        # A non-directory dirfd must reach the syscall and fail ENOTDIR.  Keep
-        # the operand a plain single component: multi-component and ".."-style
-        # relative operands under a non-directory dirfd exercise path-shape
-        # translation (tests/fuzz_path.sh), not syscall argument handling, so
-        # this fuzzer keeps them out of its generation space.
-        __P=${SIMPLE_PATHS[$((RV % ${#SIMPLE_PATHS[@]}))]}
     else
+        # A non-directory dirfd rejects every relative operand with ENOTDIR
+        # before any component is resolved.  Include "." / ".." spellings:
+        # the translator must not fold them lexically and escape to a sibling.
         __P=${__rel[$((RV % ${#__rel[@]}))]}
     fi
 }
@@ -193,7 +189,6 @@ pick_path() { # <dfd> <dfd-kind> <abs-array-name> <rel-array-name> -> __P
 OPEN_FLAGS=(0 1 2 65 193 577 1090 16384 32768 49152 2097152 2129920
             2113536 524288 514 4096 4210688 2048 65536 131072)
 OPEN_MODES=(420 384 511 448 0 256 416)
-SIMPLE_PATHS=(inner new miss x sub)
 REN_FLAGS=(0 1 2 4 3)
 STATX_FLAGS=(0 256 2048 2304 4096)
 STATX_MASKS=(0 1 2 4 512 1023 2047 4095 32 2147483648)
@@ -220,7 +215,7 @@ gen_specs() {
             pick OPEN_FLAGS; f=$__P
             pick OPEN_MODES; m=$__P
             choose_dfd "$cd"; d1=$__D
-            pick_path "$d1" "$__DK" A_P R_P; p1=$__P
+            pick_path "$d1" A_P R_P; p1=$__P
             printf '%d openat %s %s - - %s %s 0\n' "$i" "$d1" "$p1" "$f" "$m"
             ;;
         1) # renameat2: flag bits
@@ -233,9 +228,9 @@ gen_specs() {
             OP_COUNT[renameat2]=$(( ${OP_COUNT[renameat2]:-0} + 1 ))
             pick REN_FLAGS; f=$__P
             choose_dfd "$cd"; d1=$__D
-            pick_path "$d1" "$__DK" A_RS R_RS; p1=$__P
+            pick_path "$d1" A_RS R_RS; p1=$__P
             choose_dfd "$cd"; d2=$__D
-            pick_path "$d2" "$__DK" A_RD R_RD; p2=$__P
+            pick_path "$d2" A_RD R_RD; p2=$__P
             printf '%d renameat2 %s %s %s %s %s 0 0\n' \
                 "$i" "$d1" "$p1" "$d2" "$p2" "$f"
             ;;
@@ -254,7 +249,7 @@ gen_specs() {
                 pick A_EMPTY; d1=$__P
             else
                 choose_dfd "$cd"; d1=$__D
-                pick_path "$d1" "$__DK" A_S R_S; p1=$__P
+                pick_path "$d1" A_S R_S; p1=$__P
             fi
             printf '%d statx %s %s - - %s 0 %s\n' \
                 "$i" "$d1" "$p1" "$sflags" "$mk"
@@ -266,7 +261,7 @@ gen_specs() {
             OP_COUNT[symlinkat]=$(( ${OP_COUNT[symlinkat]:-0} + 1 ))
             pick SYM_TARGETS; tg=$__P
             choose_dfd "$cd"; d2=$__D
-            pick_path "$d2" "$__DK" A_L R_L; lk=$__P
+            pick_path "$d2" A_L R_L; lk=$__P
             printf '%d symlinkat - %s %s %s 0 0 0\n' "$i" "$tg" "$d2" "$lk"
             ;;
         esac >>"$out"

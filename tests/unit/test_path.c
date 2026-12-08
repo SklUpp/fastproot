@@ -13,11 +13,40 @@
 
 static FpScratch *ts;
 
+/* The stubs model no fstat/AT_EMPTY_PATH, but the walker now proves a
+ * dot-leading dirfd operand with newfstatat(dirfd, "", AT_EMPTY_PATH).  Map
+ * that onto the stub's fd->host table (readlink of /proc/self/fd/N) and a
+ * normal path stat, so the walker sees the alias' real node type. */
+static fp_gate_t base_gate;
+static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
+                      long nr)
+{
+    if (nr == FP_NR_newfstatat && a0 != FP_AT_FDCWD &&
+        (a3 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
+        char link[48], host[FP_PATH_MAX];
+        fp_snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)a0);
+        long n = base_gate(FP_AT_FDCWD, (long)link, (long)host,
+                           FP_PATH_MAX - 1, 0, 0, FP_NR_readlinkat);
+        if (n < 0)
+            return -FP_EBADF;   /* kernel fstat on a dead descriptor */
+        host[n] = '\0';
+        return base_gate(FP_AT_FDCWD, (long)host, a2, 0, 0, 0,
+                         FP_NR_newfstatat);
+    }
+    return base_gate(a0, a1, a2, a3, a4, a5, nr);
+}
+
 static void preset(void)
 {
+    if (!base_gate) {
+        base_gate = g_fp_gate;
+        g_fp_gate = unit_gate;
+    }
     stubs_reset_cfg();
     fp_dircache_invalidate();
     stub_fd_alias(3, "/r/sub"); /* caller-held dirfd for relative tests */
+    stub_fd_alias(4, "/r/t");   /* caller-held non-directory dirfd */
+    stub_fd_alias(5, "/r/l");   /* O_PATH-style symlink descriptor */
     fp_dircache_drop_all_fds();
     fp_virtual_root_set("/");
     g_host_shm_ok = -1;
@@ -497,6 +526,38 @@ static void t_dirfd(void)
     {
         struct TRes r = tx(99, "x", 0);
         EXPECT(r.rc == -FP_ENOENT);
+    }
+    {
+        /* A relative operand whose first component is "." or ".." is folded
+         * lexically, so the descriptor itself must be a directory: a regular
+         * file fd (or an O_PATH symlink fd) is ENOTDIR, as openat(2) says. */
+        EXPECT(tx(4, "..", 0).rc == -FP_ENOTDIR);
+        EXPECT(tx(4, ".", 0).rc == -FP_ENOTDIR);
+        EXPECT(tx(4, "./x", 0).rc == -FP_ENOTDIR);
+        EXPECT(tx(4, "../x", 0).rc == -FP_ENOTDIR);
+        EXPECT(tx(5, "..", 0).rc == -FP_ENOTDIR);
+        /* Invalid descriptor keeps EBADF, not the dead /proc entry's ENOENT. */
+        EXPECT(tx(99, "..", 0).rc == -FP_EBADF);
+    }
+    {
+        /* Directory dirfd positive controls: the validation must not disturb
+         * legitimate "." / ".." folding. */
+        struct TRes r = tx(3, ".", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/sub");
+        EXPECT_STREQ(r.host, "/r/sub");
+        r = tx(3, "./x", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/sub/x");
+        EXPECT_STREQ(r.host, "/r/sub/x");
+        r = tx(3, "..", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/");
+        EXPECT_STREQ(r.host, "/r");
+        r = tx(3, "../x", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/x");
+        EXPECT_STREQ(r.host, "/r/x");
     }
     postset();
     ENDCASE();
