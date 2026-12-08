@@ -96,6 +96,15 @@ fp_summary() {
 }
 
 # Network gate: NET=1 only if the host reaches a public host quickly.
+# Copy a prepared rootfs without device nodes (non-root hosts cannot mknod;
+# the guest binds /dev anyway). tar keeps ownership/modes for real files.
+fp_copy_root() { # <src> <dst>
+    rm -rf "$2"
+    mkdir -p "$2" || return 1
+    ( cd "$1" && tar -cf - --exclude='./dev' . ) | ( cd "$2" && tar -xf - ) || return 1
+    mkdir -p "$2/dev" || return 1
+}
+
 fp_net_probe() {
     NET=0
     [ "${FP_OFFLINE:-0}" = 1 ] && return 0

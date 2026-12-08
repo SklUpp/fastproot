@@ -15,6 +15,14 @@ for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
 [ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")
 BINDS=(-b /dev -b /proc "${LIBBINDS[@]}")
 ZEROBINDS=(-b /dev "${LIBBINDS[@]}")
+
+# Copy a prepared rootfs without device nodes (non-root cannot mknod; /dev is bound).
+fp_copy_root() {
+    rm -rf "$2"
+    mkdir -p "$2" || return 1
+    ( cd "$1" && tar -cf - --exclude='./dev' . ) | ( cd "$2" && tar -xf - ) || return 1
+    mkdir -p "$2/dev" || return 1
+}
 RUN_BENCH="${FP_BENCH:-1}"
 
 alpine_ready() {
@@ -265,8 +273,13 @@ void _start(void) {
 EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
 for mode in "" "--no-svc-patch"; do
-  out=$("$FP" -0 -L $mode -r "$TD/root" "${BINDS[@]}" \
-        -b "$TD/bind_opt:/opt" -b "$TD/bind_sub:/opt/sub" -w /work /work/edge)
+  # Keep the status: `out=$(...)` under `set -e` would abort silently.
+  if ! out=$("$FP" -0 -L $mode -r "$TD/root" "${BINDS[@]}" \
+        -b "$TD/bind_opt:/opt" -b "$TD/bind_sub:/opt/sub" -w /work /work/edge); then
+    rc=$?
+    printf 'edge run failed rc=%s out=%q\n' "$rc" "$out" >&2
+    fail "edge test ($mode) exited $rc"
+  fi
   [ "$out" = "NULL_ENV_CHILD_OK" ] || fail "edge test ($mode) got: $out"
   cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec)
   [ "$cout" = "CHROOT_EXEC_OK" ] || fail "chroot exec test ($mode) got: $cout"
@@ -1832,7 +1845,7 @@ else
   # Package install/remove mutates the dpkg database: run it on a disposable
   # copy of the prepared root, never on the shared root.
   DEB_COPY="$TD/deb"
-  cp -a "$DEB_ROOTFS" "$DEB_COPY" || fail "cannot copy $DEB_ROOTFS to $DEB_COPY"
+  fp_copy_root "$DEB_ROOTFS" "$DEB_COPY" || fail "cannot copy $DEB_ROOTFS to $DEB_COPY"
   mkdir -p "$DEB_COPY/tmp" "$DEB_COPY/dev" "$DEB_COPY/proc"
   out=$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     FP_TMP_DIR="$TD/fptmp" \

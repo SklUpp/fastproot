@@ -347,7 +347,7 @@ else
   # Disposable copy: the account/hardlink checks below must not mutate the
   # shared prepared root.
   DEB="$TD/deb"
-  cp -a "$DEB_ROOTFS" "$DEB" || { echo "cannot copy $DEB_ROOTFS to $DEB" >&2; exit 1; }
+  fp_copy_root "$DEB_ROOTFS" "$DEB" || { echo "cannot copy $DEB_ROOTFS to $DEB" >&2; exit 1; }
   mkdir -p "$DEB/tmp" "$DEB/dev" "$DEB/proc"
   env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color HOME=/root \
     "$FP" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w /root \
