@@ -9,6 +9,7 @@ used to fail and now work; the rest are open.
 | Android SELinux | `/proc/uptime`, `/proc/stat`, `/proc/loadavg`, `NETLINK_AUDIT` denied to app uids **natively** | `socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT)` is substituted with `NETLINK_ROUTE`; `uptime` cannot work and fails the same way without fastproot (*fixed for account tools*) |
 | Hardlinks | App storage rejects real `link()` with `EACCES` | `-L/--link2symlink` emulates via hidden `.fp.l2s.*`; `st_nlink` is reported as `2`, so `find -links N`, `tar` hardlink detection and `cp -a` pruning see a two-link file even after the peer is removed |
 | `memfd_create` + `execveat(AT_EMPTY_PATH)` | `execveat` returns `ENOENT` | Not emulated; used by some runtimes (`dotnet`, `bun`) for tooling |
+| Shebang `$0` through `execveat` | dirfd/`AT_EMPTY_PATH` scripts get the resolved guest path; under `-L` this can be a `/.fp.l2s.<pid>.<seq>` name | Direct `execve` keeps the native spelling; the descriptor-spelling variant destabilised `gcc`/`collect2` (7/20 vs 0/20) and needs a fixed implementation plus a gcc gate |
 | `getcwd()` after `rmdir(cwd)` | Cached guest cwd is returned (kernel would return `ENOENT`) | Cosmetic |
 | `recvfrom` on `AF_UNIX` | Socket bound in a host path longer than 108 bytes cannot be reached | Bind inside the guest (normal case works) |
 | `openat2` | `resolve` flags other than `0` return `ENOSYS` | Re-issued as `openat` |
