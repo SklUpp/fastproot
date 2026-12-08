@@ -153,19 +153,25 @@ static int has(const char *a, const char *want) {
     return want[i] == 0;
 }
 
+static int scan_err;   /* a listing error must fail, never read as EOF */
 static int count_shadow(const char *dir) {
     long fd = sc(SYS_openat, AT_FDCWD, (long)dir, O_RDONLY | O_DIRECTORY, 0, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) { scan_err = 1; return (int)fd; }
     char buf[4096];
     int n = 0;
     for (;;) {
         long r = sc(SYS_getdents64, fd, (long)buf, sizeof buf, 0, 0);
-        if (r <= 0) break;
+        if (r < 0) { scan_err = 1; sc(SYS_close, fd, 0, 0, 0, 0); return (int)r; }
+        if (r == 0) break;
         long off = 0;
         while (off + 19 <= r) {
             struct { u64 ino; i64 off; u16 reclen; u8 type; char name[]; } *de =
                 (void *)(buf + off);
-            if (de->reclen < 19 || off + de->reclen > r) break;
+            if (de->reclen < 19 || off + de->reclen > r) {
+                scan_err = 1;
+                sc(SYS_close, fd, 0, 0, 0, 0);
+                return -5;   /* EIO: malformed dirent stream */
+            }
             const char *nm = de->name;
             if (nm[0] == '.' && nm[1] == 'f' && nm[2] == 'p' && nm[3] == '.' &&
                 nm[4] == 'l' && nm[5] == '2' && nm[6] == 's' && nm[7] == '.')
@@ -247,6 +253,8 @@ void start_c(long argc, char **argv) {
         kv("proc_work_match", has(q, "OPEN"));
         scpy(q, "/proc/self/fd/"); scatnum(q, wdfd); sapp(q, "/../open_ok");
         kv("proc_work_dotdot", sc(SYS_openat, AT_FDCWD, (long)q, O_RDONLY, 0, 0));
+        kv("proc_work_dotdot_guest", has(q, "GUESTPROC"));
+        kv("proc_work_dotdot_host", has(q, "HOSTPROC"));
         sc(SYS_close, wdfd, 0, 0, 0, 0);
     }
 
@@ -281,6 +289,7 @@ void start_c(long argc, char **argv) {
     kv("l2s_payload", same("/work/l2s_a", "/work/l2s_b") && has("/work/l2s_a", "PAY"));
     kv("l2s_hidden_work", count_shadow("/work"));
     kv("l2s_hidden_root", count_shadow("/"));
+    kv("l2s_list_ok", scan_err ? 0 : 1);
     kv("l2s_readlink", sc(SYS_readlinkat, AT_FDCWD, (long)"/work/l2s_b", (long)st, sizeof st, 0));
     long pid = sc(SYS_getpid, 0, 0, 0, 0, 0), seq, found = -1;
     for (seq = 1; seq <= 4096; seq++) {
@@ -330,9 +339,12 @@ CEOF
       tail -n 5 "$TD/cc.err" >&2; exit 2; }
 
 printf 'BINDCANARY\n' > "$TD/canary"   # sibling of the /mnt bind host dir
+printf 'GUESTPROC\n' > "$TD/gfile"     # guest /open_ok (bind) target
+printf 'HOSTPROC\n' > "$TD/open_ok"    # unclamped /proc/self/fd/../open_ok target
 
 # --- case registry ---------------------------------------------------------
-PASS=0 FAIL=0 RUN=0
+PASS=0 FAIL=0 SKIP=0 RUN=0
+L2S_NATIVE_SEEN=0 L2S_SHADOW_SEEN=0
 declare -A CASE_DESC=() CASE_BAD=()
 CASE_IDS=()
 add_case() { CASE_IDS+=("$1"); CASE_DESC[$1]=$2; }
@@ -399,6 +411,7 @@ for R in "${ROOTS[@]}"; do
     "$FP" --clean-env ${MODEARG[@]+"${MODEARG[@]}"} -0 -L -k "$FP_KREL" \
         -r "$R" "${BINDS[@]}" \
         -b "$WORK:/work" -b "$EXT:/mnt" -b "$TD/probe:/probe" \
+        -b "$TD/gfile:/open_ok" \
         /probe/security_probe 9 "$OUTSIDE/canary" >"$TD/out" 2>"$TD/err"
     prc=$?
     exec 9<&-
@@ -457,7 +470,9 @@ for R in "${ROOTS[@]}"; do
     need proc-out proc_out_reentry -13
     needpos proc-in proc_work_reentry
     need proc-in proc_work_match 1
-    needneg proc-in proc_work_dotdot
+    needpos proc-in proc_work_dotdot
+    need proc-in proc_work_dotdot_guest 1
+    need proc-in proc_work_dotdot_host 0
 
     # slashes and trailing slash
     needpos dslash dbl_slash
@@ -479,19 +494,28 @@ for R in "${ROOTS[@]}"; do
     # -L shadows
     need l2s-link l2s_link 0
     need l2s-link l2s_payload 1
+    need l2s-hidden l2s_list_ok 1
     need l2s-hidden l2s_hidden_work 0
     need l2s-hidden l2s_hidden_root 0
     need l2s-readlink l2s_readlink -22
-    needpos l2s-guess l2s_shadow_found
-    need l2s-guess l2s_alias_link 0
-    need l2s-guess l2s_alias_payload 1
-    if [ -L "$WORK/l2s_alias" ]; then
-        case "$(readlink "$WORK/l2s_alias")" in
-        /work/.fp.l2s.*) ;;
-        *) bad l2s-guess "$RUNLABEL alias target escapes guest /work" ;;
-        esac
+    if [ "${V[l2s_link]:-x}" != 0 ]; then
+        bad l2s-guess "$RUNLABEL link rc=${V[l2s_link]:-missing}"
+    elif [ -e "$WORK/l2s_a" ] && [ -e "$WORK/l2s_b" ] &&
+         [ ! -L "$WORK/l2s_a" ] && [ ! -L "$WORK/l2s_b" ]; then
+        L2S_NATIVE_SEEN=1   # host lstat: real hardlink, so -L made no shadow
     else
-        bad l2s-guess "$RUNLABEL host work/l2s_alias missing"
+        L2S_SHADOW_SEEN=1
+        needpos l2s-guess l2s_shadow_found
+        need l2s-guess l2s_alias_link 0
+        need l2s-guess l2s_alias_payload 1
+        if [ -L "$WORK/l2s_alias" ]; then
+            case "$(readlink "$WORK/l2s_alias")" in
+            /work/.fp.l2s.*) ;;
+            *) bad l2s-guess "$RUNLABEL alias target escapes guest /work" ;;
+            esac
+        else
+            bad l2s-guess "$RUNLABEL host work/l2s_alias missing"
+        fi
     fi
 
     # cross-root and bind escapes
@@ -519,14 +543,18 @@ done
 
 # --- report ----------------------------------------------------------------
 for id in "${CASE_IDS[@]}"; do
-    if [ -z "${CASE_BAD[$id]:-}" ]; then
-        PASS=$((PASS + 1))
-        printf 'PASS %-17s %s\n' "$id" "${CASE_DESC[$id]}"
-    else
+    if [ -n "${CASE_BAD[$id]:-}" ]; then
         FAIL=$((FAIL + 1))
         printf 'FAIL %-17s %s\n' "$id" "${CASE_BAD[$id]}"
+    elif [ "$id" = l2s-guess ] && [ "$L2S_SHADOW_SEEN" -eq 0 ] &&
+         [ "$L2S_NATIVE_SEEN" -eq 1 ]; then
+        SKIP=$((SKIP + 1))
+        printf 'SKIP %-17s native hardlinks work; no -L shadow to test\n' "$id"
+    else
+        PASS=$((PASS + 1))
+        printf 'PASS %-17s %s\n' "$id" "${CASE_DESC[$id]}"
     fi
 done
-printf '\nSUMMARY pass=%d fail=%d cases=%d runs=%d roots=%d modes=2\n' \
-    "$PASS" "$FAIL" "${#CASE_IDS[@]}" "$RUN" "${#ROOTS[@]}"
+printf '\nSUMMARY pass=%d fail=%d skip=%d cases=%d runs=%d roots=%d modes=2\n' \
+    "$PASS" "$FAIL" "$SKIP" "${#CASE_IDS[@]}" "$RUN" "${#ROOTS[@]}"
 exit $([ "$FAIL" -eq 0 ] && echo 0 || echo 1)
