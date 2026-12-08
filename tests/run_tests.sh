@@ -123,6 +123,58 @@ out=$(cd "$TD" && env -i PATH=. "$FP" -r "$TD/sroot" -b /dev -b /proc \
   -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work relprog)
 [ "$out" = "REL_PATH_OK" ] || { echo "relative PATH exec got $out" >&2; exit 1; }
 
+# --clean-env strips host pollution while keeping allowlisted UI/locale vars
+# LD_PRELOAD must point at a real lib or the host loader aborts before fastproot runs.
+printf 'int fp_noop_preload;\n' > "$TD/noop_preload.c"
+clang -shared -fPIC "$TD/noop_preload.c" -o "$TD/noop_preload.so"
+out=$(env -i \
+  LD_LIBRARY_PATH=/bad/termux/lib LD_PRELOAD="$TD/noop_preload.so" \
+  PREFIX=/bad TMPDIR=/bad TERM=dumb-test \
+  "$FP" -r "$TD/sroot" -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex -w /work \
+  --clean-env "$PREFIX/bin/env")
+grep -qx 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' <<<"$out" \
+  || { echo "clean-env PATH wrong: $out" >&2; exit 1; }
+grep -qx 'HOME=/' <<<"$out" || { echo "clean-env HOME wrong" >&2; exit 1; }
+grep -qx 'TERM=dumb-test' <<<"$out" || { echo "clean-env dropped TERM" >&2; exit 1; }
+for v in LD_LIBRARY_PATH LD_PRELOAD PREFIX TMPDIR; do
+  if grep -q "^$v=" <<<"$out"; then
+    echo "clean-env leaked $v" >&2; exit 1
+  fi
+done
+
+# --distro: invalid names / missing guest / valid fake proot-distro install
+PD="$TD/pd"
+DY="$PD/var/lib/proot-distro/installed-rootfs"
+mkdir -p "$DY"
+cp -R "$TD/sroot" "$DY/mydeb"
+mkdir -p "$DY/mydeb/root"
+check_rc2 "$FP" --distro= -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --distro=a/b -r "$TD/sroot" /work/static_bin
+check_rc2 "$FP" --distro=.. -r "$TD/sroot" /work/static_bin
+check_rc2 env PREFIX="$PD" "$FP" --distro=nope /work/static_bin
+
+DB=( --distro=mydeb -b /dev -b /proc -b "$PREFIX:$PREFIX" -b /system -b /apex )
+out=$(env PREFIX="$PD" "$FP" "${DB[@]}" "$PREFIX/bin/uname" -r)
+[ "$out" = "6.6.0-fastproot" ] || { echo "distro uname got $out" >&2; exit 1; }
+out=$(env PREFIX="$PD" "$FP" "${DB[@]}" "$PREFIX/bin/id" -u)
+[ "$out" = 0 ] || { echo "distro uid got $out" >&2; exit 1; }
+out=$(env PREFIX="$PD" "$FP" "${DB[@]}" /work/static_bin)
+expected=$(printf 'STATIC_CWD=/root\nSTATIC_READ_OK')
+[ "$out" = "$expected" ] || { printf "distro cwd mismatch:\n%s\n" "$out" >&2; exit 1; }
+out=$(env PREFIX="$PD" "$FP" "${DB[@]}" -w /work /work/static_bin)
+expected=$(printf 'STATIC_CWD=/work\nSTATIC_READ_OK')
+[ "$out" = "$expected" ] || { printf "distro -w override mismatch:\n%s\n" "$out" >&2; exit 1; }
+out=$(env PREFIX="$PD" LD_LIBRARY_PATH=/bad LD_PRELOAD="$TD/noop_preload.so" TMPDIR=/bad \
+  "$FP" "${DB[@]}" "$PREFIX/bin/env")
+grep -qx 'HOME=/root' <<<"$out" || { echo "distro clean HOME wrong: $out" >&2; exit 1; }
+grep -qx 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' <<<"$out" \
+  || { echo "distro clean PATH wrong" >&2; exit 1; }
+for v in LD_LIBRARY_PATH LD_PRELOAD PREFIX TMPDIR; do
+  if grep -q "^$v=" <<<"$out"; then
+    echo "distro clean-env leaked $v" >&2; exit 1
+  fi
+done
+
 echo "[4/7] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
 cat > "$TD/unixsock.c" << 'EOF'
 #define _GNU_SOURCE

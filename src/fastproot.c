@@ -406,6 +406,8 @@ static void usage(void) {
         "  -k, --kernel-release=REL   Emulate uname -r\n"
         "  -L, --link2symlink         Emulate hardlinks via symlinks on EACCES/EPERM\n"
         "      --umask=MODE           Set guest initial umask (octal, e.g. 022)\n"
+        "      --clean-env            Start guest with a sanitized environment\n"
+        "      --distro=NAME          Use proot-distro guest NAME for defaults\n"
         "      --loader=PATH          Explicit fastproot-loader / libfastproot_loader.so path\n"
         "      --preload=PATH         Explicit libfp_preload.so path\n"
         "      --no-svc-patch         Disable binary svc #0 patching (SIGSYS-only)\n"
@@ -438,6 +440,10 @@ int main(int argc, char **argv) {
     char init_cwd[PATH_MAX] = "/";
     char cli_loader[PATH_MAX] = "";
     char cli_preload[PATH_MAX] = "";
+    const char *distro = NULL;
+    int clean_env = 0;
+    int have_rootfs = 0, have_pwd = 0, have_id = 0;
+    int have_uname = 0, have_umask = 0;
     int do_probe = 0;
     int cmd_idx = argc;
 
@@ -467,6 +473,7 @@ int main(int argc, char **argv) {
             cfg.fake_id0 = 1;
             cfg.target_uid = 0;
             cfg.target_gid = 0;
+            have_id = 1;
         } else if (strcmp(arg, "-i") == 0 || strcmp(arg, "--change-id") == 0 ||
                    strncmp(arg, "--change-id=", 12) == 0) {
             const char *val;
@@ -486,6 +493,7 @@ int main(int argc, char **argv) {
             cfg.fake_id0 = 1;
             cfg.target_uid = uid;
             cfg.target_gid = gid;
+            have_id = 1;
         } else if (strcmp(arg, "-L") == 0 || strcmp(arg, "--link2symlink") == 0) {
             cfg.link2symlink = 1;
         } else if (strcmp(arg, "--no-svc-patch") == 0) {
@@ -506,6 +514,7 @@ int main(int argc, char **argv) {
             }
             cfg.set_umask = 1;
             cfg.guest_umask = (uint32_t)m;
+            have_umask = 1;
         } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
             cfg.verbose = 1;
         } else if (strcmp(arg, "-r") == 0 || strncmp(arg, "--rootfs=", 9) == 0) {
@@ -513,15 +522,18 @@ int main(int argc, char **argv) {
             if (!val) { usage(); return 2; }
             normalize_path(val, cfg.rootfs, sizeof(cfg.rootfs));
             cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
+            have_rootfs = 1;
         } else if (strcmp(arg, "-w") == 0 || strncmp(arg, "--pwd=", 6) == 0) {
             const char *val = (arg[1] == 'w') ? (++i < argc ? argv[i] : NULL) : arg + 6;
             if (!val) { usage(); return 2; }
             normalize_guest_path(val, init_cwd, sizeof(init_cwd));
+            have_pwd = 1;
         } else if (strcmp(arg, "-k") == 0 || strncmp(arg, "--kernel-release=", 17) == 0) {
             const char *val = (arg[1] == 'k') ? (++i < argc ? argv[i] : NULL) : arg + 17;
             if (!val) { usage(); return 2; }
             cfg.compat_uname = 1;
             snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", val);
+            have_uname = 1;
         } else if (strcmp(arg, "-b") == 0 || strncmp(arg, "--bind=", 7) == 0) {
             const char *val = (arg[1] == 'b') ? (++i < argc ? argv[i] : NULL) : arg + 7;
             if (!val) { usage(); return 2; }
@@ -546,11 +558,61 @@ int main(int argc, char **argv) {
             normalize_guest_path(graw, b->guest, sizeof(b->guest));
             b->hlen = (uint32_t)strlen(b->host);
             b->glen = (uint32_t)strlen(b->guest);
+        } else if (strcmp(arg, "--clean-env") == 0) {
+            clean_env = 1;
+        } else if (strcmp(arg, "--distro") == 0 || strncmp(arg, "--distro=", 9) == 0) {
+            const char *val = (arg[8] == '=') ? arg + 9 : (++i < argc ? argv[i] : NULL);
+            if (!val) {
+                fprintf(stderr, "fastproot: --distro requires a name\n");
+                return 2;
+            }
+            if (!val[0] || strchr(val, '/') || strcmp(val, ".") == 0 || strcmp(val, "..") == 0) {
+                fprintf(stderr, "fastproot: invalid distro name: %s\n", val[0] ? val : "(empty)");
+                return 2;
+            }
+            distro = val;
         } else {
             fprintf(stderr, "fastproot: unknown option: %s\n", arg);
             usage();
             return 2;
         }
+    }
+
+    if (distro) {
+        if (!have_rootfs) {
+            const char *prefix = getenv("PREFIX");
+            if (!prefix || !prefix[0]) prefix = "/data/data/com.termux/files/usr";
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path),
+                     "%s/var/lib/proot-distro/installed-rootfs/%s", prefix, distro);
+            struct stat st;
+            if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode) ||
+                access(path, R_OK | X_OK) != 0) {
+                fprintf(stderr,
+                        "fastproot: distro '%s' not found (checked %s); "
+                        "set PREFIX or pass -r manually\n", distro, path);
+                return 2;
+            }
+            normalize_path(path, cfg.rootfs, sizeof(cfg.rootfs));
+            cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
+        }
+        if (!have_id) {
+            cfg.fake_id0 = 1;
+            cfg.target_uid = 0;
+            cfg.target_gid = 0;
+        }
+        if (!have_uname) {
+            cfg.compat_uname = 1;
+            snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", "6.6.0-fastproot");
+        }
+        if (!have_umask) {
+            cfg.set_umask = 1;
+            cfg.guest_umask = 022;
+        }
+        cfg.link2symlink = 1;
+        clean_env = 1;
+        if (!have_pwd)
+            snprintf(init_cwd, sizeof(init_cwd), "%s", "/root");
     }
 
     if (cfg.nbinds > 1)
@@ -720,6 +782,38 @@ int main(int argc, char **argv) {
         setenv("FP_CFG_FD", fd_env, 1);
         setenv("FP_CFG_FILE", file_env, 1);
         setenv("__FP_CWD", cwd_env, 1);
+        extern char **environ;
+        char *clean_envp[16];
+        char envbuf[3 * PATH_MAX + 512];
+        char **exec_envp = environ;
+        if (clean_env) {
+            size_t eoff = 0;
+            int ec = 0;
+            /* Allowlist only: host LD_*, PREFIX, TMPDIR etc. never leak in. */
+#define FP_EADD(key, val) do { \
+            int r_ = snprintf(envbuf + eoff, sizeof(envbuf) - eoff, \
+                              "%s=%s", (key), (val)); \
+            if (r_ > 0 && eoff + (size_t)r_ < sizeof(envbuf)) { \
+                clean_envp[ec++] = envbuf + eoff; \
+                eoff += (size_t)r_ + 1; \
+            } \
+        } while (0)
+            FP_EADD("FP_CFG_FD", fd_env);
+            FP_EADD("FP_CFG_FILE", cfg.cfg_file);
+            FP_EADD("__FP_CWD", init_cwd);
+            FP_EADD("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            FP_EADD("HOME", (cfg.fake_id0 && cfg.target_uid == 0) ? "/root" : "/");
+            const char *term = getenv("TERM");
+            FP_EADD("TERM", (term && term[0]) ? term : "xterm-256color");
+            static const char *const keep[] = {"COLORTERM", "LANG", "LC_ALL", "TZ"};
+            for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++) {
+                const char *v = getenv(keep[k]);
+                if (v && v[0]) FP_EADD(keep[k], v);
+            }
+#undef FP_EADD
+            clean_envp[ec] = NULL;
+            exec_envp = clean_envp;
+        }
         /* Set host cwd to best matching host dir of init_cwd */
         char host_cwd[PATH_MAX];
         if (strcmp(cfg.rootfs, "/") == 0)
@@ -781,8 +875,7 @@ int main(int argc, char **argv) {
             _exit(126);
         }
 
-        extern char **environ;
-        long er = gate((long)cfg.loader_path, (long)guest_argv, (long)environ,
+        long er = gate((long)cfg.loader_path, (long)guest_argv, (long)exec_envp,
                        0, 0, 0, FP_NR_execve);
         (void)er;
         gate(127, 0, 0, 0, 0, 0, FP_NR_exit_group);
