@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Deep combination/stress tests: threads, deep paths, many entries, sockets,
+# FIFOs, mmap, POSIX locks, signals, rlimits, exec ladders, svc-site cap.
+# Usage: tests/deep.sh [roots...]
+#   full set runs in admin mode (-0 -L); the heavy subset repeats in plain
+#   (no -0/-L) and --no-svc-patch modes for debian-trixie and alpine.
+set -u
+cd "$(dirname "$0")" && . ./lib.sh
+
+ROOTS=("$@")
+if [ "${#ROOTS[@]}" -eq 0 ]; then
+    for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
+fi
+[ "${#ROOTS[@]}" -gt 0 ] || { echo "no rootfs under $ENVROOT" >&2; exit 2; }
+
+GPATH='PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH;'
+
+run_mode() { # <mode> <root> <script>
+    local mode=$1 R=$2 script=$3
+    case "$mode" in
+    admin) fp_sh "$R" "$script" ;;
+    plain) "$FP" --clean-env -k "$FP_KREL" -r "$R" "${BINDS[@]}" /bin/sh -c "$GPATH $script" ;;
+    nosvc) "$FP" --clean-env --no-svc-patch -k "$FP_KREL" -r "$R" "${BINDS[@]}" /bin/sh -c "$GPATH $script" ;;
+    esac
+}
+
+fixtures() { # <root>
+    local R=$1
+    rm -rf "$R/work/deep"
+    mkdir -p "$R/work/deep" "$R/tmp"
+    cat > "$R/work/deep/threads.c" <<'EOF'
+#include <pthread.h>
+#include <stdio.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static void *w(void *arg) {
+    long id = (long)arg, ok = 0;
+    struct stat st;
+    for (int i = 0; i < 1500; i++) {
+        if (stat("/etc/passwd", &st) == 0) ok++;
+        int fd = open("/etc/hostname", O_RDONLY);
+        if (fd >= 0) { close(fd); ok++; }
+        if (i % 100 == id % 100) sched_yield();
+    }
+    return (void *)ok;
+}
+int main(void) {
+    pthread_t t[8]; long got = 0, sum = 0;
+    for (long i = 0; i < 8; i++) pthread_create(&t[i], 0, w, (void *)i);
+    for (int i = 0; i < 8; i++) { void *r; pthread_join(t[i], &r); got += (long)r; }
+    sum = 8L * 3000;
+    printf("threads=%ld/%ld\n", got, sum);
+    return got == sum ? 0 : 1;
+}
+EOF
+    cat > "$R/work/deep/mmap.c" <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+    int fd = open("/tmp/deep.mmap", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 1;
+    if (ftruncate(fd, 65536) != 0) return 2;
+    char *p = mmap(0, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return 3;
+    memcpy(p, "shared-data", 11);
+    if (msync(p, 65536, MS_SYNC) != 0) return 4;
+    int bad = strncmp(p, "shared-data", 11);
+    if (fork() == 0) { close(fd); _exit(bad ? 5 : 0); }
+    int st = 0; wait(&st);
+    munmap(p, 65536); close(fd);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 6;
+}
+EOF
+    cat > "$R/work/deep/sigs.c" <<'EOF'
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static volatile sig_atomic_t got;
+static void h(int s) { (void)s; got++; }
+int main(void) {
+    struct sigaction sa; sa.sa_handler = h; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, 0);
+    pid_t p = fork();
+    if (p == 0) _exit(7);
+    int st = 0; waitpid(p, &st, 0);
+    if (WEXITSTATUS(st) != 7) return 1;
+    pid_t q = fork();
+    if (q == 0) { pause(); _exit(0); }
+    kill(q, SIGTERM);
+    int st2 = 0; waitpid(q, &st2, 0);
+    printf("sig-ok\n");
+    return (got >= 1 && WIFSIGNALED(st2) && WTERMSIG(st2) == SIGTERM) ? 0 : 2;
+}
+EOF
+    cat > "$R/work/deep/fcntl_lock.py" <<'EOF'
+import fcntl, os, sys, time
+path, n = sys.argv[1], int(sys.argv[2])
+for _ in range(n):
+    with open(path, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        v = int(f.read() or "0")
+        f.seek(0); f.write(str(v + 1)); f.flush()
+        fcntl.flock(f, fcntl.LOCK_UN)
+EOF
+    cat > "$R/work/deep/unix_sock.py" <<'EOF'
+import os, socket, threading
+p = "/tmp/deep.sock"
+try: os.unlink(p)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(p); srv.listen(1)
+def serve():
+    c, _ = srv.accept(); c.sendall(c.recv(64).upper()); c.close()
+threading.Thread(target=serve, daemon=True).start()
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect(p)
+c.sendall(b"hello-unix"); assert c.recv(64) == b"HELLO-UNIX"
+t = socket.socket(); t.bind(("127.0.0.1", 0)); t.listen(1)
+port = t.getsockname()[1]
+def tcp():
+    c2, _ = t.accept(); c2.sendall(b"ok"); c2.close()
+threading.Thread(target=tcp, daemon=True).start()
+c2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+assert c2.recv(8) == b"ok"
+print("sock-ok")
+EOF
+    cat > "$R/work/deep/exec_ladder.sh" <<'EOF'
+#!/bin/sh
+n=$1
+f=/tmp/deep.ladder
+[ "$n" = 40 ] && : > "$f"
+case $n in ''|*[!0-9]*) exit 9;; esac
+[ "$n" -le 0 ] && { echo "ladder-ok $(wc -l < "$f")"; exit 0; }
+echo x >> "$f"
+exec /bin/sh /work/deep/exec_ladder.sh $((n - 1))
+EOF
+    # binary with more direct svc sites than MAX_SVC_SITES (2048)
+    python3 - "$R/work/deep/svccap.c" <<'PY'
+import sys
+n = 2600
+out = ["""static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5) : "memory","cc");
+    return x0;
+}
+"""]
+for i in range(n):
+    out.append("__attribute__((noinline)) static long f%d(void) {\n"
+               "    long fd = sc6(56, -100, (long)\"/dev/null\", 0, 0, 0, 0);\n"
+               "    if (fd >= 0) sc6(57, fd, 0,0,0,0,0);\n"
+               "    return fd >= 0;\n}\n" % i)
+out.append("void _start(void) {\n    long bad = 0;\n")
+for i in range(n):
+    out.append("    if (!f%d()) bad++;\n" % i)
+out.append("""    char m[8]; int k = 0;
+    if (!bad) { m[k++]='o'; m[k++]='k'; }
+    else { m[k++]='b'; m[k++]='a'; m[k++]='d'; }
+    m[k++]=(char)10;
+    sc6(64, 1, (long)m, k, 0, 0, 0);
+    sc6(94, bad ? 1 : 0, 0,0,0,0,0);
+    for (;;) {}
+}
+""")
+open(sys.argv[1], "w").write("".join(out))
+PY
+}
+
+sc_threads() {
+    check_eq "threads8_pthread" threads=24000/24000 \
+        run_mode "$MODE" "$R" 'cd /work/deep && gcc -O2 -pthread -o th threads.c && ./th'
+}
+
+sc_pythreads() {
+    have python3 && check_eq "threads8_python" py-ok run_mode "$MODE" "$R" \
+        'python3 -c "
+import threading
+acc=[0]*8
+def w(i):
+    for _ in range(3000): acc[i]+=1
+ts=[threading.Thread(target=w,args=(i,)) for i in range(8)]
+[t.start() for t in ts]; [t.join() for t in ts]
+print(\"py-ok\" if acc==[3000]*8 else \"py-bad\")"' \
+    || skip threads8_python "python3 missing"
+}
+
+sc_deep_path() {
+    check_eq deep_dirs 30 run_mode "$MODE" "$R" \
+        'python3 -c "
+import os,shutil
+base=\"/tmp/deepdir\"; shutil.rmtree(base,ignore_errors=True); os.makedirs(base)
+p=base
+for i in range(30): p=os.path.join(p,\"d%02d\"%i); os.mkdir(p)
+open(os.path.join(p,\"f\"),\"w\").write(\"x\")
+assert os.path.getsize(os.path.join(p,\"f\"))==1
+os.symlink(\"/tmp/deepdir\", base+\"/link30\")
+assert open(os.path.join(base+\"/link30\", *[\"d%02d\"%i for i in range(30)], \"f\")).read()==\"x\"
+print(30)
+shutil.rmtree(base)"'
+    check_eq deep_eloop ELOOP run_mode "$MODE" "$R" \
+        'python3 -c "
+import os,errno
+p=\"/tmp/deeploop\"
+shutil=__import__(\"shutil\"); shutil.rmtree(p,ignore_errors=True); os.makedirs(p)
+for i in range(45): os.symlink(\"s%d\"%(i+1), os.path.join(p,\"s%d\"%i))
+try: os.stat(p+\"/s0\")
+except OSError as e: print(\"ELOOP\" if e.errno==errno.ELOOP else \"E%d\"%e.errno)
+shutil.rmtree(p)"'
+}
+
+sc_long_names() {
+    check_eq long_unicode ok run_mode "$MODE" "$R" \
+        'python3 -c "
+import os,shutil
+d=\"/tmp/deepnames\"; shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
+n1=\"ж\"*100 + \".txt\"; n2=\"é\"*127
+open(os.path.join(d,n1),\"w\").write(\"a\")
+open(os.path.join(d,n2),\"w\").write(\"b\")
+os.rename(os.path.join(d,n1), os.path.join(d,\"r\"+n1))
+assert sorted(os.listdir(d))==sorted([\"r\"+n1,n2])
+assert open(os.path.join(d,\"r\"+n1)).read()==\"a\"
+print(\"ok\"); shutil.rmtree(d)"'
+}
+
+sc_many_entries() {
+    check_eq many_entries 5000 run_mode "$MODE" "$R" \
+        'python3 -c "
+import os,shutil
+d=\"/tmp/deepmany\"; shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
+for i in range(5000): open(os.path.join(d,\"f%05d\"%i),\"w\").close()
+assert len(os.listdir(d))==5000
+print(len(os.listdir(d))); shutil.rmtree(d)"'
+}
+
+sc_fifo() {
+    check_eq fifo_chat fifo-ok run_mode "$MODE" "$R" \
+        'rm -f /tmp/deep.fifo && mkfifo /tmp/deep.fifo
+        ( printf "ping-through-fifo\n" > /tmp/deep.fifo ) &
+        r=$(cat /tmp/deep.fifo); wait
+        [ "$r" = ping-through-fifo ] && echo fifo-ok'
+}
+
+sc_sockets() {
+    have python3 && check_eq sockets_af_unix_tcp sock-ok \
+        run_mode "$MODE" "$R" 'python3 /work/deep/unix_sock.py' \
+        || skip sockets_af_unix_tcp "python3 missing"
+}
+
+sc_mmap() {
+    check_eq mmap_shared mmap-ok run_mode "$MODE" "$R" \
+        'cd /work/deep && gcc -O2 -o mm mmap.c && ./mm && echo mmap-ok'
+}
+
+sc_locks() {
+    check_eq fcntl_locks 200 run_mode "$MODE" "$R" \
+        'printf 0 > /tmp/deep.lock
+        python3 /work/deep/fcntl_lock.py /tmp/deep.lock 100 &
+        p1=$!
+        python3 /work/deep/fcntl_lock.py /tmp/deep.lock 100
+        wait $p1
+        cat /tmp/deep.lock'
+}
+
+sc_signals() {
+    check_eq signals "sig-ok" run_mode "$MODE" "$R" \
+        'cd /work/deep && gcc -O2 -o sg sigs.c && ./sg'
+}
+
+sc_rlimit() {
+    check_eq rlimit_emfile EMFILE run_mode "$MODE" "$R" \
+        'ulimit -n 64
+        python3 -c "
+import errno,resource
+assert resource.getrlimit(resource.RLIMIT_NOFILE)[0]==64
+try:
+    fs=[open(\"/tmp/rl%d\"%i,\"w\") for i in range(200)]
+    print(\"opened\")
+except OSError as e:
+    print(\"EMFILE\" if e.errno==errno.EMFILE else \"E%d\"%e.errno)"'
+}
+
+sc_exec_ladder() {
+    check_eq exec_ladder "ladder-ok 40" run_mode "$MODE" "$R" \
+        'chmod +x /work/deep/exec_ladder.sh && /bin/sh /work/deep/exec_ladder.sh 40'
+}
+
+sc_svc_cap() {
+    local t="${FP_TMP_DIR:-${PROOT_TMP_DIR:-${TMPDIR:-$PREFIX/tmp}}}"
+    rm -f "$t"/.fp-svc-* 2>/dev/null
+    check svc_cap_sites_warn run_mode "$MODE" "$R" \
+        'cd /work/deep && gcc -O1 -static -nostdlib -fPIE -Wl,-pie -Wl,--no-dynamic-linker -o sc svccap.c &&
+         out=$(./sc 2>&1) &&
+         printf "%s" "$out" | grep -qx ok &&
+         printf "%s" "$out" | grep -q "svc patch limit"'
+    rm -f "$t"/.fp-svc-* 2>/dev/null
+    check_eq svc_cap_nosvc ok run_mode nosvc "$R" \
+        'cd /work/deep && gcc -O1 -static -nostdlib -fPIE -Wl,-pie -Wl,--no-dynamic-linker -o sc svccap.c && ./sc'
+}
+
+sc_fork_chain() {
+    check_eq fork_chain_depth 10 run_mode "$MODE" "$R" \
+        'rm -f /tmp/deep.chain; n=10; while [ "$n" -gt 0 ]; do n=$((n-1)); sh -c "echo x >> /tmp/deep.chain"; done; wc -l < /tmp/deep.chain | tr -d " "'
+}
+
+run_root() {
+    local R=$1 mode
+    printf '\n===== %s (%s) =====\n' "${R##*/}" "$(fp_distro "$R")"
+    fixtures "$R"
+    fp_load_bins "$R"
+    MODE=admin R="$R"
+    sc_threads; sc_pythreads; sc_deep_path; sc_long_names; sc_many_entries
+    sc_fifo; sc_sockets; sc_mmap; sc_locks; sc_signals; sc_rlimit
+    sc_exec_ladder; sc_svc_cap; sc_fork_chain
+    case "${R##*/}" in
+    debian-trixie | alpine)
+        for m in plain nosvc; do
+            MODE=$m
+            sc_threads; sc_many_entries; sc_exec_ladder; sc_fork_chain
+        done ;;
+    esac
+}
+
+for R in "${ROOTS[@]}"; do
+    [ -f "$R/etc/os-release" ] || [ -f "$R/etc/alpine-release" ] || { echo "skip $R: not a rootfs" >&2; continue; }
+    run_root "$R"
+done
+fp_summary

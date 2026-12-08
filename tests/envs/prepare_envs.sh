@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Idempotent provisioning of tests/envs/roots/{debian-trixie,ubuntu-questing,alpine}.
+# Usage: tests/envs/prepare_envs.sh [--check] [--install] [--force]
+#   default: extract missing roots (reusing proot-distro's dlcache), then report
+#   --check: report root/cache/tool status only; no download, no extraction
+#   --install: apt-get/apk install the tool set inside every ready root
+#   --force: replace an existing (possibly incomplete) root, keeping a .old backup
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+set -u
+cd "$(dirname "$0")/.." && . ./lib.sh
+
+CACHE="${FP_ENVS_CACHE:-$FPROOT_REPO/tests/envs/cache}"
+PD_VER="v4.37.0"
+ALPINE_VER="3.21.3"
+ALPINE_FILE="alpine-minirootfs-${ALPINE_VER}-aarch64.tar.gz"
+ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$ALPINE_FILE"
+NAMES=(debian-trixie ubuntu-questing alpine)
+
+DO_CHECK=0 DO_INSTALL=0 FORCE=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --check) DO_CHECK=1 ;;
+        --install) DO_INSTALL=1 ;;
+        --force) FORCE=1 ;;
+        -h|--help)
+            sed -n '2,7p' "$SELF" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+DEB_PKGS="build-essential curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite3 perl git python3 xz-utils zstd gawk tzdata"
+ALP_PKGS="build-base curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite3 lua5.4 perl git python3 xz zstd gawk tzdata"
+PROBE_BINS="gcc make curl wget openssl rsync ssh vim file strace ps mount sqlite3 git python3 xz zstd gawk"
+
+base_name() { # <name> -> archive basename
+    case $1 in
+        alpine) echo "$ALPINE_FILE" ;;
+        *) echo "$1-aarch64-pd-${PD_VER}.tar.xz" ;;
+    esac
+}
+
+url_for() { # <name>
+    case $1 in
+        alpine) echo "$ALPINE_URL" ;;
+        *) echo "https://github.com/termux/proot-distro/releases/download/${PD_VER}/$(base_name "$1")" ;;
+    esac
+}
+
+strip_for() { # <name> -> tar --strip-components
+    case $1 in
+        alpine) echo 0 ;;
+        *) echo 1 ;;
+    esac
+}
+
+root_ready() { # <name>
+    local r="$ENVROOT/$1"
+    case $1 in
+        alpine) [ -f "$r/etc/alpine-release" ] ;;
+        ubuntu-questing)
+            [ -f "$r/etc/debian_version" ] &&
+                grep -qs '^ID=ubuntu' "$r/etc/os-release" ;;
+        *) [ -f "$r/etc/debian_version" ] ;;
+    esac
+}
+
+archive_path() { # <name>: proot-distro dlcache first, then local cache
+    local base pd
+    base=$(base_name "$1")
+    pd="$PREFIX/var/lib/proot-distro/dlcache/$base"
+    if [ -f "$pd" ]; then echo "$pd"
+    elif [ -f "$CACHE/$base" ]; then echo "$CACHE/$base"
+    else echo "$CACHE/$base"
+    fi
+}
+
+fetch_archive() { # <name> -> path (downloading into CACHE when absent)
+    local name=$1 src base url tmp
+    src=$(archive_path "$name")
+    [ -f "$src" ] && { echo "$src"; return 0; }
+
+    mkdir -p "$CACHE" || return 1
+    base=$(base_name "$name")
+    url=$(url_for "$name")
+    tmp="$CACHE/.$base.part.$$"
+    printf 'download %s\n  <- %s\n' "$base" "$url" >&2
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+    else
+        echo "curl/wget required to download $base" >&2
+        return 1
+    fi
+    mv "$tmp" "$CACHE/$base" || return 1
+    echo "$CACHE/$base"
+}
+
+extract_root() { # <name> <archive>
+    local name=$1 src=$2 dest="$ENVROOT/$1" strip tmp
+    strip=$(strip_for "$name")
+    tmp="$ENVROOT/.$name.extract.$$"
+    rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+    printf 'extract %s (strip=%s)\n' "$src" "$strip" >&2
+    case $src in
+        *.tar.xz) tar -xJf "$src" --strip-components="$strip" -C "$tmp" ;;
+        *.tar.gz|*.tgz) tar -xzf "$src" --strip-components="$strip" -C "$tmp" ;;
+        *) echo "unknown archive type: $src" >&2; rm -rf "$tmp"; return 1 ;;
+    esac
+    if [ $? -ne 0 ]; then rm -rf "$tmp"; return 1; fi
+
+    if [ -e "$dest" ]; then
+        if [ "$FORCE" = 1 ]; then
+            mv "$dest" "$dest.old.$(date +%s)" || { rm -rf "$tmp"; return 1; }
+        else
+            echo "$dest exists but is not a valid root; rerun with --force" >&2
+            rm -rf "$tmp"
+            return 1
+        fi
+    fi
+    mv "$tmp" "$dest" || { rm -rf "$tmp"; return 1; }
+}
+
+probe_tools() { # <name> -> space-separated missing binaries (+ tzdata marker)
+    local r="$ENVROOT/$1"
+    fp_sh "$r" "
+        for b in $PROBE_BINS; do
+            command -v \"\$b\" >/dev/null 2>&1 || printf '%s ' \"\$b\"
+        done
+        [ -e /usr/share/zoneinfo/UTC ] || printf 'tzdata '
+    " 2>/dev/null
+}
+
+report_root() { # <name>
+    local n=$1 r="$ENVROOT/$1" src missing size
+    src=$(archive_path "$n")
+    if root_ready "$n"; then
+        size=$(du -sh "$r" 2>/dev/null | cut -f1)
+        printf 'ROOT  %-16s ready  %-6s %s\n' "$n" "${size:-?}" "$(fp_distro "$r")"
+        missing=$(probe_tools "$n")
+        if [ -n "$missing" ]; then
+            printf 'TOOLS %-16s missing: %s\n' "$n" "$missing"
+        else
+            printf 'TOOLS %-16s complete\n' "$n"
+        fi
+    elif [ -e "$r" ]; then
+        printf 'ROOT  %-16s INCOMPLETE (use --force)\n' "$n"
+    else
+        printf 'ROOT  %-16s missing\n' "$n"
+    fi
+    if [ -f "$src" ]; then
+        printf 'CACHE %-16s %s\n' "$n" "$src"
+    else
+        printf 'CACHE %-16s absent (would download)\n' "$n"
+    fi
+}
+
+install_tools() { # <name>
+    local n=$1 r="$ENVROOT/$1" d pkgs
+    d=$(fp_distro "$r")
+    if [ "$d" = alpine ]; then
+        pkgs=$ALP_PKGS
+        fp_sh "$r" "apk update && apk add --no-cache $pkgs"
+    else
+        pkgs=$DEB_PKGS
+        fp_sh "$r" "export DEBIAN_FRONTEND=noninteractive; \
+            apt-get update && apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 $pkgs"
+    fi
+}
+
+status=0
+missing_roots=0
+for n in "${NAMES[@]}"; do
+    if root_ready "$n"; then
+        printf '== %s: already prepared\n' "$n"
+        continue
+    fi
+    if [ "$DO_CHECK" = 1 ]; then
+        missing_roots=$((missing_roots + 1))
+        continue
+    fi
+    src=$(fetch_archive "$n") || { echo "failed to obtain archive for $n" >&2; status=1; continue; }
+    extract_root "$n" "$src" || { echo "failed to extract $n" >&2; status=1; continue; }
+    root_ready "$n" || { echo "extracted $n but root marker missing" >&2; status=1; }
+done
+
+for n in "${NAMES[@]}"; do
+    report_root "$n"
+done
+
+if [ "$DO_INSTALL" = 1 ]; then
+    for n in "${NAMES[@]}"; do
+        root_ready "$n" || { echo "cannot install into $n: root not ready" >&2; status=1; continue; }
+        printf '== %s: installing tools\n' "$n"
+        install_tools "$n" || { echo "package install failed for $n" >&2; status=1; }
+    done
+fi
+
+if [ "$DO_CHECK" = 1 ] && [ "$missing_roots" -ne 0 ]; then
+    echo "prepare_envs: $missing_roots root(s) missing (run without --check to fetch)" >&2
+    status=1
+fi
+
+exit "$status"

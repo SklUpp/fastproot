@@ -118,6 +118,15 @@ make -C fastproot android-jnilibs # раскладка bin/jnilibs/arm64-v8a/lib
 make -C fastproot test            # быстрый набор (static, sockets, Alpine, Debian, node, cargo)
 make -C fastproot golden          # полный golden-прогон + бенчмарки vs proot
 ```
+Расширенные наборы (rootfs-образы рядом с проектом в `tests/envs/roots/`, см. `tests/ENVIRONMENTS.md`):
+```sh
+tests/envs/prepare_envs.sh --check      # какие окружения готовы (--install/--force)
+tests/tools_matrix.sh --all             # нативные тулзы в Debian/Ubuntu/Alpine (gcc, git, sqlite3, ...)
+tests/chains.sh                         # связки: pipe/tar/fork/make/exec/openssl/sqlite/rsync
+tests/deep.sh                           # threads, 5k файлов, FIFO, сокеты, mmap, flock, signals, rlimit, svc-cap
+tests/perf_matrix.sh                    # те же нагрузки proot vs fastproot (min of 3)
+tests/run_all.sh                        # всё подряд с единым вердиктом
+```
 Артефакты:
 - `fastproot/bin/fastproot` — CLI-лаунчер и установщик `seccomp` BPF.
 - `fastproot/bin/fastproot-loader` — freestanding `static-pie` ELF-загрузчик и диспетчер (без зависимостей от `libc`).

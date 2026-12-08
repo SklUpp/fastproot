@@ -113,7 +113,27 @@ static int svc_arg_insn(uint32_t insn) {
     if ((insn & 0xffc00000U) == 0x29000000U ||
         (insn & 0xffc00000U) == 0xa9000000U ||
         (insn & 0xffc00000U) == 0xb9000000U ||
-        (insn & 0xffc00000U) == 0xf9000000U) return 1;
+        (insn & 0xffc00000U) == 0xf9000000U ||
+        (insn & 0xffc00000U) == 0xa9800000U ||  /* stp pre-index */
+        (insn & 0xffc00000U) == 0xa8800000U ||  /* stp post-index */
+        (insn & 0xffc00000U) == 0xb8000000U ||  /* stur */
+        (insn & 0xffc00000U) == 0xf8000000U ||  /* stur x */
+        (insn & 0xffc00000U) == 0x39400000U ||  /* ldrb */
+        (insn & 0xffc00000U) == 0x79400000U)    /* ldrh */
+        return 1;
+    /* adrp/literal loads: dest is bits 0..4, so the x8 check above covers them */
+    if ((insn & 0x9f000000U) == 0x90000000U ||
+        (insn & 0xff000000U) == 0x58000000U ||
+        (insn & 0xff000000U) == 0x18000000U)
+        return 1;
+    /* add/sub shifted register (32/64 bit): compiler hoists x8 before the
+     * argument setup, so the marshal sequence between them must be walked. */
+    if ((insn & 0xff000000U) == 0x8b000000U ||
+        (insn & 0xff000000U) == 0xcb000000U ||
+        (insn & 0xff000000U) == 0x0b000000U ||
+        (insn & 0xff000000U) == 0x4b000000U ||
+        (insn & 0x7f800000U) == 0x72800000U) /* movk */
+        return 1;
     return (insn & 0xffe0ffe0U) == 0xaa0003e0U ||
            (insn & 0xffe0ffe0U) == 0x2a0003e0U ||
            (insn & 0xfffffc00U) == 0x93407c00U ||

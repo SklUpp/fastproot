@@ -73,8 +73,8 @@ run_matrix() {
         check_eq gcc_shared_build foo=42 fp_sh "$R" \
             'cd /work/tm && gcc -shared -fPIC -o libfoo.so shlib.c && gcc -O2 -o uselib uselib.c -L. -lfoo -Wl,-rpath,/work/tm && ./uselib'
         if have ar; then
-            check_eq ar_link 7 fp_sh "$R" \
-                'cd /work/tm && gcc -c -o liba.o liba.c && printf "int bar(void); int main(void){return bar()==7?0:1;}\n" > amain.c && gcc -o amain amain.c liba.o && ./amain; echo $?'
+            check ar_link fp_sh "$R" \
+                'cd /work/tm && gcc -c -o liba.o liba.c && printf "int bar(void); int main(void){return bar()==7?0:1;}\n" > amain.c && gcc -o amain amain.c liba.o && ./amain'
         fi
         check_eq make_build MK=3 fp_sh "$R" 'make -C /work/tm/mk -j2 >/dev/null && /work/tm/mk/app'
     else
@@ -152,7 +152,7 @@ run_matrix() {
     check find_exec fp_sh "$R" 'find /work/tm -name "hello.c" -exec grep -l "printf" {} + | grep -q hello.c'
     check find_type fp_sh "$R" 'find /work/tm/mk -type f -name "*.c" | wc -l | grep -qx 1'
     if have xargs && have diff; then
-        check xargs_chain fp_sh "$R" 'printf "1\n2\n3\n" | xargs -n1 -I{} echo x{} | diff - <(printf "x1\nx2\nx3\n")'
+        check xargs_chain fp_sh "$R" 'printf "1\n2\n3\n" | xargs -n1 -I{} echo x{} > /tmp/xa && printf "x1\nx2\nx3\n" > /tmp/xw && diff /tmp/xa /tmp/xw'
     fi
     check base64_rt fp_sh "$R" 'base64 /work/tm/payload.bin | base64 -d | cmp - /work/tm/payload.bin'
     if have tee; then check tee_fanout fp_sh "$R" 'printf hi | tee /tmp/t1 /tmp/t2 >/dev/null && cmp /tmp/t1 /tmp/t2'; fi
@@ -174,17 +174,17 @@ run_matrix() {
         check_eq perl_ok ok fp_sh "$R" 'perl -e "print \"ok\" if \"abc\" =~ /b/"'
     fi
     if have git; then
-        check git_chain git-ok fp_sh "$R" 'cd /tmp && rm -rf g && mkdir g && cd g && git init -q &&
+        check_eq git_chain git-ok fp_sh "$R" 'cd /tmp && rm -rf g && mkdir g && cd g && git init -q &&
             git config user.email t@t && git config user.name t &&
             for i in 1 2 3; do echo $i > f; git add f; git commit -qm c$i; done &&
-            git gc -q && git fsck -q && [ "$(git rev-list --count HEAD)" = 3 ] && echo git-ok'
+            git gc --quiet && git fsck --no-progress && [ "$(git rev-list --count HEAD)" = 3 ] && echo git-ok'
     fi
     if have python3; then
         check python_core fp_sh "$R" 'python3 -c "import json,ssl,sqlite3,ctypes,socket,multiprocessing,subprocess; print(\"pyok\")" | grep -qx pyok'
         check python_spawn fp_sh "$R" 'python3 -c "
 import subprocess, multiprocessing as mp
 assert subprocess.run([\"echo\",\"sp\"],capture_output=True).stdout.strip()==b\"sp\"
-with mp.Pool(2) as p: assert p.map(lambda x: x*x, [1,2,3])==[1,4,9]
+with mp.Pool(2) as p: assert p.map(abs, [-1,-2,-3])==[1,2,3]
 print(\"pyok\")" | grep -qx pyok'
         check python_pipe fp_sh "$R" 'python3 -c "print(sum(range(1000)))" | tail -n1 | grep -qx 499500'
     fi
@@ -194,10 +194,10 @@ print(\"pyok\")" | grep -qx pyok'
 
     # ---- package managers (read-only queries)
     if have dpkg; then
-        check dpkg_db fp_sh "$R" 'dpkg-query -W bash >/dev/null 2>&1 || dpkg -l bash >/dev/null 2>&1'
+        check dpkg_db fp_sh "$R" 'dpkg -l bash >/dev/null 2>&1'
     fi
     if have apt-get; then
-        check apt_simulate fp_sh "$R" 'apt-get install -s zlib1g 2>/dev/null | grep -q " zlib1g"'
+        check apt_simulate fp_sh "$R" 'apt-get install -s zlib1g 2>/dev/null | grep -q zlib1g'
     fi
     if have apk; then
         check apk_info fp_sh "$R" 'apk info -e alpine-baselayout || apk info -e busybox'
@@ -205,7 +205,7 @@ print(\"pyok\")" | grep -qx pyok'
 }
 
 for R in "${ROOTS[@]}"; do
-    [ -x "$R/bin/sh" ] || [ -x "$R/usr/bin/sh" ] || { echo "skip $R: not a rootfs" >&2; continue; }
+    [ -f "$R/etc/os-release" ] || [ -f "$R/etc/alpine-release" ] || { echo "skip $R: not a rootfs" >&2; continue; }
     run_matrix "$R"
 done
 

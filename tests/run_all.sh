@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Orchestrator for the fastproot test suites.
+# Usage: tests/run_all.sh [--scripts-only] [--prepare] [--install] [-h]
+#   default: run_tests.sh, golden_suite.sh, tools_matrix.sh --all,
+#            chains.sh, perf_matrix.sh; abort on the first failing suite
+#   --scripts-only: only tools_matrix.sh (no network), chains.sh, perf_matrix.sh
+#                   (env alias: FP_SKIP_DEFAULT=1)
+#   --prepare: check the environment roots first (prepare_envs.sh --check)
+#   --install: --prepare plus apt/apk installation of the guest tool set
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+set -u
+cd "$(dirname "$0")" && . ./lib.sh
+
+SCRIPTS_ONLY=${FP_SKIP_DEFAULT:-0}
+PREPARE=0 INSTALL_TOOLS=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --scripts-only) SCRIPTS_ONLY=1 ;;
+        --prepare) PREPARE=1 ;;
+        --install) PREPARE=1; INSTALL_TOOLS=1 ;;
+        -h|--help)
+            sed -n '2,9p' "$SELF" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+run_suite() { # <label> <script> [args...]
+    local label=$1 script=$2; shift 2
+    if [ ! -f "$script" ]; then
+        printf '\n=== SKIP %s (%s not present)\n' "$label" "$script"
+        SKIPPED=$((SKIPPED + 1))
+        return 0
+    fi
+    printf '\n=== RUN  %s\n' "$label"
+    bash "$script" "$@"
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '\nVERDICT: FAIL suite=%s rc=%d\n' "$label" "$rc"
+        exit "$rc"
+    fi
+    RAN=$((RAN + 1))
+}
+
+if [ "$PREPARE" = 1 ]; then
+    printf '=== RUN  prepare_envs --check\n'
+    bash "$FPROOT_REPO/tests/envs/prepare_envs.sh" --check || {
+        rc=$?
+        printf '\nVERDICT: FAIL suite=prepare_envs rc=%d\n' "$rc"
+        exit "$rc"
+    }
+    if [ "$INSTALL_TOOLS" = 1 ]; then
+        bash "$FPROOT_REPO/tests/envs/prepare_envs.sh" --install || {
+            rc=$?
+            printf '\nVERDICT: FAIL suite=prepare_envs --install rc=%d\n' "$rc"
+            exit "$rc"
+        }
+    fi
+fi
+
+RAN=0 SKIPPED=0
+if [ "$SCRIPTS_ONLY" = 1 ]; then
+    run_suite tools_matrix "$FPROOT_REPO/tests/tools_matrix.sh"
+else
+    run_suite run_tests "$FPROOT_REPO/tests/run_tests.sh"
+    run_suite golden_suite "$FPROOT_REPO/tests/golden_suite.sh"
+    run_suite tools_matrix "$FPROOT_REPO/tests/tools_matrix.sh" --all
+fi
+run_suite chains "$FPROOT_REPO/tests/chains.sh"
+run_suite perf_matrix "$FPROOT_REPO/tests/perf_matrix.sh"
+
+printf '\nVERDICT: PASS suites=%d skipped=%d\n' "$RAN" "$SKIPPED"
