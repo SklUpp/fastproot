@@ -2,8 +2,9 @@
 # Deterministic argument-dimension fuzzer for the fastproot syscall ABI.
 #
 # tests/fuzz/args_probe.c is a freestanding raw-syscall probe: for one op it
-# prints the normalised result (rc, errno) and the resulting filesystem state
-# (type + mode, size, content hash, symlink target) for the paths involved.
+# prints the normalised result (rc, errno), the tested statx return (mask,
+# mode, size, ino) and the resulting filesystem state (type + mode, size,
+# content hash, symlink target) for the paths involved.
 #
 # This driver generates deterministic argument combinations for
 #   openat      access flags + creation mode
@@ -11,19 +12,23 @@
 #   statx       request mask + flags
 #   symlinkat   link target bytes
 # with AT_FDCWD / directory / symlinked directory / non-directory / missing
-# dirfd variants.  The same batch runs in the guest on a host tree bind-mounted
-# at its own absolute path, and natively on a second, identically seeded tree.
+# dirfd variants.  Mutating cases run in the guest on a host tree bind-mounted
+# at its own absolute path and natively on a second, identically seeded tree.
+# statx cases are read-only, so guest and native run them on the *same* shared
+# tree; that keeps stx_ino comparable and catches link-vs-target mixups.
 # Any divergence in outcome is a violation.  Two runs with the same seed must
 # produce identical transcripts.
 #
 # Usage: tests/fuzz_args.sh [--seed N] [--cases N] [--runs N]
 #                           [--timeout SECS] [--keep] [roots...]
-#   default roots: $ENVROOT/{debian-trixie,alpine} when present, else every
-#   rootfs directory under $ENVROOT.  Explicit positional roots win.
+#   Relative roots are resolved against the directory the script was invoked
+#   from.  Default roots: $ENVROOT/{debian-trixie,alpine} when present, else
+#   every rootfs directory under $ENVROOT.  Explicit positional roots win.
 #   --timeout is the per-case deadline used when a chunk has to be bisected.
 # Exit status: 0 all pass, 1 mismatch/hang/abnormal, 2 setup problem
-# (including zero cases or a missing rootfs).
+# (including zero cases, a missing rootfs or a missing `timeout`).
 set -u
+CALLER_CWD=$PWD
 cd "$(dirname "$0")" && . ./lib.sh
 
 SEED=424242
@@ -44,9 +49,12 @@ while [ $# -gt 0 ]; do
     --timeout) CASETIMEOUT=$2; shift 2 ;;
     --timeout=*) CASETIMEOUT=${1#*=}; shift ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
-    *) ROOTS+=("$1"); shift ;;
+    *) case "$1" in
+       /*) ROOTS+=("$1") ;;
+       *) ROOTS+=("$CALLER_CWD/$1") ;;
+       esac; shift ;;
     esac
 done
 
@@ -95,6 +103,10 @@ for r in "${ROOTS[@]}"; do
     [ -d "$r" ] || { echo "missing rootfs: $r" >&2; exit 2; }
 done
 [ -x "$FP" ] || { echo "missing fastproot: $FP" >&2; exit 2; }
+command -v timeout >/dev/null 2>&1 || {
+    echo "missing 'timeout' (coreutils); per-case deadlines are required" >&2
+    exit 2
+}
 
 # Deterministic fixture permissions independent of the caller's umask.
 umask 022
@@ -125,8 +137,6 @@ command -v "$CC" >/dev/null 2>&1 || CC=cc
     echo "args_probe build failed" >&2; exit 2; }
 chmod 755 "$PROBE"
 
-TMO=""
-command -v timeout >/dev/null 2>&1 && TMO=timeout
 CHUNK_TIMEOUT=$((CASETIMEOUT * 2))
 
 # ---------------------------------------------------------------- generation
@@ -161,12 +171,19 @@ choose_dfd() { # <case-dir> -> __D, __DK
     __DK=${DFD_NAMES[$k]}
     DFD_COUNT[$__DK]=$(( ${DFD_COUNT[$__DK]:-0} + 1 ))
 }
-pick_path() { # <dfd> <abs-array-name> <rel-array-name> -> __P
-    local d=$1
-    local -n __abs=$2 __rel=$3
+pick_path() { # <dfd> <dfd-kind> <abs-array-name> <rel-array-name> -> __P
+    local d=$1 kind=$2
+    local -n __abs=$3 __rel=$4
     rnd_pick
     if [ "$d" = "-" ]; then
         __P=${__abs[$((RV % ${#__abs[@]}))]}
+    elif [ "$kind" = file ]; then
+        # A non-directory dirfd must reach the syscall and fail ENOTDIR.  Keep
+        # the operand a plain single component: fastproot resolves dirfd-
+        # relative paths textually, and ".." through a regular-file component
+        # is normalised away instead of yielding ENOTDIR, so those escape
+        # shapes belong to the path-translation fuzzer, not this argument one.
+        __P=${SIMPLE_PATHS[$((RV % ${#SIMPLE_PATHS[@]}))]}
     else
         __P=${__rel[$((RV % ${#__rel[@]}))]}
     fi
@@ -176,6 +193,7 @@ pick_path() { # <dfd> <abs-array-name> <rel-array-name> -> __P
 OPEN_FLAGS=(0 1 2 65 193 577 1090 16384 32768 49152 2097152 2129920
             2113536 524288 514 4096 4210688 2048 65536 131072)
 OPEN_MODES=(420 384 511 448 0 256 416)
+SIMPLE_PATHS=(inner new miss x sub)
 REN_FLAGS=(0 1 2 4 3)
 STATX_FLAGS=(0 256 2048 2304 4096)
 STATX_MASKS=(0 1 2 4 512 1023 2047 4095 32 2147483648)
@@ -184,7 +202,12 @@ SYM_TARGETS=(f d ../f ../dst target /etc/passwd / a/b . .. @)
 gen_specs() {
     local out=$1 i cd op f m mk tg lk sflags d1 d2 p1 p2
     : >"$out"
-    for ((i = 0; i < NCASES; i++)); do
+    # Case 0 pins a non-directory dirfd: the dfd open succeeds as O_PATH (file)
+    # and the op must fail ENOTDIR, in native and guest alike.
+    printf '0 openat c0/f inner - - 0 0 0\n' >>"$out"
+    OP_COUNT[openat]=1
+    DFD_COUNT[file]=1
+    for ((i = 1; i < NCASES; i++)); do
         cd="c$i"
         rnd_pick
         op=$((RV % 4))
@@ -197,8 +220,8 @@ gen_specs() {
             pick OPEN_FLAGS; f=$__P
             pick OPEN_MODES; m=$__P
             choose_dfd "$cd"; d1=$__D
-            pick_path "$d1" A_P R_P; p1=$__P
-            printf 'openat %s %s - - %s %s 0\n' "$d1" "$p1" "$f" "$m"
+            pick_path "$d1" "$__DK" A_P R_P; p1=$__P
+            printf '%d openat %s %s - - %s %s 0\n' "$i" "$d1" "$p1" "$f" "$m"
             ;;
         1) # renameat2: flag bits
             local -a A_RS=("$cd/f" "$cd/dst" "$cd/d" "$cd/l" "$cd/dl" \
@@ -210,11 +233,11 @@ gen_specs() {
             OP_COUNT[renameat2]=$(( ${OP_COUNT[renameat2]:-0} + 1 ))
             pick REN_FLAGS; f=$__P
             choose_dfd "$cd"; d1=$__D
-            pick_path "$d1" A_RS R_RS; p1=$__P
+            pick_path "$d1" "$__DK" A_RS R_RS; p1=$__P
             choose_dfd "$cd"; d2=$__D
-            pick_path "$d2" A_RD R_RD; p2=$__P
-            printf 'renameat2 %s %s %s %s %s 0 0\n' \
-                "$d1" "$p1" "$d2" "$p2" "$f"
+            pick_path "$d2" "$__DK" A_RD R_RD; p2=$__P
+            printf '%d renameat2 %s %s %s %s %s 0 0\n' \
+                "$i" "$d1" "$p1" "$d2" "$p2" "$f"
             ;;
         2) # statx: mask + flags
             local -a A_S=("$cd/f" "$cd/d" "$cd/l" "$cd/dl" "$cd/miss" \
@@ -231,9 +254,10 @@ gen_specs() {
                 pick A_EMPTY; d1=$__P
             else
                 choose_dfd "$cd"; d1=$__D
-                pick_path "$d1" A_S R_S; p1=$__P
+                pick_path "$d1" "$__DK" A_S R_S; p1=$__P
             fi
-            printf 'statx %s %s - - %s 0 %s\n' "$d1" "$p1" "$sflags" "$mk"
+            printf '%d statx %s %s - - %s 0 %s\n' \
+                "$i" "$d1" "$p1" "$sflags" "$mk"
             ;;
         3) # symlinkat: target bytes
             local -a A_L=("$cd/newlink" "$cd/l2" "$cd/l" "$cd/f" "$cd/d/l3" \
@@ -242,8 +266,8 @@ gen_specs() {
             OP_COUNT[symlinkat]=$(( ${OP_COUNT[symlinkat]:-0} + 1 ))
             pick SYM_TARGETS; tg=$__P
             choose_dfd "$cd"; d2=$__D
-            pick_path "$d2" A_L R_L; lk=$__P
-            printf 'symlinkat - %s %s %s 0 0 0\n' "$tg" "$d2" "$lk"
+            pick_path "$d2" "$__DK" A_L R_L; lk=$__P
+            printf '%d symlinkat - %s %s %s 0 0 0\n' "$i" "$tg" "$d2" "$lk"
             ;;
         esac >>"$out"
     done
@@ -267,6 +291,14 @@ make_template() {
 }
 
 gen_specs "$SPECS"
+# statx is read-only, so its cases can share one tree between both sides and
+# compare stx_ino; everything else mutates and needs two identical trees.
+SPECS_MUT="$BASE/specs_mut.txt"
+SPECS_STATX="$BASE/specs_statx.txt"
+awk '$2 == "statx"' "$SPECS" >"$SPECS_STATX"
+awk '$2 != "statx"' "$SPECS" >"$SPECS_MUT"
+NMUT=$(wc -l <"$SPECS_MUT")
+NSTAT=$(wc -l <"$SPECS_STATX")
 make_template || { echo "fixture setup failed" >&2; exit 2; }
 
 # ------------------------------------------------------------------ execution
@@ -277,7 +309,7 @@ fail() { FAILED=1; FAIL_MSGS+=("$*"); printf 'VIOLATION %s\n' "$*"; }
 abs_line() { # <tree> <spec-line>
     printf '%s\n' "$2" | awk -v b="$1" -v OFS=' ' '
         {
-            for (i = 2; i <= 5; i++)
+            for (i = 3; i <= 6; i++)
                 if ($i ~ /^c[0-9]+\//) $i = b "/" $i
             print
         }'
@@ -286,51 +318,73 @@ abs_line() { # <tree> <spec-line>
 make_chunk() { # <specs> <tree> <lo> <hi> <out>
     awk -v b="$2" -v lo="$3" -v hi="$4" -v OFS=' ' '
         NR > lo && NR <= hi {
-            for (i = 2; i <= 5; i++)
+            for (i = 3; i <= 6; i++)
                 if ($i ~ /^c[0-9]+\//) $i = b "/" $i
             print
         }' "$1" >"$5"
 }
 
-run_chunk() { # <side> <chunk> <out> <err> -> RS_RC
-    local side=$1 chunk=$2 out=$3 err=$4
+# T lines carry stx_ino, which is only comparable within a run (guest and
+# native share the statx tree); across runs the trees are recreated, so mask
+# the inode before the determinism comparison.
+norm_transcript() { # <file>
+    awk -v OFS=' ' '$1 == "T" && $3 != "-" { $6 = "ino" } { print }' "$1"
+}
+
+tree_probe() { # <tree>
+    printf '%s/args_probe' "$1"
+}
+
+run_chunk() { # <side> <tree> <chunk> <out> <err> -> RS_RC
+    local side=$1 tree=$2 chunk=$3 out=$4 err=$5
     local -a cmd
     if [ "$side" = native ]; then
         cmd=("$PROBE" batch "$chunk")
     else
         cmd=("$FP" --clean-env -0 -L -k "$FP_KREL" -r "$ROOT" "${BINDS[@]}" \
-             -b "$GUEST:$GUEST" "$GUEST/args_probe" batch "$chunk")
+             -b "$tree:$tree" "$(tree_probe "$tree")" batch "$chunk")
     fi
-    if [ -n "$TMO" ]; then
-        timeout -k 1 "$CHUNK_TIMEOUT" "${cmd[@]}" >"$out" 2>"$err"
-    else
-        "${cmd[@]}" >"$out" 2>"$err"
-    fi
+    timeout -k 1 "$CHUNK_TIMEOUT" "${cmd[@]}" >"$out" 2>"$err"
     RS_RC=$?
 }
 
-run_single() { # <side> <absolute-case-line> <out> <err> -> RS_RC
-    local side=$1 line=$2 out=$3 err=$4
+run_single() { # <side> <tree> <absolute-case-line> <out> <err> -> RS_RC
+    local side=$1 tree=$2 line=$3 out=$4 err=$5
     local -a cmd
     if [ "$side" = native ]; then
         cmd=("$PROBE" case "$line")
     else
         cmd=("$FP" --clean-env -0 -L -k "$FP_KREL" -r "$ROOT" "${BINDS[@]}" \
-             -b "$GUEST:$GUEST" "$GUEST/args_probe" case "$line")
+             -b "$tree:$tree" "$(tree_probe "$tree")" case "$line")
     fi
-    if [ -n "$TMO" ]; then
-        timeout -k 1 "$CASETIMEOUT" "${cmd[@]}" >"$out" 2>"$err"
-    else
-        "${cmd[@]}" >"$out" 2>"$err"
-    fi
+    timeout -k 1 "$CASETIMEOUT" "${cmd[@]}" >"$out" 2>"$err"
     RS_RC=$?
+}
+
+spec_line() { # <id>
+    sed -n "$(($1 + 1))p" "$SPECS"
+}
+
+# statx repros run on the shared tree for both sides; mutating cases use their
+# own per-side tree.
+repro_trees() { # <id> -> TREES_NATIVE, TREES_GUEST
+    local op
+    op=$(spec_line "$1" | awk '{print $2}')
+    if [ "$op" = statx ]; then
+        TREES_NATIVE=$SHARED
+        TREES_GUEST=$SHARED
+    else
+        TREES_NATIVE=$NATIVE
+        TREES_GUEST=$GUEST
+    fi
 }
 
 dump_repro() { # <id>
     local id=$1 line absn absg
-    line=$(sed -n "$((id + 1))p" "$SPECS")
-    absn=$(abs_line "$NATIVE" "$line")
-    absg=$(abs_line "$GUEST" "$line")
+    line=$(spec_line "$id")
+    repro_trees "$id"
+    absn=$(abs_line "$TREES_NATIVE" "$line")
+    absg=$(abs_line "$TREES_GUEST" "$line")
     KEEP=1
     {
         printf 'CASE %d\n' "$id"
@@ -339,39 +393,37 @@ dump_repro() { # <id>
             "$SEED" "$NCASES" "$ROOT" "$FP" "$PROBE" "${BINDS[*]}"
         printf 'ARGV_NATIVE %q case %q\n' "$PROBE" "$absn"
         printf 'ARGV_GUEST %q --clean-env -0 -L -k %q -r %q %s -b %q %q case %q\n' \
-            "$FP" "$FP_KREL" "$ROOT" "${BINDS[*]}" "$GUEST" \
-            "$GUEST/args_probe" "$absg"
+            "$FP" "$FP_KREL" "$ROOT" "${BINDS[*]}" "$TREES_GUEST" \
+            "$(tree_probe "$TREES_GUEST")" "$absg"
     } >"$BASE/repro_case$id.txt"
     sed -n '1,6p' "$BASE/repro_case$id.txt"
 }
 
-identify_hang() { # <side> <lo> <hi>
-    local side=$1 lo=$2 hi=$3 id line abs out err
+identify_hang() { # <side> <tree> <chunkfile>
+    local side=$1 tree=$2 chunk=$3 line abs id out err
     out="$BASE/hang.$side.out"
     err="$BASE/hang.$side.err"
-    for ((id = lo; id < hi; id++)); do
-        line=$(sed -n "$((id + 1))p" "$SPECS")
-        if [ "$side" = native ]; then
-            abs=$(abs_line "$NATIVE" "$line")
-        else
-            abs=$(abs_line "$GUEST" "$line")
-        fi
-        run_single "$side" "$abs" "$out" "$err"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        id=${line%% *}
+        abs=$(abs_line "$tree" "$line")
+        run_single "$side" "$tree" "$abs" "$out" "$err"
         if [ "$RS_RC" -eq 124 ] || [ "$RS_RC" -eq 137 ]; then
             fail "HANG case=$id side=$side (per-case ${CASETIMEOUT}s)"
             dump_repro "$id"
             return 0
         fi
-    done
+    done <"$chunk"
     fail "chunk timeout side=$side but no single case exceeded ${CASETIMEOUT}s"
     return 1
 }
 
 report_mismatch() { # <id> <native-block> <guest-block>
     local id=$1 nl=$2 gl=$3 line absn absg
-    line=$(sed -n "$((id + 1))p" "$SPECS")
-    absn=$(abs_line "$NATIVE" "$line")
-    absg=$(abs_line "$GUEST" "$line")
+    line=$(spec_line "$id")
+    repro_trees "$id"
+    absn=$(abs_line "$TREES_NATIVE" "$line")
+    absg=$(abs_line "$TREES_GUEST" "$line")
     KEEP=1
     fail "case=$id native/guest divergence"
     {
@@ -381,17 +433,48 @@ report_mismatch() { # <id> <native-block> <guest-block>
             "$SEED" "$NCASES" "$ROOT" "$FP" "$PROBE" "${BINDS[*]}"
         printf 'ARGV_NATIVE %q case %q\n' "$PROBE" "$absn"
         printf 'ARGV_GUEST %q --clean-env -0 -L -k %q -r %q %s -b %q %q case %q\n' \
-            "$FP" "$FP_KREL" "$ROOT" "${BINDS[*]}" "$GUEST" \
-            "$GUEST/args_probe" "$absg"
+            "$FP" "$FP_KREL" "$ROOT" "${BINDS[*]}" "$TREES_GUEST" \
+            "$(tree_probe "$TREES_GUEST")" "$absg"
         printf -- '--- native ---\n%s\n--- guest ---\n%s\n' "$nl" "$gl"
     } >"$BASE/repro_case$id.txt"
     printf 'NATIVE:\n%s\nGUEST:\n%s\n' "$nl" "$gl"
     sed -n '1,5p' "$BASE/repro_case$id.txt"
 }
 
+run_chunk_set() { # <side> <tree> <specs> <count> <chunk-prefix> <outfile>
+    local side=$1 tree=$2 specs=$3 count=$4 pfx=$5 outfile=$6
+    local nchunks k lo hi out err rc chunk
+    nchunks=$(( (count + CHUNK - 1) / CHUNK ))
+    for ((k = 0; k < nchunks; k++)); do
+        lo=$((k * CHUNK))
+        hi=$((lo + CHUNK))
+        [ "$hi" -gt "$count" ] && hi=$count
+        chunk="$tree/$pfx$k.txt"
+        make_chunk "$specs" "$tree" "$lo" "$hi" "$chunk"
+        out="$BASE/$side.$pfx$k.out"
+        err="$BASE/$side.$pfx$k.err"
+        run_chunk "$side" "$tree" "$chunk" "$out" "$err"
+        rc=$RS_RC
+        if [ "$rc" -eq 0 ]; then
+            cat "$out" >>"$outfile"
+            continue
+        fi
+        if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            fail "chunk timeout side=$side chunk=$pfx$k"
+            identify_hang "$side" "$tree" "$chunk"
+            return 1
+        fi
+        KEEP=1
+        fail "abnormal exit=$rc side=$side chunk=$pfx$k"
+        tail -n 5 "$err" 2>/dev/null
+        return 1
+    done
+    return 0
+}
+
 run_root() { # <root>
     ROOT=$1
-    local distro run k lo hi nchunks cpout
+    local distro run
     distro=$(fp_distro "$ROOT")
     printf '\n===== %s (%s) seed=%s cases=%s runs=%s =====\n' \
         "${ROOT##*/}" "$distro" "$SEED" "$NCASES" "$RUNS"
@@ -399,48 +482,38 @@ run_root() { # <root>
         local RD="$BASE/$distro/run$run"
         NATIVE="$RD/native"
         GUEST="$RD/guest"
+        SHARED="$RD/shared"
         rm -rf "$RD"
-        mkdir -p "$NATIVE" "$GUEST" || return 1
+        mkdir -p "$NATIVE" "$GUEST" "$SHARED" || return 1
         cp -R "$TEMPLATE/." "$NATIVE/" || return 1
         cp -R "$TEMPLATE/." "$GUEST/" || return 1
+        cp -R "$TEMPLATE/." "$SHARED/" || return 1
         cp "$PROBE" "$GUEST/args_probe" || return 1
-        chmod 755 "$GUEST/args_probe"
+        cp "$PROBE" "$SHARED/args_probe" || return 1
+        chmod 755 "$GUEST/args_probe" "$SHARED/args_probe"
         : >"$RD/native.out"
         : >"$RD/guest.out"
-        nchunks=$(( (NCASES + CHUNK - 1) / CHUNK ))
         local stop=0
-        for ((k = 0; k < nchunks && stop == 0; k++)); do
-            lo=$((k * CHUNK))
-            hi=$((lo + CHUNK))
-            [ "$hi" -gt "$NCASES" ] && hi=$NCASES
-            make_chunk "$SPECS" "$NATIVE" "$lo" "$hi" "$NATIVE/chunk$k.txt"
-            make_chunk "$SPECS" "$GUEST" "$lo" "$hi" "$GUEST/chunk$k.txt"
-            local side out err rc
-            for side in native guest; do
-                if [ "$side" = native ]; then
-                    out="$RD/native.chunk$k.out"; err="$RD/native.chunk$k.err"
-                    run_chunk native "$NATIVE/chunk$k.txt" "$out" "$err"
-                else
-                    out="$RD/guest.chunk$k.out"; err="$RD/guest.chunk$k.err"
-                    run_chunk guest "$GUEST/chunk$k.txt" "$out" "$err"
-                fi
-                rc=$RS_RC
-                if [ "$rc" -eq 0 ]; then
-                    if [ "$side" = native ]; then cat "$out" >>"$RD/native.out"
-                    else cat "$out" >>"$RD/guest.out"; fi
-                elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-                    stop=1
-                    identify_hang "$side" "$lo" "$hi"
-                    break
-                else
-                    stop=1
-                    KEEP=1
-                    fail "abnormal exit=$rc side=$side chunk=$k"
-                    tail -n 5 "$err" 2>/dev/null
-                    break
-                fi
-            done
-        done
+
+        # Mutating cases: native on its own tree, guest on its own tree.
+        if [ "$NMUT" -gt 0 ]; then
+            run_chunk_set native "$NATIVE" "$SPECS_MUT" "$NMUT" mut \
+                "$RD/native.out" || stop=1
+            if [ "$stop" -eq 0 ]; then
+                run_chunk_set guest "$GUEST" "$SPECS_MUT" "$NMUT" mut \
+                    "$RD/guest.out" || stop=1
+            fi
+        fi
+        # statx cases: both sides on the same untouched tree, so stx_ino is
+        # comparable and link-vs-target cannot pass unnoticed.
+        if [ "$stop" -eq 0 ] && [ "$NSTAT" -gt 0 ]; then
+            run_chunk_set guest "$SHARED" "$SPECS_STATX" "$NSTAT" statx \
+                "$RD/guest.out" || stop=1
+            if [ "$stop" -eq 0 ]; then
+                run_chunk_set native "$SHARED" "$SPECS_STATX" "$NSTAT" statx \
+                    "$RD/native.out" || stop=1
+            fi
+        fi
 
         if [ "$stop" -eq 0 ]; then
             if cmp -s "$RD/native.out" "$RD/guest.out"; then
@@ -463,8 +536,12 @@ run_root() { # <root>
         cp "$SPECS" "$RD/specs.txt"
         if [ "$run" -gt 1 ] && [ "$stop" -eq 0 ]; then
             local prev="$BASE/$distro/run$((run - 1))"
-            if cmp -s "$prev/guest.out" "$RD/guest.out" &&
-               cmp -s "$prev/native.out" "$RD/native.out"; then
+            norm_transcript "$prev/guest.out" >"$RD/prev.guest.norm"
+            norm_transcript "$prev/native.out" >"$RD/prev.native.norm"
+            norm_transcript "$RD/guest.out" >"$RD/guest.norm"
+            norm_transcript "$RD/native.out" >"$RD/native.norm"
+            if cmp -s "$RD/prev.guest.norm" "$RD/guest.norm" &&
+               cmp -s "$RD/prev.native.norm" "$RD/native.norm"; then
                 printf '  determinism: run1 == run%s\n' "$run"
             else
                 fail "nondeterministic transcripts between run$((run - 1)) and run$run (seed $SEED)"

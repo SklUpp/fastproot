@@ -6,25 +6,32 @@
  *         -o args_probe args_probe.c
  *
  * Modes:
- *   args_probe batch <casefile>   one case per text line, ids are 0-based
- *   args_probe case "<line>"      run exactly one case (id 0)
+ *   args_probe batch <casefile>   one case per text line, id comes from the line
+ *   args_probe case "<line>"      run exactly one case
  *
- * Case line (8 space-separated tokens, no spaces inside a token):
- *   <op> <dfd1> <p1> <dfd2> <p2> <flags> <mode> <mask>
+ * Case line (9 space-separated tokens, no spaces inside a token):
+ *   <id> <op> <dfd1> <p1> <dfd2> <p2> <flags> <mode> <mask>
  * Ops and the tokens they use:
  *   openat     dfd1 p1 flags mode      openat(dfd1, p1, flags, mode)
  *   renameat2  dfd1 p1 dfd2 p2 flags   renameat2(dfd1, p1, dfd2, p2, flags)
  *   statx      dfd1 p1 flags mask      statx(dfd1, p1, flags, mask, 256B buf)
  *   symlinkat  p1=target dfd2 p2       symlinkat(target, dfd2, p2)
  * A dfd token of "-" is AT_FDCWD; any other dfd token is opened as
- * O_PATH|O_DIRECTORY.  A path token of "@" is the empty string (statx
- * AT_EMPTY_PATH).
+ * O_PATH|O_DIRECTORY, falling back to O_PATH for a non-directory (the syscall
+ * then sees a regular-file dirfd).  A path token of "@" is the empty string
+ * (statx AT_EMPTY_PATH).
  *
- * Output: one result line and two state lines per case:
+ * Output: one result line and two state lines per case, plus one tested-call
+ * line for statx:
  *   R <id> <op> <rc> <errno> <extra>
  *     rc is 0 on success, -1 on error; errno is positive.
  *     extra is the returned stx_mask (8 hex digits) for a successful statx,
  *     otherwise "-".
+ *   T <id> <mask> <mode> <size> <ino>       (statx only)
+ *     The tested statx call's returned fields, not a follow-up stat:
+ *     8 hex mask, 4 hex mode (type + permissions), decimal size, 16 hex ino.
+ *     "- - - -" on error.  Statx cases run in guest and native on the very
+ *     same tree, so ino is comparable and catches link-vs-target mixups.
  *   S <id> <slot> <rc> <errno> <mode> <size> <hash> <link>
  *     slot is 1 for the primary path, 2 for the rename destination, "n/a"
  *     when the op has no second path.  The state is read back with
@@ -69,9 +76,10 @@ typedef long i64;
 #define S_IFREG  0100000
 
 #define EINVAL   22
+#define ENOTDIR  20
 #define READ_CAP 65536
 #define MAXPATH  4096
-#define MAXTOK   8
+#define MAXTOK   9
 #define FNV_OFFSET 0xcbf29ce484222325ULL
 #define FNV_PRIME  0x100000001b3ULL
 
@@ -181,6 +189,16 @@ static u64 rd64(const unsigned char *p) {
 static u32 stx_mask(void) { return rd32(stxbuf + 0); }
 static u32 stx_mode(void) { return rd16(stxbuf + 28); }
 static u64 stx_size(void) { return rd64(stxbuf + 40); }
+static u64 stx_ino(void) { return rd64(stxbuf + 32); }
+
+/* A dfd operand is a directory when possible; when the path names a regular
+ * file the O_DIRECTORY open fails ENOTDIR, so retry with plain O_PATH and
+ * hand the syscall a real non-directory dirfd (expected ENOTDIR outcomes). */
+static long open_dirfd(const char *p) {
+    long fd = sys_openat(AT_FDCWD, p, O_PATH | O_DIRECTORY, 0);
+    if (fd >= 0 || fd != -ENOTDIR) return fd;
+    return sys_openat(AT_FDCWD, p, O_PATH, 0);
+}
 
 static void hash_path(long dfd, const char *p, unsigned long long *hv, long *lv) {
     long fd = sys_openat(dfd, p, O_RDONLY | O_NOFOLLOW, 0);
@@ -273,6 +291,26 @@ static void emit_result(int id, int op, long rc, long err, u32 extra, int have_e
     wr(linebuf, o - linebuf);
 }
 
+/* The tested statx return itself: mask, type+mode, size and ino.  Emitted for
+ * every statx case, including failures, so a follow/no-follow translation
+ * mistake cannot hide behind the no-follow state line. */
+static void emit_stat(int id, int ok, u32 mask, u32 mode, u64 size, u64 ino) {
+    char *o = linebuf;
+    *o++ = 'T'; *o++ = ' ';
+    o = putnum(o, id); *o++ = ' ';
+    if (!ok) {
+        const char *t = "- - - -\n";
+        for (long i = 0; t[i]; i++) *o++ = t[i];
+        wr(linebuf, o - linebuf);
+        return;
+    }
+    o = puthexn(o, mask, 8); *o++ = ' ';
+    o = puthexn(o, mode, 4); *o++ = ' ';
+    o = putnum(o, (long)size); *o++ = ' ';
+    o = puthexn(o, ino, 16); *o++ = '\n';
+    wr(linebuf, o - linebuf);
+}
+
 static int op_id(const char *s) {
     if (st_eq(s, "openat")) return 0;
     if (st_eq(s, "renameat2")) return 1;
@@ -282,13 +320,14 @@ static int op_id(const char *s) {
 }
 
 static void run_case(int id) {
-    int op = op_id(tok[0]);
-    long flags = parsenum(tok[5]);
-    long mode = parsenum(tok[6]);
-    long mask = parsenum(tok[7]);
+    int op = op_id(tok[1]);
+    long flags = parsenum(tok[6]);
+    long mode = parsenum(tok[7]);
+    long mask = parsenum(tok[8]);
     long rc = 0, err = 0;
-    u32 extra = 0;
-    int have_extra = 0, ok = 1, have1 = 1, have2 = 1;
+    u32 extra = 0, s_mask = 0, s_mode = 0;
+    u64 s_size = 0, s_ino = 0;
+    int have_extra = 0, stat_ok = 0, ok = 1, have1 = 1, have2 = 1;
     long d1 = AT_FDCWD, d2 = AT_FDCWD;
     int own1 = 0, own2 = 0;
 
@@ -298,13 +337,13 @@ static void run_case(int id) {
         ok = 0;
         have1 = have2 = 0;
     } else {
-        if (op != 3 && !st_eq(tok[1], "-")) {
-            long fd = sys_openat(AT_FDCWD, tok[1], O_PATH | O_DIRECTORY, 0);
+        if (op != 3 && !st_eq(tok[2], "-")) {
+            long fd = open_dirfd(tok[2]);
             if (fd < 0) { rc = -1; err = -fd; ok = 0; have1 = 0; }
             else { d1 = fd; own1 = 1; }
         }
-        if (ok && (op == 1 || op == 3) && !st_eq(tok[3], "-")) {
-            long fd = sys_openat(AT_FDCWD, tok[3], O_PATH | O_DIRECTORY, 0);
+        if (ok && (op == 1 || op == 3) && !st_eq(tok[4], "-")) {
+            long fd = open_dirfd(tok[4]);
             if (fd < 0) { rc = -1; err = -fd; ok = 0; have2 = 0; }
             else { d2 = fd; own2 = 1; }
         }
@@ -313,24 +352,32 @@ static void run_case(int id) {
         if (ok) {
             switch (op) {
             case 0: {
-                long fd = sys_openat(d1, tok[2], flags, mode);
+                long fd = sys_openat(d1, tok[3], flags, mode);
                 if (fd < 0) { rc = -1; err = -fd; }
                 else sys_close(fd);
                 break;
             }
             case 1: {
-                long r = sys_renameat2(d1, tok[2], d2, tok[4], flags);
+                long r = sys_renameat2(d1, tok[3], d2, tok[5], flags);
                 if (r < 0) { rc = -1; err = -r; }
                 break;
             }
             case 2: {
-                long r = sys_statx(d1, tok[2], flags, mask, stx);
+                long r = sys_statx(d1, tok[3], flags, mask, stx);
                 if (r < 0) { rc = -1; err = -r; }
-                else { extra = stx_mask(); have_extra = 1; }
+                else {
+                    s_mask = stx_mask();
+                    s_mode = stx_mode();
+                    s_size = stx_size();
+                    s_ino = stx_ino();
+                    extra = s_mask;
+                    stat_ok = 1;
+                    have_extra = 1;
+                }
                 break;
             }
             default: {
-                long r = sys_symlinkat(tok[2], d2, tok[4]);
+                long r = sys_symlinkat(tok[3], d2, tok[5]);
                 if (r < 0) { rc = -1; err = -r; }
                 break;
             }
@@ -338,21 +385,22 @@ static void run_case(int id) {
         }
     }
     emit_result(id, op < 0 ? -1 : op, rc, err, extra, have_extra);
+    if (op == 2) emit_stat(id, stat_ok, s_mask, s_mode, s_size, s_ino);
     switch (op) {
     case 0:
-        emit_state(id, 1, d1, tok[2], have1);
+        emit_state(id, 1, d1, tok[3], have1);
         emit_state(id, 2, 0, 0, 0);
         break;
     case 1:
-        emit_state(id, 1, d1, tok[2], have1);
-        emit_state(id, 2, d2, tok[4], have2);
+        emit_state(id, 1, d1, tok[3], have1);
+        emit_state(id, 2, d2, tok[5], have2);
         break;
     case 2:
-        emit_state(id, 1, d1, tok[2], have1);
+        emit_state(id, 1, d1, tok[3], have1);
         emit_state(id, 2, 0, 0, 0);
         break;
     case 3:
-        emit_state(id, 1, d2, tok[4], have2);
+        emit_state(id, 1, d2, tok[5], have2);
         emit_state(id, 2, 0, 0, 0);
         break;
     default:
@@ -381,7 +429,7 @@ static int parse_line(char *s) {
         n++;
     }
     if (n != MAXTOK) return -1;
-    for (int k = 2; k <= 4; k++)
+    for (int k = 3; k <= 5; k++)
         if (st_eq(tok[k], "@")) tok[k][0] = 0;
     return 0;
 }
@@ -400,7 +448,7 @@ static int batch(const char *file) {
     sys_close(fd);
     inbuf[total] = 0;
 
-    int id = 0, bad = 0;
+    int bad = 0;
     long i = 0;
     while (i < total) {
         long start = i;
@@ -409,9 +457,8 @@ static int batch(const char *file) {
         if (i < total) i++;
         if (len == 0) continue;
         inbuf[start + len] = 0;
-        if (parse_line((char *)inbuf + start) == 0) run_case(id);
+        if (parse_line((char *)inbuf + start) == 0) run_case((int)parsenum(tok[0]));
         else bad = 1;
-        id++;
     }
     return bad ? 4 : 0;
 }
@@ -444,7 +491,7 @@ void fp_start(long *sp) {
         }
         casebuf[i] = 0;
         if (parse_line(casebuf) != 0) die(2);
-        run_case(0);
+        run_case((int)parsenum(tok[0]));
         die(0);
     }
     wr(usage, slen(usage));
