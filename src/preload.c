@@ -120,6 +120,14 @@ int open64(const char *path, int flags, ...) {
     return open_host(FP_AT_FDCWD, path, flags, mode);
 }
 
+int creat(const char *path, unsigned int mode) {
+    return open_host(FP_AT_FDCWD, path, FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC, mode);
+}
+
+int creat64(const char *path, unsigned int mode) {
+    return open_host(FP_AT_FDCWD, path, FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC, mode);
+}
+
 int __open_2(const char *path, int flags) {
     return open_host(FP_AT_FDCWD, path, flags, 0);
 }
@@ -444,6 +452,10 @@ long sendmsg(int fd, const void *msg, int flags) {
 
 long recvmsg(int fd, void *msg, int flags) {
     return ret_long(fp_call(FP_NR_recvmsg, fd, (long)msg, flags, 0, 0, 0));
+}
+
+long recvfrom(int fd, void *buf, size_t len, int flags, void *addr, unsigned int *addrlen) {
+    return ret_long(fp_call(FP_NR_recvfrom, fd, (long)buf, (long)len, flags, (long)addr, (long)addrlen));
 }
 
 int accept(int fd, void *addr, unsigned int *len) {

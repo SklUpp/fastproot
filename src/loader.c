@@ -204,6 +204,7 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
             while (*p == ' ' || *p == '\t') p++;
             char *eol = p;
             while (*eol && *eol != '\n' && *eol != '\r') eol++;
+            if (*eol == '\0' && (size_t)n == sizeof(hdr) - 1) return -FP_ENOEXEC;
             *eol = '\0';
             while (eol > p && (eol[-1] == ' ' || eol[-1] == '\t')) *--eol = '\0';
             if (*p == '\0') return -FP_ENOEXEC;
@@ -505,8 +506,8 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         if (ph[i].p_type == PT_INTERP && ph[i].p_filesz > 0 && ph[i].p_filesz < sizeof(out->interp)) {
             long rn = fp_sc4(FP_NR_pread64, fd, (long)out->interp, (long)ph[i].p_filesz, (long)ph[i].p_offset);
-            if (rn > 0) {
-                out->interp[rn - 1] = '\0';
+            if (rn > 0 && rn == (long)ph[i].p_filesz) {
+                out->interp[rn] = '\0';
                 out->has_interp = 1;
             }
         }

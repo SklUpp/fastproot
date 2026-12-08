@@ -213,6 +213,7 @@ static int install_seccomp(const FpConfig *cfg) {
     ADD_NR(FP_NR_accept);
     ADD_NR(FP_NR_accept4);
     ADD_NR(FP_NR_recvmsg);
+    ADD_NR(FP_NR_recvfrom);
     ADD_NR(FP_NR_getsockname);
     ADD_NR(FP_NR_getpeername);
     ADD_NR(FP_NR_rt_sigprocmask);
@@ -583,8 +584,12 @@ int main(int argc, char **argv) {
             const char *prefix = getenv("PREFIX");
             if (!prefix || !prefix[0]) prefix = "/data/data/com.termux/files/usr";
             char path[PATH_MAX];
-            snprintf(path, sizeof(path),
+            int pn = snprintf(path, sizeof(path),
                      "%s/var/lib/proot-distro/installed-rootfs/%s", prefix, distro);
+            if (pn < 0 || (size_t)pn >= sizeof(path)) {
+                fprintf(stderr, "fastproot: distro rootfs path too long\n");
+                return 2;
+            }
             struct stat st;
             if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode) ||
                 access(path, R_OK | X_OK) != 0) {
@@ -793,7 +798,8 @@ int main(int argc, char **argv) {
 #define FP_EADD(key, val) do { \
             int r_ = snprintf(envbuf + eoff, sizeof(envbuf) - eoff, \
                               "%s=%s", (key), (val)); \
-            if (r_ > 0 && eoff + (size_t)r_ < sizeof(envbuf)) { \
+            if (r_ > 0 && ec < (int)(sizeof(clean_envp) / sizeof(clean_envp[0])) - 1 && \
+                eoff + (size_t)r_ < sizeof(envbuf)) { \
                 clean_envp[ec++] = envbuf + eoff; \
                 eoff += (size_t)r_ + 1; \
             } \
@@ -834,6 +840,20 @@ int main(int argc, char **argv) {
         (void)chdir(host_cwd);
 
         const char *default_cmd = "/bin/sh";
+        if (cmd_idx >= argc && strcmp(cfg.rootfs, "/") == 0) {
+            const char *prefix = getenv("PREFIX");
+            const char *cands[3];
+            int nc = 0;
+            static char psh[PATH_MAX];
+            cands[nc++] = "/bin/sh";
+            if (prefix && prefix[0]) {
+                snprintf(psh, sizeof(psh), "%s/bin/sh", prefix);
+                cands[nc++] = psh;
+            }
+            cands[nc++] = "/system/bin/sh";
+            for (int i = 0; i < nc; i++)
+                if (access(cands[i], X_OK) == 0) { default_cmd = cands[i]; break; }
+        }
         int guest_argc = (cmd_idx < argc) ? (argc - cmd_idx) : 1;
         char **guest_argv = calloc((size_t)guest_argc + 4, sizeof(char *));
         if (!guest_argv) _exit(126);

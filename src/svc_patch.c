@@ -62,6 +62,7 @@ int fp_svc_is_supported_nr(int nr) {
     case FP_NR_sendmsg:
     case FP_NR_sendto:
     case FP_NR_recvmsg:
+    case FP_NR_recvfrom:
     case FP_NR_accept:
     case FP_NR_accept4:
     case FP_NR_getsockname:
@@ -72,6 +73,18 @@ int fp_svc_is_supported_nr(int nr) {
     case FP_NR_truncate:
     case FP_NR_brk:
     case FP_NR_close_range:
+    case FP_NR_fstat:
+    case FP_NR_getuid:
+    case FP_NR_geteuid:
+    case FP_NR_getgid:
+    case FP_NR_getegid:
+    case FP_NR_getresuid:
+    case FP_NR_getresgid:
+    case FP_NR_getgroups:
+    case FP_NR_uname:
+    case FP_NR_rt_sigaction:
+    case FP_NR_rt_sigprocmask:
+    case FP_NR_prctl:
         return 1;
     default:
         return 0;
@@ -407,7 +420,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     static FpSvcCache cache_buf;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     size_t nsites = 0;
-    uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) | (2U << 8);
+    uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) | (3U << 8);
 
     char cache_path[FP_PATH_MAX];
     int has_cache = build_id_cache_path(load_bias, eh, cache_path, sizeof(cache_path));
