@@ -41,13 +41,29 @@ typedef struct {
     int nr;
     const char *name;
     uint16_t tiers;
-    /* Bit i set: argument register i carries a guest path pointer that the
-     * dispatcher translates.  Metadata for auditing; not consumed yet. */
+    /* Bit i set: argument register i (a0..a3) carries a guest path pointer
+     * that the dispatcher translates.  fp_nr_path_arg_count() is the shared
+     * consumer so trap.c audits and the registry test agree on the meaning. */
     uint8_t path_args;
     /* Diagnostic label used by the fail-closed policy; NULL unless the row
      * carries FP_TIER_ENOSYS. */
     const char *enosys;
 } FpNrDesc;
+
+/* Path-argument mask bits.  Registers a4/a5 never carry paths on arm64, so a
+ * row's mask must never set a bit outside this nibble. */
+#define FP_NR_PATH_ARG(i)     (1U << (i))
+#define FP_NR_PATH_ARGS_MASK  (FP_NR_PATH_ARG(0) | FP_NR_PATH_ARG(1) | \
+                               FP_NR_PATH_ARG(2) | FP_NR_PATH_ARG(3))
+
+/* Number of translated path arguments recorded for a row.  The dispatcher
+ * policy lane calls this instead of re-deriving the mask; the unit test pins
+ * it for the single- and multi-path callers. */
+static inline unsigned fp_nr_path_arg_count(const FpNrDesc *d)
+{
+    return (unsigned)__builtin_popcount((unsigned)(d->path_args &
+                                                  FP_NR_PATH_ARGS_MASK));
+}
 
 /* FP_NR_ENTRY(nr, name, tiers, path_args, enosys) */
 #define FP_NR_TABLE(X)                                                       \

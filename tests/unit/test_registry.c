@@ -376,12 +376,47 @@ static void t_bitmap_threads(void)
 static void t_path_args(void)
 {
     CASE("registry-path-args");
-    EXPECT(lookup(FP_NR_openat)->path_args == (1U << 1));
-    EXPECT(lookup(FP_NR_mkdirat)->path_args == (1U << 1));
-    EXPECT(lookup(FP_NR_renameat)->path_args == ((1U << 1) | (1U << 3)));
-    EXPECT(lookup(FP_NR_symlinkat)->path_args == (1U << 2));
-    EXPECT(lookup(FP_NR_chdir)->path_args == (1U << 0));
+    /* Structural invariants: a path mask only describes registers the
+     * dispatcher can receive (a0..a3), and only on rows it actually traps.
+     * Fast-allowed and fail-closed rows never reach the translator, so a
+     * mask there would be unreachable metadata rather than a consumer. */
+    for (size_t i = 0; i < TABLE_N; i++) {
+        const FpNrDesc *d = &table[i];
+        EXPECT((d->path_args & ~FP_NR_PATH_ARGS_MASK) == 0);
+        if (d->path_args) {
+            EXPECT((d->tiers & FP_TIER_BPF_TRACED) != 0);
+            EXPECT((d->tiers & (FP_TIER_FAST_ALLOW | FP_TIER_ENOSYS)) == 0);
+        }
+        EXPECT(fp_nr_path_arg_count(d) ==
+               __builtin_popcount((unsigned)d->path_args));
+    }
+
+    /* Pinned masks for the argument shapes the dispatcher distinguishes. */
+    static const struct { int nr; uint8_t mask; unsigned count; } exp[] = {
+        { FP_NR_openat, FP_NR_PATH_ARG(1), 1 },
+        { FP_NR_newfstatat, FP_NR_PATH_ARG(1), 1 },
+        { FP_NR_mkdirat, FP_NR_PATH_ARG(1), 1 },
+        { FP_NR_symlinkat, FP_NR_PATH_ARG(2), 1 },
+        { FP_NR_chdir, FP_NR_PATH_ARG(0), 1 },
+        { FP_NR_execve, FP_NR_PATH_ARG(0), 1 },
+        { FP_NR_execveat, FP_NR_PATH_ARG(1), 1 },
+        { FP_NR_getxattr, FP_NR_PATH_ARG(0), 1 },
+        { FP_NR_inotify_add_watch, FP_NR_PATH_ARG(1), 1 },
+        { FP_NR_renameat, FP_NR_PATH_ARG(1) | FP_NR_PATH_ARG(3), 2 },
+        { FP_NR_renameat2, FP_NR_PATH_ARG(1) | FP_NR_PATH_ARG(3), 2 },
+        { FP_NR_linkat, FP_NR_PATH_ARG(1) | FP_NR_PATH_ARG(3), 2 },
+        { FP_NR_mount, FP_NR_PATH_ARG(0) | FP_NR_PATH_ARG(1), 2 },
+        { FP_NR_pivot_root, FP_NR_PATH_ARG(0) | FP_NR_PATH_ARG(1), 2 },
+        { FP_NR_move_mount, FP_NR_PATH_ARG(1) | FP_NR_PATH_ARG(3), 2 },
+    };
+    for (size_t i = 0; i < sizeof(exp) / sizeof(exp[0]); i++) {
+        const FpNrDesc *d = lookup(exp[i].nr);
+        EXPECT(d && d->path_args == exp[i].mask);
+        EXPECT(d && fp_nr_path_arg_count(d) == exp[i].count);
+    }
+    /* Non-path sockets and the fail-closed rows stay at zero. */
     EXPECT(lookup(FP_NR_socket)->path_args == 0);
+    EXPECT(lookup(FP_NR_landlock_add_rule)->path_args == 0);
     ENDCASE();
 }
 
