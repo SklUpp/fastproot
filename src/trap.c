@@ -203,7 +203,7 @@ static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen
  * buffer capacity back, reporting the kernel's real length either way. */
 static void copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
                                struct fp_sockaddr_storage *kaddr, uint32_t klen, FpScratch *s) {
-    if (kaddr->ss_family == 1)
+    if (klen >= 2 && kaddr->ss_family == 1)
         unix_sock_addr_to_guest((struct fp_sockaddr_un *)kaddr, &klen, s);
     uint32_t cpy = (klen < orig_len) ? klen : orig_len;
     if (cpy > sizeof(*kaddr)) cpy = (uint32_t)sizeof(*kaddr);
@@ -216,6 +216,7 @@ static long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *ad
     if (!addr || !addrlen) return -FP_EFAULT;
     uint32_t orig_len = *addrlen;
     struct fp_sockaddr_storage kaddr;
+    kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
@@ -448,6 +449,7 @@ static void guest_fd_forget(int fd) {
  * brand-new number with no guest identity of its own. */
 static long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, FpScratch *s) {
     struct fp_sockaddr_storage kaddr;
+    kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
     long r;
     if (uaddr && !uaddrlen) return -FP_EFAULT;
@@ -474,6 +476,7 @@ static long handle_recvfrom(long sockfd, long buf, long len, long flags, long ua
         return fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, 0, 0);
     if (!uaddrlen) return -FP_EFAULT;
     struct fp_sockaddr_storage kaddr;
+    kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, (long)&kaddr, (long)&klen);
     if (r >= 0)
@@ -616,7 +619,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (!sub || !sub[0]) continue;
         const char *sl = fp_strchr(sub, '/');
         size_t nlen = sl ? (size_t)(sl - sub) : fp_strlen(sub);
-        if (nlen == 0 || nlen >= 64) continue;
+        if (nlen == 0 || nlen >= 256) continue;
 
         int dup = 0;
         for (int si = 0; si < nseen; si++) {
@@ -2006,13 +2009,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             if (umsg->msg_name && umsg->msg_namelen > 2 && ncap > 2) {
                 uint32_t orig_klen = umsg->msg_namelen;
                 if (orig_klen <= ncap) {
-                    struct fp_sockaddr_un kaddr;
+                    struct fp_sockaddr_storage kaddr;
                     uint32_t cap = orig_klen < sizeof(kaddr) ? orig_klen : (uint32_t)sizeof(kaddr);
-                    uint32_t nlen = cap;
                     fp_memset(&kaddr, 0, sizeof(kaddr));
                     fp_memcpy(&kaddr, umsg->msg_name, cap);
-                    copy_out_sock_addr(umsg->msg_name, ncap, &umsg->msg_namelen,
-                                       (struct fp_sockaddr_storage *)&kaddr, nlen, s);
+                    if (kaddr.ss_family == 1 && kaddr.__data[0] != '\0')
+                        copy_out_sock_addr(umsg->msg_name, ncap, &umsg->msg_namelen,
+                                           &kaddr, cap, s);
                 }
             }
         }

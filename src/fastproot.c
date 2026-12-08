@@ -847,8 +847,8 @@ int main(int argc, char **argv) {
             static char psh[PATH_MAX];
             cands[nc++] = "/bin/sh";
             if (prefix && prefix[0]) {
-                snprintf(psh, sizeof(psh), "%s/bin/sh", prefix);
-                cands[nc++] = psh;
+                int pn = snprintf(psh, sizeof(psh), "%s/bin/sh", prefix);
+                if (pn > 0 && (size_t)pn < sizeof(psh)) cands[nc++] = psh;
             }
             cands[nc++] = "/system/bin/sh";
             for (int i = 0; i < nc; i++)
