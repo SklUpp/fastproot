@@ -105,6 +105,50 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
 int fp_in_vfork_child(void);
+/* --- Syscall policy (nr_policy.c) ---------------------------------------
+ * Pure decision logic used by the dispatcher: no syscalls, no signal context,
+ * no mutable runtime state beyond the lazily built fail-closed bitmap.
+ */
+#define FP_AF_UNIX 1
+#define FP_SOCKADDR_PATH_MAX 108
+#define FP_SOCKADDR_STORAGE_SIZE 128
+
+struct fp_sockaddr_un {
+    uint16_t sun_family;
+    char sun_path[FP_SOCKADDR_PATH_MAX];
+};
+
+struct __attribute__((aligned(8))) fp_sockaddr_storage {
+    uint16_t ss_family;
+    char __data[FP_SOCKADDR_STORAGE_SIZE - 2];
+};
+_Static_assert(sizeof(struct fp_sockaddr_storage) == FP_SOCKADDR_STORAGE_SIZE,
+               "sockaddr_storage");
+
+/* 1 when nr is a documented fail-closed policy row.  label_out (optional)
+ * receives the diagnostic label.  Matches on the low 16 bits, preserving the
+ * historical alias rule. */
+int fp_nr_fail_closed(long nr, const char **label_out);
+
+/* Recoverable open-path errors: which may retry through the compat namespace,
+ * and which may also fall back to the virtual bind parent. */
+int fp_errno_compat_retry(long err);
+int fp_errno_bind_parent_retry(long err);
+
+/* AF_UNIX sockaddr rewrite decisions.
+ *
+ * Guest->host: max pathname bytes to copy from a guest sockaddr (1..107), or
+ * -1 when the address is not an AF_UNIX pathname.
+ * Host->guest: pathname strlen, or -1 when the address is not an AF_UNIX
+ * pathname.  Both bounds include the terminating NUL. */
+long fp_sockaddr_guest_name_len(const struct fp_sockaddr_un *addr, long addrlen);
+long fp_sockaddr_host_name_len(const struct fp_sockaddr_un *kaddr, uint32_t klen);
+int fp_sockaddr_host_path_fits(size_t len);
+int fp_sockaddr_guest_path_fits(size_t len);
+/* Bytes to copy out of a 128-byte kernel storage into a guest buffer of
+ * guest_cap bytes; the reported length is always the kernel's real length. */
+uint32_t fp_sockaddr_copy_len(uint32_t klen, uint32_t guest_cap);
+
 /* Trap & dispatch (trap.c) */
 void fp_trap_init(void);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);

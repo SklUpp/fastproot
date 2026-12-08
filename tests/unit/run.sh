@@ -49,6 +49,7 @@ run_one() {
 run_one test_svc_patch "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_svc_patch.c"
 run_one test_path "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_path.c"
 run_one test_registry "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_registry.c"
+run_one test_nr_policy "$ROOT/tests/unit/test_nr_policy.c"
 run_one test_abi "$ROOT/tests/unit/test_abi.c"
 
 # Source-level registry wiring that a compiled test cannot see: every SVC row
@@ -56,6 +57,7 @@ run_one test_abi "$ROOT/tests/unit/test_abi.c"
 registry_shell() {
     hdr=$ROOT/include/fp_nr_table.h
     trap_src=$ROOT/src/trap.c
+    policy_src=$ROOT/src/nr_policy.c
     bad=0
     svc=$(awk '
         { buf = buf " " $0 }
@@ -79,20 +81,20 @@ registry_shell() {
             bad=1
         }
     done
-    body() { # <start-pattern>: function text with comments stripped
-        awk -v pat="$1" 'index($0, pat) { inb = 1 }
+    body() { # <file> <start-pattern>: function text with comments stripped
+        awk -v pat="$2" 'index($0, pat) { inb = 1 }
                          inb { print }
-                         inb && /^}/ { exit }' "$trap_src" |
+                         inb && /^}/ { exit }' "$1" |
             sed -e 's@/\*.*\*/@@g' -e 's@^[[:space:]]*\*.*$@@'
     }
-    policy_body=$(body 'static int enosys_policy')
-    build_body=$(body 'static void enosys_build_bits')
+    policy_body=$(body "$policy_src" 'int fp_nr_fail_closed')
+    build_body=$(body "$policy_src" 'static void enosys_build_bits')
     if ! printf '%s\n' "$policy_body" | grep -q fp_nr_bitmap_test; then
-        echo "  FAIL registry-wiring: enosys_policy has no bitmap fast path"
+        echo "  FAIL registry-wiring: fp_nr_fail_closed has no bitmap fast path"
         bad=1
     fi
     if printf '%s\n' "$policy_body" | grep -q FP_TIER_ENOSYS; then
-        echo "  FAIL registry-wiring: enosys_policy still walks FP_TIER_ENOSYS"
+        echo "  FAIL registry-wiring: fp_nr_fail_closed still walks FP_TIER_ENOSYS"
         bad=1
     fi
     if ! printf '%s\n' "$build_body" | grep -q FP_TIER_ENOSYS; then
@@ -100,7 +102,7 @@ registry_shell() {
         bad=1
     fi
     if printf '%s\n' "$policy_body" | grep -q 'for ('; then
-        echo "  FAIL registry-wiring: enosys_policy still walks rows"
+        echo "  FAIL registry-wiring: fp_nr_fail_closed still walks rows"
         bad=1
     fi
     if grep -q 'g_enosys_policy\[' "$trap_src"; then

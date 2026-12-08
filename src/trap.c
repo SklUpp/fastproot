@@ -115,26 +115,14 @@ static int trailing_fd_number(const char *path) {
     return (int)v;
 }
 
-struct fp_sockaddr_un {
-    uint16_t sun_family;
-    char sun_path[108];
-};
-
-struct __attribute__((aligned(8))) fp_sockaddr_storage {
-    uint16_t ss_family;
-    char __data[126];
-};
-_Static_assert(sizeof(struct fp_sockaddr_storage) == 128, "sockaddr_storage");
-
-static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long addrlen,
+static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_len,
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
                                   int *pin_fd_out, FpScratch *s) {
     *pin_fd_out = -1;
     /* Local copy: fp_translate_path() may use s->scratch for its own cwd
      * lookup on a dircache miss, and user_path must survive that. */
     char sun_copy[sizeof(addr->sun_path)];
-    size_t maxp = (size_t)addrlen - 2;
-    if (maxp >= sizeof(addr->sun_path)) maxp = sizeof(addr->sun_path) - 1;
+    size_t maxp = (size_t)path_len;
     fp_memcpy(sun_copy, addr->sun_path, maxp);
     sun_copy[maxp] = '\0';
 
@@ -142,9 +130,9 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long addrle
     if (rc < 0) return rc;
 
     fp_memset(kaddr, 0, sizeof(*kaddr));
-    kaddr->sun_family = 1;
+    kaddr->sun_family = FP_AF_UNIX;
     size_t hlen = fp_strlen(s->host1);
-    if (hlen < sizeof(kaddr->sun_path)) {
+    if (fp_sockaddr_host_path_fits(hlen)) {
         fp_memcpy(kaddr->sun_path, s->host1, hlen + 1);
     } else {
         /* Pin parent dir via O_PATH so /proc/self/fd/<fd>/<base> fits inside 108 bytes */
@@ -170,14 +158,13 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long addrle
 
 static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
                                   long addrlen, FpScratch *s) {
-    if (!addr || addrlen <= 2 || addr->sun_family != 1 /* AF_UNIX */ ||
-        addr->sun_path[0] == '\0') {
+    long path_len = fp_sockaddr_guest_name_len(addr, addrlen);
+    if (path_len < 0)
         return fp_sc3(nr, sockfd, (long)addr, addrlen);
-    }
     struct fp_sockaddr_un kaddr;
     uint32_t klen = 0;
     int pin_fd = -1;
-    int rc = prepare_unix_sock_addr(addr, addrlen, &kaddr, &klen, &pin_fd, s);
+    int rc = prepare_unix_sock_addr(addr, path_len, &kaddr, &klen, &pin_fd, s);
     if (rc < 0) return rc;
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
@@ -187,13 +174,14 @@ static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr
 /* Rewrite a kernel non-abstract AF_UNIX address back into guest space.  Shared
  * by accept/recvmsg/getsockname/getpeername so they cannot drift. */
 static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen, FpScratch *s) {
-    if (kaddr->sun_family != 1 || *klen <= 2 || kaddr->sun_path[0] == '\0') return;
-    size_t slen = fp_strnlen(kaddr->sun_path, *klen - 2);
+    long sl = fp_sockaddr_host_name_len(kaddr, *klen);
+    if (sl < 0) return;
+    size_t slen = (size_t)sl;
     fp_memcpy(s->host1, kaddr->sun_path, slen);
     s->host1[slen] = '\0';
     if (fp_detranslate_path(s->host1, s->guest1) == 0) {
         size_t glen = fp_strlen(s->guest1);
-        if (glen < sizeof(kaddr->sun_path)) {
+        if (fp_sockaddr_guest_path_fits(glen)) {
             fp_memcpy(kaddr->sun_path, s->guest1, glen + 1);
             *klen = (uint32_t)(2 + glen + 1);
         }
@@ -204,10 +192,9 @@ static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen
  * buffer capacity back, reporting the kernel's real length either way. */
 static void copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
                                struct fp_sockaddr_storage *kaddr, uint32_t klen, FpScratch *s) {
-    if (klen >= 2 && kaddr->ss_family == 1)
+    if (klen >= 2 && kaddr->ss_family == FP_AF_UNIX)
         unix_sock_addr_to_guest((struct fp_sockaddr_un *)kaddr, &klen, s);
-    uint32_t cpy = (klen < orig_len) ? klen : orig_len;
-    if (cpy > sizeof(*kaddr)) cpy = (uint32_t)sizeof(*kaddr);
+    uint32_t cpy = fp_sockaddr_copy_len(klen, orig_len);
     fp_memcpy(uaddr, kaddr, cpy);
     *uaddrlen_out = klen;
 }
@@ -867,10 +854,11 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
  * namespace and the virtual-bind-parent tmp_dir fallback translate; mutating
  * directory ops must never take the tmp_dir path. */
 static const char *compat_fallback_host(long err, const char *guest_path, int need_dir, FpScratch *s) {
-    if (err == -FP_ENOENT || err == -FP_EACCES || err == -FP_EROFS) {
+    if (fp_errno_compat_retry(err)) {
         if (android_compat_host_override(guest_path, s->host2)) return s->host2;
     }
-    if (err == -FP_ENOENT && need_dir && fp_is_virtual_bind_parent(guest_path))
+    if (fp_errno_bind_parent_retry(err) && need_dir &&
+        fp_is_virtual_bind_parent(guest_path))
         return g_cfg->tmp_dir;
     return NULL;
 }
@@ -1134,64 +1122,32 @@ static long fake_fchown(long fd) {
  * sandboxing calls whose results expose host state or grant capabilities the
  * translator does not mediate.  Scoped to the FP_TIER_ENOSYS rows on purpose:
  * failing arbitrary unknown nrs closed would break ordinary pass-through.
- * At most one diagnostic per nr per run, and only under --verbose. */
-#define FP_ENOSYS_MAX 32
-static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
-static uint32_t g_enosys_bits[FP_NR_BITMAP_WORDS];
-static const char *g_enosys_labels[FP_ENOSYS_MAX];
-static uint8_t g_enosys_ordinal[FP_NR_BITMAP_WORDS * 32U];
-static uint32_t g_enosys_warned;
-static unsigned g_enosys_bits_ready;
+ * nr_policy.c owns the lookup; trap.c only emits the diagnostic, at most once
+ * per nr per run and only under --verbose. */
+static uint32_t g_enosys_warned[FP_NR_BITMAP_WORDS];
 
-/* Built lazily on the first trapped syscall, before any policy answer depends
- * on it.  Every call is then a bitmap load plus an ordinal/label fetch.  The
- * build uses atomic ORs, so concurrent first-use threads (or a builder
- * delayed past readiness) cannot lose bits; release/acquire publishes the
- * completed words. */
-static void enosys_build_bits(void) {
-    unsigned n = 0;
-    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
-        const FpNrDesc *d = &g_nr_table[i];
-        if (!(d->tiers & FP_TIER_ENOSYS)) continue;
-        unsigned nr = (unsigned)d->nr;
-        if (nr >= FP_NR_BITMAP_WORDS * 32U || n >= FP_ENOSYS_MAX) continue;
-        fp_nr_bitmap_set(g_enosys_bits, nr);
-        __atomic_store_n(&g_enosys_ordinal[nr], (uint8_t)(n + 1U),
-                         __ATOMIC_RELAXED);
-        __atomic_store_n(&g_enosys_labels[n],
-                         d->enosys ? d->enosys : d->name, __ATOMIC_RELAXED);
-        n++;
-    }
-    __atomic_store_n(&g_enosys_bits_ready, 1U, __ATOMIC_RELEASE);
-}
-
-static int enosys_policy(long nr) {
-    if (!__atomic_load_n(&g_enosys_bits_ready, __ATOMIC_ACQUIRE))
-        enosys_build_bits();
-    /* Original semantics compared the low 16 bits; keep that alias rule. */
+static void enosys_warn(long nr, const char *label) {
+    if (!g_cfg || !g_cfg->verbose || !label) return;
     unsigned key = (uint16_t)nr;
-    if (!fp_nr_bitmap_test(g_enosys_bits, key)) return 0; /* fast miss */
-    uint8_t ord = __atomic_load_n(&g_enosys_ordinal[key], __ATOMIC_RELAXED);
-    if (!ord) return 0;
-    if (g_cfg && g_cfg->verbose) {
-        uint32_t mask = 1U << (ord - 1U);
-        if (!(__atomic_fetch_or(&g_enosys_warned, mask, __ATOMIC_RELAXED) & mask)) {
-            char msg[128];
-            const char *label = __atomic_load_n(&g_enosys_labels[ord - 1U],
-                                                __ATOMIC_RELAXED);
-            int n = fp_snprintf(msg, sizeof(msg),
-                                "fastproot: warning: %s (%d) is not implemented; "
-                                "returning ENOSYS\n",
-                                label, (int)nr);
-            if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
-        }
-    }
-    return 1;
+    if (key >= FP_NR_BITMAP_WORDS * 32U) return;
+    uint32_t mask = 1U << (key & 31U);
+    if (__atomic_fetch_or(&g_enosys_warned[key >> 5], mask, __ATOMIC_RELAXED) & mask)
+        return;
+    char msg[128];
+    int n = fp_snprintf(msg, sizeof(msg),
+                        "fastproot: warning: %s (%d) is not implemented; "
+                        "returning ENOSYS\n",
+                        label, (int)nr);
+    if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
 }
 
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
-    if (enosys_policy(nr)) return -FP_ENOSYS;
+    const char *enosys_label = NULL;
+    if (fp_nr_fail_closed(nr, &enosys_label)) {
+        enosys_warn(nr, enosys_label);
+        return -FP_ENOSYS;
+    }
     switch (nr) {
     case FP_NR_open_tree:
         /* open_tree(..., 0) mints an O_PATH fd to a host namespace entry that
@@ -2318,40 +2274,43 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         res = handle_unix_sock_addr(nr, a0, (const struct fp_sockaddr_un *)a1, a2, s);
         break;
 
-    case FP_NR_sendto:
-        if (a4 && a5 > 2) {
-            const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
-            if (ua->sun_family == 1 && ua->sun_path[0] != '\0') {
-                struct fp_sockaddr_un kaddr;
-                uint32_t klen = 0;
-                int pin_fd = -1;
-                int rc = prepare_unix_sock_addr(ua, a5, &kaddr, &klen, &pin_fd, s);
-                if (rc < 0) { res = rc; break; }
-                res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
-                if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
-                break;
-            }
+    case FP_NR_sendto: {
+        const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
+        long path_len = fp_sockaddr_guest_name_len(ua, a5);
+        if (path_len >= 0) {
+            struct fp_sockaddr_un kaddr;
+            uint32_t klen = 0;
+            int pin_fd = -1;
+            int rc = prepare_unix_sock_addr(ua, path_len, &kaddr, &klen, &pin_fd, s);
+            if (rc < 0) { res = rc; break; }
+            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
+            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+            break;
         }
         res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, a4, a5);
         break;
+    }
 
     case FP_NR_sendmsg: {
         const struct fp_msghdr *umsg = (const struct fp_msghdr *)a1;
-        if (umsg && umsg->msg_name && umsg->msg_namelen > 2) {
+        long path_len = (umsg && umsg->msg_name)
+                            ? fp_sockaddr_guest_name_len(
+                                  (const struct fp_sockaddr_un *)umsg->msg_name,
+                                  (long)umsg->msg_namelen)
+                            : -1;
+        if (path_len >= 0) {
             const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)umsg->msg_name;
-            if (ua->sun_family == 1 && ua->sun_path[0] != '\0') {
-                struct fp_sockaddr_un kaddr;
-                uint32_t klen = 0;
-                int pin_fd = -1;
-                int rc = prepare_unix_sock_addr(ua, (long)umsg->msg_namelen, &kaddr, &klen, &pin_fd, s);
-                if (rc < 0) { res = rc; break; }
-                struct fp_msghdr kmsg = *umsg;
-                kmsg.msg_name = &kaddr;
-                kmsg.msg_namelen = klen;
-                res = fp_sc3(FP_NR_sendmsg, a0, (long)&kmsg, a2);
-                if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
-                break;
-            }
+            struct fp_sockaddr_un kaddr;
+            uint32_t klen = 0;
+            int pin_fd = -1;
+            int rc = prepare_unix_sock_addr(ua, path_len, &kaddr, &klen, &pin_fd, s);
+            if (rc < 0) { res = rc; break; }
+            struct fp_msghdr kmsg = *umsg;
+            kmsg.msg_name = &kaddr;
+            kmsg.msg_namelen = klen;
+            res = fp_sc3(FP_NR_sendmsg, a0, (long)&kmsg, a2);
+            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+            break;
         }
         res = fp_sc3(FP_NR_sendmsg, a0, a1, a2);
         break;
@@ -2389,7 +2348,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     uint32_t cap = orig_klen < sizeof(kaddr) ? orig_klen : (uint32_t)sizeof(kaddr);
                     fp_memset(&kaddr, 0, sizeof(kaddr));
                     fp_memcpy(&kaddr, umsg->msg_name, cap);
-                    if (kaddr.ss_family == 1 && kaddr.__data[0] != '\0')
+                    if (fp_sockaddr_host_name_len(
+                            (const struct fp_sockaddr_un *)&kaddr, cap) >= 0)
                         copy_out_sock_addr(umsg->msg_name, ncap, &umsg->msg_namelen,
                                            &kaddr, cap, s);
                 }
