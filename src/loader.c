@@ -727,50 +727,60 @@ static int parse_abi_value(const char *s, uint32_t *out) {
     return 0;
 }
 
-/* Read header + config from an open fd.  Returns 0 on success, -1 when the
- * fd is short/unreadable so the caller may still try the FP_CFG_FILE
- * fallback (unchanged historical semantics), -2 after a loud rejection for a
- * malformed or mismatched payload (never falls back). */
+/* Distinct cfg_read_fd results: only a short/unreadable payload may fall
+ * back to FP_CFG_FILE; a malformed one must never be replaced by a valid
+ * file (cfg_reject's -EINVAL is unrelated to this classification). */
+enum { CFG_READ_OK = 0, CFG_READ_SHORT = -1, CFG_READ_REJECT = -2 };
+
+static int cfg_reject_fd(const char *msg) {
+    cfg_reject(msg);
+    return CFG_READ_REJECT;
+}
+
+/* Read header + config from an open fd.  Returns CFG_READ_SHORT when the fd
+ * is short/unreadable so the caller may still try the FP_CFG_FILE fallback
+ * (unchanged historical semantics), CFG_READ_REJECT after a loud rejection
+ * for a malformed or mismatched payload (never falls back). */
 static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg) {
     char msg[176];
     FpCfgHeader h;
     long rd = fp_sc4(FP_NR_pread64, fd, (long)&h, sizeof(h), 0);
-    if (rd != (long)sizeof(h)) return -1;
+    if (rd != (long)sizeof(h)) return CFG_READ_SHORT;
 
     if (h.magic != FP_CFG_HDR_MAGIC)
-        return cfg_reject("bad header magic");
+        return cfg_reject_fd("bad header magic");
     if (h.abi != FP_LAUNCH_ABI) {
         fp_snprintf(msg, sizeof(msg), "header ABI %u, loader ABI %u",
                     h.abi, (unsigned)FP_LAUNCH_ABI);
-        return cfg_reject(msg);
+        return cfg_reject_fd(msg);
     }
     if (h.abi != env_abi) {
         fp_snprintf(msg, sizeof(msg), FP_ABI_ENV "=%u, header ABI %u",
                     env_abi, h.abi);
-        return cfg_reject(msg);
+        return cfg_reject_fd(msg);
     }
     if (h.version != FP_VERSION) {
         fp_snprintf(msg, sizeof(msg), "header version %u, loader version %u",
                     h.version, (unsigned)FP_VERSION);
-        return cfg_reject(msg);
+        return cfg_reject_fd(msg);
     }
     if (h.size != (uint32_t)FP_CFG_PAYLOAD_SIZE) {
         fp_snprintf(msg, sizeof(msg), "header size %u, expected %u",
                     h.size, (unsigned)FP_CFG_PAYLOAD_SIZE);
-        return cfg_reject(msg);
+        return cfg_reject_fd(msg);
     }
 
     rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, sizeof(*cfg), (long)sizeof(h));
     if (rd != (long)sizeof(*cfg))
-        return cfg_reject("truncated config payload");
+        return cfg_reject_fd("truncated config payload");
     if (cfg->magic != FP_MAGIC)
-        return cfg_reject("bad config magic");
+        return cfg_reject_fd("bad config magic");
     if (cfg->version != FP_VERSION) {
         fp_snprintf(msg, sizeof(msg), "config version %u, loader version %u",
                     cfg->version, (unsigned)FP_VERSION);
-        return cfg_reject(msg);
+        return cfg_reject_fd(msg);
     }
-    return 0;
+    return CFG_READ_OK;
 }
 
 static int load_config(char *const envp[]) {

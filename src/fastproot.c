@@ -357,7 +357,7 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz) {
         void *gp = map_gate_page(cfg);
         if (!gp) _exit(126);
         if (install_seccomp(cfg) != 0) _exit(1);
-        char *pargv[2] = { cfg->loader_path, (char *)"probe" };
+        char *pargv[3] = { cfg->loader_path, (char *)"probe", NULL };
         extern char **environ;
         ((fp_gate_t)gp)((long)cfg->loader_path, (long)pargv,
                         (long)environ, 0, 0, 0, FP_NR_execve);
@@ -794,6 +794,9 @@ int main(int argc, char **argv) {
         sigaction(SIGTTOU, &sa_dfl, NULL);
         sigaction(SIGTTIN, &sa_dfl, NULL);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
+        /* __FP_PROBE is launcher-internal: a value inherited from the caller
+         * must never turn a real launch into the loader's measurement mode. */
+        unsetenv(FP_PROBE_ENV);
         char fd_env[32], file_env[PATH_MAX + 16], cwd_env[PATH_MAX + 16];
         char abi_env[16];
         snprintf(fd_env, sizeof(fd_env), "%d", cfd);

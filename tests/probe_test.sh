@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "bad_header_version") == 0) h.version++;
     else if (strcmp(mode, "bad_header_size") == 0) h.size--;
     else if (strcmp(mode, "bad_header_magic") == 0) h.magic++;
+    else if (strcmp(mode, "bad_config_magic") == 0) c.magic++;
     else if (strcmp(mode, "short_header") != 0 &&
              strcmp(mode, "short_config") != 0 &&
              strcmp(mode, "valid") != 0) return 2;
@@ -93,6 +94,7 @@ mk bad_header_abi bad_header_abi
 mk bad_header_version bad_header_version
 mk bad_header_size bad_header_size
 mk bad_header_magic bad_header_magic
+mk bad_config_magic bad_config_magic
 mk short_header short_header
 mk short_config short_config
 
@@ -178,5 +180,36 @@ expect_reject "file fallback with bad header" "header ABI" \
     env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/bad_header_abi.bin" __FP_PROBE=1 "$LOADER"
 expect_reject "file fallback truncated" "truncated" \
     env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/short_config.bin" __FP_PROBE=1 "$LOADER"
+
+# A malformed full-size FD payload must be rejected outright: a valid
+# FP_CFG_FILE alongside it may not mask the mismatch.
+expect_reject "malformed FD with valid file available" "header ABI" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 FP_CFG_FILE="$TD/valid.bin" \
+    "$LOADER" 3<"$TD/bad_header_abi.bin"
+expect_reject "bad-magic FD with valid file available" "bad config magic" \
+    env -i __FP_ABI="$ABI" FP_CFG_FD=3 FP_CFG_FILE="$TD/valid.bin" \
+    "$LOADER" 3<"$TD/bad_config_magic.bin"
+
+# --- 4. Launcher/probe argv shape -------------------------------------------
+# The probe child execs the loader as [loader, "probe", NULL]; a 2-word argv
+# (argc == 2) must still enter probe mode instead of tripping the argc < 3
+# guest guard.
+env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/valid.bin" __FP_PROBE=1 \
+    "$LOADER" probe >"$TD/argv.out" 2>"$TD/argv.err" ||
+    fail "loader rejected the launcher's 2-word probe argv: $(cat "$TD/argv.err")"
+[ -s "$TD/argv.out" ] || fail "2-word probe argv produced no feature table"
+
+# --- 5. Inherited __FP_PROBE must not hijack a normal launch -----------------
+SH=/bin/sh
+[ -x "$SH" ] || SH=/system/bin/sh
+if [ -x "$SH" ]; then
+    out=$(env __FP_PROBE=1 "$FP" "$SH" -c 'echo NORMAL_RUN_OK' 2>"$TD/hijack.err")
+    rc=$?
+    [ "$rc" -eq 0 ] || fail "__FP_PROBE=1 broke a normal launch (rc=$rc): $(cat "$TD/hijack.err")"
+    [ "$out" = "NORMAL_RUN_OK" ] ||
+        fail "inherited __FP_PROBE hijacked the launch: '$out'"
+else
+    note "SKIP inherited __FP_PROBE launch test (no /bin/sh or /system/bin/sh)"
+fi
 
 echo "probe_test: PASS (probe JSON shape, $exp features, ABI mismatch rejection, file fallback)"
