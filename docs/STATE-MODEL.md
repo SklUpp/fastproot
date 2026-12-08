@@ -148,7 +148,7 @@ The loader has three state lifetimes, and most bugs come from confusing them:
   - `umask`: **never initialized from the kernel**; only the vfork snapshot writes it
     (`src/trap.c:294-295,307-308`). `umask(2)` is not intercepted; the launcher sets the real
     kernel umask once (`src/fastproot.c:798-799`).
-- Readers: path translation (`src/path.c:147-156`, `:1015-1028`), `/proc/self/exe`
+- Readers: path translation (`src/path.c:147-156`, `:1042-1055`), `/proc/self/exe`
   reporting (`src/trap.c:774`, `:1874`), id getters (`src/trap.c:1369-1395`), access
   checks (`src/trap.c:1013-1124`), vfork snapshot (`src/trap.c:288-299`).
 - Signal context: yes. All of the above are reachable from the SIGSYS handler.
@@ -244,11 +244,11 @@ use of the same slot):
 | Field | Written by | Read by | Notes |
 |---|---|---|---|
 | `host1`, `guest1` | path translation outputs (`src/trap.c:1636-1719`), link-target detranslation (`src/trap.c:99-104`) | the syscall that requested the translation | also used as vroot/cwd carrier in the vfork snapshot (`src/trap.c:295-296`) |
-| `host2`, `guest2` | second-path translation, fast-path parent verification (`src/path.c:762-786`), two-path ops (`src/trap.c:1983-1989`) | caller | the vfork snapshot header lives in `guest2` (`src/trap.c:288`) |
-| `scratch` | readlink/`getdents`/synthetic-dir buffers (`src/trap.c:921-926`, `:1861-1869`), cwd compaction (`src/path.c:732`) | caller | 4 KiB scratch, never a path output |
-| `scratch2` | cwd copy, link-target buffer (`src/path.c:732`, `:1151`), exec cwd staging (`src/loader.c:525`) | caller | |
+| `host2`, `guest2` | second-path translation, fast-path parent verification (`src/path.c:773-797`), two-path ops (`src/trap.c:1983-1989`) | caller | the vfork snapshot header lives in `guest2` (`src/trap.c:288`) |
+| `scratch` | readlink/`getdents`/synthetic-dir buffers (`src/trap.c:921-926`, `:1861-1869`), cwd compaction (`src/path.c:743`) | caller | 4 KiB scratch, never a path output |
+| `scratch2` | cwd copy, link-target buffer (`src/path.c:743`, `:1178`), exec cwd staging (`src/loader.c:525`) | caller | |
 | `xhost1`, `xguest1` | save of the first path of a two-path syscall (`src/trap.c:1983-1989`) | restore before issuing the syscall (`src/trap.c:1988`) | exists only because translation clobbers `host1/guest1` |
-| `l2s_hit` | reset at translation entry (`src/path.c:890`), set by the walker (`src/path.c:1156`) | the stat/open call immediately after (`src/trap.c:1721`, `:1814`) | sticky within one translation; must be reset per call |
+| `l2s_hit` | reset at translation entry (`src/path.c:901`), set by the walker (`src/path.c:1183`) | the stat/open call immediately after (`src/trap.c:1721`, `:1814`) | sticky within one translation; must be reset per call |
 | `stack_pad` | — (used as a stack) | dispatch stack for Tier B/preload (`src/trap.c:2447`), exec argv staging (`src/loader.c:482-497`) | vfork child altstack (`src/trap.c:1535-1537`) |
 | `in_use` | CAS acquire/release | acquire loop | only 0/1 |
 
@@ -608,22 +608,31 @@ reaches `dispatch_syscall`, which performs the stripping. But the gate page's ra
 offset-0 entry (`mov x8,x6; svc #0; ret`, `src/loader_entry.S:27-29`) executes any
 syscall at the gate IP, which the launcher's filter allows
 (`src/fastproot.c:263-272`). A trusted guest that uses that entry for
-`rt_sigprocmask`/`rt_sigaction`, or for any traced nr, bypasses dispatch and can block
-or replace SIGSYS; subsequent traced syscalls then fail `ENOSYS` under `RET_TRAP` [I].
+`rt_sigprocmask`/`rt_sigaction`, or for any traced nr, bypasses dispatch and can block,
+ignore, or replace SIGSYS. The outcome for subsequent traced syscalls then depends on
+the disposition and mask:
+
+- SIGSYS blocked or `SIG_DFL`: the seccomp trap is fatal — the process is killed [I];
+- a guest-installed kernel `SIGSYS` handler: that handler decides the result (it may
+  return its own value, abort, or never resume) [I];
+- only the loader's own handler synthesizes `-ENOSYS`, and only for an already-gated
+  trap it cannot translate (`src/trap.c:2495-2515`).
+
 This is consistent with the documented "not a security boundary" model, but it is a
 real state-integrity assumption.
 
-**H13. Non-directory dirfd is normalized lexically and escapes.** For a relative path
-with a dirfd, `fp_translate_path_stat` seeds the walker with the dirfd's own target
-(`src/path.c:914-944`) and then applies lexical `.`/`..` handling (`src/path.c:978-984`,
-`pop_component` at `:649-664`) without checking that the fd names a directory. Linux
-fails every relative lookup on a non-directory dirfd with `ENOTDIR` [I], but the loader
-drops `.` and pops `..` off the fd target: `openat(file_fd, "../sibling")` resolves
-against the regular file's parent and can open the sibling instead of failing.
-Required invariant: **a non-directory dirfd plus a leading `.`/`..` component must
-yield `ENOTDIR`**; the dirfd branch must verify the target is a directory before any
-lexical normalization. Confirmed bug; this document records the required contract and
-changes no code.
+**H13. Non-directory dirfd can escape through lexical normalization.** For a relative
+path with a dirfd, `fp_translate_path_stat` seeds the walker from the dirfd's own target
+(`src/path.c:925-949`) and the walker folds leading `.`/`..` without consulting the
+descriptor (`src/path.c:1005-1012`, `pop_component` at `:649-664`). Linux fails every
+relative lookup on a non-directory dirfd with `ENOTDIR` [I]; without a type probe the
+loader would drop `.` and pop `..` off the fd target, so `openat(file_fd, "../sibling")`
+would resolve against the regular file's parent and could open the sibling. Required
+invariant: **a non-directory dirfd plus a leading `.`/`..` component must yield
+`ENOTDIR`.** The current tree enforces it before folding: `first_component_is_dot`
+(`src/path.c:670-675`) triggers an `AT_EMPTY_PATH`, no-follow stat of the descriptor and
+returns `FP_ENOTDIR` when it is not a directory (`src/path.c:933-941`). Removing or
+narrowing that probe re-opens the confirmed escape.
 
 ## 6. Proposed `FP_STRICT` debug assertions (not implemented)
 
@@ -658,9 +667,13 @@ FP_ASSERT(blk_sz <= 16384);
 FP_ASSERT(blk_sz + 4096 <= sizeof(s->stack_pad));           /* frame + argv */
 
 /* cwd writer (path.c:162): an odd seq is normal cross-thread contention, so a bare
- * even-seq assert would abort under load. Under FP_STRICT, record the writer tid next
- * to g_cwd_seq and, while spinning on an odd seq, assert the owner is not the current
- * tid; that catches the self-re-entry hang (H4) without false positives. */
+ * even-seq assert would abort under load. FP_STRICT protocol: add a writer-tid word;
+ * store this tid (RELEASE) *before* attempting the odd CAS and refresh it on every
+ * retry; clear it after publishing the even value. While spinning on an odd seq, load
+ * the owner (ACQUIRE) and assert owner != current tid. This closes the
+ * bump-before-tid window: a reentrant writer either sees an even seq (the outer writer
+ * has not entered its critical section yet) or sees odd with its own tid (assert).
+ * Normal contention sees another thread's tid and does not assert. */
 
 /* handler gate branch (trap.c:2495) */
 FP_ASSERT(g_cfg && g_cfg->magic == FP_MAGIC && g_cfg->version == FP_VERSION);
