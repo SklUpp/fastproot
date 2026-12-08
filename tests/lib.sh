@@ -50,7 +50,8 @@ fp_load_bins() {
         for b in gcc g++ make ar ld curl wget openssl rsync ssh ssh-keygen vim vim.tiny vi \
                  file strace ps free uptime df sort sed awk gawk find grep tar gzip xz zstd \
                  sqlite3 lua5.4 lua perl git python3 pip3 dpkg apt-get apk diff xargs tee \
-                 flock timeout unshare base64 dd column mktemp; do
+                 flock timeout unshare base64 dd column mktemp addgroup adduser getent \
+                 groupdel userdel; do
             command -v "$b" >/dev/null 2>&1 && printf "%s\n" "$b"
         done' 2>/dev/null)
 }

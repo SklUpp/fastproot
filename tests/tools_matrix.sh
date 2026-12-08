@@ -192,6 +192,38 @@ print(\"pyok\")" | grep -qx pyok'
         check bash_features fp_sh "$R" 'bash -c "a=(1 2 3); echo \${a[1]}; cat <(echo psub)" | grep -qx 2'
     fi
 
+    # ---- account management (addgroup is a symlink to adduser, which
+    # dispatches on $0: exec must keep the invoked name, or it creates a user)
+    case "${R##*/}" in
+    debian-trixie | ubuntu-questing)
+        if have addgroup adduser getent groupdel userdel; then
+            check_eq addgroup_symlink "group=yes passwd=no" fp_sh "$R" '
+                n=; i=0
+                while [ "$i" -lt 20 ]; do
+                    i=$((i+1)); c=_fp_probe_$$_$i
+                    if ! getent group "$c" >/dev/null 2>&1 && ! getent passwd "$c" >/dev/null 2>&1; then
+                        n=$c; break
+                    fi
+                done
+                if [ -z "$n" ]; then
+                    echo "name-exhaustion: 20 _fp_probe candidates already exist"
+                    exit 1
+                fi
+                addgroup --system --quiet --force-badname "$n" >/dev/null 2>&1; rc=$?
+                cg=no; cp=no
+                getent group "$n" >/dev/null 2>&1 && cg=yes
+                getent passwd "$n" >/dev/null 2>&1 && cp=yes
+                g=$cg; p=$cp
+                [ "$rc" -eq 0 ] || { g=no; p=no; }
+                printf "group=%s passwd=%s\n" "$g" "$p"
+                [ "$cg" = yes ] && { groupdel -f "$n" 2>/dev/null || groupdel "$n" 2>/dev/null; }
+                [ "$cp" = yes ] && userdel "$n" 2>/dev/null
+                true'
+        else
+            skip addgroup_symlink "adduser/shadow tools missing"
+        fi ;;
+    esac
+
     # ---- package managers (read-only queries)
     if have dpkg; then
         check dpkg_db fp_sh "$R" 'dpkg -l bash >/dev/null 2>&1'
