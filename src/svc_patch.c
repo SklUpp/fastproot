@@ -412,7 +412,6 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
 }
 
 void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint) {
-    (void)path_hint;
     if (!g_cfg || !g_cfg->svc_patch) return;
 
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
@@ -471,6 +470,19 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         }
     }
 
+    if (nsites >= MAX_SVC_SITES) {
+        /* Trailing svc sites stay unpatched: their syscalls reach the kernel
+         * with guest paths. Loud once, because the failure is silent later. */
+        static int warned = 0;
+        if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
+            char msg[FP_PATH_MAX + 96];
+            int n = fp_snprintf(msg, sizeof(msg),
+                                "fastproot: warning: svc patch limit (%d) reached in '%s'; "
+                                "some syscalls may bypass path translation\n",
+                                MAX_SVC_SITES, path_hint ? path_hint : "?");
+            if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
+        }
+    }
     if (nsites > 0 && has_cache) {
         fp_memset(&cache_buf, 0, sizeof(cache_buf));
         cache_buf.magic = SVC_CACHE_MAGIC;
