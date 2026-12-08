@@ -198,7 +198,6 @@
 #define FP_SA_RESTORER  0x04000000UL
 #define FP_SA_ONSTACK   0x08000000UL
 #define FP_SA_NODEFER   0x40000000UL
-#define FP_SS_DISABLE   2
 #define FP_SYS_SECCOMP  1
 
 #define FP_S_IFMT       0170000
@@ -327,12 +326,6 @@ struct fp_ucontext {
 _Static_assert(offsetof(struct fp_ucontext, regs) == 184, "ucontext regs offset");
 _Static_assert(offsetof(struct fp_ucontext, pc) == 440, "ucontext pc offset");
 
-struct fp_stack_t {
-    void  *ss_sp;
-    int    ss_flags;
-    int    pad;
-    size_t ss_size;
-};
 struct fp_linux_dirent64 {
     uint64_t d_ino;
     int64_t  d_off;

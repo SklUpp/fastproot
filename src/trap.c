@@ -1843,6 +1843,17 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
         if (rc < 0) { res = rc; break; }
         res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
+        if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
+            /* Android app storage refuses hardlinks across its FUSE/SELinux
+             * boundary; package managers then report a cryptic EACCES. */
+            static int hinted = 0;
+            if (!__atomic_exchange_n(&hinted, 1, __ATOMIC_RELAXED)) {
+                static const char hint[] =
+                    "fastproot: warning: hardlink failed with EACCES/EPERM on this "
+                    "filesystem; use -L/--link2symlink to emulate hardlinks\n";
+                fp_sc3(FP_NR_write, 2, (long)hint, sizeof(hint) - 1);
+            }
+        }
         if ((res == -FP_EACCES || res == -FP_EPERM) && g_cfg->link2symlink) {
             struct fp_stat st_old, st_new;
             if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
@@ -2321,17 +2332,19 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     /* Normally dispatch stays on the guest alternate stack: while sp is inside
      * it the kernel refuses to reuse it for a nested signal, so our SIGSYS
      * frame survives. A guest altstack smaller than our peak (an ~8 KiB
-     * SIGSTKSZ crash handler) cannot hold the dispatch, so disable it for this
-     * call and run on the interrupted guest stack instead; rt_sigreturn then
-     * reinstalls uc_stack from the saved frame. */
+     * SIGSTKSZ crash handler) cannot hold the dispatch, so run on the
+     * interrupted guest stack instead. Disabling the altstack first is not an
+     * option: sigaltstack() returns EPERM while sp is on it. Instead block
+     * maskable signals for the duration, so a nested one cannot land on the
+     * altstack and overwrite the frame we are about to leave there; the
+     * handler's mask is restored by rt_sigreturn. */
     long r;
     int tight_altstack = uc->uc_stack.ss_size >= 4096 &&
                          uc->uc_stack.ss_size < 24576;
     if (tight_altstack) {
-        struct fp_stack_t off;
-        fp_memset(&off, 0, sizeof(off));
-        off.ss_flags = FP_SS_DISABLE;
-        fp_sc2(FP_NR_sigaltstack, (long)&off, 0);
+        uint64_t all_signals = ~(uint64_t)0;
+        fp_sc4(FP_NR_rt_sigprocmask, 0 /* SIG_BLOCK */,
+               (long)&all_signals, 0, 8);
         uintptr_t gsp = (uintptr_t)uc->sp & ~(uintptr_t)15;
         r = fp_dispatch_on_stack_uc(nr,
                                     (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],

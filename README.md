@@ -133,7 +133,7 @@ CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml
 - `-0, --root-id` — эмуляция `uid=0/gid=0`
 - `-i, --change-id=UID[:GID]` — эмуляция произвольных `UID`/`GID` (`GID` по умолчанию равен `UID`)
 - `-k, --kernel-release=REL` — эмуляция `utsname.release` без отключения vDSO
-- `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (через скрытый `.fp.l2s.*` с сохранением данных после `unlink`, прозрачным `lstat`, фильтрацией `.fp.l2s.*` в `getdents64` и очисткой на `rmdir`)
+- `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (без флага первая такая ошибка печатает в `stderr` подсказку включить `-L` — `dpkg`/`apt` иначе падают с невнятным `Permission denied`) (через скрытый `.fp.l2s.*` с сохранением данных после `unlink`, прозрачным `lstat`, фильтрацией `.fp.l2s.*` в `getdents64` и очисткой на `rmdir`)
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
@@ -158,6 +158,7 @@ CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml
 
 ## Troubleshooting
 - **`CANNOT LINK EXECUTABLE`** — в гостя протекли переменные хоста (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `LIBRARY_PATH` и т.п.). Запускайте с `--clean-env` (или `env -i fastproot ...`); обёртка `contrib/android/Fastproot.kt` делает это через `cleanEnv = true`.
+- **Тихий `exit 127` от `fastproot`** — больше не молчит: при неудаче резолва/загрузки гостевого бинарника или его интерпретатора в `stderr` печатается `fastproot: cannot execute '<guest>': No such file or directory`, `cannot load guest binary '<host>'` либо `cannot resolve/load interpreter '<path>'`. Частая причина — host-путь вместо гостевого (команда должна быть путём внутри `-r`).
 - **`EACCES` при запуске на Android 10+** — SELinux запрещает `execve` из `app_data_file`. Нужны `targetSdk = 28`, `packaging { jniLibs { useLegacyPackaging = true } }`, `android:extractNativeLibs="true"`, а бинарники — в `jniLibs/arm64-v8a` (`nativeLibraryDir`).
 - **`ENOEXEC`** — гостевая программа собрана под 32-bit `armhf`. `fastproot` поддерживает только `aarch64`; ставьте arm64 rootfs (`proot-distro install --architecture aarch64 <name>` или arm64-образ).
 - **`--distro=NAME`: rootfs не найден** — `proot-distro` не установлен или дистрибутив не развёрнут: `pkg install proot-distro && proot-distro install NAME`, либо укажите `-r /path/to/rootfs` вручную.

@@ -77,6 +77,32 @@ int fp_snprintf(char *buf, size_t size, const char *fmt, ...) {
     return r;
 }
 
+/* Always-on exec diagnostics. Resolving/mapping the guest command can fail
+ * long before the guest runs, and the bare exit(127) made a missing rootfs
+ * path or interpreter look like a fastproot crash. */
+static const char *fp_err_str(long e) {
+    switch (e) {
+    case FP_EPERM:   return "Operation not permitted";
+    case FP_ENOENT:  return "No such file or directory";
+    case FP_E2BIG:   return "Argument list too long";
+    case FP_ENOEXEC: return "Exec format error";
+    case FP_ENOMEM:  return "Cannot allocate memory";
+    case FP_EACCES:  return "Permission denied";
+    case FP_ENOTDIR: return "Not a directory";
+    case FP_ELOOP:   return "Too many levels of symbolic links";
+    default:         return "exec failed";
+    }
+}
+
+static void fp_exec_fail(const char *what, const char *path, long err) {
+    char buf[FP_PATH_MAX + 96];
+    int n = err
+        ? fp_snprintf(buf, sizeof(buf), "fastproot: %s '%s': %s\n", what, path, fp_err_str(err))
+        : fp_snprintf(buf, sizeof(buf), "fastproot: %s '%s'\n", what, path);
+    if (n > 0) fp_sc3(FP_NR_write, 2, (long)buf, (long)n);
+    fp_sc1(FP_NR_exit_group, 127);
+}
+
 void fp_log(const char *fmt, ...) {
     if (!g_cfg || !g_cfg->verbose) return;
     char buf[512];
@@ -820,7 +846,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
                                  shebang_pool, 16384, s);
     if (rc < 0) {
-        fp_sc1(FP_NR_exit_group, 127);
+        fp_exec_fail("cannot execute", raw_target, -rc);
     }
 
     int raw_argc = orig_argc - 2;
@@ -843,8 +869,9 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_strcpy(g_state.guest_exe, canon_guest);
 
     LoadedElf main_elf, interp_elf;
-    if (map_elf_file(host_target, &main_elf) < 0) {
-        fp_sc1(FP_NR_exit_group, 127);
+    long map_rc = map_elf_file(host_target, &main_elf);
+    if (map_rc < 0) {
+        fp_exec_fail("cannot load guest binary", host_target, -map_rc);
     }
 
     uintptr_t entry_pc = main_elf.entry;
@@ -853,9 +880,14 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (main_elf.has_interp) {
         char host_interp[FP_PATH_MAX];
         char guest_interp[FP_PATH_MAX];
-        if (fp_translate_path(FP_AT_FDCWD, main_elf.interp, 1, host_interp, guest_interp, NULL, s) < 0 ||
-            map_elf_file(host_interp, &interp_elf) < 0) {
-            fp_sc1(FP_NR_exit_group, 127);
+        long tr_rc = fp_translate_path(FP_AT_FDCWD, main_elf.interp, 1, host_interp,
+                                        guest_interp, NULL, s);
+        if (tr_rc < 0) {
+            fp_exec_fail("cannot resolve interpreter", main_elf.interp, -tr_rc);
+        }
+        long ir_rc = map_elf_file(host_interp, &interp_elf);
+        if (ir_rc < 0) {
+            fp_exec_fail("cannot load interpreter", guest_interp, -ir_rc);
         }
         interp_base = interp_elf.load_bias;
         entry_pc = interp_elf.entry;
