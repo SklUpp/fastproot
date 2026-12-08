@@ -262,4 +262,22 @@ typedef struct {
  *     static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS }; */
 #define FP_NR_TABLE_ROWS FP_NR_TABLE(FP_NR_ENTRY_ROW)
 
+/* 512-bit membership bitmap for the hot path (a tier check must not walk the
+ * registry on every syscall).  Callers own the storage and fill it once from
+ * FP_NR_TABLE_ROWS; fp_nr_bitmap_test() is a single bounds check plus a
+ * load/shift for every nr the kernel can issue. */
+#define FP_NR_BITMAP_WORDS 16U /* 512 syscall numbers */
+
+static inline void fp_nr_bitmap_set(uint32_t *map, unsigned nr)
+{
+    if (nr < FP_NR_BITMAP_WORDS * 32U)
+        map[nr >> 5] |= 1U << (nr & 31U);
+}
+
+static inline int fp_nr_bitmap_test(const uint32_t *map, unsigned nr)
+{
+    if (nr >= FP_NR_BITMAP_WORDS * 32U) return 0;
+    return (int)((map[nr >> 5] >> (nr & 31U)) & 1U);
+}
+
 #endif /* FP_NR_TABLE_H */

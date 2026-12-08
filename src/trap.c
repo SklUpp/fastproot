@@ -1136,9 +1136,29 @@ static long fake_fchown(long fd) {
  * failing arbitrary unknown nrs closed would break ordinary pass-through.
  * At most one diagnostic per nr per run, and only under --verbose. */
 static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
+static uint32_t g_enosys_bits[FP_NR_BITMAP_WORDS];
 static uint32_t g_enosys_warned;
+static unsigned g_enosys_bits_ready;
+
+/* Built lazily on the first trapped syscall, before any policy answer depends
+ * on it.  Every later call is a bitmap load; the registry walk below runs
+ * only on a hit, to recover the diagnostic label.  Release/acquire keeps a
+ * concurrent builder from exposing a partially filled bitmap. */
+static void enosys_build_bits(void) {
+    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
+        const FpNrDesc *d = &g_nr_table[i];
+        if (d->tiers & FP_TIER_ENOSYS)
+            fp_nr_bitmap_set(g_enosys_bits, (unsigned)d->nr);
+    }
+    __atomic_store_n(&g_enosys_bits_ready, 1U, __ATOMIC_RELEASE);
+}
 
 static int enosys_policy(long nr) {
+    if (!__atomic_load_n(&g_enosys_bits_ready, __ATOMIC_ACQUIRE))
+        enosys_build_bits();
+    /* Original semantics compared the low 16 bits; keep that alias rule. */
+    unsigned key = (uint16_t)nr;
+    if (!fp_nr_bitmap_test(g_enosys_bits, key)) return 0; /* fast miss */
     uint32_t bit = 0;
     for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
         const FpNrDesc *d = &g_nr_table[i];

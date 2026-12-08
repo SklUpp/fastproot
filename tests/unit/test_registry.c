@@ -5,9 +5,16 @@
  * silently changing the BPF program, svc patching, or the ENOSYS policy.
  */
 #include "unit.h"
+#include "stubs.h"
 #include "fp_config.h"
 #include "fp_runtime.h"
 #include "fp_nr_table.h"
+
+#include <stddef.h>
+
+/* The real svc-patch predicate is what the matrix case compares against, so
+ * pull the module in the same way test_svc_patch does. */
+#include "../../src/svc_patch.c"
 
 static const FpNrDesc table[] = { FP_NR_TABLE_ROWS };
 #define TABLE_N (sizeof(table) / sizeof(table[0]))
@@ -248,6 +255,62 @@ static void t_feature(void)
     ENDCASE();
 }
 
+static void t_svc_matrix(void)
+{
+    CASE("registry-svc-matrix");
+    static const FpNrDesc reg[] = { FP_NR_TABLE_ROWS };
+    int mismatches[2] = { 0, 0 };
+    for (int fake = 0; fake <= 1; fake++) {
+        g_cfg->fake_id0 = fake;
+        for (int nr = -1; nr <= 512; nr++) {
+            const FpNrDesc *d = 0;
+            for (size_t i = 0; i < sizeof(reg) / sizeof(reg[0]); i++)
+                if (reg[i].nr == nr) { d = &reg[i]; break; }
+            int want = d && (d->tiers & FP_TIER_SVC) &&
+                       (!(d->tiers & FP_TIER_SVC_FAKE_ID0) || fake);
+            if (fp_svc_is_supported_nr(nr) != want) {
+                if (mismatches[fake] == 0)
+                    printf("  mismatch fake_id0=%d nr=%d (want %d)\n",
+                           fake, nr, want);
+                mismatches[fake]++;
+            }
+        }
+    }
+    g_cfg->fake_id0 = 0;
+    /* One assertion per config; a stray conditional bit on any row shows up
+     * as a count, not as two hand-picked spot checks. */
+    EXPECT(mismatches[0] == 0);
+    EXPECT(mismatches[1] == 0);
+    ENDCASE();
+}
+
+static void t_enosys_bitmap(void)
+{
+    CASE("registry-enosys-bitmap");
+    static const int exp[] = {
+        FP_NR_landlock_create_ruleset, FP_NR_landlock_add_rule,
+        FP_NR_landlock_restrict_self, FP_NR_memfd_secret,
+        FP_NR_map_shadow_stack, FP_NR_statmount, FP_NR_listmount,
+    };
+    uint32_t bits[FP_NR_BITMAP_WORDS] = {0};
+    for (size_t i = 0; i < TABLE_N; i++)
+        if (table[i].tiers & FP_TIER_ENOSYS)
+            fp_nr_bitmap_set(bits, (unsigned)table[i].nr);
+    int set = 0;
+    for (size_t w = 0; w < FP_NR_BITMAP_WORDS; w++)
+        set += __builtin_popcount(bits[w]);
+    EXPECT(set == 7);
+    for (size_t i = 0; i < sizeof(exp) / sizeof(exp[0]); i++)
+        EXPECT(fp_nr_bitmap_test(bits, (unsigned)exp[i]) == 1);
+    /* Hot path: ordinary translated syscalls must miss without a row scan. */
+    EXPECT(fp_nr_bitmap_test(bits, (unsigned)FP_NR_openat) == 0);
+    EXPECT(fp_nr_bitmap_test(bits, (unsigned)FP_NR_newfstatat) == 0);
+    EXPECT(fp_nr_bitmap_test(bits, (unsigned)FP_NR_read) == 0);
+    EXPECT(fp_nr_bitmap_test(bits, 0xffffU) == 0);
+    EXPECT(fp_nr_bitmap_test(bits, 65536U) == 0);
+    ENDCASE();
+}
+
 static void t_path_args(void)
 {
     CASE("registry-path-args");
@@ -262,11 +325,14 @@ static void t_path_args(void)
 
 int main(void)
 {
+    stubs_reset_cfg();
     t_unique();
     t_fast();
     t_traced();
     t_svc();
+    t_svc_matrix();
     t_enosys();
+    t_enosys_bitmap();
     t_feature();
     t_path_args();
     SUMMARY("registry");
