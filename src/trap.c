@@ -1531,9 +1531,17 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return r;
     }
 
-    case FP_NR_execve:
-        return fp_exec_in_process((const char *)a0, (char *const *)a1,
-                                  (char *const *)a2, FP_AT_FDCWD, 0);
+    case FP_NR_execve: {
+        long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
+                                     (char *const *)a2, FP_AT_FDCWD, 0);
+        if (er == -FP_EFAULT && a0) {
+            long n = fp_sc3(FP_NR_write, 2, (long)"fastproot: execve: EFAULT resolving guest path\n", 51);
+            (void)n;
+            n = fp_sc3(FP_NR_write, 2, a0, 120);
+            (void)n;
+        }
+        return er;
+    }
 
     case FP_NR_execveat:
         return fp_exec_in_process((const char *)a1, (char *const *)a2,
