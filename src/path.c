@@ -663,6 +663,17 @@ static void pop_component(char *path) {
     }
 }
 
+/* True when the first component of a relative path is "." or "..".  The
+ * walker resolves those lexically ("." is a no-op, ".." pops) without ever
+ * stat-ing the descriptor, which is exactly where a non-directory dirfd could
+ * otherwise escape; the kernel still requires the dirfd to name a directory. */
+static int first_component_is_dot(const char *p) {
+    while (*p == '/') p++;
+    if (p[0] != '.') return 0;
+    if (p[1] == '\0' || p[1] == '/') return 1;
+    return p[1] == '.' && (p[2] == '\0' || p[2] == '/');
+}
+
 static int parse_proc_pid(const char *seg, long my_pid) {
     if (fp_strcmp(seg, "self") == 0 || fp_strcmp(seg, "thread-self") == 0)
         return 1;
@@ -912,6 +923,22 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
         fp_cwd_get(cur_guest, FP_PATH_MAX);
         fp_strcpy(rem, user_path);
     } else {
+        /* A relative path whose first component is "." or ".." is folded by
+         * the lexical walk below, which never stats the descriptor.  The
+         * kernel still rejects a non-directory dirfd for any relative operand
+         * (ENOTDIR), so prove it here — only for these spellings, keeping the
+         * ordinary dirfd-relative syscall path free of extra stats.  The stat
+         * is no-follow on the descriptor itself, so an O_PATH fd to a symlink
+         * is not a directory even when its target is one, matching openat(2). */
+        if (first_component_is_dot(user_path)) {
+            struct fp_stat dstat;
+            long dr = fp_sc4(FP_NR_newfstatat, dirfd, (long)"",
+                             (long)&dstat, FP_AT_EMPTY_PATH);
+            if (dr < 0)
+                return (int)dr;
+            if (!FP_S_ISDIR(dstat.st_mode))
+                return -FP_ENOTDIR;
+        }
         /* A tracked directory (virtual bind parent, external tmp dir) names a
          * guest path directly, exactly as its /proc/self/fd spelling does; the
          * readlink/detranslate path below would otherwise detranslate the
