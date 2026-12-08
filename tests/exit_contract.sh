@@ -9,10 +9,11 @@
 #
 # Exit: 0 all checks pass, 1 invariant broken, 2 missing prerequisite.
 set -u
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 CALLER_PWD=$PWD
-cd "$(dirname "$0")" && . ./lib.sh
+cd "$(dirname "$SELF")" && . ./lib.sh
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,10p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 ROOTS=()
 while [ $# -gt 0 ]; do
@@ -49,7 +50,8 @@ TMPBASE=${TMPDIR:-${PREFIX:+$PREFIX/tmp}}
     printf 'prerequisite: no writable temp dir (TMPDIR/PREFIX/tmp)\n' >&2; exit 2; }
 WORK=$(mktemp -d "$TMPBASE/fp-exit.XXXXXX") || {
     printf 'prerequisite: mktemp -d failed under %s\n' "$TMPBASE" >&2; exit 2; }
-cleanup() { [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
+NEG_BIN=""
+cleanup() { [ -n "${NEG_BIN:-}" ] && rm -f "$NEG_BIN"; [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
@@ -108,13 +110,35 @@ run_root() { # <root>
     expect_rc "$L" 0
     expect_out "$L/rc" "WAITRC:143"
 
-    # 4. `--` ends option parsing; option-shaped guest args reach the guest.
-    L="$tag/dashdash"
-    run_guest "$R" -- /bin/sh -c 'printf "A:%s\n" "$1"' sh -r /bogus
-    expect_rc "$L" 0
-    expect_out "$L/arg" "A:-r"
+    # 4. `--` changes parsing for a binary literally named like an option.
+    #    With `--`, the bare `-r` resolves via the guest PATH to /usr/bin/-r
+    #    and runs; without it, the same token is consumed as fastproot's
+    #    rootfs option (missing value) and the guest never starts.
+    local optsrc="" negpath=""
+    for optsrc in "$R/bin/bash" "$R/usr/bin/bash" "$R/bin/dash"; do
+        [ -f "$optsrc" ] && break; optsrc=""
+    done
+    if [ -n "$optsrc" ] && [ -d "$R/usr/bin" ] && [ ! -e "$R/usr/bin/-r" ]; then
+        NEG_BIN="$R/usr/bin/-r"
+        if cp -L "$optsrc" "$NEG_BIN" && chmod 755 "$NEG_BIN"; then negpath=$NEG_BIN; else NEG_BIN=""; fi
+    fi
+    if [ -n "$negpath" ]; then
+        L="$tag/dashdash.optionlike"
+        run_guest "$R" -- -r -c 'printf "RAN\n"'
+        expect_rc "$L" 0
+        expect_out "$L/ran" "RAN"
 
-    # Every option after `--` is guest data, including a second literal --.
+        L="$tag/dashdash.optionlike.neg"
+        run_guest "$R" -r
+        expect_rc "$L" 2
+        expect_out_empty "$L/no-run"
+        [ -s "$ERR" ] && ok "$L/no-usage" || bad "$L/no-usage" "expected usage on stderr"
+        rm -f "$NEG_BIN"; NEG_BIN=""
+    else
+        skip "$tag/dashdash.optionlike" "no ELF runner or /usr/bin writable"
+    fi
+
+    # Option-shaped args after `--` are guest data, including a second `--`.
     L="$tag/dashdash.literal"
     run_guest "$R" -- /bin/sh -c 'printf "D:%s|%s\n" "$1" "$2"' sh -- -n
     expect_rc "$L" 0

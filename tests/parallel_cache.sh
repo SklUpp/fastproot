@@ -10,14 +10,15 @@
 #
 # Exit: 0 all rounds pass, 1 invariant broken, 2 missing prerequisite.
 set -u
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 CALLER_PWD=$PWD
-cd "$(dirname "$0")" && . ./lib.sh
+cd "$(dirname "$SELF")" && . ./lib.sh
 
 ROUNDS=${FP_CACHE_ROUNDS:-3}
 WORKERS=${FP_CACHE_WORKERS:-8}
 ROOT=""
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,11p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -49,7 +50,7 @@ done
 [ -n "$RUNNER" ] || { printf 'prerequisite: no guest runner binary under %s\n' "$ROOT" >&2; exit 2; }
 case ${RUNNER##*/} in busybox) MODE=busybox ;; esac
 
-for tool in od wc cp chmod mkdir mktemp; do
+for tool in od wc cp chmod mkdir mktemp mkfifo; do
     command -v "$tool" >/dev/null 2>&1 || {
         printf 'prerequisite: host tool missing: %s\n' "$tool" >&2; exit 2; }
 done
@@ -66,6 +67,12 @@ COPYDIR=$(mktemp -d "$ROOT/tmp/fp-parcache.XXXXXX") || {
     rm -rf "$WORK"; exit 2; }
 CACHE="$WORK/cache"
 mkdir -p "$CACHE"
+# The start gate is a hard prerequisite: without FIFOs the workers cannot be
+# proven to start together, so refuse to run rather than produce a false PASS.
+FIFO_PROBE="$WORK/.fifo-probe"
+mkfifo "$FIFO_PROBE" 2>/dev/null || {
+    printf 'prerequisite: cannot create a FIFO under %s\n' "$WORK" >&2; exit 2; }
+rm -f "$FIFO_PROBE"
 
 cleanup() { [ -n "${COPYDIR:-}" ] && rm -rf "$COPYDIR"; [ -n "${WORK:-}" ] && rm -rf "$WORK"; }
 trap cleanup EXIT
@@ -79,14 +86,16 @@ ok()   { FP_PASS=$((FP_PASS + 1)); printf 'PASS %s\n' "$1"; }
 bad()  { FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$1"); printf 'FAIL %-24s %s\n' "$1" "$2"; }
 
 # ---- cache header contract (parsed from src/svc_patch.c) ------------------
-# Layout: magic[8] count[4] flags[4] capacity[4] reserved[4]; payload is
-# count * 8 bytes of svc offsets. Parsing the defines keeps the suite valid
-# across deliberate format/version bumps instead of pinning one build.
+# Layout (FpSvcCacheHdr): magic[8] count[4] flags[4] capacity[4] gen[4];
+# payload is count * 8 bytes of svc offsets. Parsing the defines keeps the
+# suite valid across deliberate format/version bumps instead of pinning one
+# build.
 SVCSRC="$FPROOT_REPO/src/svc_patch.c"
 [ -r "$SVCSRC" ] || { printf 'prerequisite: cannot read %s\n' "$SVCSRC" >&2; exit 2; }
 magic_hex=$(sed -n 's/.*#define[[:space:]]\{1,\}SVC_CACHE_MAGIC[[:space:]]\{1,\}\(0x[0-9a-fA-F]\{1,\}\).*/\1/p' "$SVCSRC" | head -n1)
 CACHE_CAPACITY=$(sed -n 's/.*#define[[:space:]]\{1,\}MAX_SVC_SITES[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' "$SVCSRC" | head -n1)
-[ -n "$magic_hex" ] && [ -n "$CACHE_CAPACITY" ] || {
+CACHE_GEN=$(sed -n 's/.*#define[[:space:]]\{1,\}FP_SVC_CACHE_GEN[[:space:]]\{1,\}\([0-9]\{1,\}\)U\{0,1\}.*/\1/p' "$SVCSRC" | head -n1)
+[ -n "$magic_hex" ] && [ -n "$CACHE_CAPACITY" ] && [ -n "$CACHE_GEN" ] || {
     printf 'prerequisite: cannot parse cache defines in %s\n' "$SVCSRC" >&2; exit 2; }
 magic_val=$((magic_hex))
 CACHE_MAGIC=""
@@ -97,18 +106,23 @@ CACHE_MAGIC=${CACHE_MAGIC% }
 CACHE_FLAGS=769            # fake_id0(1) | version<<8(0x300); fp_guest passes -0
 
 validate_cache() { # <file>; sets CACHE_ERR
-    local f=$1 magic count flags cap size
+    local f=$1 magic count flags cap gen size
     CACHE_ERR=""
     magic=$(od -An -tx1 -N8 "$f" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')
     [ "$magic" = "$CACHE_MAGIC" ] || { CACHE_ERR="bad magic [$magic]"; return 1; }
     count=$(od -An -tu4 -j8 -N4 "$f" 2>/dev/null | tr -d ' ')
     flags=$(od -An -tu4 -j12 -N4 "$f" 2>/dev/null | tr -d ' ')
     cap=$(od -An -tu4 -j16 -N4 "$f" 2>/dev/null | tr -d ' ')
+    gen=$(od -An -tu4 -j20 -N4 "$f" 2>/dev/null | tr -d ' ')
     size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
     case $count in ''|*[!0-9]*) CACHE_ERR="unreadable count"; return 1 ;; esac
+    case $cap in ''|*[!0-9]*) CACHE_ERR="unreadable capacity"; return 1 ;; esac
+    case $gen in ''|*[!0-9]*) CACHE_ERR="unreadable gen"; return 1 ;; esac
     [ "$count" -gt 0 ] || { CACHE_ERR="empty site table"; return 1; }
+    [ "$count" -le "$cap" ] || { CACHE_ERR="count=$count exceeds capacity=$cap"; return 1; }
     [ "$flags" = "$CACHE_FLAGS" ] || { CACHE_ERR="flags=$flags want=$CACHE_FLAGS"; return 1; }
-    [ "$cap" = "$CACHE_CAPACITY" ] || { CACHE_ERR="capacity=$cap"; return 1; }
+    [ "$cap" = "$CACHE_CAPACITY" ] || { CACHE_ERR="capacity=$cap want=$CACHE_CAPACITY"; return 1; }
+    [ "$gen" = "$CACHE_GEN" ] || { CACHE_ERR="gen=$gen want=$CACHE_GEN"; return 1; }
     [ "$size" = "$((24 + 8 * count))" ] || { CACHE_ERR="size=$size for count=$count"; return 1; }
     return 0
 }
@@ -134,31 +148,35 @@ round() { # <round-number>
     fi
 
     local -a fpargs=(--clean-env -0 -L -k "$FP_KREL" -r "$ROOT" "${BINDS[@]}" "$@")
-    local fifo="" gate="" gfd=""
-    if command -v mkfifo >/dev/null 2>&1; then
-        fifo="$WORK/go.$r"
-        if mkfifo "$fifo" 2>/dev/null; then gate=$fifo; fi
-    fi
+    local ready gofifo gate_ok
 
+    # True barrier: each worker first writes its private ready FIFO (blocking
+    # until the parent reads it), then blocks reading its release FIFO. The
+    # parent reads all ready signals before writing any release, so every
+    # worker is parked inside the gate before the first one can run.
     pids=()
     for ((i = 0; i < WORKERS; i++)); do
-        if [ -n "$gate" ]; then
-            ( read -r -n 1 _ < "$gate"; exec "$FP" "${fpargs[@]}" ) \
-                >"$WORK/out.$r.$i" 2>"$WORK/err.$r.$i" &
-        else
-            ( exec "$FP" "${fpargs[@]}" ) \
-                >"$WORK/out.$r.$i" 2>"$WORK/err.$r.$i" &
-        fi
+        ready="$WORK/ready.$r.$i" gofifo="$WORK/go.$r.$i"
+        rm -f "$ready" "$gofifo"
+        mkfifo "$ready" "$gofifo" || {
+            printf 'prerequisite: mkfifo failed under %s\n' "$WORK" >&2; exit 2; }
+    done
+    for ((i = 0; i < WORKERS; i++)); do
+        ready="$WORK/ready.$r.$i" gofifo="$WORK/go.$r.$i"
+        ( printf x > "$ready" || exit 125
+          read -r -n 1 _ < "$gofifo"
+          exec "$FP" "${fpargs[@]}" ) \
+            >"$WORK/out.$r.$i" 2>"$WORK/err.$r.$i" &
         pids+=($!)
     done
-    if [ -n "$gate" ]; then
-        # A single writer fd held until every worker exits: each reader blocks
-        # in open() until it appears, then takes exactly one released byte.
-        # Opening a fresh writer per byte would let a late reader block on a
-        # FIFO whose writer already closed.
-        exec {gfd}>"$gate"
-        printf '%*s' "$WORKERS" '' >&"$gfd" || bad "r$r/gate" "release write failed"
-    fi
+    gate_ok=1
+    for ((i = 0; i < WORKERS; i++)); do
+        read -r -n 1 _ < "$WORK/ready.$r.$i" || gate_ok=0
+    done
+    for ((i = 0; i < WORKERS; i++)); do
+        printf x > "$WORK/go.$r.$i" || gate_ok=0
+    done
+    [ "$gate_ok" -eq 1 ] || bad "r$r/gate" "not every worker was ready before release"
 
     rcs=() allzero=1
     for p in "${pids[@]}"; do
@@ -166,7 +184,6 @@ round() { # <round-number>
         rcs+=("$rc")
         [ "$rc" -eq 0 ] || allzero=0
     done
-    if [ -n "$gate" ]; then exec {gfd}>&-; fi
 
     for ((i = 0; i < WORKERS; i++)); do
         [ "${rcs[$i]}" -eq 0 ] || bad "r$r/rc.$i" "rc=${rcs[$i]}"
