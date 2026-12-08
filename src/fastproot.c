@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include "fp_config.h"
 #include "fp_sys.h"
+#include "fp_nr_table.h"
 
 static volatile sig_atomic_t g_child_pid = -1;
 static void forward_signal(int sig) {
@@ -151,135 +152,32 @@ static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint3
 }
 
 static int install_seccomp(const FpConfig *cfg) {
-    /* Top hot syscalls that ALWAYS go native (Tier 0, 0 ns) */
-    static const int fast_allow[] = {
-        FP_NR_read, FP_NR_write, FP_NR_futex, FP_NR_close, FP_NR_lseek,
-        FP_NR_pread64, FP_NR_pwrite64, FP_NR_ppoll, FP_NR_epoll_pwait,
-        FP_NR_clock_gettime, FP_NR_rt_sigreturn, FP_NR_getpid, FP_NR_gettid,
-        FP_NR_ioctl
-    };
-    const int n_fast_allow = (int)(sizeof(fast_allow) / sizeof(fast_allow[0]));
-
-    /* Traced syscalls ordered hottest-first */
+    /* Tier 0 fast-allow and traced arrays derive from the single registry. */
+    static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
+    int fast_allow[32];
+    int n_fast_allow = 0;
     int traced[128];
     int n_traced = 0;
 
-    #define ADD_NR(x) do { \
-        if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) { \
-            fprintf(stderr, "fastproot: traced syscall table overflow\n"); \
-            return -1; \
-        } \
-        traced[n_traced++] = (x); \
-    } while (0)
-    ADD_NR(FP_NR_newfstatat);
-    ADD_NR(FP_NR_openat);
-    ADD_NR(FP_NR_statx);
-    ADD_NR(FP_NR_faccessat);
-    ADD_NR(FP_NR_readlinkat);
-    ADD_NR(FP_NR_getcwd);
-    ADD_NR(FP_NR_getdents64);
-    ADD_NR(FP_NR_mkdirat);
-    ADD_NR(FP_NR_unlinkat);
-    ADD_NR(FP_NR_renameat);
-    ADD_NR(FP_NR_renameat2);
-    ADD_NR(FP_NR_symlinkat);
-    ADD_NR(FP_NR_linkat);
-    ADD_NR(FP_NR_fchmodat);
-    ADD_NR(FP_NR_fchmodat2);
-    ADD_NR(FP_NR_fchownat);
-    ADD_NR(FP_NR_utimensat);
-    ADD_NR(FP_NR_chdir);
-    ADD_NR(FP_NR_fchdir);
-    ADD_NR(FP_NR_chroot);
-    ADD_NR(FP_NR_execve);
-    ADD_NR(FP_NR_execveat);
-    ADD_NR(FP_NR_openat2);
-    ADD_NR(FP_NR_faccessat2);
-    ADD_NR(FP_NR_mknodat);
-    ADD_NR(FP_NR_truncate);
-    ADD_NR(FP_NR_statfs);
-    ADD_NR(FP_NR_getxattr);
-    ADD_NR(FP_NR_lgetxattr);
-    ADD_NR(FP_NR_setxattr);
-    ADD_NR(FP_NR_lsetxattr);
-    ADD_NR(FP_NR_listxattr);
-    ADD_NR(FP_NR_llistxattr);
-    ADD_NR(FP_NR_removexattr);
-    ADD_NR(FP_NR_lremovexattr);
-    ADD_NR(FP_NR_inotify_add_watch);
-    ADD_NR(FP_NR_bind);
-    ADD_NR(FP_NR_connect);
-    ADD_NR(FP_NR_sendmsg);
-    ADD_NR(FP_NR_accept);
-    ADD_NR(FP_NR_accept4);
-    ADD_NR(FP_NR_recvmsg);
-    ADD_NR(FP_NR_socket);
-    ADD_NR(FP_NR_recvfrom);
-    ADD_NR(FP_NR_getsockname);
-    ADD_NR(FP_NR_getpeername);
-    ADD_NR(FP_NR_rt_sigprocmask);
-    ADD_NR(FP_NR_rt_sigaction);
-    ADD_NR(FP_NR_brk);
-    ADD_NR(FP_NR_dup);
-    ADD_NR(FP_NR_dup3);
-    ADD_NR(FP_NR_close_range);
-    ADD_NR(FP_NR_rseq);
-    ADD_NR(FP_NR_futex_waitv);
-    ADD_NR(FP_NR_set_robust_list);
-    ADD_NR(FP_NR_get_robust_list);
-    ADD_NR(FP_NR_open_tree);
-    ADD_NR(FP_NR_clone3);
-    ADD_NR(FP_NR_io_uring_setup);
-    ADD_NR(FP_NR_io_uring_enter);
-    ADD_NR(FP_NR_io_uring_register);
-    ADD_NR(FP_NR_name_to_handle_at);
-    ADD_NR(FP_NR_open_by_handle_at);
-    ADD_NR(FP_NR_mount);
-    ADD_NR(FP_NR_umount2);
-    ADD_NR(FP_NR_pivot_root);
-    ADD_NR(FP_NR_move_mount);
-    ADD_NR(FP_NR_fsopen);
-    ADD_NR(FP_NR_fsconfig);
-    ADD_NR(FP_NR_fsmount);
-    ADD_NR(FP_NR_fspick);
-    ADD_NR(FP_NR_mount_setattr);
-    ADD_NR(FP_NR_unshare);
-    ADD_NR(FP_NR_setns);
-    ADD_NR(FP_NR_fanotify_mark);
-    /* Fail-closed policy nrs: trap them at any non-gate IP even without svc
-     * patching, so a permissive host cannot answer them behind our back. */
-    ADD_NR(FP_NR_landlock_create_ruleset);
-    ADD_NR(FP_NR_landlock_add_rule);
-    ADD_NR(FP_NR_landlock_restrict_self);
-    ADD_NR(FP_NR_memfd_secret);
-    ADD_NR(FP_NR_map_shadow_stack);
-    ADD_NR(FP_NR_statmount);
-    ADD_NR(FP_NR_listmount);
-
-    if (cfg->compat_uname) {
-        ADD_NR(FP_NR_uname);
+    for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
+        const FpNrDesc *d = &nr_table[i];
+        if (d->tiers & FP_TIER_FAST_ALLOW) {
+            if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
+                fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
+                return -1;
+            }
+            fast_allow[n_fast_allow++] = d->nr;
+            continue;
+        }
+        if (!(d->tiers & FP_TIER_BPF_TRACED)) continue;
+        if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) continue;
+        if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) continue;
+        if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
+            fprintf(stderr, "fastproot: traced syscall table overflow\n");
+            return -1;
+        }
+        traced[n_traced++] = d->nr;
     }
-    if (cfg->fake_id0) {
-        ADD_NR(FP_NR_fstat);
-        ADD_NR(FP_NR_fchown);
-        ADD_NR(FP_NR_getuid);
-        ADD_NR(FP_NR_geteuid);
-        ADD_NR(FP_NR_getgid);
-        ADD_NR(FP_NR_getegid);
-        ADD_NR(FP_NR_getresuid);
-        ADD_NR(FP_NR_getresgid);
-        ADD_NR(FP_NR_getgroups);
-        ADD_NR(FP_NR_setuid);
-        ADD_NR(FP_NR_setgid);
-        ADD_NR(FP_NR_setreuid);
-        ADD_NR(FP_NR_setregid);
-        ADD_NR(FP_NR_setresuid);
-        ADD_NR(FP_NR_setresgid);
-        ADD_NR(FP_NR_setfsuid);
-        ADD_NR(FP_NR_setfsgid);
-        ADD_NR(FP_NR_setgroups);
-    }
-    #undef ADD_NR
 
     BpfBuilder b = {0};
 

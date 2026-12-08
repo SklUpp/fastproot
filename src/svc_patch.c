@@ -1,19 +1,24 @@
 #include "fp_runtime.h"
+#include "fp_nr_table.h"
 #include <elf.h>
 
 #define AARCH64_SVC_0       0xd4000001U
 #define AARCH64_B_RANGE     0x08000000LL
 #define MAX_SVC_SITES       8192
-#define SVC_CACHE_MAGIC     0x344356535046ULL
+#define SVC_CACHE_MAGIC     0x354356535046ULL
+/* Bumped whenever the set of sites or their encoding changes; a cache written
+ * by a different algorithm is rejected exactly like a magic mismatch. */
+#define FP_SVC_CACHE_GEN    1U
 /* Self-describing header: capacity lets a newer build reject an older cache
- * that the magic bump alone would not cover, and count keeps the read to the
- * bytes actually used instead of the full 64 KiB offset table. */
+ * that the magic bump alone would not cover, gen catches algorithm changes
+ * within the same format, and count keeps the read to the bytes actually used
+ * instead of the full 64 KiB offset table. */
 typedef struct {
     uint64_t magic;
     uint32_t count;
     uint32_t flags;
     uint32_t capacity;
-    uint32_t reserved;
+    uint32_t gen;
 } FpSvcCacheHdr;
 _Static_assert(sizeof(FpSvcCacheHdr) == 24, "svc cache header layout");
 typedef struct {
@@ -22,79 +27,17 @@ typedef struct {
 } FpSvcSite;
 
 int fp_svc_is_supported_nr(int nr) {
-    switch (nr) {
-    case FP_NR_openat:
-    case FP_NR_socket:
-    case FP_NR_openat2:
-    case FP_NR_newfstatat:
-    case FP_NR_statx:
-    case FP_NR_faccessat:
-    case FP_NR_faccessat2:
-    case FP_NR_readlinkat:
-    case FP_NR_getdents64:
-    case FP_NR_mkdirat:
-    case FP_NR_unlinkat:
-    case FP_NR_renameat:
-    case FP_NR_renameat2:
-    case FP_NR_symlinkat:
-    case FP_NR_linkat:
-    case FP_NR_fchmodat:
-    case FP_NR_fchmodat2:
-    case FP_NR_fchownat:
-    case FP_NR_fchown:
-        return (nr == FP_NR_fchown) ? (g_cfg && g_cfg->fake_id0) : 1;
-    case FP_NR_utimensat:
-    case FP_NR_chroot:
-    case FP_NR_statfs:
-    case FP_NR_getxattr:
-    case FP_NR_lgetxattr:
-    case FP_NR_setxattr:
-    case FP_NR_lsetxattr:
-    case FP_NR_listxattr:
-    case FP_NR_llistxattr:
-    case FP_NR_removexattr:
-    case FP_NR_lremovexattr:
-    case FP_NR_inotify_add_watch:
-    case FP_NR_chdir:
-    case FP_NR_fchdir:
-    case FP_NR_getcwd:
-    case FP_NR_rseq:
-    case FP_NR_set_robust_list:
-    case FP_NR_get_robust_list:
-    case FP_NR_futex_waitv:
-    case FP_NR_clone3:
-    case FP_NR_dup:
-    case FP_NR_dup3:
-    case FP_NR_sendmsg:
-    case FP_NR_sendto:
-    case FP_NR_recvmsg:
-    case FP_NR_recvfrom:
-    case FP_NR_accept:
-    case FP_NR_accept4:
-    case FP_NR_getsockname:
-    case FP_NR_getpeername:
-    case FP_NR_bind:
-    case FP_NR_connect:
-    case FP_NR_mknodat:
-    case FP_NR_truncate:
-    case FP_NR_brk:
-    case FP_NR_close_range:
-    case FP_NR_fstat:
-    case FP_NR_getuid:
-    case FP_NR_geteuid:
-    case FP_NR_getgid:
-    case FP_NR_getegid:
-    case FP_NR_getresuid:
-    case FP_NR_getresgid:
-    case FP_NR_getgroups:
-    case FP_NR_uname:
-    case FP_NR_rt_sigaction:
-    case FP_NR_rt_sigprocmask:
-    case FP_NR_prctl:
+    static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
+
+    for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
+        const FpNrDesc *d = &nr_table[i];
+        if (d->nr != nr) continue;
+        if (!(d->tiers & FP_TIER_SVC)) return 0;
+        if (d->tiers & FP_TIER_SVC_FAKE_ID0)
+            return g_cfg && g_cfg->fake_id0;
         return 1;
-    default:
-        return 0;
     }
+    return 0;
 }
 
 static int svc_movz_x8(uint32_t insn) {
@@ -485,6 +428,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         if (cfd >= 0) {
             long rd = fp_sc3(FP_NR_read, cfd, (long)&cache_hdr, sizeof(cache_hdr));
             if (rd == (long)sizeof(cache_hdr) && cache_hdr.magic == SVC_CACHE_MAGIC &&
+                cache_hdr.gen == FP_SVC_CACHE_GEN &&
                 cache_hdr.flags == cache_flags && cache_hdr.capacity == MAX_SVC_SITES &&
                 cache_hdr.count > 0 && cache_hdr.count <= MAX_SVC_SITES) {
                 size_t nbytes = (size_t)cache_hdr.count * sizeof(uint64_t);
@@ -550,6 +494,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         cache_hdr.count = (uint32_t)nsites;
         cache_hdr.flags = cache_flags;
         cache_hdr.capacity = MAX_SVC_SITES;
+        cache_hdr.gen = FP_SVC_CACHE_GEN;
         for (size_t i = 0; i < nsites; i++)
             svc_offsets[i] = (uint64_t)((uintptr_t)sites[i].site - load_bias);
         char tmp[FP_PATH_MAX];

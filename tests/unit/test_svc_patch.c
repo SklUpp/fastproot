@@ -12,10 +12,15 @@
  * out MTE-tagged pointers that MAP_FIXED_NOREPLACE rejects. Map test ELFs
  * anonymously so site addresses are untagged, exactly like production. */
 #include <sys/mman.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../../src/svc_patch.c"
+
+/* Layout contract: gen replaced the spare word without growing the header. */
+_Static_assert(sizeof(FpSvcCacheHdr) == 24, "svc cache header size");
+_Static_assert(offsetof(FpSvcCacheHdr, gen) == 20, "svc cache gen offset");
 
 static void *unit_map(size_t n)
 {
@@ -350,7 +355,7 @@ static void cache_path_for(const uint8_t *desc20, char *out, size_t out_sz)
     fp_snprintf(out, out_sz, "/tmp/.fp-svc-%s", hex);
 }
 
-static void cache_blob(uint64_t magic, uint32_t count, uint32_t flags,
+static void cache_blob(uint64_t magic, uint32_t gen, uint32_t count, uint32_t flags,
                        uint32_t capacity, const uint64_t *offs,
                        size_t offs_bytes, unsigned char *out, size_t file_len,
                        size_t *len_out)
@@ -358,6 +363,7 @@ static void cache_blob(uint64_t magic, uint32_t count, uint32_t flags,
     FpSvcCacheHdr h;
     fp_memset(&h, 0, sizeof(h));
     h.magic = magic;
+    h.gen = gen;
     h.count = count;
     h.flags = flags;
     h.capacity = capacity;
@@ -413,13 +419,14 @@ static void t_cache_roundtrip(void)
 
 /* Inject one cache variant over a pristine unsupported-site ELF and check
  * whether the site ends up patched. */
-static int run_cache_variant(uint64_t magic, uint32_t count, uint32_t flags,
-                             uint32_t capacity, const uint64_t *offs,
-                             size_t offs_n, size_t file_len, const uint8_t *desc)
+static int run_cache_variant(uint64_t magic, uint32_t gen, uint32_t count,
+                             uint32_t flags, uint32_t capacity,
+                             const uint64_t *offs, size_t offs_n,
+                             size_t file_len, const uint8_t *desc)
 {
     unsigned char blob[256];
     size_t blen = 0;
-    cache_blob(magic, count, flags, capacity, offs, offs_n * sizeof(*offs),
+    cache_blob(magic, gen, count, flags, capacity, offs, offs_n * sizeof(*offs),
                blob, file_len, &blen);
     char cpath[FP_PATH_MAX];
     cache_path_for(desc, cpath, sizeof(cpath));
@@ -446,34 +453,39 @@ static void t_cache_reject(void)
     uint64_t ro = RO_OFF;
     uint64_t past = 100000;
     /* Control: valid header patches the unscannable site. */
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, MAX_SVC_SITES,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES,
                              &good, 1, 0, desc) == 1);
     /* Rejection matrix: every variant must fall back to the scan, which
      * finds nothing patchable, so the svc word survives. */
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC ^ 1ULL, 1, 3U << 8,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC ^ 1ULL, FP_SVC_CACHE_GEN, 1, 3U << 8,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, (3U << 8) | 1U,
+    /* Gen mismatch is rejected like a bad magic. */
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN + 1, 1, 3U << 8,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, MAX_SVC_SITES - 1,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 0, 1, 3U << 8,
+                             MAX_SVC_SITES, &good, 1, 0, desc) == 0);
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, (3U << 8) | 1U,
+                             MAX_SVC_SITES, &good, 1, 0, desc) == 0);
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES - 1,
                              &good, 1, 0, desc) == 0);
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, 0, &good, 1, 0,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, 0, &good, 1, 0,
                              desc) == 0);
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 0, 3U << 8, MAX_SVC_SITES,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 0, 3U << 8, MAX_SVC_SITES,
                              &good, 1, 0, desc) == 0);
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, MAX_SVC_SITES + 1, 3U << 8,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, MAX_SVC_SITES + 1, 3U << 8,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
     {
         /* count = 2 but only one offset on disk: short body read. */
         uint64_t two[2] = { good, good };
-        EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 2, 3U << 8, MAX_SVC_SITES,
+        EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 2, 3U << 8, MAX_SVC_SITES,
                                  two, 2, sizeof(FpSvcCacheHdr) + 8,
                                  desc) == 0);
     }
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, MAX_SVC_SITES,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES,
                              &nopw, 1, 0, desc) == 0); /* not an svc word */
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, MAX_SVC_SITES, &ro,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES, &ro,
                              1, 0, desc) == 0); /* PF_R-only segment */
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, MAX_SVC_SITES,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES,
                              &past, 1, 0, desc) == 0); /* past the end */
     EXPECT(stub_unexpected() == 0);
     ENDCASE();
@@ -487,9 +499,9 @@ static void t_cache_flags_fakeid0(void)
         desc[i] = (uint8_t)(i * 5 + 11);
     uint64_t good = TEXT_OFF + 4;
     g_cfg->fake_id0 = 1;
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, (3U << 8) | 1U,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, (3U << 8) | 1U,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 1);
-    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 1, 3U << 8, MAX_SVC_SITES,
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES,
                              &good, 1, 0, desc) == 0);
     g_cfg->fake_id0 = 0;
     ENDCASE();

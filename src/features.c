@@ -4,58 +4,67 @@
  * version a poor predictor of what a guest can call: a 6.8 kernel still
  * ENOSYSes fchmodat2 for an app uid, and a permissive host makes calls
  * available that the emulation layer would otherwise shadow.  Rather than
- * assume, attempt every nr the translation layer cares about with arguments
- * that cannot have side effects, through the gate so the existing SIGSYS
- * handler converts a seccomp trap into -ENOSYS.  No cache: measured once per
- * exec, before guest code runs.
+ * assume, attempt every FEATURE_PROBE nr from the syscall registry with
+ * arguments that cannot have side effects, through the gate so the existing
+ * SIGSYS handler converts a seccomp trap into -ENOSYS.  No cache: measured
+ * once per exec, before guest code runs.
  *
  * A negative result other than -ENOSYS/-EPERM counts as available: the nr
  * reached the kernel and rejected the deliberately invalid arguments.
  */
 #include "fp_runtime.h"
+#include "fp_nr_table.h"
 
 uint32_t g_features;
 
-struct fp_feat_probe {
-    uint16_t nr;
-    uint8_t bit;
-    const char *name;
+/* Probe bait, indexed by FP_FEAT_*; the enum order is the registry's
+ * FEATURE_PROBE order (pinned by tests/unit/test_registry.c). */
+struct fp_feat_args {
     long a0, a1, a2, a3, a4, a5;
 };
-
-/* Order matches the dump line; args are EFAULT/EINVAL/EBADF/ESRCH bait. */
-static const struct fp_feat_probe g_probes[] = {
-    { FP_NR_openat2,     FP_FEAT_OPENAT2, "openat2",     FP_AT_FDCWD, 0, 0, 0, 0, 0 },
-    { FP_NR_faccessat2,  FP_FEAT_FACCESSAT2, "faccessat2", FP_AT_FDCWD, 0, 0, 0, 0, 0 },
-    { FP_NR_fchmodat2,   FP_FEAT_FCHMODAT2, "fchmodat2",  FP_AT_FDCWD, 0, 0, 0, 0, 0 },
-    { FP_NR_statx,       FP_FEAT_STATX, "statx",          FP_AT_FDCWD, 0, 0, 0, 0, 0 },
-    { FP_NR_clone3,      FP_FEAT_CLONE3, "clone3",        0, 0, 0, 0, 0, 0 },
-    { FP_NR_futex_waitv, FP_FEAT_FUTEX_WAITV, "futex_waitv", 0, 0, 0, 0, 0, 0 },
-    { FP_NR_rseq,        FP_FEAT_RSEQ, "rseq",            0, 0, 0, 0, 0, 0 },
-    { FP_NR_io_uring_setup, FP_FEAT_IO_URING_SETUP, "io_uring_setup", 0, 0, 0, 0, 0, 0 },
-    { FP_NR_memfd_create, FP_FEAT_MEMFD_CREATE, "memfd_create", 0, 0, 0, 0, 0, 0 },
-    { FP_NR_pidfd_open,  FP_FEAT_PIDFD_OPEN, "pidfd_open", -1, 0, 0, 0, 0, 0 },
-    { FP_NR_memfd_secret, FP_FEAT_MEMFD_SECRET, "memfd_secret", 0xffffffffL, 0, 0, 0, 0, 0 },
-    { FP_NR_statmount,   FP_FEAT_STATMOUNT, "statmount",  0, 0, 0, 0, 0, 0 },
-    { FP_NR_listmount,   FP_FEAT_LISTMOUNT, "listmount",  0, 0, 0, 0, 0, 0 },
+static const struct fp_feat_args g_feat_args[FP_FEAT_COUNT] = {
+    [FP_FEAT_STATX] = { FP_AT_FDCWD, 0, 0, 0, 0, 0 },
+    [FP_FEAT_OPENAT2] = { FP_AT_FDCWD, 0, 0, 0, 0, 0 },
+    [FP_FEAT_FACCESSAT2] = { FP_AT_FDCWD, 0, 0, 0, 0, 0 },
+    [FP_FEAT_FCHMODAT2] = { FP_AT_FDCWD, 0, 0, 0, 0, 0 },
+    [FP_FEAT_RSEQ] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_FUTEX_WAITV] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_CLONE3] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_IO_URING_SETUP] = { 0, 0, 0, 0, 0, 0 },
     /* size must be nonzero: 0 would be the version query, not an error. */
-    { FP_NR_landlock_create_ruleset, FP_FEAT_LANDLOCK_CREATE_RULESET,
-      "landlock_create_ruleset", 0, 8, 0, 0, 0, 0 },
-    { FP_NR_landlock_add_rule, FP_FEAT_LANDLOCK_ADD_RULE, "landlock_add_rule", 0, 0, 0, 0, 0, 0 },
-    { FP_NR_landlock_restrict_self, FP_FEAT_LANDLOCK_RESTRICT_SELF,
-      "landlock_restrict_self", 0, 0, 0, 0, 0, 0 },
-    { FP_NR_map_shadow_stack, FP_FEAT_MAP_SHADOW_STACK, "map_shadow_stack", 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_LANDLOCK_CREATE_RULESET] = { 0, 8, 0, 0, 0, 0 },
+    [FP_FEAT_LANDLOCK_ADD_RULE] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_LANDLOCK_RESTRICT_SELF] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_MEMFD_SECRET] = { 0xffffffffL, 0, 0, 0, 0, 0 },
+    [FP_FEAT_MAP_SHADOW_STACK] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_STATMOUNT] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_LISTMOUNT] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_MEMFD_CREATE] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_PIDFD_OPEN] = { -1, 0, 0, 0, 0, 0 },
 };
 
-#define FP_PROBE_COUNT (sizeof(g_probes) / sizeof(g_probes[0]))
+static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
+
+/* The probe/dump loops pair registry order with the FP_FEAT_* numbering. */
+#define FP_COUNT_FEAT(nr, name, tiers, path_args, enosys) \
+    + (((tiers) & FP_TIER_FEATURE_PROBE) ? 1 : 0)
+enum { FP_FEATURE_TABLE_COUNT = 0 FP_NR_TABLE(FP_COUNT_FEAT) };
+#undef FP_COUNT_FEAT
+_Static_assert(FP_FEATURE_TABLE_COUNT == FP_FEAT_COUNT,
+               "FEATURE_PROBE rows must match FP_FEAT_COUNT");
 
 void fp_features_probe(void) {
     uint32_t have = 0;
-    for (size_t i = 0; i < FP_PROBE_COUNT; i++) {
-        const struct fp_feat_probe *p = &g_probes[i];
-        long r = fp_sc6(p->nr, p->a0, p->a1, p->a2, p->a3, p->a4, p->a5);
+    uint32_t bit = 0;
+    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
+        const FpNrDesc *d = &g_nr_table[i];
+        if (!(d->tiers & FP_TIER_FEATURE_PROBE)) continue;
+        if (bit >= FP_FEAT_COUNT) break; /* cannot happen; see static assert */
+        const struct fp_feat_args *a = &g_feat_args[bit];
+        long r = fp_sc6(d->nr, a->a0, a->a1, a->a2, a->a3, a->a4, a->a5);
         if (r != -FP_ENOSYS && r != -FP_EPERM)
-            have |= 1U << p->bit;
+            have |= 1U << bit;
+        bit++;
     }
     g_features = have;
 }
@@ -67,11 +76,18 @@ void fp_features_dump(void) {
     int n = fp_snprintf(buf, sizeof(buf), "fastproot: features");
     if (n <= 0) return;
     off = (size_t)n;
-    for (size_t i = 0; i < FP_PROBE_COUNT && off + 40 < sizeof(buf); i++) {
+    uint32_t bit = 0;
+    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]) &&
+                       off + 40 < sizeof(buf);
+         i++) {
+        const FpNrDesc *d = &g_nr_table[i];
+        if (!(d->tiers & FP_TIER_FEATURE_PROBE)) continue;
+        if (bit >= FP_FEAT_COUNT) break;
         n = fp_snprintf(buf + off, sizeof(buf) - off, " %s=%u",
-                        g_probes[i].name, fp_have(g_probes[i].bit));
+                        d->name, fp_have(bit));
         if (n <= 0) break;
         off += (size_t)n;
+        bit++;
     }
     if (off + 1 < sizeof(buf)) buf[off++] = '\n';
     fp_sc3(FP_NR_write, 2, (long)buf, (long)off);

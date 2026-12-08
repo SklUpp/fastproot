@@ -1,4 +1,5 @@
 #include "fp_runtime.h"
+#include "fp_nr_table.h"
 
 /* Global runtime state */
 FpConfig *g_cfg = NULL;
@@ -1131,31 +1132,26 @@ static long fake_fchown(long fd) {
 
 /* Documented fail-closed set (KERNELS.md §3, §9.5-9.6): newer introspection and
  * sandboxing calls whose results expose host state or grant capabilities the
- * translator does not mediate.  Scoped to this explicit list on purpose:
+ * translator does not mediate.  Scoped to the FP_TIER_ENOSYS rows on purpose:
  * failing arbitrary unknown nrs closed would break ordinary pass-through.
  * At most one diagnostic per nr per run, and only under --verbose. */
-static const struct { uint16_t nr; const char *name; } g_enosys_policy[] = {
-    { FP_NR_landlock_create_ruleset, "landlock_create_ruleset" },
-    { FP_NR_landlock_add_rule,       "landlock_add_rule" },
-    { FP_NR_landlock_restrict_self,  "landlock_restrict_self" },
-    { FP_NR_memfd_secret,            "memfd_secret" },
-    { FP_NR_map_shadow_stack,        "map_shadow_stack" },
-    { FP_NR_statmount,               "statmount" },
-    { FP_NR_listmount,               "listmount" },
-};
+static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
 static uint32_t g_enosys_warned;
 
 static int enosys_policy(long nr) {
-    for (size_t i = 0; i < sizeof(g_enosys_policy) / sizeof(g_enosys_policy[0]); i++) {
-        if (g_enosys_policy[i].nr != (uint16_t)nr) continue;
+    uint32_t bit = 0;
+    for (size_t i = 0; i < sizeof(g_nr_table) / sizeof(g_nr_table[0]); i++) {
+        const FpNrDesc *d = &g_nr_table[i];
+        if (!(d->tiers & FP_TIER_ENOSYS)) continue;
+        if (d->nr != (uint16_t)nr) { bit++; continue; }
         if (g_cfg && g_cfg->verbose) {
-            uint32_t bit = 1U << i;
-            if (!(__atomic_fetch_or(&g_enosys_warned, bit, __ATOMIC_RELAXED) & bit)) {
+            uint32_t mask = 1U << bit;
+            if (!(__atomic_fetch_or(&g_enosys_warned, mask, __ATOMIC_RELAXED) & mask)) {
                 char msg[128];
                 int n = fp_snprintf(msg, sizeof(msg),
                                     "fastproot: warning: %s (%d) is not implemented; "
                                     "returning ENOSYS\n",
-                                    g_enosys_policy[i].name, (int)nr);
+                                    d->enosys ? d->enosys : d->name, (int)nr);
                 if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
             }
         }

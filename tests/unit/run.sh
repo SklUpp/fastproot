@@ -48,7 +48,60 @@ run_one() {
 
 run_one test_svc_patch "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_svc_patch.c"
 run_one test_path "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_path.c"
+run_one test_registry "$ROOT/tests/unit/test_registry.c"
 run_one test_abi "$ROOT/tests/unit/test_abi.c"
+
+# Source-level registry wiring that a compiled test cannot see: every SVC row
+# must have a dispatcher case, and the ENOSYS policy must be table-driven.
+registry_shell() {
+    hdr=$ROOT/include/fp_nr_table.h
+    trap_src=$ROOT/src/trap.c
+    bad=0
+    svc=$(awk '
+        { buf = buf " " $0 }
+        END {
+            n = split(buf, part, /X\(/)
+            for (i = 2; i <= n; i++) {
+                split(part[i], f, ",")
+                nr = f[1]
+                gsub(/[^A-Za-z0-9_]/, "", nr)
+                if (f[3] ~ /FP_TIER_SVC/) print nr
+            }
+        }' "$hdr")
+    count=$(printf '%s\n' $svc | grep -c .)
+    if [ "$count" -ne 67 ]; then
+        echo "  FAIL registry-wiring: expected 67 SVC rows, got $count"
+        bad=1
+    fi
+    for n in $svc; do
+        grep -q "case $n:" "$trap_src" || {
+            echo "  FAIL registry-wiring: $n is SVC but has no dispatcher case"
+            bad=1
+        }
+    done
+    if ! awk '/static int enosys_policy/,/^}/' "$trap_src" |
+            grep -q FP_TIER_ENOSYS; then
+        echo "  FAIL registry-wiring: enosys_policy does not read the registry"
+        bad=1
+    fi
+    if grep -q 'g_enosys_policy\[' "$trap_src"; then
+        echo "  FAIL registry-wiring: private ENOSYS array still present"
+        bad=1
+    fi
+    for f in src/fastproot.c src/features.c; do
+        grep -q FP_TIER_ "$ROOT/$f" || {
+            echo "  FAIL registry-wiring: $f does not consume the registry"
+            bad=1
+        }
+    done
+    if [ "$bad" -ne 0 ]; then
+        echo "=== registry-wiring: FAIL ==="
+        fail=1
+    else
+        echo "=== registry-wiring: PASS ($count SVC rows have dispatch cases) ==="
+    fi
+}
+registry_shell
 
 if [ "$fail" -eq 0 ]; then
     echo "UNIT SUMMARY: all test binaries passed"
