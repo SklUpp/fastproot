@@ -67,6 +67,11 @@ else
     run_suite run_tests "$FPROOT_REPO/tests/run_tests.sh"
     run_suite golden_suite "$FPROOT_REPO/tests/golden_suite.sh"
     run_suite tools_matrix "$FPROOT_REPO/tests/tools_matrix.sh" --all
+    run_suite security_path "$FPROOT_REPO/tests/security_path.sh"
+    run_suite parallel_cache "$FPROOT_REPO/tests/parallel_cache.sh"
+    run_suite exit_contract "$FPROOT_REPO/tests/exit_contract.sh"
+    run_suite fuzz_args "$FPROOT_REPO/tests/fuzz_args.sh" --cases 100
+    run_suite deep "$FPROOT_REPO/tests/deep.sh"
 fi
 run_suite chains "$FPROOT_REPO/tests/chains.sh"
 run_suite perf_matrix "$FPROOT_REPO/tests/perf_matrix.sh"

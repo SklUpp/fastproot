@@ -10,10 +10,15 @@ tests/
   run_tests.sh           legacy syscall/ELF suite
   golden_suite.sh        legacy golden/edge-case suite
   tools_matrix.sh        native tool matrix  [--all] [roots...]
+  security_path.sh       consolidated path-escape matrix (svc + --no-svc-patch)
+  parallel_cache.sh      svc-cache creation race (N concurrent first runs)
+  exit_contract.sh       exit codes / signals / `--` contract
+  fuzz_args.sh           argument-level syscall oracle (openat/renameat2/statx/...)
+  deep.sh                threads, deep paths, sockets, mmap, locks, exec ladders
   chains.sh              pipelines / program chains     [roots...]
   perf_matrix.sh         proot vs fastproot timings      [--runs N] [roots...]
   envs/
-    prepare_envs.sh      idempotent rootfs provisioning (--check/--install/--force)
+    prepare_envs.sh      idempotent rootfs provisioning (--check/--install/--force/--only NAME)
     README.md            short root table
     .gitignore           ignores roots/ and cache/
     roots/<name>/        extracted rootfs (gitignored)
@@ -59,6 +64,7 @@ tests/envs/prepare_envs.sh            # extract missing roots, then report
 tests/envs/prepare_envs.sh --check    # report only: no download, no extract
 tests/envs/prepare_envs.sh --install  # ensure roots, then apt/apk tool set
 tests/envs/prepare_envs.sh --force    # replace a bad root, keep <root>.old.<ts>
+tests/envs/prepare_envs.sh --only NAME # restrict every mode to one root (CI)
 ```
 
 Behaviour:
