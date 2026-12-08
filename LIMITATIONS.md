@@ -12,7 +12,7 @@ used to fail and now work; the rest are open.
 | `getcwd()` after `rmdir(cwd)` | Cached guest cwd is returned (kernel would return `ENOENT`) | Cosmetic |
 | `recvfrom` on `AF_UNIX` | Socket bound in a host path longer than 108 bytes cannot be reached | Bind inside the guest (normal case works) |
 | `openat2` | `resolve` flags other than `0` return `ENOSYS` | Re-issued as `openat` |
-| svc patching | At most 2048 `svc #0` sites per exec image; one warning on overflow | Trailing sites still work via `SIGSYS` (slower). Configurable only by rebuild |
+| svc patching | At most 8192 `svc #0` sites per exec image; one warning on overflow; cache header is self-describing (invariant 24 B + used offsets only, ~176 B for ld-linux vs 16 KiB before) | Trailing sites still work via `SIGSYS` (slower). Configurable only by rebuild |
 | execve arguments | 16 KiB pool for argv/envp (~1800 pointers) | Larger environments fail with `E2BIG` |
 | `O_TMPFILE` + `linkat` | f2fs/app storage cannot relink an unnamed file | `dpkg`/`apk` paths were verified; some editors/tools may fail |
 | `/dev/shm` | Android has none | Virtual `tmp_dir/.fp-shm-*` with `-b` mapping semantics |

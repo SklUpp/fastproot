@@ -3,14 +3,19 @@
 
 #define AARCH64_SVC_0       0xd4000001U
 #define AARCH64_B_RANGE     0x08000000LL
-#define MAX_SVC_SITES       2048
-#define SVC_CACHE_MAGIC     0x334356535046ULL
+#define MAX_SVC_SITES       8192
+#define SVC_CACHE_MAGIC     0x344356535046ULL
+/* Self-describing header: capacity lets a newer build reject an older cache
+ * that the magic bump alone would not cover, and count keeps the read to the
+ * bytes actually used instead of the full 64 KiB offset table. */
 typedef struct {
     uint64_t magic;
     uint32_t count;
     uint32_t flags;
-    uint64_t offsets[MAX_SVC_SITES];
-} FpSvcCache;
+    uint32_t capacity;
+    uint32_t reserved;
+} FpSvcCacheHdr;
+_Static_assert(sizeof(FpSvcCacheHdr) == 24, "svc cache header layout");
 typedef struct {
     uint32_t *site;
     uint32_t branch;
@@ -220,6 +225,18 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
         if (r) return r;
     }
 
+    /* The hint often lands on a just-mapped segment. A plain mmap usually
+     * returns a gap in the same neighbourhood; use it when it stays in branch
+     * range so the /proc/self/maps scan below is skipped. */
+    long any = fp_sc6(FP_NR_mmap, 0, (long)page,
+                      FP_PROT_READ | FP_PROT_WRITE,
+                      FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    if (any > 0) {
+        if ((uintptr_t)any >= min_addr && (uintptr_t)any + page <= max_addr)
+            return (uint32_t *)any;
+        fp_sc2(FP_NR_munmap, any, (long)page);
+    }
+
     long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                       FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (mfd >= 0) {
@@ -279,10 +296,15 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
 }
 
 static int g_known_mt = 0;
+static int g_known_st = 0;
 
 static int is_single_threaded(void) {
     if (__atomic_load_n(&g_known_mt, __ATOMIC_RELAXED))
         return 0;
+    /* svc patching runs in the loader before guest code, so one positive
+     * check covers both the interpreter and the main ELF. */
+    if (__atomic_load_n(&g_known_st, __ATOMIC_RELAXED))
+        return 1;
     char buf[512];
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/stat",
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
@@ -309,6 +331,7 @@ static int is_single_threaded(void) {
         if (threads > 1) __atomic_store_n(&g_known_mt, 1, __ATOMIC_RELAXED);
         return 0;
     }
+    __atomic_store_n(&g_known_st, 1, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -344,17 +367,27 @@ static void publish_sites(FpSvcSite *sites, size_t n, uintptr_t relay_hint,
         for (size_t i = first; i < end;) {
             uintptr_t pg = (uintptr_t)sites[i].site & ~(uintptr_t)(page - 1);
             size_t j = i + 1;
-            while (j < end && (((uintptr_t)sites[j].site & ~(uintptr_t)(page - 1)) == pg))
-                j++;
+            uintptr_t run_end = pg + page;
+            /* Adjacent text pages share one RW window instead of one pair of
+             * mprotects per page. Every page in the run holds a site, so the
+             * range never widens to an unrelated mapping. */
+            while (j < end) {
+                uintptr_t pj = (uintptr_t)sites[j].site & ~(uintptr_t)(page - 1);
+                if (pj >= pg && pj < run_end) { j++; continue; }
+                if (pj == run_end) { run_end += page; j++; continue; }
+                break;
+            }
 
-            if (fp_sc3(FP_NR_mprotect, (long)pg, (long)page,
+            if (fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg),
                        FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC) == 0) {
                 for (size_t k = i; k < j; k++)
                     *sites[k].site = sites[k].branch;
-                __builtin___clear_cache((char *)pg, (char *)(pg + page));
-                fp_sc3(FP_NR_mprotect, (long)pg, (long)page, (long)restore_prot);
+                __builtin___clear_cache((char *)pg, (char *)run_end);
+                fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
                 patched += (j - i);
             } else {
+                /* mprotect may have partially applied across VMAs; drop W again. */
+                fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
                 if (mem < 0)
                     mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
                                  FP_O_RDWR | FP_O_CLOEXEC, 0);
@@ -437,7 +470,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
 
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
     static FpSvcSite sites[MAX_SVC_SITES];
-    static FpSvcCache cache_buf;
+    static uint64_t svc_offsets[MAX_SVC_SITES];
+    static FpSvcCacheHdr cache_hdr;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     size_t nsites = 0;
     uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) | (3U << 8);
@@ -447,33 +481,39 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     if (has_cache) {
         long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)cache_path,
                           FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+        int valid = 0;
         if (cfd >= 0) {
-            long rd = fp_sc3(FP_NR_read, cfd, (long)&cache_buf, sizeof(cache_buf));
+            long rd = fp_sc3(FP_NR_read, cfd, (long)&cache_hdr, sizeof(cache_hdr));
+            if (rd == (long)sizeof(cache_hdr) && cache_hdr.magic == SVC_CACHE_MAGIC &&
+                cache_hdr.flags == cache_flags && cache_hdr.capacity == MAX_SVC_SITES &&
+                cache_hdr.count > 0 && cache_hdr.count <= MAX_SVC_SITES) {
+                size_t nbytes = (size_t)cache_hdr.count * sizeof(uint64_t);
+                rd = fp_sc3(FP_NR_read, cfd, (long)svc_offsets, (long)nbytes);
+                valid = (rd == (long)nbytes);
+            }
             fp_sc1(FP_NR_close, cfd);
-            if (rd == (long)sizeof(cache_buf) && cache_buf.magic == SVC_CACHE_MAGIC &&
-                cache_buf.flags == cache_flags && cache_buf.count > 0 && cache_buf.count <= MAX_SVC_SITES) {
-                int valid = 1;
-                for (uint32_t i = 0; i < cache_buf.count && valid; i++) {
-                    uint64_t off = cache_buf.offsets[i];
-                    int in_text = 0;
-                    for (uint16_t j = 0; j < eh->e_phnum; j++) {
-                        if (ph[j].p_type != PT_LOAD ||
-                            (ph[j].p_flags & (PF_X | PF_R)) != (PF_X | PF_R))
-                            continue;
-                        uint64_t base = ph[j].p_vaddr, fsz = ph[j].p_filesz;
-                        if (fsz >= 4 && off >= base && off - base <= fsz - 4) {
-                            in_text = 1;
-                            break;
-                        }
+        }
+        if (valid) {
+            for (uint32_t i = 0; i < cache_hdr.count && valid; i++) {
+                uint64_t off = svc_offsets[i];
+                int in_text = 0;
+                for (uint16_t j = 0; j < eh->e_phnum; j++) {
+                    if (ph[j].p_type != PT_LOAD ||
+                        (ph[j].p_flags & (PF_X | PF_R)) != (PF_X | PF_R))
+                        continue;
+                    uint64_t base = ph[j].p_vaddr, fsz = ph[j].p_filesz;
+                    if (fsz >= 4 && off >= base && off - base <= fsz - 4) {
+                        in_text = 1;
+                        break;
                     }
-                    if (!in_text) { valid = 0; break; }
-                    sites[i].site = (uint32_t *)(load_bias + off);
-                    if (*sites[i].site != AARCH64_SVC_0) { valid = 0; break; }
                 }
-                if (valid) {
-                    publish_sites(sites, cache_buf.count, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
-                    return;
-                }
+                if (!in_text) { valid = 0; break; }
+                sites[i].site = (uint32_t *)(load_bias + off);
+                if (*sites[i].site != AARCH64_SVC_0) { valid = 0; break; }
+            }
+            if (valid) {
+                publish_sites(sites, cache_hdr.count, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
+                return;
             }
         }
     }
@@ -505,20 +545,26 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         }
     }
     if (nsites > 0 && has_cache) {
-        fp_memset(&cache_buf, 0, sizeof(cache_buf));
-        cache_buf.magic = SVC_CACHE_MAGIC;
-        cache_buf.count = (uint32_t)nsites;
-        cache_buf.flags = cache_flags;
+        fp_memset(&cache_hdr, 0, sizeof(cache_hdr));
+        cache_hdr.magic = SVC_CACHE_MAGIC;
+        cache_hdr.count = (uint32_t)nsites;
+        cache_hdr.flags = cache_flags;
+        cache_hdr.capacity = MAX_SVC_SITES;
         for (size_t i = 0; i < nsites; i++)
-            cache_buf.offsets[i] = (uint64_t)((uintptr_t)sites[i].site - load_bias);
+            svc_offsets[i] = (uint64_t)((uintptr_t)sites[i].site - load_bias);
         char tmp[FP_PATH_MAX];
         fp_snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cache_path, fp_sc0(FP_NR_getpid));
         long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                           FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0600);
         if (cfd >= 0) {
-            long w = fp_sc3(FP_NR_write, cfd, (long)&cache_buf, sizeof(cache_buf));
+            long w1 = fp_sc3(FP_NR_write, cfd, (long)&cache_hdr, sizeof(cache_hdr));
+            long w2 = -1;
+            if (w1 == (long)sizeof(cache_hdr))
+                w2 = fp_sc3(FP_NR_write, cfd, (long)svc_offsets,
+                            (long)(nsites * sizeof(uint64_t)));
             fp_sc1(FP_NR_close, cfd);
-            if (w == (long)sizeof(cache_buf))
+            if (w1 == (long)sizeof(cache_hdr) &&
+                w2 == (long)(nsites * sizeof(uint64_t)))
                 fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)cache_path);
             else
                 fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
