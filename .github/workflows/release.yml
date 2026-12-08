@@ -122,6 +122,12 @@ jobs:
           tests/chains.sh
           tests/deep.sh
 
+      - name: Native unit tests
+        env:
+          CC: clang
+        run: |
+          bash tests/unit/run.sh
+
       - name: Path fuzz (deterministic)
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots

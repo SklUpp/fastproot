@@ -42,7 +42,10 @@ uninstall:
 	rm -f "$(BINDIR)/fastproot" "$(LIBEXECDIR)/fastproot-loader" "$(LIBEXECDIR)/libfp_preload.so"
 	-rmdir "$(LIBEXECDIR)" 2>/dev/null || true
 
-test: all
+unit:
+	bash tests/unit/run.sh
+
+test: all unit
 	bash tests/run_tests.sh
 
 golden: all
@@ -51,4 +54,4 @@ golden: all
 clean:
 	rm -rf bin
 
-.PHONY: all install uninstall test golden clean android-jnilibs
+.PHONY: all install uninstall unit test golden clean android-jnilibs

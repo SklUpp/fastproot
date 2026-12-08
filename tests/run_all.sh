@@ -60,6 +60,7 @@ if [ "$PREPARE" = 1 ]; then
 fi
 
 RAN=0 SKIPPED=0
+run_suite unit "$FPROOT_REPO/tests/unit/run.sh"
 if [ "$SCRIPTS_ONLY" = 1 ]; then
     run_suite tools_matrix "$FPROOT_REPO/tests/tools_matrix.sh"
 else

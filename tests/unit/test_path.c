@@ -1,0 +1,697 @@
+/* Logic-level unit tests for src/path.c.
+ *
+ * The module is #included so pure helpers (compact_path, path_is_prefix,
+ * pop_component, parse_proc_pid, fnv1a) are tested directly; the walker
+ * (fp_translate_path_stat) runs against the stubs' in-memory filesystem.
+ */
+#include "unit.h"
+#include "stubs.h"
+
+#include <string.h>
+
+#include "../../src/path.c"
+
+static FpScratch *ts;
+
+static void preset(void)
+{
+    stubs_reset_cfg();
+    fp_dircache_invalidate();
+    stub_fd_alias(3, "/r/sub"); /* caller-held dirfd for relative tests */
+    fp_dircache_drop_all_fds();
+    fp_virtual_root_set("/");
+    g_host_shm_ok = -1;
+    ts = fp_scratch_acquire();
+}
+
+static void postset(void)
+{
+    fp_scratch_release(ts);
+}
+
+struct TRes {
+    int rc;
+    char host[FP_PATH_MAX];
+    char guest[FP_PATH_MAX];
+    int special;
+};
+
+static struct TRes tx(int dirfd, const char *path, int follow)
+{
+    struct TRes r;
+    r.host[0] = r.guest[0] = '\0';
+    r.special = -1;
+    r.rc = fp_translate_path_stat(dirfd, path, follow, r.host, r.guest,
+                                   &r.special, NULL, NULL, NULL, ts);
+    return r;
+}
+
+static void t_compact(void)
+{
+    CASE("compact");
+    char out[FP_PATH_MAX];
+    preset();
+    EXPECT(compact_path(NULL, "/a/b/c", out) > 0);
+    EXPECT_STREQ(out, "/a/b/c");
+    EXPECT(compact_path(NULL, "/a//b/./c", out) > 0);
+    EXPECT_STREQ(out, "/a/b/c");
+    EXPECT(compact_path(NULL, "/a/", out) == 0); /* trailing slash: walker */
+    EXPECT(compact_path(NULL, "/", out) == 0); /* nothing to compact */
+    EXPECT(compact_path(NULL, "/a/b/", out) == 0);
+    EXPECT(compact_path(NULL, "/a/../b", out) == 0); /* ..: walker */
+    EXPECT(compact_path(NULL, "/../x", out) == 0);
+    EXPECT(compact_path(NULL, "/a/.", out) == 0); /* dot tail: walker */
+    EXPECT(compact_path(NULL, "/a/./", out) > 0);
+    EXPECT_STREQ(out, "/a");
+    EXPECT(compact_path("/x/y", "a/b", out) > 0);
+    EXPECT_STREQ(out, "/x/y/a/b");
+    EXPECT(compact_path("/", "a", out) > 0);
+    EXPECT_STREQ(out, "/a");
+    {
+        /* Overflow at exactly FP_PATH_MAX. */
+        char pre[FP_PATH_MAX];
+        pre[0] = '/';
+        fp_memset(pre + 1, 'p', sizeof(pre) - 2);
+        pre[sizeof(pre) - 1] = '\0';
+        EXPECT(compact_path(pre, "/ab", out) == 0);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_prefix_pop_pid(void)
+{
+    CASE("prefix-pop-pid");
+    preset();
+    EXPECT(path_is_prefix("/", 1, "/", 1) == 1);
+    EXPECT(path_is_prefix("/", 1, "/x", 2) == 1);
+    EXPECT(path_is_prefix("/a", 2, "/ab", 3) == 0); /* component split */
+    EXPECT(path_is_prefix("/a", 2, "/a", 2) == 1);
+    EXPECT(path_is_prefix("/a", 2, "/a/b", 4) == 1);
+    EXPECT(path_is_prefix("/ab", 3, "/a", 2) == 0);
+    {
+        char p[FP_PATH_MAX];
+        fp_strcpy(p, "/a/b");
+        pop_component(p);
+        EXPECT_STREQ(p, "/a");
+        pop_component(p);
+        EXPECT_STREQ(p, "/");
+        pop_component(p);
+        EXPECT_STREQ(p, "/");
+        fp_strcpy(p, "/a/b/");
+        pop_component(p);
+        EXPECT_STREQ(p, "/a");
+    }
+    EXPECT(parse_proc_pid("self", 1234) == 1);
+    EXPECT(parse_proc_pid("thread-self", 1234) == 1);
+    EXPECT(parse_proc_pid("1234", 1234) == 1);
+    EXPECT(parse_proc_pid("1235", 1234) == 0);
+    EXPECT(parse_proc_pid("12a", 1234) == 0);
+    EXPECT(parse_proc_pid("", 1234) == 0);
+    EXPECT(parse_proc_pid("0", 1234) == 0);
+    /* FNV-1a reference vector: a prime/xor flip breaks this. */
+    EXPECT(fnv1a("a", 1) == 0xe40c292cU);
+    EXPECT(fnv1a("", 0) == 2166136261U);
+    postset();
+    ENDCASE();
+}
+
+static void t_proc_escape(void)
+{
+    CASE("proc-escape");
+    preset();
+    EXPECT(fp_proc_escape_subpath("/proc/self/root") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/self/root/x") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/self/task/7/root") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/thread-self/root") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/123/root") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/self/cwd") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/self/fd/3") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/self/exe") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/self/fdinfo/3") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/x/root") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/self/rooted") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/self/task/x/root") == 0);
+    EXPECT(fp_proc_escape_subpath("/etc/passwd") == 0);
+    postset();
+    ENDCASE();
+}
+
+static void t_guest_to_host(void)
+{
+    CASE("guest-to-host");
+    char host[FP_PATH_MAX];
+    preset();
+    EXPECT(fp_guest_to_host("/", host) == 0);
+    EXPECT_STREQ(host, "/r");
+    EXPECT(fp_guest_to_host("/a", host) == 0);
+    EXPECT_STREQ(host, "/r/a");
+    /* Identity rootfs. */
+    fp_strcpy(g_cfg->rootfs, "/");
+    g_cfg->rootfs_len = 1;
+    EXPECT(fp_guest_to_host("/a", host) == 0);
+    EXPECT_STREQ(host, "/a");
+    fp_strcpy(g_cfg->rootfs, "/r");
+    g_cfg->rootfs_len = 2;
+    /* Overflow at exactly FP_PATH_MAX. */
+    {
+        char g[FP_PATH_MAX];
+        g[0] = '/';
+        fp_memset(g + 1, 'a', sizeof(g) - 2);
+        g[sizeof(g) - 1] = '\0';
+        EXPECT(fp_guest_to_host(g, host) == -FP_ENAMETOOLONG);
+    }
+    /* First matching bind wins (binds are ordered longest-first by cfg). */
+    g_cfg->nbinds = 2;
+    fp_strcpy(g_cfg->binds[0].guest, "/data");
+    fp_strcpy(g_cfg->binds[0].host, "/h/data");
+    g_cfg->binds[0].glen = 5;
+    g_cfg->binds[0].hlen = 7;
+    fp_strcpy(g_cfg->binds[1].guest, "/data/sub");
+    fp_strcpy(g_cfg->binds[1].host, "/h/sub2");
+    g_cfg->binds[1].glen = 9;
+    g_cfg->binds[1].hlen = 7;
+    EXPECT(fp_guest_to_host("/data/x", host) == 0);
+    EXPECT_STREQ(host, "/h/data/x");
+    EXPECT(fp_guest_to_host("/data/sub/y", host) == 0);
+    EXPECT_STREQ(host, "/h/data/sub/y");
+    EXPECT(fp_guest_to_host("/data", host) == 0);
+    EXPECT_STREQ(host, "/h/data");
+    /* Guest "/" bind: rest is the whole path. */
+    g_cfg->nbinds = 1;
+    fp_strcpy(g_cfg->binds[0].guest, "/");
+    fp_strcpy(g_cfg->binds[0].host, "/hr");
+    g_cfg->binds[0].glen = 1;
+    g_cfg->binds[0].hlen = 3;
+    EXPECT(fp_guest_to_host("/x", host) == 0);
+    EXPECT_STREQ(host, "/hr/x");
+    /* Host "/" bind. */
+    fp_strcpy(g_cfg->binds[0].guest, "/g");
+    fp_strcpy(g_cfg->binds[0].host, "/");
+    g_cfg->binds[0].glen = 2;
+    g_cfg->binds[0].hlen = 1;
+    EXPECT(fp_guest_to_host("/g/x", host) == 0);
+    EXPECT_STREQ(host, "/x");
+    EXPECT(stub_unexpected() == 0);
+    postset();
+    ENDCASE();
+}
+
+static void t_detranslate(void)
+{
+    CASE("detranslate");
+    char guest[FP_PATH_MAX];
+    preset();
+    g_cfg->nbinds = 1;
+    fp_strcpy(g_cfg->binds[0].guest, "/data");
+    fp_strcpy(g_cfg->binds[0].host, "/h/data");
+    g_cfg->binds[0].glen = 5;
+    g_cfg->binds[0].hlen = 7;
+    EXPECT(fp_detranslate_path("/h/data/x", guest) == 0);
+    EXPECT_STREQ(guest, "/data/x");
+    EXPECT(fp_detranslate_path("/h/data", guest) == 0);
+    EXPECT_STREQ(guest, "/data");
+    EXPECT(fp_detranslate_path("/r/y", guest) == 0);
+    EXPECT_STREQ(guest, "/y");
+    EXPECT(fp_detranslate_path("/r", guest) == 0);
+    EXPECT_STREQ(guest, "/");
+    EXPECT(fp_detranslate_path("/other", guest) == -FP_ENOENT);
+    /* Longest host prefix wins. */
+    g_cfg->nbinds = 2;
+    fp_strcpy(g_cfg->binds[0].guest, "/a");
+    fp_strcpy(g_cfg->binds[0].host, "/ha");
+    g_cfg->binds[0].glen = 2;
+    g_cfg->binds[0].hlen = 3;
+    fp_strcpy(g_cfg->binds[1].guest, "/ab");
+    fp_strcpy(g_cfg->binds[1].host, "/ha/sub");
+    g_cfg->binds[1].glen = 3;
+    g_cfg->binds[1].hlen = 7;
+    EXPECT(fp_detranslate_path("/ha/sub/z", guest) == 0);
+    EXPECT_STREQ(guest, "/ab/z");
+    /* Rootfs ties a bind host: rootfs is preferred. */
+    fp_strcpy(g_cfg->binds[1].guest, "/rr");
+    fp_strcpy(g_cfg->binds[1].host, "/r");
+    g_cfg->binds[1].glen = 3;
+    g_cfg->binds[1].hlen = 2;
+    EXPECT(fp_detranslate_path("/r/x", guest) == 0);
+    EXPECT_STREQ(guest, "/x");
+    /* Overflow in the guest tail. */
+    {
+        g_cfg->nbinds = 1;
+        fp_strcpy(g_cfg->binds[0].guest, "/data");
+        fp_strcpy(g_cfg->binds[0].host, "/h/data");
+        g_cfg->binds[0].glen = 5;
+        g_cfg->binds[0].hlen = 7;
+        char h[FP_PATH_MAX + 64];
+        fp_strcpy(h, "/h/data/");
+        fp_memset(h + 8, 'a', sizeof(h) - 9);
+        h[sizeof(h) - 1] = '\0';
+        EXPECT(fp_detranslate_path(h, guest) == -FP_ENAMETOOLONG);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_vroot(void)
+{
+    CASE("vroot");
+    char out[FP_PATH_MAX];
+    preset();
+    fp_virtual_root_set("/ch/");
+    fp_virtual_root_get(out, sizeof(out));
+    EXPECT_STREQ(out, "/ch"); /* trailing slash stripped */
+    fp_vroot_strip("/ch/a", out, sizeof(out));
+    EXPECT_STREQ(out, "/a");
+    fp_vroot_strip("/ch", out, sizeof(out));
+    EXPECT_STREQ(out, "/");
+    fp_vroot_strip("/other", out, sizeof(out));
+    EXPECT_STREQ(out, "/other");
+    fp_virtual_root_set("");
+    fp_virtual_root_get(out, sizeof(out));
+    EXPECT_STREQ(out, "/");
+    /* The walker prefixes absolute paths with the virtual root. */
+    fp_virtual_root_set("/ch");
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/a", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/ch/a");
+        EXPECT_STREQ(r.host, "/r/ch/a");
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_cwd(void)
+{
+    CASE("cwd");
+    char out[FP_PATH_MAX];
+    preset();
+    fp_cwd_set("/a/b");
+    fp_cwd_get(out, sizeof(out));
+    EXPECT_STREQ(out, "/a/b");
+    /* Relative resolution against the guest cwd (fast path). */
+    fp_cwd_set("/a");
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "t", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/a/t");
+        EXPECT_STREQ(r.host, "/r/a/t");
+    }
+    fp_cwd_set("/");
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "t", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/t");
+        EXPECT_STREQ(r.host, "/r/t");
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_basic_errors(void)
+{
+    CASE("basic-errors");
+    preset();
+    {
+        char h[FP_PATH_MAX], g[FP_PATH_MAX];
+        int sp = -1;
+        EXPECT(fp_translate_path_stat(FP_AT_FDCWD, NULL, 0, h, g, &sp, NULL,
+                                      NULL, NULL, ts) == -FP_EFAULT);
+        EXPECT(fp_translate_path_stat(FP_AT_FDCWD, "", 0, h, g, &sp, NULL,
+                                      NULL, NULL, ts) == -FP_ENOENT);
+    }
+    {
+        /* Exactly FP_PATH_MAX bytes: ENAMETOOLONG, not truncation. */
+        char big[FP_PATH_MAX + 1];
+        fp_memset(big, 'a', sizeof(big) - 1);
+        big[0] = '/';
+        big[sizeof(big) - 1] = '\0';
+        struct TRes r = tx(FP_AT_FDCWD, big, 0);
+        EXPECT(r.rc == -FP_ENAMETOOLONG);
+    }
+    {
+        /* A 256-byte component is rejected by the walker. (Absolute clean
+         * paths take the fast path, which defers basename validation to
+         * the kernel at use time; dirfd-relative forces the walker.) */
+        char c[300];
+        fp_memset(c, 'x', 256);
+        c[256] = '\0';
+        EXPECT(tx(3, c, 0).rc == -FP_ENAMETOOLONG);
+    }
+    {
+        /* 255-byte component is legal; missing final is not an error. */
+        char c[300];
+        c[0] = '/';
+        fp_memset(c + 1, 'x', 255);
+        c[256] = '\0';
+        struct TRes r = tx(FP_AT_FDCWD, c, 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, c);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_root(void)
+{
+    CASE("root");
+    preset();
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/");
+        /* Root input carries its trailing slash into the host path. */
+        EXPECT_STREQ(r.host, "/r/");
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_normalize(void)
+{
+    CASE("normalize");
+    preset();
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/a//b/./c", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/a/b/c");
+        EXPECT_STREQ(r.host, "/r/a/b/c");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/a/b/../c", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/a/c");
+        EXPECT_STREQ(r.host, "/r/a/c");
+    }
+    {
+        /* ".." clamps at the guest root, never escapes above it. */
+        struct TRes r = tx(FP_AT_FDCWD, "/../x", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/x");
+        EXPECT_STREQ(r.host, "/r/x");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/d/", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/d");
+        EXPECT_STREQ(r.host, "/r/d/");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/t/", 0);
+        EXPECT(r.rc == -FP_ENOTDIR); /* trailing slash on a file */
+    }
+    {
+        /* Trailing slash on a missing path still resolves (mkdir-style). */
+        struct TRes r = tx(FP_AT_FDCWD, "/nope/", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/nope");
+        EXPECT_STREQ(r.host, "/r/nope/");
+    }
+    EXPECT(stub_unexpected() == 0);
+    postset();
+    ENDCASE();
+}
+
+static void t_symlink(void)
+{
+    CASE("symlink");
+    preset();
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/l", 1);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/t");
+        EXPECT_STREQ(r.host, "/r/t");
+        EXPECT(ts->l2s_hit == 0);
+    }
+    {
+        /* readlinkat returns the byte count without terminating the buffer;
+         * the walker must terminate it. Poison the scratch so a missing
+         * terminator inherits stale bytes and breaks the guest result. */
+        memset(ts->scratch2, 0x5A, 64);
+        struct TRes r = tx(FP_AT_FDCWD, "/l", 1);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/t");
+        EXPECT_STREQ(r.host, "/r/t");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/l", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/l");
+        EXPECT_STREQ(r.host, "/r/l");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/abs", 1);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/b");
+        EXPECT_STREQ(r.host, "/r/b");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/loop", 1);
+        EXPECT(r.rc == -FP_ELOOP);
+    }
+    {
+        /* follow=1, missing final: stat state is reported, rc stays 0. */
+        struct fp_stat st;
+        int valid = -1, s_rc = 0;
+        char h[FP_PATH_MAX], g[FP_PATH_MAX];
+        int sp = -1;
+        int rc = fp_translate_path_stat(FP_AT_FDCWD, "/a/zz9", 1, h, g, &sp,
+                                        &st, &valid, &s_rc, ts);
+        EXPECT(rc == 0);
+        EXPECT(valid == 1);
+        EXPECT(s_rc == -FP_ENOENT);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_mid_errors(void)
+{
+    CASE("mid-errors");
+    preset();
+    EXPECT(tx(FP_AT_FDCWD, "/t/x", 0).rc == -FP_ENOTDIR);
+    EXPECT(tx(FP_AT_FDCWD, "/nope/x", 0).rc == -FP_ENOENT);
+    EXPECT(tx(FP_AT_FDCWD, "/t/x", 1).rc == -FP_ENOTDIR);
+    postset();
+    ENDCASE();
+}
+
+static void t_dirfd(void)
+{
+    CASE("dirfd");
+    preset();
+    {
+        /* fd 3 -> fake readlink -> /r/sub -> detranslated to /sub. */
+        struct TRes r = tx(3, "x", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/sub/x");
+        EXPECT_STREQ(r.host, "/r/sub/x");
+    }
+    {
+        /* Absolute paths ignore dirfd. */
+        struct TRes r = tx(3, "/a", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/a");
+        EXPECT_STREQ(r.host, "/r/a");
+    }
+    {
+        struct TRes r = tx(99, "x", 0);
+        EXPECT(r.rc == -FP_ENOENT);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_l2s(void)
+{
+    CASE("l2s-flag");
+    preset();
+    {
+        /* A followed link whose host target carries the -L shadow marker
+         * sets l2s_hit: trap.c keys its stat/dents hardening off this bit,
+         * so the shadow spelling never leaks into guest-visible results.
+         * (guest_out itself is internal plumbing, not guest-visible.) */
+        struct TRes r = tx(FP_AT_FDCWD, "/sh", 1);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.host, "/r/.fp.l2s.9");
+        EXPECT(ts->l2s_hit == 1);
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/l", 1);
+        EXPECT(r.rc == 0);
+        EXPECT(ts->l2s_hit == 0);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_clean_fd(void)
+{
+    CASE("clean-fd");
+    preset();
+    {
+        char h[FP_PATH_MAX], g[FP_PATH_MAX];
+        int pfd = -2, pslot = -2;
+        const char *base = 0;
+        int rc = fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd,
+                                       &pslot, &base, ts);
+        EXPECT(rc == 1);
+        EXPECT_STREQ(g, "/a/x");
+        EXPECT_STREQ(h, "/r/a/x");
+        EXPECT(pfd > 0);
+        EXPECT(pslot >= 0);
+        EXPECT(base != 0 && fp_strcmp(base, "x") == 0);
+        fp_fdcache_release(pslot);
+        /* A second call reuses the cached pin. */
+        int pfd2 = -2, pslot2 = -2;
+        const char *base2 = 0;
+        rc = fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd2,
+                                   &pslot2, &base2, ts);
+        EXPECT(rc == 1);
+        EXPECT(pfd2 == pfd);
+        fp_fdcache_release(pslot2);
+        /* Dropping the pin still leaves translation working. */
+        fp_dircache_drop_fd("/a");
+        pfd = -2;
+        rc = fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd, &pslot,
+                                   &base, ts);
+        EXPECT(rc == 1);
+        EXPECT(pfd > 0);
+        fp_fdcache_release(pslot);
+    }
+    {
+        /* Unclean or unusable inputs decline without touching outputs. */
+        char h[FP_PATH_MAX], g[FP_PATH_MAX];
+        int pfd = -2, pslot = -2;
+        const char *base = 0;
+        EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, "/a/../x", h, g, &pfd,
+                                      &pslot, &base, ts) == 0);
+        EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, NULL, h, g, &pfd, &pslot,
+                                      &base, ts) == 0);
+        EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, "", h, g, &pfd, &pslot,
+                                      &base, ts) == 0);
+        EXPECT(fp_translate_clean_fd(3, "x", h, g, &pfd, &pslot, &base,
+                                      ts) == 0);
+    }
+    EXPECT(stub_unexpected() == 0);
+    postset();
+    ENDCASE();
+}
+
+static void t_compat_shm(void)
+{
+    CASE("compat-shm");
+    char host[FP_PATH_MAX];
+    preset();
+    g_cfg->android_compat = 1;
+    fp_strcpy(g_cfg->shm_dir, "/s");
+    g_host_shm_ok = 0; /* pretend the host lacks a usable /dev/shm */
+    EXPECT(fp_guest_to_host("/dev/shm/x", host) == 0);
+    EXPECT_STREQ(host, "/s/x");
+    EXPECT(fp_guest_to_host("/dev/shm", host) == 0);
+    EXPECT_STREQ(host, "/s");
+    g_cfg->android_compat = 0;
+    EXPECT(fp_guest_to_host("/dev/shm/x", host) == 0);
+    EXPECT_STREQ(host, "/r/dev/shm/x");
+    postset();
+    ENDCASE();
+}
+
+static void t_compat_guest(void)
+{
+    CASE("compat-guest");
+    char out[FP_PATH_MAX];
+    preset();
+    fp_strcpy(g_cfg->shm_dir, "/s");
+    EXPECT(fp_compat_guest_for_host("/proc/self/fd/3", out, sizeof(out)) != 0);
+    EXPECT_STREQ(out, "/proc/self/fd/3");
+    EXPECT(fp_compat_guest_for_host("/dev/pts/0", out, sizeof(out)) != 0);
+    EXPECT_STREQ(out, "/dev/pts/0");
+    EXPECT(fp_compat_guest_for_host("/apex/x", out, sizeof(out)) != 0);
+    EXPECT(fp_compat_guest_for_host("/etc/x", out, sizeof(out)) == 0);
+    EXPECT(fp_compat_guest_for_host("/s/abc", out, sizeof(out)) != 0);
+    EXPECT_STREQ(out, "/dev/shm/abc");
+    {
+        char tiny[4];
+        EXPECT(fp_compat_guest_for_host("/s/abc", tiny, sizeof(tiny)) == 0);
+        EXPECT(fp_compat_guest_for_host("/proc/self/fd/3", tiny,
+                                        sizeof(tiny)) == 0);
+    }
+    postset();
+    ENDCASE();
+}
+
+static void t_proc_special(void)
+{
+    CASE("proc-special");
+    preset();
+    fp_strcpy(g_state.guest_exe, "/bin/prog");
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/self/exe", 0);
+        EXPECT(r.rc == 0);
+        EXPECT(r.special == FP_SPECIAL_PROC_EXE);
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/self/exe", 1);
+        EXPECT(r.rc == 0);
+        EXPECT(r.special == FP_SPECIAL_NONE);
+        EXPECT_STREQ(r.guest, "/bin/prog");
+        EXPECT_STREQ(r.host, "/r/bin/prog");
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/self/root", 0);
+        EXPECT(r.rc == 0);
+        EXPECT(r.special == FP_SPECIAL_PROC_ROOT);
+    }
+    {
+        fp_cwd_set("/a");
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/self/cwd", 0);
+        EXPECT(r.rc == 0);
+        EXPECT(r.special == FP_SPECIAL_PROC_CWD);
+    }
+    {
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/self/fd/3", 0);
+        EXPECT(r.rc == 0);
+        EXPECT(r.special == FP_SPECIAL_PROC_FD);
+        EXPECT_STREQ(r.host, "/proc/self/fd/3");
+    }
+    {
+        /* A non-self pid is not special: ordinary missing path. */
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/123/root", 0);
+        EXPECT(r.rc == -FP_ENOENT);
+        EXPECT(r.special == FP_SPECIAL_NONE);
+    }
+    {
+        /* /proc/<self>/root/<rest> re-enters the guest root. */
+        struct TRes r = tx(FP_AT_FDCWD, "/proc/self/root/etc", 0);
+        EXPECT(r.rc == 0);
+        EXPECT_STREQ(r.guest, "/etc");
+        EXPECT_STREQ(r.host, "/r/etc");
+    }
+    postset();
+    ENDCASE();
+}
+
+int main(void)
+{
+    stubs_reset_cfg();
+    t_compact();
+    t_prefix_pop_pid();
+    t_proc_escape();
+    t_guest_to_host();
+    t_detranslate();
+    t_vroot();
+    t_cwd();
+    t_basic_errors();
+    t_root();
+    t_normalize();
+    t_symlink();
+    t_mid_errors();
+    t_dirfd();
+    t_l2s();
+    t_clean_fd();
+    t_compat_shm();
+    t_compat_guest();
+    t_proc_special();
+    SUMMARY("path");
+}
