@@ -21,6 +21,11 @@ typedef struct {
     char guest2[FP_PATH_MAX];
     char scratch[FP_PATH_MAX];
     char scratch2[FP_PATH_MAX];
+    /* Saved first path of a two-path syscall: fp_translate_path_stat borrows
+     * host1/guest1/host2/guest2 as its own work cursors, so translating the
+     * destination would clobber an already translated source. */
+    char xhost1[FP_PATH_MAX];
+    char xguest1[FP_PATH_MAX];
     char stack_pad[32768];
 } FpScratch;
 

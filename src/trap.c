@@ -1807,9 +1807,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
+        fp_strcpy(s->xhost1, s->host1);
+        fp_strcpy(s->xguest1, s->guest1);
         rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
+        fp_strcpy(s->host1, s->xhost1);
+        fp_strcpy(s->guest1, s->xguest1);
         if (nr == FP_NR_renameat2)
             res = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
         else
@@ -1840,8 +1844,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        fp_strcpy(s->xhost1, s->host1);
+        fp_strcpy(s->xguest1, s->guest1);
         rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
         if (rc < 0) { res = rc; break; }
+        fp_strcpy(s->host1, s->xhost1);
+        fp_strcpy(s->guest1, s->xguest1);
         res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
         if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
             /* Android app storage refuses hardlinks across its FUSE/SELinux

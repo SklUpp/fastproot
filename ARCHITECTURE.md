@@ -78,6 +78,7 @@ fastproot-loader (static PIE, -nostdlib, без зависимости от glib
 ## 4. Подсистема путей, кэширования и совместимости (`path.c`, `trap.c`)
 
 * **Трансляция `guest ↔ host`**: таблица bind-маунтов отсортирована по убыванию длины guest-пути; fallback — `rootfs`. Отсутствующие в `rootfs` промежуточные каталоги bind-маунтов синтезируются автоматически в `stat`/`openat`/`getdents64`.
+* **Двухпутевые syscall'ы**: `fp_translate_path_stat` использует `host1/guest1/host2/guest2` как собственные рабочие курсоры обхода, поэтому `renameat`, `renameat2` и `linkat` сохраняют уже переведённый первый путь в `xhost1`/`xguest1` перед переводом второго. Иначе второй перевод затирает первый, и `apk` (install через `O_TMPFILE` + `renameat(dirfd, …)`) получает `EXDEV`/`ENOENT` на каждом файле пакета.
 * **Трёхуровневый кэш директорий (`path.c`, `trap.c`)**:
   - `g_dirfd_safe[1024]`: zero-scratch 1-syscall fastpath для `newfstatat(dirfd, name)`, `statx(dirfd, name)` и `openat(dirfd, name)` по безопасным открытым каталогам (с инвалидацией на `dup`/`dup3`/`fcntl(F_DUPFD*)`/`close_range`/`chroot`), ускоряющий `find /usr` до `58 ms` и 8-поточный обход `rust-agent` до `16 ms`. Тот же `dup`/`dup3`/`fcntl(F_DUPFD*)` сбрасывает и совпавший `dirfd` в 64-слотовом `O_PATH`-кэше (`fp_fdcache_drop_dirfd`, fd не закрывается — им теперь владеет гость).
   - 512-слотовый 2-way lock-free `dircache` на per-slot CAS seqlock и аппаратном таймере `cntvct_el0` (без `clock_gettime`), плюс `128` scratch-слотов и post-fork (`!(flags & CLONE_VM)`) сброс внутренних блокировок/слотов.
