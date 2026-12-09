@@ -1,0 +1,34 @@
+/* Runtime limits with their reason, in one place.  Every value is a hard
+ * ceiling enforced by the loader: exceeding it degrades explicitly (warning,
+ * E2BIG/ELOOP/ENOMEM) rather than silently truncating. */
+#ifndef FP_LIMITS_H
+#define FP_LIMITS_H
+
+/* Tier B: patched `svc #0` sites per exec image.  The provenance table is a
+ * static array in the loader; overflow keeps the trailing sites on SIGSYS. */
+#define FP_SVC_MAX_SITES        8192
+
+/* execve resolution: shebang/interpreter chain length and recursion depth.
+ * Deeper chains are refused with ELOOP. */
+#define FP_EXEC_CHAIN_MAX       12
+#define FP_EXEC_DEPTH_MAX       4
+
+/* Stack-resident argv/envp block handed to the kernel by execve.  It must fit
+ * the SIGSYS altstack frame budget below and the kernel's per-exec limits. */
+#define FP_EXEC_BLOCK_MAX       16384
+
+/* Anonymous pool that holds resolved exec paths and shebang words. */
+#define FP_SHEBANG_POOL_MAX     16384
+
+/* Absolute minimum alternate stack needed to run the dispatcher in place.
+ * Below it, vfork children are demoted to fork rather than overflowing. */
+#define FP_ALTSTACK_FRAME_MIN   24576
+
+_Static_assert(FP_EXEC_BLOCK_MAX < FP_ALTSTACK_FRAME_MIN,
+               "exec argv/envp block must fit the signal altstack frame");
+_Static_assert(FP_EXEC_DEPTH_MAX > 0 && FP_EXEC_CHAIN_MAX >= FP_EXEC_DEPTH_MAX,
+               "interpreter chain limits are inconsistent");
+_Static_assert(FP_SHEBANG_POOL_MAX >= FP_EXEC_BLOCK_MAX,
+               "path pool must hold the largest exec block");
+
+#endif

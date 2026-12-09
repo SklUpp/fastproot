@@ -1,10 +1,11 @@
 #include "fp_runtime.h"
 #include "fp_nr_table.h"
+#include "fp_limits.h"
 #include <elf.h>
 
 #define AARCH64_SVC_0       0xd4000001U
 #define AARCH64_B_RANGE     0x08000000LL
-#define MAX_SVC_SITES       8192
+#define MAX_SVC_SITES       FP_SVC_MAX_SITES
 #define SVC_CACHE_MAGIC     0x354356535046ULL
 /* Bumped whenever the set of sites or their encoding changes; a cache written
  * by a different algorithm is rejected exactly like a magic mismatch. */
@@ -38,6 +39,22 @@ int fp_svc_is_supported_nr(int nr) {
         return 1;
     }
     return 0;
+}
+
+unsigned fp_svc_supported_count(void) {
+    static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
+    unsigned n = 0;
+    for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
+        const FpNrDesc *d = &nr_table[i];
+        if (!(d->tiers & FP_TIER_SVC)) continue;
+        if ((d->tiers & FP_TIER_SVC_FAKE_ID0) && !(g_cfg && g_cfg->fake_id0)) continue;
+        n++;
+    }
+    return n;
+}
+
+unsigned fp_svc_cache_gen(void) {
+    return FP_SVC_CACHE_GEN;
 }
 
 static int svc_movz_x8(uint32_t insn) {

@@ -1,5 +1,7 @@
 #include "fp_runtime.h"
 #include <elf.h>
+#include "fp_limits.h"
+#include "fp_diag.h"
 
 void __clear_cache(void *start, void *end) {
     uintptr_t s = (uintptr_t)start & ~63ULL;
@@ -137,6 +139,35 @@ static const char *find_env_val(char *const envp[], const char *key) {
     return NULL;
 }
 
+static int g_diag_enabled;
+static int g_diag_ready;
+
+__attribute__((used)) void fp_diag_init(char *const *envp) {
+    const char *v = NULL;
+    if (envp) v = find_env_val((char *const *)envp, "FASTPROOT_DEBUG");
+    g_diag_enabled = v && v[0] && !(v[0] == '0' && v[1] == '\0');
+    g_diag_ready = 1;
+}
+
+int fp_diag_enabled(void) {
+    return g_diag_ready && g_diag_enabled;
+}
+
+static void diag_write(const char *key, const char *detail) {
+    char line[256];
+    int n = fp_snprintf(line, sizeof(line), "fastproot: %s: %s\n",
+                        key, detail ? detail : "");
+    if (n > 0) fp_sc3(FP_NR_write, 2, (long)line, (long)n);
+}
+
+void fp_diag_fatal(const char *key, const char *detail) {
+    diag_write(key, detail);
+}
+
+void fp_diag_debug(const char *key, const char *detail) {
+    if (fp_diag_enabled()) diag_write(key, detail);
+}
+
 /* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
 __attribute__((noinline))
 static int search_path_exec(const char *user_path, char *const envp[], int follow,
@@ -203,10 +234,10 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
             ? cand_spelling : user_path;
 
     char *script_guest_saved = NULL;
-    char *interp_chain[12];
+    char *interp_chain[FP_EXEC_CHAIN_MAX];
     int nchain = 0;
 
-    for (int depth = 0; depth < 4; depth++) {
+    for (int depth = 0; depth < FP_EXEC_DEPTH_MAX; depth++) {
         struct fp_stat st;
         int st_flags = (depth == 0 && !follow) ? FP_AT_SYMLINK_NOFOLLOW : 0;
         long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st, st_flags);
@@ -282,7 +313,7 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
 
             if (depth == 0) script_guest_saved = saved_script;
             int add = opt ? 2 : 1;
-            if (nchain + add >= 12) return -FP_ELOOP;
+            if (nchain + add >= FP_EXEC_CHAIN_MAX) return -FP_ELOOP;
             for (int i = nchain - 1; i >= 0; i--)
                 interp_chain[i + add] = interp_chain[i];
             interp_chain[0] = saved_interp;
@@ -378,7 +409,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
      * scratch slot is released (a slot could be reused by another thread
      * mid-exec). The cap keeps the SIGSYS handler inside a 32 KiB gsignal
      * altstack; guests with a smaller altstack dispatch on their own stack. */
-    if (blk_sz > 16384) {
+    if (blk_sz > FP_EXEC_BLOCK_MAX) {
         fp_scratch_release(s);
         return -FP_E2BIG;
     }
@@ -514,6 +545,10 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
                                  arg_pool, arg_pool_sz, s);
     if (rc < 0) {
+        char d[160];
+        fp_snprintf(d, sizeof(d), "guest=%s rc=%d",
+                    user_path ? user_path : "(null)", (int)rc);
+        fp_diag_debug("exec-resolve", d);
         fp_scratch_release(s);
         return rc;
     }
@@ -970,11 +1005,14 @@ static void init_proc_state(char *const envp[], const char *guest_target) {
 }
 
 void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *self_dyn) {
+    /* orig_sp points at argc; envp starts after argv[argc]+1 later, but the
+     * probe path and exec already pass an envp; init lazily below instead. */
     self_relocate(self_bias, self_dyn);
 
     int orig_argc = (int)orig_sp[0];
     char **orig_argv = (char **)&orig_sp[1];
     char **orig_envp = orig_argv + orig_argc + 1;
+    fp_diag_init(orig_envp);
 
     Elf64_auxv_t *orig_auxv = (Elf64_auxv_t *)orig_envp;
     while (*(uint64_t *)orig_auxv != 0) orig_auxv = (Elf64_auxv_t *)((uint64_t *)orig_auxv + 1);
@@ -1019,10 +1057,14 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     if (probe_mode_requested(orig_envp)) {
         char feat[512];
+        char stats[96];
         static const char nl = '\n';
         int fl = fp_features_format(feat, sizeof(feat));
         if (fl > 0) fp_sc3(FP_NR_write, 1, (long)feat, (long)fl);
         fp_sc3(FP_NR_write, 1, (long)&nl, 1);
+        int sl = fp_snprintf(stats, sizeof(stats), "svc_nrs=%u cache_gen=%u\n",
+                             fp_svc_supported_count(), fp_svc_cache_gen());
+        if (sl > 0) fp_sc3(FP_NR_write, 1, (long)stats, (long)sl);
         fp_sc1(FP_NR_exit_group, 0);
     }
 
@@ -1039,7 +1081,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     FpScratch *s = fp_scratch_acquire();
     if (!s) fp_sc1(FP_NR_exit_group, 126);
 
-    long pool_p = fp_sc6(FP_NR_mmap, 0, 16384, FP_PROT_READ | FP_PROT_WRITE,
+    long pool_p = fp_sc6(FP_NR_mmap, 0, FP_SHEBANG_POOL_MAX, FP_PROT_READ | FP_PROT_WRITE,
                          FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
     if (pool_p < 0) fp_sc1(FP_NR_exit_group, 126);
     char *shebang_pool = (char *)pool_p;
@@ -1053,7 +1095,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     int rc = resolve_exec_target(raw_target, FP_AT_FDCWD, search_path, raw_argv, orig_envp,
                                  canon_guest, host_target, 1,
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
-                                 shebang_pool, 16384, s);
+                                 shebang_pool, FP_SHEBANG_POOL_MAX, s);
     if (rc < 0) {
         fp_exec_fail("cannot execute", raw_target, -rc);
     }
