@@ -153,6 +153,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `FASTPROOT_DEBUG=1` — печатать keyed-диагностику загрузчика в stderr (`fastproot: <key>: ...`); фатальные ключи печатаются всегда
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
 - `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`/`musl`
+- `--fake-proc-stat=on|off` — синтезировать `/proc/stat`, `/proc/loadavg`, `/proc/uptime` на уровне open/stat/access вместо `EACCES` от Android SELinux для всех гостей (по умолчанию `on`; `off` — поведение ядра)
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
 - `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
 - `--version`, `-v, --verbose`, `-h, --help`

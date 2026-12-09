@@ -27,6 +27,85 @@ typedef struct {
     uint32_t branch;
 } FpSvcSite;
 
+/* Cache observability and bounded growth.  The counters are per-process and
+ * published to tmp_dir for --probe; eviction trims .fp-svc-* files by mtime so
+ * the cache cannot grow without bound across unrelated guest binaries. */
+static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
+
+static void svc_stats_write(void) {
+    if (!g_cfg || !g_cfg->tmp_dir[0]) return;
+    char path[FP_PATH_MAX], buf[48];
+    fp_snprintf(path, sizeof(path), "%s/.fp-svc-stats", g_cfg->tmp_dir);
+    int n = fp_snprintf(buf, sizeof(buf), "%u %u %u\n",
+                        g_cache_hits, g_cache_misses, g_cache_evictions);
+    if (n <= 0) return;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)path,
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC | FP_O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    fp_sc3(FP_NR_write, fd, (long)buf, n);
+    fp_sc1(FP_NR_close, fd);
+}
+
+typedef struct {
+    long mtime;
+    char name[96];
+} FpSvcCacheEnt;
+
+static void svc_cache_evict(void) {
+    static unsigned writes;
+    if (!g_cfg || !g_cfg->tmp_dir[0]) return;
+    if ((++writes & 15U) != 0U) return;
+    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (dfd < 0) return;
+    static FpSvcCacheEnt ents[FP_SVC_CACHE_MAX_FILES + 64];
+    size_t nent = 0;
+    char dbuf[4096];
+    for (;;) {
+        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        if (r <= 0) break;
+        for (size_t off = 0; off + sizeof(struct fp_linux_dirent64) <= (size_t)r;) {
+            struct fp_linux_dirent64 *de =
+                (struct fp_linux_dirent64 *)(dbuf + off);
+            if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                off + de->d_reclen > (size_t)r)
+                break;
+            const char *nm = de->d_name;
+            if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
+                fp_strcmp(nm, ".fp-svc-stats") != 0 && nent < sizeof(ents) / sizeof(ents[0])) {
+                char full[FP_PATH_MAX];
+                fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
+                struct fp_stat st;
+                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
+                           (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                    ents[nent].mtime = st.fp_st_mtime;
+                    fp_snprintf(ents[nent].name, sizeof(ents[nent].name), "%s", nm);
+                    nent++;
+                }
+            }
+            off += de->d_reclen;
+        }
+    }
+    fp_sc1(FP_NR_close, dfd);
+    if (nent <= FP_SVC_CACHE_MAX_FILES) return;
+    /* Oldest-first insertion sort; eviction runs rarely and n stays small. */
+    for (size_t i = 1; i < nent; i++) {
+        FpSvcCacheEnt v = ents[i];
+        size_t j = i;
+        while (j > 0 && ents[j - 1].mtime > v.mtime) {
+            ents[j] = ents[j - 1];
+            j--;
+        }
+        ents[j] = v;
+    }
+    size_t drop = nent - FP_SVC_CACHE_MAX_FILES;
+    for (size_t i = 0; i < drop; i++) {
+        if (fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)ents[i].name, 0) == 0)
+            g_cache_evictions++;
+    }
+    svc_stats_write();
+}
+
 int fp_svc_is_supported_nr(int nr) {
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
 
@@ -473,6 +552,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
                 if (*sites[i].site != AARCH64_SVC_0) { valid = 0; break; }
             }
             if (valid) {
+                g_cache_hits++;
+                svc_stats_write();
                 publish_sites(sites, cache_hdr.count, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
                 return;
             }
@@ -492,6 +573,10 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         }
     }
 
+    if (has_cache) {
+        g_cache_misses++;
+        svc_stats_write();
+    }
     if (nsites >= MAX_SVC_SITES) {
         /* Trailing svc sites stay unpatched: their syscalls reach the kernel
          * with guest paths. Loud once, because the failure is silent later. */
@@ -526,8 +611,10 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
                             (long)(nsites * sizeof(uint64_t)));
             fp_sc1(FP_NR_close, cfd);
             if (w1 == (long)sizeof(cache_hdr) &&
-                w2 == (long)(nsites * sizeof(uint64_t)))
+                w2 == (long)(nsites * sizeof(uint64_t))) {
                 fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)cache_path);
+                svc_cache_evict();
+            }
             else
                 fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
         }

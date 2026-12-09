@@ -8,6 +8,10 @@
  * static array in the loader; overflow keeps the trailing sites on SIGSYS. */
 #define FP_SVC_MAX_SITES        8192
 
+/* Tier B svc cache files kept in tmp_dir.  Older entries are evicted by mtime
+ * when the directory grows past this; a rebuild of the cache costs one scan. */
+#define FP_SVC_CACHE_MAX_FILES  256
+
 /* execve resolution: shebang/interpreter chain length and recursion depth.
  * Deeper chains are refused with ELOOP. */
 #define FP_EXEC_CHAIN_MAX       12

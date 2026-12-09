@@ -1982,6 +1982,68 @@ EOF
   fi
 fi
 
+echo "=== [4b/6] Host-info bridge (synthesized /proc) ==="
+if debian_ready; then
+  HB=(env -u LD_PRELOAD "$FP" -r "$DEB_ROOTFS" -b /dev -b /proc)
+  up=$("${HB[@]}" /bin/cat /proc/uptime)
+  [ "$(echo "$up" | awk '{print $2}')" = "0.00" ] ||
+    fail "host-info: /proc/uptime not synthesized: $up"
+  la=$("${HB[@]}" /bin/cat /proc/loadavg)
+  echo "$la" | grep -Eq '^0\.00 0\.00 0\.00 1/[0-9]+ [0-9]+$' ||
+    fail "host-info: /proc/loadavg shape: $la"
+  st=$("${HB[@]}" /bin/cat /proc/stat)
+  echo "$st" | head -n1 | grep -q '^cpu  ' || fail "host-info: /proc/stat cpu line"
+  echo "$st" | grep -q '^btime [0-9][0-9]*$' || fail "host-info: /proc/stat btime"
+  pass "host-info bridge: synthesized uptime/loadavg/stat (glibc)"
+
+  # Off must fall back to the native kernel behavior: readable on a Linux host,
+  # EACCES on Android (SELinux) where this bridge exists.
+  if cat /proc/stat >/dev/null 2>&1; then
+    off=$("${HB[@]}" --fake-proc-stat=off /bin/cat /proc/uptime)
+    [ -n "$off" ] || fail "host-info: off lost native /proc/uptime"
+    pass "host-info bridge: --fake-proc-stat=off uses the kernel"
+  else
+    "${HB[@]}" --fake-proc-stat=off /bin/cat /proc/stat >/dev/null 2>&1 &&
+      fail "host-info: off unexpectedly succeeded under Android"
+    pass "host-info bridge: --fake-proc-stat=off preserves native EACCES"
+  fi
+else
+  echo "  SKIP: host-info bridge (no Debian rootfs)"
+fi
+
+if debian_ready && [ -x "$DEB_ROOTFS/usr/bin/gcc" ]; then
+  OR="$TD/origin"
+  mkdir -p "$OR/bin" "$OR/lib" "$OR/tmp"
+  printf 'int hello(void){return 42;}\n' > "$OR/lib/hello.c"
+  cat > "$OR/prog.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(void) {
+    void *h = dlopen("libhello.so", RTLD_NOW);
+    if (!h) { puts(dlerror()); return 1; }
+    int (*f)(void) = dlsym(h, "hello");
+    int v = f ? f() : -1;
+    printf("HELLO_%d\n", v);
+    return v == 42 ? 0 : 1;
+}
+EOF
+  OB=(env -u LD_PRELOAD "$FP" --clean-env -r "$DEB_ROOTFS" -b /dev -b /proc
+      -b "$OR:/opt/app" -b "$OR/tmp:/tmp" -w /opt/app)
+  "${OB[@]}" /usr/bin/gcc -shared -fPIC -o /opt/app/lib/libhello.so /opt/app/lib/hello.c ||
+    fail "origin: guest gcc could not build libhello"
+  "${OB[@]}" /usr/bin/gcc -o /opt/app/bin/prog /opt/app/prog.c -ldl \
+    '-Wl,-rpath,$ORIGIN/../lib' || fail "origin: guest gcc could not build prog"
+  readelf -d "$OR/bin/prog" | grep -q 'RUNPATH.*\$ORIGIN/../lib' ||
+    fail "origin: RUNPATH was not recorded"
+  got=$(env -u LD_PRELOAD "$FP" --clean-env -r "$DEB_ROOTFS" -b /dev -b /proc \
+        -b "$OR:/opt/app" /opt/app/bin/prog) ||
+    fail "origin: dlopen via \$ORIGIN failed: $got"
+  [ "$got" = "HELLO_42" ] || fail "origin: unexpected output: $got"
+  pass "\$ORIGIN/RUNPATH dlopen through the guest linker"
+else
+  echo "  SKIP: \$ORIGIN test (no Debian gcc)"
+fi
+
 echo "=== [5/6] Node/npm & Cargo multi-crate workspace (with build.rs) ==="
 mkdir -p "$TD/root/work/dep/bin" "$TD/root/work/app"
 printf '{"name":"fp-dep","version":"1.0.0","bin":{"fp-cli":"bin/cli.js"}}\n' > "$TD/root/work/dep/package.json"

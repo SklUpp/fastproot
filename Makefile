@@ -3,6 +3,8 @@ PREFIX ?= /usr/local
 BINDIR = $(DESTDIR)$(PREFIX)/bin
 LIBEXECDIR = $(DESTDIR)$(PREFIX)/libexec/fastproot
 CFLAGS ?= -O2 -Wall -Wextra -Iinclude
+FP_GIT_HASH := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' 
 LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack
 
@@ -34,7 +36,7 @@ bin:
 	mkdir -p bin
 
 bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h | bin
-	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(CFLAGS) src/fastproot.c) -o $@
+	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) src/fastproot.c) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
 bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/trap.c src/nr_policy.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h | bin

@@ -121,6 +121,9 @@ printf '%s\n' "$out" |
 printf '%s\n' "$out" |
     grep -Eq '"svc":\{"nrs":[1-9][0-9]*,"cache_gen":[1-9][0-9]*\}' ||
     fail "malformed svc metrics: $out"
+printf '%s\n' "$out" |
+    grep -Eq '"cache":\{"hits":[0-9]+,"misses":[0-9]+,"evictions":[0-9]+,"files":[0-9]+,"limit":[1-9][0-9]*\}' ||
+    fail "malformed svc cache metrics: $out"
 
 feats=${out#*\"features\":\"}
 feats=${feats%%\"*}

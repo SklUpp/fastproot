@@ -1143,6 +1143,66 @@ static void enosys_warn(long nr, const char *label) {
     if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
 }
 
+/* Synthesized /proc/{stat,loadavg,uptime}.  Android SELinux denies these to
+ * app uids and the path map keeps them at the host /proc, so every guest tier
+ * (static, bionic, glibc/musl) would see EACCES.  Serving a memfd here covers
+ * all of them; --fake-proc-stat=off restores the kernel behavior. */
+static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
+    if (!g_cfg->fake_proc_stat || !upath || upath[0] != '/') return -1;
+    int kind = fp_strcmp(upath, "/proc/uptime") == 0 ? 1
+             : fp_strcmp(upath, "/proc/loadavg") == 0 ? 2
+             : fp_strcmp(upath, "/proc/stat") == 0 ? 3 : 0;
+    if (!kind || (fl & 3) != 0 ||
+        (fl & (FP_O_CREAT | FP_O_TRUNC | FP_O_TMPFILE | FP_O_PATH)))
+        return -1;
+    char *b = s->scratch;
+    int n = 0;
+    struct fp_timespec mono = {0, 0}, real = {0, 0};
+    fp_sc3(FP_NR_clock_gettime, 1, (long)&mono, 0);
+    if (kind == 1) {
+        n = fp_snprintf(b, FP_PATH_MAX, "%ld.00 0.00\n", mono.tv_sec);
+    } else if (kind == 2) {
+        long pid = fp_sc0(FP_NR_getpid);
+        n = fp_snprintf(b, FP_PATH_MAX, "0.00 0.00 0.00 1/%ld %ld\n", pid, pid);
+    } else {
+        fp_sc3(FP_NR_clock_gettime, 0, (long)&real, 0);
+        long btime = real.tv_sec - mono.tv_sec;
+        n = fp_snprintf(b, FP_PATH_MAX,
+                        "cpu  0 0 0 0 0 0 0 0 0 0\n"
+                        "cpu0 0 0 0 0 0 0 0 0 0 0\n"
+                        "intr 0\nctxt 0\nbtime %ld\n"
+                        "processes 0\nprocs_running 1\nprocs_blocked 0\n", btime);
+    }
+    if (n <= 0) return -1;
+    long fd = fp_sc3(FP_NR_memfd_create, (long)"fastproot-proc", 1, 0);
+    if (fd < 0) return -1;
+    long w = fp_sc3(FP_NR_write, fd, (long)b, n);
+    fp_sc3(FP_NR_lseek, fd, 0, 0);
+    if (w != n) {
+        fp_sc1(FP_NR_close, fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Metadata for the same three paths: stat/statx/access must not expose the
+ * host EACCES when open is synthesized.  Read-only regular file, 0444. */
+static int fake_proc_meta(const char *upath) {
+    if (!g_cfg->fake_proc_stat || !upath) return 0;
+    return fp_strcmp(upath, "/proc/uptime") == 0 ||
+           fp_strcmp(upath, "/proc/loadavg") == 0 ||
+           fp_strcmp(upath, "/proc/stat") == 0;
+}
+
+static void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
+    fp_memset(st, 0, sizeof(*st));
+    st->st_mode = 0100444; /* S_IFREG | 0444 */
+    st->st_nlink = 1;
+    st->st_size = fp_strcmp(upath, "/proc/stat") == 0 ? 180 : 64;
+    st->st_blksize = 4096;
+    st->st_blocks = 1;
+}
+
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     const char *enosys_label = NULL;
@@ -1432,6 +1492,21 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     }
 
     case FP_NR_statx: {
+        if (a4 && fake_proc_meta((const char *)a1)) {
+            struct fp_statx *sx = (struct fp_statx *)a4;
+            struct fp_stat st;
+            fp_memset(sx, 0, sizeof(*sx));
+            fake_proc_fill_stat((const char *)a1, &st);
+            sx->stx_mask = 0x7ffU;
+            sx->stx_blksize = 4096;
+            sx->stx_nlink = 1;
+            sx->stx_mode = 0100444;
+            sx->stx_size = (uint64_t)st.st_size;
+            sx->stx_blocks = 1;
+            sx->stx_mtime.tv_sec = 0;
+            sx->stx_ctime.tv_sec = 0;
+            return 0;
+        }
         int dfd = (int)a0;
         const char *upath = (const char *)a1;
         int fl = (int)a2;
@@ -1573,6 +1648,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_openat: {
         const char *upath = (const char *)a1;
         int fl = (int)a2;
+        long fake = fake_proc_open(upath, fl, s);
+        if (fake >= 0) { res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
             break;
@@ -1615,6 +1692,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
          * available; the translated path is absolute, so the scoping bits
          * cannot be preserved. Add dirfd-relative translation to support them. */
         if (how->resolve != 0) { res = -FP_ENOSYS; break; }
+        long fake = fake_proc_open(upath, (int)how->flags, s);
+        if (fake >= 0) { res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
                          (long)how->flags, (long)how->mode);
@@ -1632,6 +1711,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
 
     case FP_NR_newfstatat: {
         const char *upath = (const char *)a1;
+        if (a2 && fake_proc_meta(upath)) {
+            fake_proc_fill_stat(upath, (struct fp_stat *)a2);
+            res = 0;
+            break;
+        }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
         } else if ((a3 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
@@ -1797,6 +1881,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const char *upath = (const char *)a1;
         int flags = (nr == FP_NR_faccessat2) ? (int)a3 : 0;
         int use2 = (nr == FP_NR_faccessat2) && fp_have(FP_FEAT_FACCESSAT2);
+        if (fake_proc_meta(upath) && !(flags & FP_AT_EMPTY_PATH)) {
+            res = ((int)a2 & 2) ? -FP_EACCES : 0; /* synthesized file is 0444 */
+            break;
+        }
         if ((flags & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
             if (use2) {
                 res = fp_sc4(FP_NR_faccessat2, a0, a1, a2, a3);

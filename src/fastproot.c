@@ -22,6 +22,10 @@
 #include "fp_config.h"
 #include "fp_sys.h"
 #include "fp_nr_table.h"
+#include "fp_limits.h"
+#ifndef FP_GIT_HASH
+#define FP_GIT_HASH "unknown"
+#endif
 
 static volatile sig_atomic_t g_child_pid = -1;
 static void forward_signal(int sig) {
@@ -419,6 +423,7 @@ static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
 static void usage(FILE *out) {
     fprintf(out,
         "Usage: fastproot [options] [--] [command [args...]]\n"
+        "\nCore:\n"
         "  -r, --rootfs=PATH          Guest rootfs directory (default /)\n"
         "  -b, --bind=HOST[:GUEST]    Bind host path into guest\n"
         "  -w, --pwd=PATH             Initial guest working directory (default /)\n"
@@ -427,20 +432,25 @@ static void usage(FILE *out) {
         "  -k, --kernel-release=REL   Emulate uname -r\n"
         "  -L, --link2symlink         Emulate hardlinks via symlinks on EACCES/EPERM\n"
         "      --umask=MODE           Set guest initial umask (octal, e.g. 022)\n"
+        "\nEnvironment and compatibility:\n"
         "      --clean-env            Start guest with a sanitized environment\n"
+        "      --fake-proc-stat=on|off\n"
+        "                             Synthesize /proc/{stat,loadavg,uptime} (default on)\n"
         "      --distro=NAME          Use proot-distro guest NAME for defaults\n"
+        "\nRuntime tiers and diagnostics:\n"
         "      --loader=PATH          Explicit fastproot-loader / libfastproot_loader.so path\n"
         "      --preload=PATH         Explicit libfp_preload.so path\n"
         "      --no-svc-patch         Disable binary svc #0 patching (SIGSYS-only)\n"
         "      --no-preload           Disable Tier A glibc LD_PRELOAD fastpath\n"
         "      --no-android-compat    Disable virtual /linkerconfig, /dev, /proc, resolv.conf stubs\n"
+        "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"
         "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
         "                             gate_ok, seccomp_ok, tiers {bpf,preload,svc},\n"
         "                             features (loader-measured name=0/1 list)\n"
-        "      --version              Print version and exit\n"
         "  -v, --verbose              Verbose logging\n"
-        "  -h, --help                 Show this help\n");
+        "  -h, --help                 Show this help\n"
+        "      --version              Print version and exit\n");
 }
 
 int main(int argc, char **argv) {
@@ -454,6 +464,7 @@ int main(int argc, char **argv) {
     cfg.svc_patch = 1;
     cfg.use_preload = 1;
     cfg.android_compat = 1;
+    cfg.fake_proc_stat = 1;
     cfg.real_uid = (uint32_t)getuid();
     cfg.real_gid = (uint32_t)getgid();
     struct rlimit rlim = {0, 0};
@@ -485,7 +496,7 @@ int main(int argc, char **argv) {
             usage(stdout);
             return 0;
         } else if (strcmp(arg, "--version") == 0) {
-            printf("fastproot 0.1.0 (aarch64)\n");
+            printf("fastproot 0.1.0 (aarch64, %s)\n", FP_GIT_HASH);
             return 0;
         } else if (strcmp(arg, "--probe") == 0) {
             do_probe = 1;
@@ -584,6 +595,14 @@ int main(int argc, char **argv) {
             b->glen = (uint32_t)strlen(b->guest);
         } else if (strcmp(arg, "--clean-env") == 0) {
             clean_env = 1;
+        } else if (strcmp(arg, "--fake-proc-stat") == 0 ||
+                   strncmp(arg, "--fake-proc-stat=", 17) == 0) {
+            const char *val = (arg[16] == '=') ? arg + 17 : (++i < argc ? argv[i] : NULL);
+            if (!val || (strcmp(val, "on") != 0 && strcmp(val, "off") != 0)) {
+                fprintf(stderr, "fastproot: --fake-proc-stat expects on|off\n");
+                return 2;
+            }
+            cfg.fake_proc_stat = (strcmp(val, "on") == 0);
         } else if (strcmp(arg, "--distro") == 0 || strncmp(arg, "--distro=", 9) == 0) {
             const char *val = (arg[8] == '=') ? arg + 9 : (++i < argc ? argv[i] : NULL);
             if (!val) {
@@ -691,10 +710,31 @@ int main(int argc, char **argv) {
         if (feat_ok) sscanf(stats, "svc_nrs=%u cache_gen=%u", &svc_nrs, &cache_gen);
 
         int ok = gate_ok && seccomp_ok && cfg.loader_path[0] != '\0';
+        unsigned chits = 0, cmisses = 0, cevict = 0, cfiles = 0;
+        char stpath[PATH_MAX + 32];
+        snprintf(stpath, sizeof(stpath), "%s/.fp-svc-stats", cfg.tmp_dir);
+        FILE *sf = fopen(stpath, "r");
+        if (sf) {
+            if (fscanf(sf, "%u %u %u", &chits, &cmisses, &cevict) != 3)
+                chits = cmisses = cevict = 0;
+            fclose(sf);
+        }
+        DIR *cd = opendir(cfg.tmp_dir);
+        if (cd) {
+            struct dirent *de;
+            while ((de = readdir(cd)) != NULL) {
+                if (strncmp(de->d_name, ".fp-svc-", 8) == 0 &&
+                    strcmp(de->d_name, ".fp-svc-stats") != 0)
+                    cfiles++;
+            }
+            closedir(cd);
+        }
         printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
                "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
                "\"seccomp_ok\":%s,\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
-               "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},\"features\":\"%s\"}\n",
+               "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},"
+               "\"cache\":{\"hits\":%u,\"misses\":%u,\"evictions\":%u,"
+               "\"files\":%u,\"limit\":%u},\"features\":\"%s\"}\n",
                ok ? "true" : "false",
                (unsigned)FP_LAUNCH_ABI,
                (unsigned long long)cfg.page_size,
@@ -705,6 +745,7 @@ int main(int argc, char **argv) {
                cfg.preload_path[0] != '\0' ? 1 : 0,
                cfg.svc_patch ? 1 : 0,
                svc_nrs, cache_gen,
+               chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
                feats);
         return ok ? 0 : 1;
     }
@@ -832,7 +873,7 @@ int main(int argc, char **argv) {
         setenv(FP_ABI_ENV, abi_env, 1);
         setenv("__FP_CWD", cwd_env, 1);
         extern char **environ;
-        char *clean_envp[16];
+        char *clean_envp[20];
         char envbuf[3 * PATH_MAX + 512];
         char **exec_envp = environ;
         if (clean_env) {
