@@ -50,10 +50,6 @@ static volatile uint32_t g_brk_lock = 0;
 /* Loader records the guest initial argv/envp/auxv before jumping, so the
  * synthesized /proc/self/{cmdline,environ,auxv} describe the guest rather
  * than the launcher the kernel actually exec'd. */
-#define FP_FD_RO_MAX 4096
-static uint8_t g_fd_ro[FP_FD_RO_MAX];
-static uint8_t g_fd_ro_saved[FP_FD_RO_MAX];
-
 uintptr_t fp_guest_argv_addr = 0;
 uintptr_t fp_guest_envp_addr = 0;
 uintptr_t fp_guest_auxv_addr = 0;
@@ -299,7 +295,6 @@ static void vfork_snapshot(FpScratch *vs) {
     fp_virtual_root_get(vs->host1, FP_PATH_MAX);
     fp_cwd_get(vs->guest1, FP_PATH_MAX);
     fp_memcpy(vs->scratch, g_dirfd_safe, sizeof(g_dirfd_safe));
-    fp_memcpy(g_fd_ro_saved, g_fd_ro, sizeof(g_fd_ro));
 }
 
 static void vfork_restore(const FpScratch *vs) {
@@ -313,9 +308,6 @@ static void vfork_restore(const FpScratch *vs) {
     fp_virtual_root_set(vs->host1);
     fp_cwd_set(vs->guest1);
     fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
-    /* The vfork child has a separate descriptor table: discard the identity it
-     * recorded for reused numbers and keep the suspended parent's view. */
-    fp_memcpy(g_fd_ro, g_fd_ro_saved, sizeof(g_fd_ro));
 }
 static int is_clean_single_component(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '/') return 0;
@@ -491,15 +483,12 @@ static void vdir_alias(int oldfd, int newfd) {
 
 /* Forget all guest bookkeeping for an fd number that now names a different
  * object (accepted, duplicated or SCM_RIGHTS-received descriptor). */
-static void fd_ro_set(long fd, int state);
-
 static void guest_fd_forget(int fd) {
     if (fd < 0 || fp_in_vfork_child()) return;
     if (fd < FP_DIRFD_SAFE_SZ)
         __atomic_store_n(&g_dirfd_safe[fd], 0, __ATOMIC_RELAXED);
     vdir_clear(fd);
     fp_fdcache_drop_dirfd(fd);
-    fd_ro_set(fd, 0);
 }
 
 /* accept/accept4: rewrite the returned guest sockaddr; the accepted fd is a
@@ -890,9 +879,6 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
  * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
  * vdir registration.  Kept in one place so openat's fast/slow paths and
  * openat2 cannot drift. */
-static long ro_deny(const char *guest);
-static void fd_ro_set(long fd, int state);
-
 static long open_tail(long res, int fl, long mode, FpScratch *s) {
     int is_tmpfile = ((fl & FP_O_TMPFILE) == FP_O_TMPFILE);
     int syn = 0;
@@ -905,7 +891,6 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
         }
     }
     if (res >= 0) {
-        fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
         /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
         if (is_tmpfile || fp_in_vfork_child()) return res;
         if (res < FP_DIRFD_SAFE_SZ)
@@ -1477,24 +1462,9 @@ static long ro_deny_open(const char *guest, int flags) {
 
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
-/* 0 unknown, 1 read-only bind, 2 writable. Recorded when we hand out a
- * descriptor, so a writable alias of the same host path stays writable while
- * a descriptor opened through the read-only bind stays read-only. */
-
-static int fd_ro_get(long fd) {
-    return fd >= 0 && fd < FP_FD_RO_MAX ? g_fd_ro[fd] : 0;
-}
-
-static void fd_ro_set(long fd, int state) {
-    if (fd >= 0 && fd < FP_FD_RO_MAX) g_fd_ro[fd] = (uint8_t)state;
-}
-
 static int fd_guest_ro(long fd, FpScratch *s) {
     if (fd < 0 || !s)
         return 0;
-    int known = fd_ro_get(fd);
-    if (known == 1) return 1;
-    if (known == 2) return 0;
     char link[64];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
@@ -1568,12 +1538,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             }
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
-        if (r >= 0 && !(a2 & 4 /* CLOSE_RANGE_CLOEXEC: fds stay open */)) {
-            unsigned lo = (unsigned)a0, hi = (unsigned)a1;
-            if (hi >= FP_FD_RO_MAX) hi = FP_FD_RO_MAX - 1;
-            for (unsigned fd = lo; fd <= hi && fd < FP_FD_RO_MAX; fd++)
-                g_fd_ro[fd] = 0;
-        }
         if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
             uint32_t first = (uint32_t)a0;
             uint32_t last = (uint32_t)a1;
@@ -1618,7 +1582,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (r >= 0 && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
-            fd_ro_set((int)r, fd_ro_get((int)a0));
         }
         return r;
     }
@@ -1628,7 +1591,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
-            fd_ro_set((int)r, fd_ro_get((int)a0));
         }
         return r;
     }
@@ -1781,8 +1743,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     if (r < FP_DIRFD_SAFE_SZ)
                         __atomic_store_n(&g_dirfd_safe[r], (fl & FP_O_DIRECTORY) ? 1 : 0, __ATOMIC_RELAXED);
                     vdir_clear((int)r);
-                    /* Single-component open inherits the parent dir's mount. */
-                    fd_ro_set(r, fd_ro_get(dfd));
                 }
                 return r;
             }
@@ -1962,10 +1922,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const char *upath = (const char *)a1;
         int fl = (int)a2;
         long fake = fake_proc_open(upath, fl, s);
-        if (fake >= 0) { fd_ro_set(fake, 2); res = fake; break; }
+        if (fake >= 0) { res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
-            if (res >= 0) fd_ro_set(res, 2);
             break;
         }
         if (!(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
@@ -1989,7 +1948,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 }
                 if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
                     res = open_tail(res, (int)a2, a3, s);
-                    if (res >= 0) fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
                     break;
                 }
             }
@@ -1999,11 +1957,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)a2, s);
-        if (fake2 >= 0) { fd_ro_set(fake2, 2); res = fake2; break; }
+        if (fake2 >= 0) { res = fake2; break; }
         long ro = ro_deny_open(s->guest1, (int)a2);
         if (ro) { res = ro; break; }
         res = open_epilogue((int)a2, a3, special, s, NULL);
-        if (res >= 0) fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
         break;
     }
     case FP_NR_openat2: {
@@ -2015,11 +1972,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
          * cannot be preserved. Add dirfd-relative translation to support them. */
         if (how->resolve != 0) { res = -FP_ENOSYS; break; }
         long fake = fake_proc_open(upath, (int)how->flags, s);
-        if (fake >= 0) { fd_ro_set(fake, 2); res = fake; break; }
+        if (fake >= 0) { res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
                          (long)how->flags, (long)how->mode);
-            if (res >= 0) fd_ro_set(res, 2);
             break;
         }
         int fl = (int)how->flags;
@@ -2028,12 +1984,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
-        if (fake2 >= 0) { fd_ro_set(fake2, 2); res = fake2; break; }
+        if (fake2 >= 0) { res = fake2; break; }
         long ro = ro_deny_open(s->guest1, (int)how->flags);
         if (ro) { res = ro; break; }
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
                             fp_have(FP_FEAT_OPENAT2) ? how : NULL);
-        if (res >= 0) fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
         break;
     }
 
