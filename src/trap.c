@@ -879,6 +879,9 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
  * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
  * vdir registration.  Kept in one place so openat's fast/slow paths and
  * openat2 cannot drift. */
+static long ro_deny(const char *guest);
+static void ro_ino_add(long fd);
+
 static long open_tail(long res, int fl, long mode, FpScratch *s) {
     int is_tmpfile = ((fl & FP_O_TMPFILE) == FP_O_TMPFILE);
     int syn = 0;
@@ -891,6 +894,8 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
         }
     }
     if (res >= 0) {
+        if (ro_deny(s->guest1))
+            ro_ino_add(res);
         /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
         if (is_tmpfile || fp_in_vfork_child()) return res;
         if (res < FP_DIRFD_SAFE_SZ)
@@ -1462,9 +1467,37 @@ static long ro_deny_open(const char *guest, int flags) {
 
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
+#define FP_RO_INO_MAX 256
+/* Renaming or unlinking an fd does not change its inode, so identity is kept
+ * by (dev, ino) rather than by fd number or current pathname. */
+static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
+static uint32_t g_ro_ino_n;
+
+static int ro_ino_has(long fd) {
+    struct fp_stat st;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
+        return 0;
+    for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
+        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino)
+            return 1;
+    return 0;
+}
+
+static void ro_ino_add(long fd) {
+    struct fp_stat st;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
+        return;
+    uint32_t slot = g_ro_ino_n < FP_RO_INO_MAX ? g_ro_ino_n : g_ro_ino_n % FP_RO_INO_MAX;
+    g_ro_ino[slot].dev = st.st_dev;
+    g_ro_ino[slot].ino = st.st_ino;
+    g_ro_ino_n++;
+}
+
 static int fd_guest_ro(long fd, FpScratch *s) {
     if (fd < 0 || !s)
         return 0;
+    if (ro_ino_has(fd))
+        return 1;
     char link[64];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
@@ -1726,29 +1759,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return r;
     }
 
-
-    case FP_NR_openat: {
-        int dfd = (int)a0;
-        const char *upath = (const char *)a1;
-        int fl = (int)a2;
-        if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
-            !fp_in_vfork_child() &&
-            __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
-            !(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
-            ((fl & FP_O_TMPFILE) != FP_O_TMPFILE) &&
-            is_clean_single_component(upath)) {
-            long r = fp_sc4(FP_NR_openat, dfd, a1, (long)(fl | FP_O_NOFOLLOW), a3);
-            if (r != -FP_ELOOP && !(r == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
-                if (r >= 0) {
-                    if (r < FP_DIRFD_SAFE_SZ)
-                        __atomic_store_n(&g_dirfd_safe[r], (fl & FP_O_DIRECTORY) ? 1 : 0, __ATOMIC_RELAXED);
-                    vdir_clear((int)r);
-                }
-                return r;
-            }
-        }
-        break;
-    }
 
     case FP_NR_newfstatat: {
         int dfd = (int)a0;
