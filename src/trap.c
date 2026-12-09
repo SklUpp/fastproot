@@ -1200,6 +1200,10 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (fd < 0) return -1;
     long w = fp_sc3(FP_NR_write, fd, (long)b, n);
     fp_sc1(FP_NR_close, fd);
+    if (w != n) { fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0); return -1; }
+    long ro = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp, FP_O_RDONLY | cloexec, 0);
+    fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+    return ro;
 }
 
 /* Metadata for the same three paths: stat/statx/access must not expose the
