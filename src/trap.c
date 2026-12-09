@@ -1163,20 +1163,25 @@ static int proc_resolves_to_host(const char *upath) {
         if (!best || glen > fp_strlen(best->guest)) best = b;
     }
     char resolved[FP_PATH_MAX];
+    const char *host = NULL;
+    const char *suffix = upath;
     if (best) {
         size_t glen = fp_strlen(best->guest);
-        fp_snprintf(resolved, sizeof(resolved), "%s%s", best->host,
-                    (glen == 1 && best->guest[0] == '/') ? upath : upath + glen);
-        return fp_strcmp(resolved, upath) == 0;
+        host = best->host;
+        if (!(glen == 1 && best->guest[0] == '/')) suffix = upath + glen;
+    } else if (fp_strcmp(g_cfg->rootfs, "/") != 0) {
+        host = g_cfg->rootfs;
+        return 1;
     }
-    if (fp_strcmp(g_cfg->rootfs, "/") == 0) return 1;
-    fp_snprintf(resolved, sizeof(resolved), "%s%s", g_cfg->rootfs, upath);
+    size_t hlen = fp_strlen(host);
+    if (hlen && host[hlen - 1] == '/' && suffix[0] == '/') suffix++;
+    fp_snprintf(resolved, sizeof(resolved), "%s%s", host, suffix);
     if (fp_strcmp(resolved, upath) == 0) return 1;
+    if (best || !g_cfg->android_compat) return 0;
     /* The compat fallback redirects /proc to the host when the rootfs copy is
-     * absent or denied, which is the Android case this bridge exists for. */
-    struct fp_stat st;
-    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)resolved,
-                  (long)&st, 0) < 0;
+     * absent or unreadable, which is the Android case this bridge exists for.
+     * A stat is not enough: a file can exist yet fail to open. */
+    return fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)resolved, 4) < 0;
 }
 
 static int is_proc_leaf(const char *p) {
