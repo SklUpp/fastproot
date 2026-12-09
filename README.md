@@ -152,7 +152,7 @@ CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
 - `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`/`musl`
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
-- `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`) для старта Android-агента
+- `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
 - `--version`, `-v, --verbose`, `-h, --help`
 
 ## Проверенные возможности и замеры (`aarch64`, Android Linux `5.4.147`)

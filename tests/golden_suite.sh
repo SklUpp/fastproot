@@ -300,6 +300,11 @@ for mode in "" "--no-svc-patch"; do
     [ -f "$TD/chroot.strace" ] && grep -n "EFAULT\|execve" "$TD/chroot.strace" | tail -n 25 >&2
     fail "chroot exec test ($mode) exited $rc"
   fi
+  # a missing bind source must be announced, not silently dropped
+  warnout=$("$FP" -0 $mode -r "$TD/root" "${BINDS[@]}" \
+      -b /definitely/missing:/gone -w /work /work/edge 2>&1 >/dev/null || true)
+  printf '%s' "$warnout" | grep -q "bind source missing: /definitely/missing -> /gone" ||
+      fail "missing bind source not reported ($mode): $warnout"
   rm -f "$TD/root/work/loop_a" "$TD/root/work/loop_b" "$TD/root/work/abs_link" "$TD/root/work"/.fp.l2s.*
 done
 pass "edge cases + /proc + nested binds + chroot + 350-arg execve + NULL envp (svc-patch & --no-svc-patch)"

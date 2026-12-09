@@ -645,6 +645,17 @@ int main(int argc, char **argv) {
 
     if (cfg.nbinds > 1)
         qsort(cfg.binds, cfg.nbinds, sizeof(FpBind), cmp_bind_desc);
+    for (uint32_t i = 0; i < cfg.nbinds; i++) {
+        struct stat st;
+        int exists = stat(cfg.binds[i].host, &st) == 0;
+        if (!exists && !cfg.verbose)
+            fprintf(stderr, "fastproot: bind source missing: %s -> %s\n",
+                    cfg.binds[i].host, cfg.binds[i].guest);
+        if (cfg.verbose)
+            fprintf(stderr, "fastproot: bind %s -> %s%s\n",
+                    cfg.binds[i].host, cfg.binds[i].guest,
+                    exists ? "" : " (missing)");
+    }
 
     find_loader_and_preload(cli_loader, cli_preload,
                             cfg.loader_path, sizeof(cfg.loader_path),
