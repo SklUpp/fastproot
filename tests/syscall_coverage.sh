@@ -30,7 +30,7 @@ trap 'rm -rf "$TD"' EXIT
 # Explicit fail-closed policy, mirrored from src/trap.c.  Verified against the
 # source below so this list cannot drift silently.
 POLICY="landlock_create_ruleset:444 landlock_add_rule:445 landlock_restrict_self:446
-memfd_secret:447 map_shadow_stack:453 statmount:457 listmount:458"
+memfd_secret:447 map_shadow_stack:453 statmount:457 listmount:458 fanotify_mark:263"
 # Baseline syscalls real programs issue that fastproot forwards natively
 # (Tier 0) and that have no FP_NR_* define.  Extend deliberately.
 PASSTHROUGH="set_tid_address:96 getrandom:278 prlimit64:261 umask:166 getppid:173
@@ -42,10 +42,21 @@ printf '%s\n' $PASSTHROUGH | tr ':' ' ' > "$TD/passthrough"
 sed -n 's/^#define FP_NR_\([a-z0-9_]*\)[[:space:]]*\([0-9][0-9]*\).*/\1 \2/p' \
     "$REPO/include/fp_sys.h" > "$TD/known"
 
-# Drift guard: the policy table must still be wired in the dispatcher.
+# Drift guard: every FP_TIER_ENOSYS registry row must appear in POLICY (and
+# vice versa), so a new fail-closed syscall cannot be added and left out of
+# the strace classifier.
+awk 'BEGIN { RS = "X\\(" }
+     /FP_TIER_ENOSYS/ { if (match($0, /"[a-z0-9_]+"/)) print substr($0, RSTART + 1, RLENGTH - 2) }' \
+    "$REPO/include/fp_nr_table.h" | sort -u > "$TD/registry_policy"
 for name in $(cut -d' ' -f1 "$TD/policy"); do
+    grep -qx "$name" "$TD/registry_policy" ||
+        { echo "syscall_coverage: FAIL policy nr $name is not FP_TIER_ENOSYS in the registry" >&2; exit 1; }
     grep -q "FP_NR_$name" "$REPO/include/fp_sys.h" ||
         { echo "syscall_coverage: FAIL policy nr $name missing from fp_sys.h" >&2; exit 1; }
+done
+for name in $(cat "$TD/registry_policy"); do
+    grep -qx "$name" <(cut -d' ' -f1 "$TD/policy") ||
+        { echo "syscall_coverage: FAIL registry ENOSYS nr $name missing from POLICY" >&2; exit 1; }
 done
 # The fail-closed policy moved to the shared registry/policy TU; accept any
 # of the implementation homes, but require the ENOSYS tier to exist.

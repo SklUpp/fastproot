@@ -1,4 +1,6 @@
 #include "fp_runtime.h"
+#include "fp_limits.h"
+#include "fp_diag.h"
 #include "fp_nr_table.h"
 
 /* Global runtime state */
@@ -1159,8 +1161,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_set_robust_list:
     case FP_NR_get_robust_list:
     case FP_NR_clone3:
-    /* Namespace/mount, handle, uring and fanotify mediation is not
-     * implemented: fail closed instead of forwarding them to the host. */
+    /* Namespace/mount, handle and uring mediation is not implemented: fail
+     * closed instead of forwarding them to the host.  fanotify_mark is also
+     * fail-closed, but through the ENOSYS tier above. */
     case FP_NR_io_uring_setup:
     case FP_NR_io_uring_enter:
     case FP_NR_io_uring_register:
@@ -1177,7 +1180,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_mount_setattr:
     case FP_NR_unshare:
     case FP_NR_setns:
-    case FP_NR_fanotify_mark:
         return -FP_ENOSYS;
 
     case FP_NR_close_range: {
@@ -1466,7 +1468,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
          * (SS_DISABLE, < 16 KiB, or no scratch slot) the child would clobber
          * the parent's resume state. fork() is a conforming vfork()
          * implementation, so fall back to it. */
-        if (is_vfork && (!vs || !uc || uc->uc_stack.ss_size < 24576)) {
+        if (is_vfork && (!vs || !uc || uc->uc_stack.ss_size < FP_ALTSTACK_FRAME_MIN)) {
             cflags &= ~(long)(FP_CLONE_VM | FP_CLONE_VFORK);
             if (vs) fp_scratch_release(vs);
             vs = NULL;
@@ -1537,11 +1539,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (er == -FP_EFAULT) {
             /* Registers only: the guest argv array is exactly what the kernel
              * refused, so dereferencing it here could turn EFAULT into SIGSEGV. */
-            char d[128];
-            int n = fp_snprintf(d, sizeof(d),
-                                "fastproot: execve: EFAULT resolving guest path a0=%lx a1=%lx\n",
-                                (unsigned long)a0, (unsigned long)a1);
-            if (n > 0) fp_sc3(FP_NR_write, 2, (long)d, (long)n);
+            char d[96];
+            fp_snprintf(d, sizeof(d), "a0=%lx a1=%lx",
+                        (unsigned long)a0, (unsigned long)a1);
+            fp_diag_fatal("exec-efault", d);
         }
         return er;
     }
@@ -2435,7 +2436,6 @@ long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, l
 /* Absolute size of the dispatch frame (classic SIGSTKSZ ~8 KiB + slack).
  * Deliberately not scaled by page size: an active altstack below this cannot
  * hold the frame on any kernel. */
-#define FP_ALTSTACK_FRAME_MIN 24576
 
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;

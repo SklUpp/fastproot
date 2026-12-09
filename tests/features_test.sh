@@ -71,12 +71,12 @@ if ! diff -u <(norm "$patched") <(norm "$unpatched"); then
 fi
 
 # The probe calls every policy nr once, so verbose mode must name each of the
-# seven fail-closed syscalls exactly once (one diagnostic per nr per run).
+# eight fail-closed syscalls exactly once (one diagnostic per nr per run).
 warns=$("$FP" --clean-env -v -r "$TD/root" /probe 2>&1 >/dev/null |
         sed -n 's/.*warning: \([a-z_]*\) ([0-9]*) is not implemented.*/\1/p')
-[ "$(printf '%s\n' "$warns" | wc -l)" -eq 7 ] ||
-    fail "expected 7 fail-closed diagnostics, got: $(printf '%s ' $warns)"
-[ "$(printf '%s\n' "$warns" | sort -u | wc -l)" -eq 7 ] ||
+[ "$(printf '%s\n' "$warns" | wc -l)" -eq 8 ] ||
+    fail "expected 8 fail-closed diagnostics, got: $(printf '%s ' $warns)"
+[ "$(printf '%s\n' "$warns" | sort -u | wc -l)" -eq 8 ] ||
     fail "duplicate fail-closed diagnostics: $(printf '%s ' $warns)"
 
 # Exact-ENOSYS check for the policy nrs, independent of the loader's table.

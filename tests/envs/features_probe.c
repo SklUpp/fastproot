@@ -94,6 +94,12 @@ static const struct probe probes[] = {
     { "map_shadow_stack", 453, 0, 0, 0, 0, 0, 0 },
 };
 
+/* Fail-closed syscalls that have no feature bit: call them so verbose mode
+ * emits the policy diagnostic, but keep them out of the feature oracle. */
+static const struct probe policy_probes[] = {
+    { "fanotify_mark", 263, -1, 0, 0, -1, 0, 0 },
+};
+
 static char out[1024];
 static int outn;
 
@@ -113,6 +119,11 @@ void _start(void) {
     sa.restorer = (u64)(unsigned long)&sigreturn_restorer;
     sa.mask = 0;
     sc6(SYS_rt_sigaction, SIGSYS, (long)&sa, 0, 8, 0, 0);
+
+    for (unsigned i = 0; i < sizeof(policy_probes) / sizeof(policy_probes[0]); i++) {
+        const struct probe *p = &policy_probes[i];
+        (void)sc6(p->nr, p->a0, p->a1, p->a2, p->a3, p->a4, p->a5);
+    }
 
     put("fastproot: features");
     for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {

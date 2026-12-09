@@ -100,8 +100,8 @@ static inline long sc(long nr, long a, long b, long c, long d, long e, long f) {
     return x0;
 }
 void _start(void) {
-    long nrs[6] = {425, 265, 40, 97, 268, 301};
-    for (long i = 0; i < 6; i++) {
+    long nrs[7] = {425, 265, 40, 97, 268, 263, 457};
+    for (long i = 0; i < 7; i++) {
         long r = sc(nrs[i], 0, 0, 0, 0, 0, 0);
         if (r != -1 && r != -38) sc(94, 1, 0, 0, 0, 0, 0);
     }

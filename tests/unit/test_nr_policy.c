@@ -15,6 +15,7 @@ static void t_fail_closed(void)
         FP_NR_landlock_create_ruleset, FP_NR_landlock_add_rule,
         FP_NR_landlock_restrict_self, FP_NR_memfd_secret,
         FP_NR_map_shadow_stack, FP_NR_statmount, FP_NR_listmount,
+        FP_NR_fanotify_mark,
     };
     const char *label = (const char *)1;
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
