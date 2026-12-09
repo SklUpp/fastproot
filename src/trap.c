@@ -1147,19 +1147,40 @@ static void enosys_warn(long nr, const char *label) {
  * app uids and the path map keeps them at the host /proc, so every guest tier
  * (static, bionic, glibc/musl) would see EACCES.  Serving a memfd here covers
  * all of them; --fake-proc-stat=off restores the kernel behavior. */
-static int proc_path_has_exact_bind(const char *upath) {
+/* True when the guest path resolves to the same host /proc path, i.e. no
+ * bind or non-"/" rootfs redirects it.  A bind of /custom-proc over /proc must
+ * win over synthesis, as must an exact file bind. */
+static int proc_resolves_to_host(const char *upath) {
+    const FpBind *best = NULL;
+    size_t ulen = fp_strlen(upath);
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
         const FpBind *b = &g_cfg->binds[i];
-        if (fp_strcmp(b->guest, upath) == 0 &&
-            fp_strcmp(b->host, b->guest) != 0)
-            return 1;
+        size_t glen = fp_strlen(b->guest);
+        if (glen > ulen) continue;
+        if (fp_strncmp(b->guest, upath, glen) != 0) continue;
+        if (glen && upath[glen] && upath[glen] != '/') continue;
+        if (!best || glen > fp_strlen(best->guest)) best = b;
     }
-    return 0;
+    char resolved[FP_PATH_MAX];
+    if (best) {
+        fp_snprintf(resolved, sizeof(resolved), "%s%s", best->host,
+                    best->guest[0] ? upath + fp_strlen(best->guest) : upath);
+    } else if (fp_strcmp(g_cfg->rootfs, "/") == 0) {
+        fp_snprintf(resolved, sizeof(resolved), "%s", upath);
+    } else {
+        fp_snprintf(resolved, sizeof(resolved), "%s%s", g_cfg->rootfs, upath);
+    }
+    return fp_strcmp(resolved, upath) == 0;
+}
+
+static int is_proc_leaf(const char *p) {
+    return p && (fp_strcmp(p, "stat") == 0 || fp_strcmp(p, "loadavg") == 0 ||
+                 fp_strcmp(p, "uptime") == 0);
 }
 
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!g_cfg->fake_proc_stat || !upath || upath[0] != '/') return -1;
-    if (proc_path_has_exact_bind(upath)) return -1;
+    if (!proc_resolves_to_host(upath)) return -1;
     int kind = fp_strcmp(upath, "/proc/uptime") == 0 ? 1
              : fp_strcmp(upath, "/proc/loadavg") == 0 ? 2
              : fp_strcmp(upath, "/proc/stat") == 0 ? 3 : 0;
@@ -1199,6 +1220,7 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     long w = fp_sc3(FP_NR_write, fd, (long)b, n);
+    fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)tmp, 0600, 0); /* ignore guest umask */
     fp_sc1(FP_NR_close, fd);
     if (w != n) { fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0); return -1; }
     long ro = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp, FP_O_RDONLY | cloexec, 0);
@@ -1210,7 +1232,7 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
  * host EACCES when open is synthesized.  Read-only regular file, 0444. */
 static int fake_proc_meta(const char *upath) {
     if (!g_cfg->fake_proc_stat || !upath) return 0;
-    if (upath[0] == '/' && proc_path_has_exact_bind(upath)) return 0;
+    if (upath[0] == '/' && !proc_resolves_to_host(upath)) return 0;
     return fp_strcmp(upath, "/proc/uptime") == 0 ||
            fp_strcmp(upath, "/proc/loadavg") == 0 ||
            fp_strcmp(upath, "/proc/stat") == 0;
@@ -1223,6 +1245,19 @@ static void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
     st->st_size = fp_strcmp(upath, "/proc/stat") == 0 ? 180 : 64;
     st->st_blksize = 4096;
     st->st_blocks = 1;
+}
+static void fake_proc_fill_statx(const char *upath, struct fp_statx *sx) {
+    struct fp_stat st;
+    fp_memset(sx, 0, sizeof(*sx));
+    fake_proc_fill_stat(upath, &st);
+    sx->stx_mask = 0x7ffU;
+    sx->stx_blksize = 4096;
+    sx->stx_nlink = 1;
+    sx->stx_mode = 0100444;
+    sx->stx_size = (uint64_t)st.st_size;
+    sx->stx_blocks = 1;
+    sx->stx_mtime.tv_sec = 0;
+    sx->stx_ctime.tv_sec = 0;
 }
 
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
@@ -1494,7 +1529,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
-            is_clean_single_component(upath)) {
+            is_clean_single_component(upath) && !is_proc_leaf(upath)) {
             long r = fp_sc4(FP_NR_newfstatat, dfd, a1, a2, a3 | FP_AT_SYMLINK_NOFOLLOW);
             int l2s_skip = (g_cfg->link2symlink && r == 0 && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
                             a2 && FP_S_ISLNK(((struct fp_stat *)a2)->st_mode));
@@ -1515,18 +1550,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
 
     case FP_NR_statx: {
         if (a4 && fake_proc_meta((const char *)a1)) {
-            struct fp_statx *sx = (struct fp_statx *)a4;
-            struct fp_stat st;
-            fp_memset(sx, 0, sizeof(*sx));
-            fake_proc_fill_stat((const char *)a1, &st);
-            sx->stx_mask = 0x7ffU;
-            sx->stx_blksize = 4096;
-            sx->stx_nlink = 1;
-            sx->stx_mode = 0100444;
-            sx->stx_size = (uint64_t)st.st_size;
-            sx->stx_blocks = 1;
-            sx->stx_mtime.tv_sec = 0;
-            sx->stx_ctime.tv_sec = 0;
+            fake_proc_fill_statx((const char *)a1, (struct fp_statx *)a4);
             return 0;
         }
         int dfd = (int)a0;
@@ -1755,6 +1779,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                                             s->host1, s->guest1, &special,
                                             a2 ? &cached_st : NULL, &cached_ok, &cached_rc, s);
             if (rc < 0) { res = rc; break; }
+            if (a2 && fake_proc_meta(s->guest1)) {
+                fake_proc_fill_stat(s->guest1, (struct fp_stat *)a2);
+                res = 0;
+                break;
+            }
             if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD &&
                 a2 && fill_special_link_stat(special, (struct fp_stat *)a2,
                                              s->scratch, FP_PATH_MAX) == 0) {
@@ -1828,6 +1857,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             int rc = fp_translate_path((int)a0, upath, follow,
                                        s->host1, s->guest1, &special, s);
             if (rc < 0) { res = rc; break; }
+            if (a4 && fake_proc_meta(s->guest1)) {
+                fake_proc_fill_statx(s->guest1, (struct fp_statx *)a4);
+                res = 0;
+                break;
+            }
             if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD && a4) {
                 struct fp_stat lst;
                 if (fill_special_link_stat(special, &lst, s->scratch, FP_PATH_MAX) == 0) {

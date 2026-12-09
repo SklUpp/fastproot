@@ -331,34 +331,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang make
 
-      - name: Build launcher with ASan/UBSan
-        run: make clean && make CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude'
-
-      - name: Fetch Alpine minirootfs
-        run: |
-          curl -fsSL -o /tmp/alpine.tar.gz \
-            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz
-          mkdir -p "$RUNNER_TEMP/envs/roots/alpine"
-          sudo tar -xzf /tmp/alpine.tar.gz -C "$RUNNER_TEMP/envs/roots/alpine"
-          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/envs/roots"
-
+      # The launcher cannot be run under ASan: it installs a seccomp filter and
+      # the sanitizer runtime is incompatible with the probe path.  The
+      # freestanding loader/preload cannot link a sanitizer runtime at all, so
+      # they are exercised unsanitized by the golden suite.  What this job does
+      # cover is the C code shared by the runtime: svc caching, path/policy
+      # logic and the registry.
       - name: Unit tests under ASan/UBSan
         env:
           UNIT_CFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
         run: bash tests/unit/run.sh clang
-
-      - name: Probe and argument fuzz under sanitizers
-        env:
-          ENVROOT: ${{ runner.temp }}/envs/roots
-          TMPDIR: ${{ runner.temp }}
-          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1
-        run: |
-          tests/probe_test.sh
-          tests/fuzz_args.sh --runs 1
-          tests/fuzz_path.sh --seed 1 --cases 200 --runs 1
 
   guest-tests:
     runs-on: ubuntu-24.04-arm

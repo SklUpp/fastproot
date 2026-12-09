@@ -2001,8 +2001,13 @@ if debian_ready; then
   if cat /proc/stat >/dev/null 2>&1; then
     off=$("${HB[@]}" --fake-proc-stat=off /bin/cat /proc/uptime)
     native=$(cat /proc/uptime)
-    [ "$off" = "$native" ] ||
-      fail "host-info: off differs from native /proc/uptime: '$off' vs '$native'"
+    # The two reads are taken at different times, so compare numerically with
+    # a small tolerance rather than byte-for-byte.
+    awk -v a="$off" -v b="$native" 'BEGIN {
+        n = split(a, x, " "); m = split(b, y, " ");
+        exit !(n >= 2 && m >= 2 && (x[1]-y[1] < 6 && y[1]-x[1] < 6 &&
+                                    x[2]-y[2] < 6 && y[2]-x[2] < 6));
+    }' || fail "host-info: off differs from native /proc/uptime: '$off' vs '$native'"
     pass "host-info bridge: --fake-proc-stat=off uses the kernel"
   else
     "${HB[@]}" --fake-proc-stat=off /bin/cat /proc/stat >/dev/null 2>&1 &&
