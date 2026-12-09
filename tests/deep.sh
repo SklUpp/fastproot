@@ -43,7 +43,7 @@ static void *w(void *arg) {
     struct stat st;
     for (int i = 0; i < 1500; i++) {
         if (stat("/etc/passwd", &st) == 0) ok++;
-        int fd = open("/etc/hostname", O_RDONLY);
+        int fd = open("/etc/passwd", O_RDONLY);
         if (fd >= 0) { close(fd); ok++; }
         if (i % 100 == id % 100) sched_yield();
     }

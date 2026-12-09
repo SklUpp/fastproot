@@ -366,10 +366,10 @@ EOF
         skip cargo_build "cargo missing"
     fi
     if have javac java; then
-        check_eq java_runtime 42jv fp_sh "$R" \
-            'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java &&
-             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello >/tmp/jout;
-             rc=$?; cat /tmp/jout | tr -d "[:space:]"; exit "$rc"'
+        check java_runtime fp_sh "$R" \
+            'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java >/tmp/javac.log 2>&1 &&
+             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello >/tmp/jout 2>/dev/null;
+             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jout)" = 42jv ]'
     else
         skip java_runtime "javac/java missing"
     fi
