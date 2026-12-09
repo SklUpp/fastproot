@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Idempotent provisioning of tests/envs/roots/{debian-trixie,ubuntu-questing,alpine}.
-# Usage: tests/envs/prepare_envs.sh [--check] [--install] [--force] [--only NAME]
+# Idempotent provisioning of tests/envs/roots managed roots.
+# Usage: tests/envs/prepare_envs.sh [--check] [--install] [--force] [--only NAME] [--list]
 #   default: extract missing roots (reusing proot-distro's dlcache), then report
 #   --check: report root/cache/tool status only; no download, no extraction
-#   --install: apt-get/apk install the tool set inside every ready root
+#   --install: install the tool set inside every ready root
 #   --force: replace an existing (possibly incomplete) root, keeping a .old backup
 #   --only NAME: restrict every action to the named root (repeatable)
+#   --list: print managed root names, one per line
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 set -u
 PREFIX="${PREFIX:-}"
@@ -16,15 +17,16 @@ PD_VER="v4.37.0"
 ALPINE_VER="3.21.3"
 ALPINE_FILE="alpine-minirootfs-${ALPINE_VER}-aarch64.tar.gz"
 ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$ALPINE_FILE"
-NAMES=(debian-trixie ubuntu-questing alpine)
+NAMES=(debian-trixie ubuntu-questing alpine archlinux fedora opensuse void)
 
-DO_CHECK=0 DO_INSTALL=0 FORCE=0
+DO_CHECK=0 DO_INSTALL=0 FORCE=0 LIST=0
 ONLY=()
 while [ $# -gt 0 ]; do
     case $1 in
         --check) DO_CHECK=1 ;;
         --install) DO_INSTALL=1 ;;
         --force) FORCE=1 ;;
+        --list) LIST=1 ;;
         --only)
             shift
             [ $# -gt 0 ] || { echo "--only requires a root name" >&2; exit 2; }
@@ -33,12 +35,17 @@ while [ $# -gt 0 ]; do
             [ -n "${1#--only=}" ] || { echo "--only requires a root name" >&2; exit 2; }
             ONLY+=("${1#--only=}") ;;
         -h|--help)
-            sed -n '2,8p' "$SELF" | sed 's/^# \{0,1\}//'
+            sed -n '2,9p' "$SELF" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+if [ "$LIST" = 1 ]; then
+    printf '%s\n' "${NAMES[@]}"
+    exit 0
+fi
 
 if [ "${#ONLY[@]}" -gt 0 ]; then
     for n in "${ONLY[@]}"; do
@@ -51,8 +58,18 @@ if [ "${#ONLY[@]}" -gt 0 ]; then
 fi
 
 DEB_PKGS="build-essential curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite3 perl git python3 xz-utils zstd gawk tzdata"
-ALP_PKGS="build-base curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite3 lua5.4 perl git python3 xz zstd gawk tzdata"
-PROBE_BINS="gcc make curl wget openssl rsync ssh vim file strace ps mount sqlite3 git python3 xz zstd gawk"
+DEB_OPT="clang lld cmake ninja-build gdb nodejs npm golang-go rustc cargo default-jdk-headless ruby php-cli pkg-config autoconf automake libtool bison flex meson tmux patchelf rpm"
+ALP_PKGS="build-base curl wget openssl rsync openssh-client vim file strace procps util-linux sqlite lua5.4 perl git python3 xz zstd gawk tzdata"
+ALP_OPT="clang19 lld cmake ninja-build gdb nodejs npm go rust cargo openjdk17-jdk ruby php83 pkgconf autoconf automake libtool bison flex meson tmux patchelf"
+ARCH_PKGS="base-devel curl wget openssl rsync openssh vim file strace procps-ng util-linux sqlite lua perl git python xz zstd gawk tzdata"
+ARCH_OPT="clang lld cmake ninja gdb nodejs npm go rust jdk-openjdk ruby php pkgconf autoconf automake libtool bison flex meson tmux patchelf"
+FED_PKGS="gcc gcc-c++ make curl wget openssl rsync openssh-clients vim-enhanced file strace procps-ng util-linux sqlite perl git python3 xz zstd gawk tzdata"
+FED_OPT="clang lld cmake ninja-build gdb nodejs npm golang rust cargo java-17-openjdk-headless ruby php-cli pkgconf autoconf automake libtool bison flex meson tmux patchelf rpm"
+SUSE_PKGS="gcc gcc-c++ make curl wget openssl rsync openssh-clients vim file strace procps util-linux sqlite3 perl git python3 xz zstd gawk timezone"
+SUSE_OPT="clang lld cmake ninja gdb nodejs npm go rust cargo java-17-openjdk-headless ruby php8-cli pkg-config autoconf automake libtool bison flex meson tmux patchelf"
+VOID_PKGS="base-devel curl wget openssl rsync openssh vim file strace procps-ng util-linux sqlite lua perl git python3 xz zstd gawk tzdata"
+VOID_OPT="clang lld cmake ninja gdb nodejs npm go rust cargo openjdk ruby php pkg-config autoconf automake libtool bison flex meson tmux patchelf"
+PROBE_BINS="gcc make curl wget openssl rsync ssh vim file strace ps mount sqlite3 git python3 xz zstd gawk node go cargo rustc java ruby php cmake ninja gdb"
 
 base_name() { # <name> -> archive basename
     case $1 in
@@ -72,6 +89,7 @@ alt_url_for() { # <name>: fallback URL when the pinned release tag is gone
     case $1 in
         debian-trixie) echo "https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-aarch64-pd-v4.29.0.tar.xz" ;;
         ubuntu-questing) echo "https://github.com/termux/proot-distro/releases/download/v4.30.1/ubuntu-questing-aarch64-pd-v4.30.1.tar.xz" ;;
+        archlinux|fedora|opensuse|void) echo "https://github.com/termux/proot-distro/releases/download/v4.29.0/$1-aarch64-pd-v4.29.0.tar.xz" ;;
         *) ;;
     esac
 }
@@ -85,13 +103,7 @@ strip_for() { # <name> -> tar --strip-components
 
 root_ready() { # <name>
     local r="$ENVROOT/$1"
-    case $1 in
-        alpine) [ -f "$r/etc/alpine-release" ] ;;
-        ubuntu-questing)
-            [ -f "$r/etc/debian_version" ] &&
-                grep -qs '^ID=ubuntu' "$r/etc/os-release" ;;
-        *) [ -f "$r/etc/debian_version" ] ;;
-    esac
+    [ -f "$r/etc/os-release" ] || [ -f "$r/etc/alpine-release" ]
 }
 
 archive_path() { # <name>: proot-distro dlcache first, then local cache
@@ -187,7 +199,8 @@ report_root() { # <name>
     src=$(archive_path "$n")
     if root_ready "$n"; then
         size=$(du -sh "$r" 2>/dev/null | cut -f1)
-        printf 'ROOT  %-16s ready  %-6s %s\n' "$n" "${size:-?}" "$(fp_distro "$r")"
+        printf 'ROOT  %-16s ready  %-6s %s/%s pkg=%s\n' "$n" "${size:-?}" \
+            "$(fp_distro "$r")" "$(fp_libc "$r")" "$(fp_pkg "$r")"
         missing=$(probe_tools "$n")
         if [ -n "$missing" ]; then
             printf 'TOOLS %-16s missing: %s\n' "$n" "$missing"
@@ -207,17 +220,53 @@ report_root() { # <name>
 }
 
 install_tools() { # <name>
-    local n=$1 r="$ENVROOT/$1" d pkgs
-    d=$(fp_distro "$r")
-    if [ "$d" = alpine ]; then
-        pkgs=$ALP_PKGS
-        fp_sh "$r" "apk update && apk add --no-cache $pkgs"
-    else
-        pkgs=$DEB_PKGS
-        fp_sh "$r" "export DEBIAN_FRONTEND=noninteractive; \
-            apt-get update && apt-get install -y --no-install-recommends \
-            -o Acquire::Retries=3 $pkgs"
-    fi
+    local n=$1 r="$ENVROOT/$1" pm core opt p rc=0
+    pm=$(fp_pkg "$r")
+    case $pm in
+        apt-get) core=$DEB_PKGS; opt=$DEB_OPT ;;
+        apk)     core=$ALP_PKGS; opt=$ALP_OPT ;;
+        pacman)  core=$ARCH_PKGS; opt=$ARCH_OPT ;;
+        dnf)     core=$FED_PKGS; opt=$FED_OPT ;;
+        zypper)  core=$SUSE_PKGS; opt=$SUSE_OPT ;;
+        xbps-install) core=$VOID_PKGS; opt=$VOID_OPT ;;
+        *) echo "no supported package manager in $n" >&2; return 1 ;;
+    esac
+
+    case $pm in
+        apt-get)
+            fp_sh "$r" "export DEBIAN_FRONTEND=noninteractive; apt-get update &&
+                apt-get install -y --no-install-recommends -o Acquire::Retries=3 $core" || rc=1
+            for p in $opt; do
+                fp_sh "$r" "export DEBIAN_FRONTEND=noninteractive; \
+                    timeout 600 apt-get install -y --no-install-recommends $p" >/dev/null 2>&1 || true
+            done ;;
+        apk)
+            fp_sh "$r" "apk update && apk add --no-cache $core" || rc=1
+            for p in $opt; do
+                fp_sh "$r" "timeout 600 apk add --no-cache $p" >/dev/null 2>&1 || true
+            done ;;
+        pacman)
+            fp_sh "$r" "pacman -Syu --noconfirm && pacman -S --noconfirm --needed $core" || rc=1
+            for p in $opt; do
+                fp_sh "$r" "timeout 600 pacman -S --noconfirm --needed $p" >/dev/null 2>&1 || true
+            done ;;
+        dnf)
+            fp_sh "$r" "dnf -y --setopt=install_weak_deps=False install $core" || rc=1
+            for p in $opt; do
+                fp_sh "$r" "timeout 600 dnf -y --setopt=install_weak_deps=False install $p" >/dev/null 2>&1 || true
+            done ;;
+        zypper)
+            fp_sh "$r" "zypper --non-interactive --no-recommends install $core" || rc=1
+            for p in $opt; do
+                fp_sh "$r" "timeout 600 zypper --non-interactive --no-recommends install $p" >/dev/null 2>&1 || true
+            done ;;
+        xbps-install)
+            fp_sh "$r" "xbps-install -S && xbps-install -y $core" || rc=1
+            for p in $opt; do
+                fp_sh "$r" "timeout 600 xbps-install -y $p" >/dev/null 2>&1 || true
+            done ;;
+    esac
+    return $rc
 }
 
 status=0
@@ -228,7 +277,12 @@ for n in "${NAMES[@]}"; do
         continue
     fi
     if [ "$DO_CHECK" = 1 ]; then
-        missing_roots=$((missing_roots + 1))
+        # Core roots gate run_all; extra distros are reported but optional
+        # unless explicitly requested with --only.
+        required=0
+        case "$n" in debian-trixie|ubuntu-questing|alpine) required=1 ;; esac
+        case " ${ONLY[*]:-} " in *" $n "*) required=1 ;; esac
+        [ "$required" = 1 ] && missing_roots=$((missing_roots + 1))
         continue
     fi
     src=$(fetch_archive "$n") || { echo "failed to obtain archive for $n" >&2; status=1; continue; }

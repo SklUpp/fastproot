@@ -1396,7 +1396,7 @@ static void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
     st->st_mode = 0100444; /* S_IFREG | 0444 */
     st->st_nlink = 1;
     st->st_size = fp_strcmp(upath, "/proc/stat") == 0 ? 180 : 64;
-    st->st_blksize = 4096;
+    st->st_blksize = (int)g_page_size;
     st->st_blocks = 1;
 }
 static void fake_proc_fill_statx(const char *upath, struct fp_statx *sx) {
@@ -1544,6 +1544,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
          * no later syscall would translate; refuse it like the other
          * unsupported new mount API calls. */
         return -FP_ENOSYS;
+    case FP_NR_landlock_create_ruleset:
+    case FP_NR_landlock_add_rule:
+    case FP_NR_landlock_restrict_self:
+    case FP_NR_memfd_secret:
+    case FP_NR_map_shadow_stack:
+    case FP_NR_statmount:
+    case FP_NR_listmount:
+    /* Fail-closed even on a permissive host: these expose mount topology or
+     * allocate memory the guest cannot see through the path engine. */
     case FP_NR_rseq:
     case FP_NR_futex_waitv:
     case FP_NR_set_robust_list:
@@ -1911,8 +1920,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     }
 
     case FP_NR_execve: {
+        /* A tight-altstack dispatch blocked maskable signals; a successful
+         * exec never returns through rt_sigreturn, so carry the interrupted
+         * guest mask through the loader instead of unblocking here (which
+         * would let a nested SA_ONSTACK signal overwrite this frame). */
+        uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
-                                     (char *const *)a2, FP_AT_FDCWD, 0);
+                                     (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
         if (er == -FP_EFAULT) {
             /* Registers only: the guest argv array is exactly what the kernel
              * refused, so dereferencing it here could turn EFAULT into SIGSEGV. */
@@ -1924,9 +1938,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return er;
     }
 
-    case FP_NR_execveat:
+    case FP_NR_execveat: {
+        uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
         return fp_exec_in_process((const char *)a1, (char *const *)a2,
-                                  (char *const *)a3, (int)a0, (int)a4);
+                                  (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
+    }
     }
     FpScratch *s = fp_scratch_acquire();
     if (!s) return -FP_ENOMEM;
@@ -3011,4 +3027,10 @@ void fp_trap_init(void) {
     sa.sa_restorer = (void *)fp_rt_sigreturn_trampoline;
     sa.sa_mask = 0;
     fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&sa, 0, 8);
+    /* A parent may spawn with SIGSYS blocked (Rust blocks it around a small
+     * alternate stack); exec preserves the mask, so the handler would never
+     * run and the first trapped syscall would kill the child.  The runtime
+     * owns this signal: clear it once in every image. */
+    uint64_t unblock = 1ULL << (FP_SIGSYS - 1);
+    fp_sc4(FP_NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long)&unblock, 0, 8);
 }

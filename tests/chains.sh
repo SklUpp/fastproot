@@ -3,7 +3,7 @@
 # Usage: tests/chains.sh [roots...]
 #   default roots: every prepared dir under tests/envs/roots
 #   full set runs in admin mode (-0 -L); pipes/compile/fork/tar/SIGPIPE
-#   repeat in plain (no -0/-L) and --no-svc-patch modes for the glibc/musl pair.
+#   repeat in plain (no -0/-L) and --no-svc-patch modes for first glibc + first musl root.
 STARTDIR=$PWD
 set -u
 cd "$(dirname "$0")" && . ./lib.sh
@@ -288,19 +288,23 @@ for R in "${ROOTS[@]}"; do
     full_matrix
 done
 
+PLAIN_ROOTS=()
+seen_g=0 seen_m=0
 for R in "${ROOTS[@]}"; do
-    case "${R##*/}" in
-    debian-trixie | alpine)
-        [ -e "$R/bin/sh" ] || [ -L "$R/bin/sh" ] || [ -e "$R/usr/bin/sh" ] || [ -L "$R/usr/bin/sh" ] || continue
-        for MODE in plain nosvc; do
-            TAG=$MODE
-            # reuse the fixtures written by the admin pass
-            fp_load_bins "$R"; fp_load_more "$R"
-            printf '\n----- %s (%s) [%s] -----\n' "${R##*/}" "$(fp_distro "$R")" "$TAG"
-            sc_pipe; sc_compile_chain; sc_fork; sc_tar_pipe; sc_sigpipe
-        done
-        ;;
+    [ -e "$R/bin/sh" ] || [ -L "$R/bin/sh" ] || [ -e "$R/usr/bin/sh" ] || [ -L "$R/usr/bin/sh" ] || continue
+    case $(fp_libc "$R") in
+        glibc) [ "$seen_g" = 1 ] || { PLAIN_ROOTS+=("$R"); seen_g=1; } ;;
+        musl)  [ "$seen_m" = 1 ] || { PLAIN_ROOTS+=("$R"); seen_m=1; } ;;
     esac
+done
+for R in "${PLAIN_ROOTS[@]}"; do
+    for MODE in plain nosvc; do
+        TAG=$MODE
+        # reuse the fixtures written by the admin pass
+        fp_load_bins "$R"; fp_load_more "$R"
+        printf '\n----- %s (%s) [%s] -----\n' "${R##*/}" "$(fp_distro "$R")" "$TAG"
+        sc_pipe; sc_compile_chain; sc_fork; sc_tar_pipe; sc_sigpipe
+    done
 done
 
 fp_summary

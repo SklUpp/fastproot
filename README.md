@@ -1,7 +1,9 @@
 # fastproot
 
 Беc-`ptrace`, адаптивная замена `PRoot` для `aarch64` Android / Linux.
-Подробное устройство см. в [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+Подробное устройство см. в [`ARCHITECTURE.md`](./ARCHITECTURE.md), карта
+документации и правила — в [`docs/README.md`](./docs/README.md), решения —
+в [`docs/adr/`](./docs/adr/).
 
 ## Быстрый старт в Termux
 
@@ -158,8 +160,9 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `--fake-proc-stat=on|off` — синтезировать `/proc/stat`, `/proc/loadavg`, `/proc/uptime` на уровне open/stat/access вместо `EACCES` от Android SELinux для всех гостей (по умолчанию `on`; `off` — поведение ядра)
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
 - `FASTPROOT_DEBUG=1 FASTPROOT_DIAG_FILE=PATH` — журнал каждого перехваченного syscall в JSON-строках (`{"fastproot":"trap","nr":…,"ret":…}`); `--diag=json` переключает прочие сообщения на JSON
-- `/proc/self/{cmdline,environ,auxv,mounts}` и `/proc/mounts` синтезируются из argv/envp/auxv гостя и таблицы binds, поэтому гостевые `ps`, gdb и `df` видят гостевые значения, а не загрузчик
+- `/proc/self/{cmdline,environ,auxv,mounts}` и `/proc/mounts` синтезируются из argv/envp/auxv гостя и таблицы binds, поэтому гостевые `ps` и `df` видят гостевые значения, а не загрузчик; in-guest `gdb` не может отлаживать trap-образы (SIGSYS забирает ptrace-отладчик), см. `LIMITATIONS.md`
 - `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
+- `--doctor` — человекочитаемая preflight-диагностика rootfs (`bin/sh`, `os-release`), loader/preload, tmp, gate/seccomp, фич и Android-compat; код возврата `1` при ошибке
 - `--version`, `-v, --verbose`, `-h, --help`
 
 ## Проверенные возможности и замеры (`aarch64`, Android Linux `5.4.147`)

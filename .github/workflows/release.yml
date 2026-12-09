@@ -24,6 +24,21 @@ jobs:
       - name: Build
         run: make clean && make
 
+      - name: Verify 16 KiB ELF alignment
+        run: |
+          set -euo pipefail
+          for f in bin/fastproot bin/fastproot-loader bin/libfp_preload.so; do
+            for a in $(readelf -lW "$f" | awk '$1 == "LOAD" {print $NF}'); do
+              if [ $((a)) -lt 16384 ]; then
+                echo "$f: PT_LOAD p_align $a < 0x4000" >&2
+                exit 1
+              fi
+            done
+          done
+
+      - name: Documentation gate
+        run: make docs-check
+
       # `make test` targets Termux ($PREFIX, /data/data/...); only run its
       # portable successor here: staged install + preflight + static smoke.
       - name: Install to staging prefix
@@ -110,6 +125,14 @@ jobs:
           ! readelf -l bin/fastproot-loader | grep -q 'program interpreter'
           ! readelf -l bin/libfp_preload.so | grep -q 'program interpreter'
           ! readelf -d bin/libfp_preload.so | grep -q 'ld-linux'
+          for f in bin/fastproot bin/fastproot-loader bin/libfp_preload.so; do
+            for a in $(readelf -lW "$f" | awk '$1 == "LOAD" {print $NF}'); do
+              if [ $((a)) -lt 16384 ]; then
+                echo "$f: PT_LOAD p_align $a < 0x4000" >&2
+                exit 1
+              fi
+            done
+          done
 
       - name: Package Android/Termux artifacts
         run: |
@@ -388,13 +411,14 @@ jobs:
 
   guest-tests:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make file
+          sudo apt-get install -y clang make file proot
 
       - name: Build
         run: make clean && make
@@ -421,18 +445,26 @@ jobs:
           bash tests/run_tests.sh
           bash tests/golden_suite.sh
 
+      - name: Install Alpine tool set through the provisioner
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          FP_ENVS_CACHE: ${{ runner.temp }}/envs/cache
+        run: tests/envs/prepare_envs.sh --only alpine --install
+
       - name: Guest tool matrix and chains
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
         run: |
           set -euo pipefail
-          FP="$PWD/bin/fastproot"
-          R="$ENVROOT/alpine"
-          "$FP" --clean-env -0 -L -r "$R" -b /dev -b /proc -b /sys \
-            /bin/sh -c 'export PATH=/usr/bin:/bin:/sbin; apk add --no-cache build-base curl wget openssl rsync openssh-client vim file strace procps coreutils findutils grep sed gawk tar xz zstd sqlite lua5.4 perl git python3 bash >/dev/null'
           tests/tools_matrix.sh --all
           tests/chains.sh
           tests/deep.sh
+
+      - name: Performance matrix (proot baseline)
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          TMPDIR: ${{ runner.temp }}
+        run: tests/perf_matrix.sh --runs 1
 
       - name: Native unit tests
         env:
@@ -454,14 +486,14 @@ jobs:
 
   debian-tests:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make file
+          sudo apt-get install -y clang make file proot
 
       - name: Build
         run: make clean && make
@@ -477,14 +509,14 @@ jobs:
 
       - name: Provision Debian trixie (glibc)
         if: steps.deb-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
           FP_ENVS_CACHE: ${{ runner.temp }}/envs/cache
         run: timeout 1800 tests/envs/prepare_envs.sh --only debian-trixie --install
 
       - name: Debian tool matrix and deep tests
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
         run: |
@@ -493,7 +525,7 @@ jobs:
           tests/deep.sh
 
       - name: Legacy syscall and golden suites (Debian)
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
           PREFIX: /usr
@@ -503,4 +535,48 @@ jobs:
           set -euo pipefail
           bash tests/run_tests.sh
           bash tests/golden_suite.sh
+
+  distro-matrix:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [ubuntu-questing, archlinux, fedora]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make file proot
+
+      - name: Build
+        run: make clean && make
+
+      - name: Cache rootfs
+        id: cache-root
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/envs/roots/${{ matrix.env }}
+          key: ${{ matrix.env }}-arm64-${{ hashFiles('tests/envs/prepare_envs.sh') }}
+
+      - name: Provision ${{ matrix.env }}
+        if: steps.cache-root.outputs.cache-hit != 'true'
+        timeout-minutes: 35
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          FP_ENVS_CACHE: ${{ runner.temp }}/envs/cache
+        run: timeout 2100 tests/envs/prepare_envs.sh --only ${{ matrix.env }} --install
+
+      - name: Tool matrix, chains, deep (${{ matrix.env }})
+        timeout-minutes: 35
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+        run: |
+          set -euo pipefail
+          R="$ENVROOT/${{ matrix.env }}"
+          tests/tools_matrix.sh --all "$R"
+          tests/chains.sh "$R"
+          tests/deep.sh "$R"
 

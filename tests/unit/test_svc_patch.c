@@ -603,7 +603,13 @@ static void t_group_runs(void)
     sites[2].site = (uint32_t *)(P + 0x1000);
     sites[3].site = (uint32_t *)(P + 0x5000);
     stub_mprot_reset();
-    publish_sites(sites, 4, 0, FP_PROT_READ | FP_PROT_EXEC);
+    Elf64_Phdr ph;
+    memset(&ph, 0, sizeof(ph));
+    ph.p_type = PT_LOAD;
+    ph.p_flags = PF_R | PF_X;
+    ph.p_vaddr = 0;
+    ph.p_memsz = P + 0x6000;
+    publish_sites(sites, 4, 0, &ph, 1, 0);
     {
         /* One RW window per run of contiguous pages: [P,P+2k), then gap. */
         uintptr_t addrs[8];
@@ -621,7 +627,7 @@ static void t_group_runs(void)
     sites[1].site = (uint32_t *)(P + 0);
     sites[2].site = (uint32_t *)(P + 0x2000);
     stub_mprot_reset();
-    publish_sites(sites, 3, 0, FP_PROT_READ | FP_PROT_EXEC);
+    publish_sites(sites, 3, 0, &ph, 1, 0);
     {
         uintptr_t addrs[8];
         size_t lens[8];
@@ -639,8 +645,28 @@ static void t_group_empty(void)
     CASE("group-empty");
     FpSvcSite sites[1];
     stub_mprot_reset();
-    publish_sites(sites, 0, 0, FP_PROT_READ | FP_PROT_EXEC);
+    publish_sites(sites, 0, 0, NULL, 0, 0);
     EXPECT(stub_mprot_count() == 0);
+    ENDCASE();
+}
+
+static void t_shared_page_prot(void)
+{
+    CASE("shared-page-prot");
+    Elf64_Phdr ph[2];
+    memset(ph, 0, sizeof(ph));
+    ph[0].p_type = PT_LOAD;
+    ph[0].p_flags = PF_R | PF_X;
+    ph[0].p_vaddr = 0x1000;
+    ph[0].p_memsz = 0x1000;
+    ph[1].p_type = PT_LOAD;
+    ph[1].p_flags = PF_R | PF_W;
+    ph[1].p_vaddr = 0x2000;
+    ph[1].p_memsz = 0x1000;
+    /* Both segments share the first 16 KiB page: restoring only RX would make
+     * the data half read-only after svc patching. */
+    EXPECT(page_restore_prot(ph, 2, 0, 0, 0x4000) ==
+           (FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC));
     ENDCASE();
 }
 
@@ -663,5 +689,6 @@ int main(void)
     t_scan_limit_warn();
     t_group_runs();
     t_group_empty();
+    t_shared_page_prot();
     SUMMARY("svc_patch");
 }

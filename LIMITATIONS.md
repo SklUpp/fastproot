@@ -14,6 +14,7 @@ used to fail and now work; the rest are open.
 | `recvfrom` on `AF_UNIX` | Socket bound in a host path longer than 108 bytes cannot be reached | Bind inside the guest (normal case works) |
 | Abstract `AF_UNIX` | Names are passed through untagged, so a guest abstract socket shares the host namespace | Use pathname sockets (`/tmp/...`) when isolation from the host matters; tagging would break X11/Steam abstract endpoints |
 | SysV IPC | `shmget`/`semget`/`msgget` are killed by the platform seccomp filter (`SECCOMP_RET_KILL`), which a stacked filter cannot override | Unreachable without a ptrace tracer; use file-backed shared memory or pipes. `/dev/shm` is virtualized |
+| In-guest debuggers | A guest debugger (`gdb`, `lldb`) uses `ptrace`, so the kernel delivers the runtime's `SECCOMP_RET_TRAP` `SIGSYS` to the debugger instead of the in-process handler | Debug on the host or with `--nosvc` only when host syscall numbers match; a guest `gdb` cannot step a trap-patched image |
 | `/proc/self/maps`, `/proc/self/status` | Not synthesized; the kernel view shows the loader mappings | Read them for diagnostics only; identity files (`cmdline`, `environ`, `auxv`, `mounts`) are synthesized |
 | Coverage | `llvm-cov` gate covers the unit layer only | Launcher installs seccomp and the freestanding loader/preload cannot link `libclang_rt`; golden exercises them unsanitized |
 | `openat2` | `resolve` flags other than `0` return `ENOSYS` | Re-issued as `openat` |

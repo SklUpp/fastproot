@@ -428,6 +428,17 @@ Android: [16 KB page sizes (AOSP)](https://source.android.com/docs/core/architec
 
 ## 9. Prioritized adaptation checklist
 
+**Status (2026-12-09):** items 1–7 and 9 are implemented. The loader now has a
+copy-based map for segments that share a kernel page, `svc_patch` restores the
+per-page union protection, all binaries link with `max-page-size=16384`, CI
+checks every `PT_LOAD p_align`, `MAP_FIXED_NOREPLACE` is verified by address,
+and the introspection syscalls are explicitly fail-closed. Item 8 (altstack
+threshold) is intentionally **not** changed: scaling the bound to the page size
+would classify 32 KiB altstacks on a 16 KiB kernel as tight and change signal
+interruptibility and `CLONE_VM|CLONE_VFORK` semantics. Item 10 (auto `-L`) and
+item 12 (`memfd` + `execveat` probe) remain backlog. Item 11 is a runtime
+policy, documented in `KERNELS.md` §6.3.
+
 1. **16 KiB ELF overlap in the loader** (`src/loader.c:610-627`).
    Symptom: 16 KiB kernel, guest ELF with `p_align < 0x4000` whose `PT_LOAD`s
    share a page → second `MAP_FIXED` remaps the shared page with the wrong
@@ -466,28 +477,29 @@ Android: [16 KB page sizes (AOSP)](https://source.android.com/docs/core/architec
    fail `ENOEXEC` (or fall back to `MAP_FIXED` only when the range is verified
    free). Risk: low. Test: 4.14 emulator, run a static ET_EXEC guest.
 
-5. **Fail-closed for 6.8+ mount introspection**
-   (`src/trap.c:1054-1082`). `statmount`/`listmount` (6.8) and `memfd_secret`
-   (5.14) are not listed; they are forwarded and only become `ENOSYS` because
-   Android's seccomp trap happens to fire. On a host/domain whose allowlist
-   permits them, the guest would see host mount topology or allocate hidden
-   pages. Fix: add these numbers to the `-ENOSYS` group. Risk: low. Test:
-   probe with syscall numbers 457/458/447; assert `ENOSYS`.
+5. **Fail-closed for 6.8+ mount introspection** (implemented 2026-12-09).
+   `statmount`/`listmount` (6.8), `memfd_secret` (5.14), `map_shadow_stack` and
+   the three `landlock_*` calls are now explicit `ENOSYS` cases in
+   `dispatch_syscall`, not merely forwarded to Android's filter. Test: probe
+   with syscall numbers 457/458/447; assert `ENOSYS`.
 
-6. **`landlock_create_ruleset` explicit refusal** (`src/trap.c:1054-1082`).
-   Currently forwarded then converted by the gate handler; the behavior depends
-   on the Android filter. Fix: add 444/445/446 to the fail-closed group so the
-   result is deterministic on every kernel. Risk: low. Test: probe, assert
-   `ENOSYS`.
+6. **`landlock_create_ruleset` explicit refusal** (implemented 2026-12-09).
+   `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`
+   are in the same fail-closed group, so the result is deterministic on every
+   kernel. Test: probe, assert `ENOSYS`.
 
-7. **Scale/fake page-derived stat fields** (`src/trap.c:781,793,1635`).
-   Symptom: on 16 KiB, synthesized `/proc` entries report `st_blksize=4096`.
-   Fix: use `g_page_size`. Risk: trivial. Test: guest `stat -f /proc/self/fd`.
+7. **Scale/fake page-derived stat fields** (implemented 2026-12-09).
+   Synthesized `/proc` entries now use `g_page_size` for `st_blksize`; the
+   previously fixed 4096 was wrong on a 16 KiB kernel. Test: guest
+   `stat -f /proc/self/fd`.
 
-8. **Altstack threshold** (`src/trap.c:2377`). A one-page 16 KiB altstack is
-   treated as "tight". Cosmetic/performance; fix by comparing
-   `ss_size < 6 * g_page_size` (or similar) instead of fixed 24 KiB. Risk: low.
-   Test: guest program with a 16 KiB `sigaltstack` triggering a path syscall.
+8. **Altstack threshold** — **not changed** (2026-12-09). A one-page 16 KiB
+   altstack is treated as "tight", but the fixed 24 KiB bound is intentional:
+   scaling it to `6 * g_page_size` classifies 32 KiB altstacks on a 16 KiB
+   kernel as tight and changes signal interruptibility and
+   `CLONE_VM|CLONE_VFORK` behavior. Revisit only with a test that proves both
+   properties are preserved. Reproduction: guest program with a 16 KiB
+   `sigaltstack` triggering a path syscall.
 
 9. **`/proc/uptime` under SELinux** (path layer; measured `EACCES`).
     Symptom: `uptime`, `top`, some package scripts fail in the guest on this

@@ -375,8 +375,29 @@ static int is_single_threaded(void) {
     return 1;
 }
 
+static uint32_t page_restore_prot(const Elf64_Phdr *ph, uint16_t phnum,
+                                  uintptr_t load_bias, uintptr_t pg, size_t page) {
+    uint64_t pv = (uint64_t)(pg - load_bias);
+    uint64_t s = pv & ~(uint64_t)(page - 1);
+    uint32_t prot = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+        uint64_t ps = ph[i].p_vaddr & ~(uint64_t)(page - 1);
+        uint64_t pe = (ph[i].p_vaddr + ph[i].p_memsz + page - 1) &
+                      ~(uint64_t)(page - 1);
+        if (s < ps || s >= pe) continue;
+        if (ph[i].p_flags & PF_R) prot |= FP_PROT_READ;
+        if (ph[i].p_flags & PF_W) prot |= FP_PROT_WRITE;
+        if (ph[i].p_flags & PF_X) prot |= FP_PROT_EXEC;
+    }
+    /* The page holds a patched instruction, so it must stay executable even
+     * if the program headers are malformed. */
+    return prot ? prot : (FP_PROT_READ | FP_PROT_EXEC);
+}
+
 static void publish_sites(FpSvcSite *sites, size_t n, uintptr_t relay_hint,
-                          uint32_t restore_prot) {
+                          const Elf64_Phdr *ph, uint16_t phnum,
+                          uintptr_t load_bias) {
     if (n == 0) return;
     if (!is_single_threaded()) return;
 
@@ -406,15 +427,21 @@ static void publish_sites(FpSvcSite *sites, size_t n, uintptr_t relay_hint,
         size_t patched = 0;
         for (size_t i = first; i < end;) {
             uintptr_t pg = (uintptr_t)sites[i].site & ~(uintptr_t)(page - 1);
+            uint32_t restore_prot = page_restore_prot(ph, phnum, load_bias, pg, page);
             size_t j = i + 1;
             uintptr_t run_end = pg + page;
-            /* Adjacent text pages share one RW window instead of one pair of
-             * mprotects per page. Every page in the run holds a site, so the
-             * range never widens to an unrelated mapping. */
+            /* Adjacent pages with the same original protection share one RW
+             * window; a page that also holds writable data must not be made
+             * read-only just because it contains text. */
             while (j < end) {
                 uintptr_t pj = (uintptr_t)sites[j].site & ~(uintptr_t)(page - 1);
                 if (pj >= pg && pj < run_end) { j++; continue; }
-                if (pj == run_end) { run_end += page; j++; continue; }
+                if (pj == run_end &&
+                    page_restore_prot(ph, phnum, load_bias, pj, page) == restore_prot) {
+                    run_end += page;
+                    j++;
+                    continue;
+                }
                 break;
             }
 
@@ -555,7 +582,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
             if (valid) {
                 g_cache_hits++;
                 svc_stats_write();
-                publish_sites(sites, cache_hdr.count, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
+                publish_sites(sites, cache_hdr.count, relay_hint, ph, eh->e_phnum, load_bias);
                 return;
             }
         }
@@ -621,6 +648,6 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         }
     }
 
-    publish_sites(sites, nsites, relay_hint, FP_PROT_READ | FP_PROT_EXEC);
+    publish_sites(sites, nsites, relay_hint, ph, eh->e_phnum, load_bias);
 }
 

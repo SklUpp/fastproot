@@ -34,11 +34,63 @@ fp_sh() {
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; $script" "$@"
 }
 
-fp_distro() { # <root>
+fp_os_field() { # <root> <key>
+    local f="$1/etc/os-release"
+    [ -f "$f" ] || return 1
+    sed -n "s/^$2=//p" "$f" | head -n1 | tr -d '"'
+}
+
+fp_distro() { # <root>: package-independent OS identity
+    local id
+    id=$(fp_os_field "$1" ID 2>/dev/null) || true
+    if [ -n "$id" ]; then echo "$id"; return; fi
     if [ -f "$1/etc/alpine-release" ]; then echo alpine
     elif [ -f "$1/etc/debian_version" ]; then echo debian
     else echo unknown; fi
 }
+
+fp_pkg() { # <root>: first available package manager, or none
+    local r=$1 p d
+    for p in apt-get apk pacman dnf zypper xbps-install; do
+        for d in usr/bin bin usr/sbin sbin; do
+            [ -x "$r/$d/$p" ] && { echo "$p"; return; }
+        done
+    done
+    echo none
+}
+
+fp_libc() { # <root>: glibc | musl | bionic | unknown
+    local r=$1 f
+    for f in "$r"/lib/ld-musl-* "$r"/lib64/ld-musl-* "$r"/usr/lib/ld-musl-*; do
+        [ -e "$f" ] && { echo musl; return; }
+    done
+    for f in "$r"/lib/ld-linux-* "$r"/lib64/ld-linux-* "$r"/usr/lib/ld-linux-*; do
+        [ -e "$f" ] && { echo glibc; return; }
+    done
+    if [ -e "$r/system/bin/linker64" ]; then echo bionic
+    else echo unknown; fi
+}
+
+fp_roots_manifest() { # managed names, from prepare_envs.sh; empty if unavailable
+    local p="$FPROOT_REPO/tests/envs/prepare_envs.sh"
+    [ -x "$p" ] && "$p" --list 2>/dev/null || true
+}
+
+fp_default_roots() { # all managed roots that currently exist; fallback: any valid root
+    local n d found=0
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        d="$ENVROOT/$n"
+        if [ -d "$d" ]; then printf '%s\n' "$d"; found=1; fi
+    done < <(fp_roots_manifest)
+    [ "$found" = 1 ] && return 0
+    for d in "$ENVROOT"/*/; do
+        [ -d "$d" ] || continue
+        [ -f "${d}etc/os-release" ] || [ -f "${d}etc/alpine-release" ] || continue
+        printf '%s\n' "${d%/}"
+    done
+}
+
 
 # Load `have <bin>` checks for one root without spawning a process per query.
 fp_load_bins() {
@@ -47,11 +99,15 @@ fp_load_bins() {
     while IFS=' ' read -r line; do
         [ -n "$line" ] && HAVE[$line]=1
     done < <(fp_sh "$root" '
-        for b in gcc g++ make ar ld curl wget openssl rsync ssh ssh-keygen vim vim.tiny vi \
+        for b in cc c++ gcc g++ clang clang19 clang++ make ar ld lld cmake ninja meson pkg-config \
+                 autoconf automake libtool bison flex gdb ldd patchelf \
+                 curl wget openssl rsync ssh ssh-keygen vim vim.tiny vi \
                  file strace ps free uptime df sort sed awk gawk find grep tar gzip xz zstd \
-                 sqlite3 lua5.4 lua perl git python3 pip3 dpkg apt-get apk diff xargs tee \
-                 flock timeout unshare base64 dd column mktemp addgroup adduser getent \
-                 groupdel userdel; do
+                 sqlite3 lua5.4 lua perl git python3 pip3 node npm npx go cargo rustc \
+                 javac java ruby php php83 php8 php8.3 \
+                 dpkg dpkg-deb apt-get apk pacman dnf rpm zypper xbps-install xbps-query \
+                 diff xargs tee flock timeout unshare base64 dd column mktemp \
+                 addgroup adduser getent groupdel userdel busybox dash bash zsh tmux screen; do
             command -v "$b" >/dev/null 2>&1 && printf "%s\n" "$b"
         done' 2>/dev/null)
 }

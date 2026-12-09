@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Native Linux tool matrix inside a guest rootfs.
 # Usage: tests/tools_matrix.sh [--all] [roots...]
-#   default roots: every prepared dir under tests/envs/roots
+#   default roots: managed roots from prepare_envs.sh --list
 #   --all: also run checks that need the network / large payloads
 STARTDIR=$PWD
 set -u
@@ -14,14 +14,7 @@ for _r in "$@"; do
     case $_r in /*) ROOTS+=("$_r") ;; *) ROOTS+=("$STARTDIR/$_r") ;; esac
 done
 if [ "${#ROOTS[@]}" -eq 0 ]; then
-    # Managed roots only: suites like apps_matrix leave disposable copies behind
-    # (e.g. debian-upgrade) that lack the tool set.
-    for _n in debian-trixie ubuntu-questing alpine; do
-        [ -d "$ENVROOT/$_n" ] && ROOTS+=("$ENVROOT/$_n")
-    done
-    if [ "${#ROOTS[@]}" -eq 0 ]; then
-        for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
-    fi
+    while IFS= read -r _r; do ROOTS+=("$_r"); done < <(fp_default_roots)
 fi
 [ "${#ROOTS[@]}" -gt 0 ] || { echo "no rootfs under $ENVROOT" >&2; exit 2; }
 
@@ -68,12 +61,78 @@ EOF
     printf 'three\n' > "$R/work/tm/rsrc/sub/b.txt"
     printf 'seed data for roundtrip tests\n' > "$R/work/tm/payload.bin"
     head -c 200000 /dev/urandom > "$R/work/tm/rand.bin" 2>/dev/null || true
+    cat > "$R/work/tm/hello.go" <<'EOF'
+package main
+
+import (
+	"fmt"
+	"os/exec"
+	"sync"
+)
+
+func main() {
+	ch := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(n int) { defer wg.Done(); ch <- n * n }(i)
+	}
+	go func() { wg.Wait(); close(ch) }()
+	sum := 0
+	for v := range ch {
+		sum += v
+	}
+	out, err := exec.Command("echo", "go").Output()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%d%s", sum, out)
+}
+EOF
+    cat > "$R/work/tm/hello.rs" <<'EOF'
+use std::process::Command;
+use std::thread;
+
+fn main() {
+    let hs: Vec<_> = (0..4).map(|i| thread::spawn(move || i * i)).collect();
+    let sum: i32 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    let out = Command::new("echo").arg("rs").output().unwrap();
+    print!("{}{}", sum, String::from_utf8_lossy(&out.stdout));
+}
+EOF
+    cat > "$R/work/tm/Hello.java" <<'EOF'
+public class Hello {
+    public static void main(String[] args) throws Exception {
+        Process p = new ProcessBuilder("echo", "jv").start();
+        java.util.Scanner s = new java.util.Scanner(p.getInputStream()).useDelimiter("\\A");
+        String out = s.hasNext() ? s.next().trim() : "";
+        System.out.println(20 + 22 + out);
+    }
+}
+EOF
+    cat > "$R/work/tm/node.js" <<'EOF'
+const fs = require("fs");
+const cp = require("child_process");
+fs.writeFileSync("/tmp/n", "node");
+console.log(cp.execFileSync("cat", ["/tmp/n"], {encoding: "utf8"}).trim());
+EOF
+    mkdir -p "$R/work/tm/cm"
+    cat > "$R/work/tm/cm/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.10)
+project(fpcm C)
+add_executable(app main.c)
+EOF
+    cat > "$R/work/tm/cm/main.c" <<'EOF'
+#include <stdio.h>
+int main(void) { printf("cm=%d\n", 3); return 0; }
+EOF
 }
 
 run_matrix() {
     local R=$1 D
     D=$(fp_distro "$R")
-    printf '\n===== %s (%s) =====\n' "${R##*/}" "$D"
+    printf '\n===== %s (%s/%s pkg=%s) =====\n' "${R##*/}" "$D" \
+        "$(fp_libc "$R")" "$(fp_pkg "$R")"
     fixtures "$R"
     fp_load_bins "$R"
 
@@ -95,6 +154,40 @@ run_matrix() {
         check_eq gxx 3 fp_sh "$R" 'g++ -O2 -o /work/tm/hpp /work/tm/hi.cpp && /work/tm/hpp'
     else
         skip gxx "g++ missing"
+    fi
+    if have clang; then
+        check_eq clang_build hello fp_sh "$R" 'clang -O2 -o /work/tm/hc /work/tm/hello.c && /work/tm/hc'
+    elif have clang19; then
+        check_eq clang_build hello fp_sh "$R" 'clang19 -O2 -o /work/tm/hc /work/tm/hello.c && /work/tm/hc'
+    else
+        skip clang_build "clang missing"
+    fi
+    if have clang++; then
+        check_eq clangxx 3 fp_sh "$R" 'clang++ -O2 -o /work/tm/hpc /work/tm/hi.cpp && /work/tm/hpc'
+    else
+        skip clangxx "clang++ missing"
+    fi
+    if have cmake make; then
+        check_eq cmake_build cm=3 fp_sh "$R" \
+            'rm -rf /tmp/cmb && cmake -S /work/tm/cm -B /tmp/cmb -G "Unix Makefiles" >/dev/null &&
+             cmake --build /tmp/cmb -j2 >/dev/null && /tmp/cmb/app'
+    else
+        skip cmake_build "cmake/make missing"
+    fi
+    if have gdb; then
+        check gdb_version fp_sh "$R" 'gdb --version | head -1 | grep -q "GDB"'
+        skip gdb_debug "seccomp RET_TRAP SIGSYS is consumed by a guest debugger"
+    else
+        skip gdb_version "gdb missing"
+    fi
+    if have pkg-config; then
+        check pkgconfig fp_sh "$R" 'pkg-config --version | grep -q "^[0-9]"'
+    fi
+    if have patchelf gcc; then
+        check patchelf fp_sh "$R" 'patchelf --print-interpreter /work/tm/h | grep -q "ld-"'
+    fi
+    if have ldd gcc; then
+        check ldd_guest fp_sh "$R" 'ldd /work/tm/h 2>&1 | grep -qi "libc"'
     fi
 
     # ---- network clients
@@ -198,16 +291,105 @@ assert subprocess.run([\"echo\",\"sp\"],capture_output=True).stdout.strip()==b\"
 with mp.Pool(2) as p: assert p.map(abs, [-1,-2,-3])==[1,2,3]
 print(\"pyok\")" | grep -qx pyok'
         check python_pipe fp_sh "$R" 'python3 -c "print(sum(range(1000)))" | tail -n1 | grep -qx 499500'
+        check python_venv fp_sh "$R" \
+            'rm -rf /tmp/venv && python3 -m venv --without-pip /tmp/venv >/dev/null 2>&1 &&
+             /tmp/venv/bin/python -c "print(6*7)" | grep -qx 42'
+        if have pip3; then
+            check pip_version fp_sh "$R" 'pip3 --version | grep -q "^pip "'
+        fi
     fi
     if have bash; then
         check bash_features fp_sh "$R" 'bash -c "a=(1 2 3); echo \${a[1]}; cat <(echo psub)" | grep -qx 2'
     fi
+    if have node; then
+        check_eq node_runtime node fp_sh "$R" 'node /work/tm/node.js'
+    else
+        skip node_runtime "node missing"
+    fi
+    if have npm; then
+        check npm_version fp_sh "$R" 'npm --version | grep -q "^[0-9]"'
+    else
+        skip npm_version "npm missing"
+    fi
+    if have go; then
+        check_eq go_runtime 14go fp_sh "$R" \
+            'export GOCACHE=/tmp/gocache GOPATH=/tmp/gopath HOME=/tmp CGO_ENABLED=0;
+             go run /work/tm/hello.go'
+    else
+        skip go_runtime "go missing"
+    fi
+    if have rustc; then
+        check_eq rust_runtime 14rs fp_sh "$R" \
+            'rustc -O -o /tmp/hrs /work/tm/hello.rs && /tmp/hrs'
+    else
+        skip rust_runtime "rustc missing"
+    fi
+    if have cc; then
+        # A tight guest altstack makes the trap dispatcher block signals;
+        # exec must restore the guest's mask before the new image starts.
+        check_eq exec_mask 143 fp_sh "$R" '
+            cat >/tmp/sigprobe.c <<EOF
+#include <signal.h>
+#include <unistd.h>
+int main(void){ raise(SIGTERM); write(1,"ALIVE\n",6); return 0; }
+EOF
+            cat >/tmp/maskprobe.c <<EOF
+#include <unistd.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <stdlib.h>
+#include <fcntl.h>
+extern char **environ;
+int main(void){
+  char *alt = malloc(8192);
+  stack_t ss = { .ss_sp = alt, .ss_flags = 0, .ss_size = 8192 };
+  if (sigaltstack(&ss, 0) != 0) return 2;
+  syscall(452, AT_FDCWD, "/tmp/.fp-no-such", 0600);
+  char *av[] = { "/tmp/sigprobe", 0 };
+  execve("/tmp/sigprobe", av, environ);
+  return 3;
+}
+EOF
+            cc /tmp/sigprobe.c -o /tmp/sigprobe 2>/dev/null &&
+            cc /tmp/maskprobe.c -o /tmp/maskprobe 2>/dev/null || { echo build-fail; exit 1; }
+            /tmp/maskprobe >/dev/null 2>&1; st=$?; echo $st
+        '
+    else
+        skip exec_mask "cc missing"
+    fi
+    if have cargo; then
+        check cargo_build fp_sh "$R" \
+            'export CARGO_HOME=/tmp/cargo-home HOME=/tmp; rm -rf /tmp/cr && cargo new --bin /tmp/cr >/dev/null 2>&1 &&
+             cd /tmp/cr && cargo build --offline -q &&
+             ./target/debug/cr | grep -qx "Hello, world!"'
+    else
+        skip cargo_build "cargo missing"
+    fi
+    if have javac java; then
+        check_eq java_runtime 42jv fp_sh "$R" \
+            'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java &&
+             java -cp /tmp/jc Hello'
+    else
+        skip java_runtime "javac/java missing"
+    fi
+    if have ruby; then
+        check_eq ruby_runtime 3 fp_sh "$R" 'ruby -e "puts [1,2].inject(0,:+)"'
+    else
+        skip ruby_runtime "ruby missing"
+    fi
+    if have php; then
+        check_eq php_runtime 4 fp_sh "$R" 'php -r "echo 2+2;"'
+    elif have php83; then
+        check_eq php_runtime 4 fp_sh "$R" 'php83 -r "echo 2+2;"'
+    fi
 
     # ---- account management (addgroup is a symlink to adduser, which
     # dispatches on $0: exec must keep the invoked name, or it creates a user)
-    case "${R##*/}" in
-    debian-trixie | ubuntu-questing)
-        if have addgroup adduser getent groupdel userdel; then
+    if have addgroup adduser getent groupdel userdel; then
+        local ah
+        ah=$(fp_sh "$R" 'addgroup --help 2>&1' || true)
+        if printf '%s' "$ah" | grep -q -- '--system' &&
+           printf '%s' "$ah" | grep -q -- '--force-badname'; then
             check_eq addgroup_symlink "group=yes passwd=no" fp_sh "$R" '
                 n=; i=0
                 while [ "$i" -lt 20 ]; do
@@ -231,11 +413,13 @@ print(\"pyok\")" | grep -qx pyok'
                 [ "$cp" = yes ] && userdel "$n" 2>/dev/null
                 true'
         else
-            skip addgroup_symlink "adduser/shadow tools missing"
-        fi ;;
-    esac
+            skip addgroup_symlink "addgroup lacks shadow-utils flags"
+        fi
+    else
+        skip addgroup_symlink "adduser/shadow tools missing"
+    fi
 
-    # ---- package managers (read-only queries)
+    # ---- package managers (read-only queries; capabilities, not distro names)
     if have dpkg; then
         check dpkg_db fp_sh "$R" 'dpkg -l bash >/dev/null 2>&1'
     fi
@@ -244,6 +428,21 @@ print(\"pyok\")" | grep -qx pyok'
     fi
     if have apk; then
         check apk_info fp_sh "$R" 'apk info -e alpine-baselayout || apk info -e busybox'
+    fi
+    if have pacman; then
+        check pacman_db fp_sh "$R" 'pacman -Q >/dev/null 2>&1'
+    fi
+    if have rpm; then
+        check rpm_db fp_sh "$R" 'rpm -q filesystem >/dev/null 2>&1 || rpm -q bash >/dev/null 2>&1'
+    fi
+    if have dnf; then
+        check dnf_db fp_sh "$R" 'dnf -q list installed >/dev/null 2>&1'
+    fi
+    if have zypper; then
+        check zypper_db fp_sh "$R" 'zypper --non-interactive --quiet packages --installed-only >/dev/null 2>&1'
+    fi
+    if have xbps-query; then
+        check xbps_db fp_sh "$R" 'xbps-query -l 2>/dev/null | grep -q .'
     fi
 }
 

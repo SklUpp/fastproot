@@ -96,6 +96,27 @@ fastproot-loader (static PIE, -nostdlib, без зависимости от glib
 
 ---
 
+## 5. Building Block View
+
+Дерево блоков и их контракты. Внешняя граница — CLI `bin/fastproot` и ELF-вход
+`fastproot-loader`; внутри блоки общаются через `FpConfig`/`FpRuntime` и заголовки
+`include/`, без общей библиотеки.
+
+| Блок | Файлы | Ответственность | Интерфейс |
+|---|---|---|---|
+| Лаунчер | `src/fastproot.c` | Разбор CLI, сортировка bind'ов, запись `FpConfig` во временный файл и fd, установка seccomp BPF (Tier 0 + `SECCOMP_RET_TRAP`), fork/exec загрузчика, проброс сигналов и жизненный цикл временных файлов, `--probe` | argv/`--help`, `FpConfig` (`FP_CFG_FD`/`FP_CFG_FILE`), seccomp-фильтр |
+| Загрузчик | `src/loader.c`, `src/loader_entry.S` | Самоперемещение static PIE без `libc`, разбор shebang/ELF/`PT_INTERP`, mmap `PT_LOAD`/BSS, auxv и гостевой стек, страница-трамплин `FP_GATE_ADDR`, пул scratch-слотов, установка обработчика `SIGSYS`, предстартовый `svc`-патч | `fastproot-loader`, точка входа `_start`, `fp_svc_entry`, `FP_GATE_ADDR` |
+| Trap runtime | `src/trap.c` | Диспетчеризация `SIGSYS`: трансляция и эмуляция syscall'ов, виртуализация `proc`-идентичности, `vroot`/`cwd`, `vfork`/altstack, scratch-слоты | `fp_sigsys_handler`, `fp_trap_dispatch`, scratch-слоты |
+| Path engine | `src/path.c` | Трансляция `guest ↔ host`, bind-таблица, синтез промежуточных каталогов, `g_dirfd_safe`/`dircache`/`O_PATH`-кэши, `compat_fallback_host`, развёртка `l2s` | `fp_translate_*`, `fp_path_*`, инвалидация кэшей |
+| SVC patcher | `src/svc_patch.c` | Сканирование `PT_LOAD`/`PF_X`, замена `svc #0` на relay-сайты, Build-ID кэш, проверки границ ELF | `fp_svc_patch_elf` |
+| Preload (Tier A) | `src/preload.c` | Freestanding `LD_PRELOAD`-обёртки `open*`/`*stat*`/`*xattr*`/`dup*`/сокетов, прямой вызов диспетчера через gate | `libfp_preload.so`, `/.fp/libfp_preload.so` |
+| Конфигурация и диагностика | `include/fp_config.h`, `include/fp_limits.h`, `include/fp_runtime.h`, `include/fp_diag.h`, `include/fp_nr_table.h`, `include/fp_sys.h`, `src/features.c`, `src/nr_policy.c` | ABI `FpConfig`, лимиты, nr-политика, feature-probe, keyed/JSON-диагностика | `FP_VERSION` (ABI `FpConfig`), `--probe`, `FP_DIAG_FILE`, `FASTPROOT_DEBUG` |
+
+Порядок вызовов и межблочные инварианты — разделы 2–4; контракты разделяемого
+состояния — [`docs/STATE-MODEL.md`](docs/STATE-MODEL.md); отклонённые альтернативы — раздел 9.
+
+---
+
 ## 6. Ограничения и модель угроз
 
 * **Не является границей безопасности против недоверенного кода**: любой код внутри процесса может вызвать `allow-gate` (`0x4000000000`) напрямую, минуя трансляцию путей (same-UID модель для доверенных инструментов разработчика).
@@ -133,3 +154,72 @@ fastproot-loader (static PIE, -nostdlib, без зависимости от glib
 ### Проверенные внешние GNU/Linux-инструменты внутри Debian Trixie (`fastproot` без `-b /dev` и `-b resolv.conf`)
 - `apt-get update` + `apt-get install -y --no-install-recommends python3 git jq sqlite3 file curl` (`dpkg` + `py3compile` + `ldconfig`, `0` ошибок)
 - `python3.13` (`subprocess.check_output(["/usr/bin/dpkg", ...])`, `sqlite3`, `threading`), `git` (`init`/`add`/`commit`/`gc`/`log`), `curl` (`HTTP/2 200` на `deb.debian.org`), `jq`, `sqlite3`, `file`, `perl`, `openssl`, `dpkg-query` (проверены под `strace -f -c`).
+
+---
+
+## 9. Architectural Decisions
+
+Решения ведутся как ADR в [`docs/adr/`](docs/adr/) (английский; один файл — одно
+решение, со статусом и последствиями). Здесь только указатель, без пересказа.
+
+| ADR | Решение |
+|---|---|
+| [0001](docs/adr/0001-no-ptrace-seccomp-trap.md) | Перехват без `ptrace`: seccomp BPF + внутрипроцессный trap |
+| [0002](docs/adr/0002-three-tier-interception.md) | Сохранять три уровня перехвата (preload, svc-патч, SIGSYS) |
+| [0003](docs/adr/0003-guest-proc-identity-in-trap.md) | Синтезировать гостевую `/proc`-идентичность в trap-слое |
+| [0004](docs/adr/0004-ro-bind-inode-identity.md) | `:ro`-bind через inode-идентичность, fail-closed |
+| [0005](docs/adr/0005-fail-closed-unimplemented-syscalls.md) | Неподдержанные introspection/mount syscall'ы → `ENOSYS` |
+| [0006](docs/adr/0006-no-sysv-ipc.md) | Не эмулировать SysV IPC |
+| [0007](docs/adr/0007-seccomp-gate-check-unchanged.md) | Не менять проверку IP gate-страницы в seccomp |
+| [0008](docs/adr/0008-launch-abi-versioning.md) | Явно версионировать ABI лаунчер/загрузчик |
+
+## 10. Quality Requirements
+
+| Цель | Метрика | Проверка |
+|---|---|---|
+| Скорость относительно `proot` | golden-набор (`20k stat/open`) не медленнее `proot` и без регрессии к зафиксированному baseline | `make golden`, `make perf-gate` |
+| Покрытие unit-слоя | ≥ 70% строк в охваченных модулях (`path.c`, `svc_patch.c`, заголовочные инварианты) | `tests/unit/run.sh` + `llvm-cov` |
+| Корректность путей | golden, security-матрица и fuzz без падений | `make golden`, `tests/security_path.sh`, `tests/fuzz/*` |
+| 16 KiB страницы | все поставляемые ELF выровнены ≥ 16384; смоук на 16 KiB ядре | CI `release.yml` (проверка alignment), `tests/kernel_probe.sh` |
+| Диагностируемость | `--probe` отдаёт валидный JSON, `FASTPROOT_DEBUG=1` не меняет поведение | `tests/probe_test.sh` |
+
+## 11. Risks & Technical Debt
+
+Полный реестр границ — [`LIMITATIONS.md`](LIMITATIONS.md); совместимость ядер —
+[`KERNELS.md`](KERNELS.md); контракты состояния — [`docs/STATE-MODEL.md`](docs/STATE-MODEL.md).
+Главные остаточные риски:
+
+1. **Не граница безопасности.** Same-UID модель: гостевой код может вызвать
+   allow-gate напрямую и обойти трансляцию путей.
+2. **`svc`-патч только на старте exec-образа.** Runtime `dlopen`/JIT, сегменты
+   > 64 MiB и хвост после 8192 сайтов уходят в Tier C (`SIGSYS`) — медленнее,
+   но корректно.
+3. **Path-кэши и dirfd-идентичность.** Гонки и переполнение таблиц (64 `vdir`,
+   1024 `g_dirfd_safe`) дают fail-closed `EACCES` или потерю синтетических
+   записей, а не выход за rootfs.
+4. **Android-жизненный цикл.** Phantom-process killer и `SIGKILL` рвут гостевые
+   процессы; при `targetSdk >= 29` SELinux запрещает `execve` из `app_data_file`.
+5. **Ядро и страницы.** На ядрах < 5.9 эмулируется `close_range`; `openat2` с
+   `resolve != 0` отвечает `ENOSYS` (только `resolve == 0` переиздаётся как
+   `openat`); `faccessat2`/`fchmodat2` деградируют до `faccessat`/`fchmodat`;
+   16 KiB-страницы проверяются отдельным смоуком.
+6. **Пространства имён.** Абстрактные `AF_UNIX`-имена общие с хостом. SysV IPC
+   fastproot не эмулирует и не блокирует; на Android его убивает платформенный
+   seccomp-фильтр (`SECCOMP_RET_KILL`), см. [ADR 0006](docs/adr/0006-no-sysv-ipc.md).
+   Изоляция — только дисциплиной (pathname-сокеты, file-backed shm).
+7. **Покрытие.** `llvm-cov` покрывает unit-слой; лаунчер, загрузчик и trap
+   проверяются golden/security-наборами без санитайзеров.
+
+## 12. Glossary
+
+| Термин | Значение |
+|---|---|
+| **guest / host** | Guest — процесс и пути внутри эмулируемого rootfs; host — реальная ФС и ядро Android/Linux. |
+| **bind** | Отображение `HOST[:GUEST]`; гость видит `GUEST` вместо `HOST`, промежуточные каталоги синтезируются. |
+| **`:ro`** | Read-only bind (`-b SRC:GUEST:ro`): мутации пути и метаданных отвечают `EROFS`, проверка по inode. |
+| **l2s** | Link-to-symlink (`-L/--link2symlink`): hardlink эмулируется скрытым `.fp.l2s.*` + symlink, `st_nlink=2`. |
+| **vroot** | Виртуальный `chroot`-префикс (`__FP_ROOT`), снимаемый из `getcwd`/`readlink`/`AT_EXECFN`. |
+| **allow-gate** | Страница-трамплин по `FP_GATE_ADDR` (`0x4000000000`); проверка IP отделяет внутренние вызовы fastproot от гостевых syscall'ов. |
+| **Tier A / B / C** | A — `LD_PRELOAD`-обёртки; B — предстартовый бинарный патч `svc #0`; C — `SECCOMP_RET_TRAP`/`SIGSYS` fallback. Tier 0 — нативные syscall'ы, разрешённые BPF. |
+| **svc patch** | Замена `svc #0` в exec-образе на relay-вызов, чтобы syscall не уходил в ядро (Tier B). |
+| **scratch** | Async-signal-safe слоты обработчика (пул, lock-free CAS) для буферов и состояния syscall'а без `malloc`/`libc`. |

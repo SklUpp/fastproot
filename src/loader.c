@@ -136,6 +136,18 @@ static long parse_dec(const char *s) {
     return neg ? -v : v;
 }
 
+static uint64_t parse_hex(const char *s) {
+    uint64_t v = 0;
+    while (*s) {
+        int c = *s++;
+        if (c >= '0' && c <= '9') v = (v << 4) | (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v = (v << 4) | (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v = (v << 4) | (uint64_t)(c - 'A' + 10);
+        else break;
+    }
+    return v;
+}
+
 static const char *find_env_val(char *const envp[], const char *key) {
     if (!envp) return NULL;
     size_t klen = fp_strlen(key);
@@ -456,7 +468,8 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                int argc_orig, int envc_orig,
                                const char *exec_guest, const char *cur_vroot,
                                char *shebang_prefix[], int shebang_cnt, int consume_argv0,
-                               const char *cwd_buf, FpScratch *s) {
+                               const char *cwd_buf, uint64_t exec_mask, int has_mask,
+                               FpScratch *s) {
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
     size_t shebang_bytes = 0;
     for (int i = 0; i < shebang_cnt; i++)
@@ -466,8 +479,8 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     size_t vroot_len = (cur_vroot[1] != '\0') ? fp_strlen(cur_vroot) : 0;
     size_t str_need = exec_guest_len + shebang_bytes + cwd_len + vroot_len
                       /* second exec path copy for __FP_EXE=, plus the
-                       * FP_CFG_FD/FP_CFG_FILE/__FP_IDS entries and prefixes */
-                      + exec_guest_len + fp_strlen(g_cfg_file) + 384;
+                       * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
+                      + exec_guest_len + fp_strlen(g_cfg_file) + 448;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
     /* The block must live on the stack: execve() reads argv/envp after the
      * scratch slot is released (a slot could be reused by another thread
@@ -524,6 +537,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                 fp_strncmp(envp[i], "__FP_CWD=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_ROOT=", 10) == 0 ||
                 fp_strncmp(envp[i], "__FP_IDS=", 9) == 0 ||
+                fp_strncmp(envp[i], "__FP_MASK=", 10) == 0 ||
                 fp_strncmp(envp[i], "__FP_ABI=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FD=", 10) == 0 ||
@@ -557,6 +571,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                "__FP_IDS=%u:%u:%u:%u:%u:%u",
                                g_state.uid, g_state.euid, g_state.suid,
                                g_state.gid, g_state.egid, g_state.sgid);
+    if (!erc && has_mask)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_MASK=%lx", (unsigned long)exec_mask);
     if (erc < 0) {
         fp_scratch_release(s);
         return erc;
@@ -570,7 +587,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 }
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
-                        int dirfd, int flags) {
+                        int dirfd, int flags, uint64_t exec_mask, int has_mask) {
     FpScratch *s = fp_scratch_acquire();
     if (!s) return -FP_ENOMEM;
 
@@ -630,7 +647,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     return exec_build_and_run(argv, envp, argc_orig, envc_orig,
                               exec_guest, cur_vroot,
                               shebang_prefix, shebang_cnt, consume_argv0,
-                              s->scratch2, s);
+                              s->scratch2, exec_mask, has_mask, s);
 }
 
 typedef struct {
@@ -644,6 +661,46 @@ typedef struct {
     int       has_interp;
     Elf64_Ehdr ehdr_copy;
 } LoadedElf;
+
+static uint64_t page_floor(uint64_t v, size_t page) {
+    return v & ~(uint64_t)(page - 1);
+}
+
+static uint64_t page_ceil(uint64_t v, size_t page) {
+    return (v + page - 1) & ~(uint64_t)(page - 1);
+}
+
+/* Protection a page must end up with after a copy-based map.  A 4 KiB-aligned
+ * guest on a 16 KiB kernel can put .text and .data in one kernel page; the
+ * only correct protection is the union, because mprotect() cannot split it. */
+static uint32_t load_prot_for_page(const Elf64_Phdr *ph, uint16_t phnum,
+                                   uint64_t pg, size_t page) {
+    uint32_t prot = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+        uint64_t s = page_floor(ph[i].p_vaddr, page);
+        uint64_t e = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, page);
+        if (pg < s || pg >= e) continue;
+        if (ph[i].p_flags & PF_R) prot |= FP_PROT_READ;
+        if (ph[i].p_flags & PF_W) prot |= FP_PROT_WRITE;
+        if (ph[i].p_flags & PF_X) prot |= FP_PROT_EXEC;
+    }
+    return prot;
+}
+
+static int pread_exact(long fd, void *dst, size_t len, uint64_t off) {
+    unsigned char *p = dst;
+    while (len) {
+        size_t chunk = len > 0x7fffffffU ? 0x7fffffffU : len;
+        long n = fp_sc4(FP_NR_pread64, fd, (long)p, (long)chunk, (long)off);
+        if (n <= 0) return -1;
+        p += n;
+        len -= (size_t)n;
+        off += (uint64_t)n;
+    }
+    return 0;
+}
+
 static int map_elf_file(const char *host_path, LoadedElf *out) {
     fp_memset(out, 0, sizeof(*out));
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host_path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
@@ -689,13 +746,15 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
             }
         }
         if (ph[i].p_type == PT_LOAD) {
-            if (ph[i].p_filesz > 0 &&
-                (ph[i].p_offset > st_size || ph[i].p_filesz > st_size - ph[i].p_offset)) {
+            if (ph[i].p_filesz > ph[i].p_memsz ||
+                ph[i].p_memsz > UINT64_MAX - ph[i].p_vaddr ||
+                (ph[i].p_filesz > 0 &&
+                 (ph[i].p_offset > st_size || ph[i].p_filesz > st_size - ph[i].p_offset))) {
                 fp_sc1(FP_NR_close, fd);
                 return -FP_ENOEXEC;
             }
-            uint64_t s = ph[i].p_vaddr & ~(g_page_size - 1);
-            uint64_t e = (ph[i].p_vaddr + ph[i].p_memsz + g_page_size - 1) & ~(g_page_size - 1);
+            uint64_t s = page_floor(ph[i].p_vaddr, g_page_size);
+            uint64_t e = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, g_page_size);
             if (s < min_va) min_va = s;
             if (e > max_va) max_va = e;
         }
@@ -703,6 +762,30 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
     if (min_va >= max_va) {
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
+    }
+
+    /* p_align smaller than the kernel page can make two PT_LOADs share one
+     * page, and a vaddr/offset pair congruent modulo p_align is not necessarily
+     * congruent modulo the page.  The mmap path is only valid when every
+     * segment keeps its own page window; otherwise copy the exact bytes. */
+    int needs_copy = 0;
+    for (uint16_t i = 0; i < eh.e_phnum && !needs_copy; i++) {
+        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+        if ((ph[i].p_vaddr - ph[i].p_offset) & (uint64_t)(g_page_size - 1)) {
+            needs_copy = 1;
+            break;
+        }
+        uint64_t si = page_floor(ph[i].p_vaddr, g_page_size);
+        uint64_t ei = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, g_page_size);
+        for (uint16_t j = 0; j < i; j++) {
+            if (ph[j].p_type != PT_LOAD || ph[j].p_memsz == 0) continue;
+            uint64_t sj = page_floor(ph[j].p_vaddr, g_page_size);
+            uint64_t ej = page_ceil(ph[j].p_vaddr + ph[j].p_memsz, g_page_size);
+            if (si < ej && sj < ei) {
+                needs_copy = 1;
+                break;
+            }
+        }
     }
 
     size_t span = (size_t)(max_va - min_va);
@@ -715,47 +798,102 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
         fp_sc1(FP_NR_close, fd);
         return (int)base_res;
     }
+    /* On kernels before 4.17 MAP_FIXED_NOREPLACE is ignored; an occupied low
+     * range would silently place ET_EXEC somewhere else. */
+    if (!is_pie && (uintptr_t)base_res != (uintptr_t)min_va) {
+        fp_sc2(FP_NR_munmap, base_res, (long)span);
+        fp_sc1(FP_NR_close, fd);
+        return -FP_ENOEXEC;
+    }
+    if (is_pie && (uintptr_t)base_res < (uintptr_t)min_va) {
+        fp_sc2(FP_NR_munmap, base_res, (long)span);
+        fp_sc1(FP_NR_close, fd);
+        return -FP_ENOEXEC;
+    }
     uintptr_t bias = is_pie ? ((uintptr_t)base_res - (uintptr_t)min_va) : 0;
 
-    for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD) continue;
-
-        int prot = 0;
-        if (ph[i].p_flags & PF_R) prot |= FP_PROT_READ;
-        if (ph[i].p_flags & PF_W) prot |= FP_PROT_WRITE;
-        if (ph[i].p_flags & PF_X) prot |= FP_PROT_EXEC;
-
-        uint64_t seg_start = ph[i].p_vaddr & ~(g_page_size - 1);
-        uint64_t seg_off   = ph[i].p_offset & ~(g_page_size - 1);
-        uint64_t file_end  = ph[i].p_vaddr + ph[i].p_filesz;
-        uint64_t file_page_end = (file_end + g_page_size - 1) & ~(g_page_size - 1);
-        uint64_t mem_end   = (ph[i].p_vaddr + ph[i].p_memsz + g_page_size - 1) & ~(g_page_size - 1);
-
-        if (file_page_end > seg_start) {
-            int map_prot = (ph[i].p_memsz > ph[i].p_filesz) ? (prot | FP_PROT_WRITE) : prot;
-            long mp = fp_sc6(FP_NR_mmap, (long)(bias + seg_start),
-                             (long)(file_page_end - seg_start),
-                             map_prot, FP_MAP_PRIVATE | FP_MAP_FIXED, fd, (long)seg_off);
-            if (mp < 0) {
+    if (needs_copy) {
+        /* A page shared by two segments cannot be mapped from two file
+         * offsets.  Copy the exact bytes into the anonymous reservation,
+         * zero BSS, then restore the union protection per page. */
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+            uint64_t s = page_floor(ph[i].p_vaddr, g_page_size);
+            uint64_t e = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, g_page_size);
+            if (fp_sc3(FP_NR_mprotect, (long)(bias + s), (long)(e - s),
+                       FP_PROT_READ | FP_PROT_WRITE) < 0) {
                 fp_sc1(FP_NR_close, fd);
-                return (int)mp;
+                return -FP_ENOEXEC;
             }
-            /* Zero BSS tail in last file page (required by glibc ld.so) */
-            if (ph[i].p_memsz > ph[i].p_filesz && file_end < file_page_end) {
-                fp_memset((void *)(bias + file_end), 0, (size_t)(file_page_end - file_end));
+            if (ph[i].p_filesz > 0 &&
+                pread_exact(fd, (void *)(bias + ph[i].p_vaddr),
+                            (size_t)ph[i].p_filesz, ph[i].p_offset) != 0) {
+                fp_sc1(FP_NR_close, fd);
+                return -FP_ENOEXEC;
             }
-            if (map_prot != prot) {
-                fp_sc3(FP_NR_mprotect, (long)(bias + seg_start),
-                       (long)(file_page_end - seg_start), prot);
+            if (ph[i].p_memsz > ph[i].p_filesz) {
+                fp_memset((void *)(bias + ph[i].p_vaddr + ph[i].p_filesz), 0,
+                          (size_t)(ph[i].p_memsz - ph[i].p_filesz));
             }
         }
-        if (mem_end > file_page_end) {
-            long bp = fp_sc6(FP_NR_mmap, (long)(bias + file_page_end),
-                             (long)(mem_end - file_page_end),
-                             prot, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED, -1, 0);
-            if (bp < 0) {
-                fp_sc1(FP_NR_close, fd);
-                return (int)bp;
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+            uint64_t s = page_floor(ph[i].p_vaddr, g_page_size);
+            uint64_t e = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, g_page_size);
+            for (uint64_t pg = s; pg < e;) {
+                uint32_t prot = load_prot_for_page(ph, eh.e_phnum, pg, g_page_size);
+                uint64_t end = pg + g_page_size;
+                while (end < e &&
+                       load_prot_for_page(ph, eh.e_phnum, end, g_page_size) == prot)
+                    end += g_page_size;
+                if (fp_sc3(FP_NR_mprotect, (long)(bias + pg), (long)(end - pg), prot) < 0) {
+                    fp_sc1(FP_NR_close, fd);
+                    return -FP_ENOEXEC;
+                }
+                pg = end;
+            }
+        }
+    } else {
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            if (ph[i].p_type != PT_LOAD) continue;
+
+            int prot = 0;
+            if (ph[i].p_flags & PF_R) prot |= FP_PROT_READ;
+            if (ph[i].p_flags & PF_W) prot |= FP_PROT_WRITE;
+            if (ph[i].p_flags & PF_X) prot |= FP_PROT_EXEC;
+
+            uint64_t seg_start = page_floor(ph[i].p_vaddr, g_page_size);
+            uint64_t seg_off   = page_floor(ph[i].p_offset, g_page_size);
+            uint64_t file_end  = ph[i].p_vaddr + ph[i].p_filesz;
+            uint64_t file_page_end = page_ceil(file_end, g_page_size);
+            uint64_t mem_end   = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, g_page_size);
+
+            if (file_page_end > seg_start) {
+                int map_prot = (ph[i].p_memsz > ph[i].p_filesz) ? (prot | FP_PROT_WRITE) : prot;
+                long mp = fp_sc6(FP_NR_mmap, (long)(bias + seg_start),
+                                 (long)(file_page_end - seg_start),
+                                 map_prot, FP_MAP_PRIVATE | FP_MAP_FIXED, fd, (long)seg_off);
+                if (mp < 0) {
+                    fp_sc1(FP_NR_close, fd);
+                    return (int)mp;
+                }
+                /* Zero BSS tail in last file page (required by glibc ld.so) */
+                if (ph[i].p_memsz > ph[i].p_filesz && file_end < file_page_end) {
+                    fp_memset((void *)(bias + file_end), 0, (size_t)(file_page_end - file_end));
+                }
+                if (map_prot != prot) {
+                    fp_sc3(FP_NR_mprotect, (long)(bias + seg_start),
+                           (long)(file_page_end - seg_start), prot);
+                }
+            }
+            if (mem_end > file_page_end) {
+                long bp = fp_sc6(FP_NR_mmap, (long)(bias + file_page_end),
+                                 (long)(mem_end - file_page_end),
+                                 prot, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED, -1, 0);
+                if (bp < 0) {
+                    fp_sc1(FP_NR_close, fd);
+                    return (int)bp;
+                }
             }
         }
     }
@@ -1066,6 +1204,13 @@ static void init_proc_state(char *const envp[], const char *guest_target) {
         g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = g_cfg->real_uid;
         g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = g_cfg->real_gid;
     }
+
+    const char *mask_env = find_env_val(envp, "__FP_MASK");
+    if (mask_env) {
+        uint64_t mask = parse_hex(mask_env);
+        mask &= ~(1ULL << (FP_SIGSYS - 1));
+        fp_sc4(FP_NR_rt_sigprocmask, 2 /* SIG_SETMASK */, (long)&mask, 0, 8);
+    }
 }
 
 void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *self_dyn) {
@@ -1252,6 +1397,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_CWD=", 9) == 0 ||
                 fp_strncmp(ev, "__FP_ROOT=", 10) == 0 ||
                 fp_strncmp(ev, "__FP_IDS=", 9) == 0 ||
+                fp_strncmp(ev, "__FP_MASK=", 10) == 0 ||
                 fp_strncmp(ev, "__FP_ABI=", 9) == 0 ||
                 fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||

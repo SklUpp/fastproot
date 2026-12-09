@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Rootfs lifecycle UX for fastproot: list/install/login/run/backup/restore/reset/remove.
+# Ideas only from proot-distro (GPL-2.0) and uProot (MPL-2.0); no code copied.
+set -euo pipefail
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+FP=${FP:-$(command -v fastproot 2>/dev/null || echo "$SELF_DIR/../bin/fastproot")}
+ROOTDIR=${FP_ROOTFS_DIR:-${PREFIX:-/data/data/com.termux/files/usr}/var/lib/proot-distro/installed-rootfs}
+PD_VER=${FP_PD_VER:-v4.29.0}
+ARCH=aarch64
+
+die() { printf 'fp-rootfs: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<EOF
+Usage: fp-rootfs <command> [options]
+
+Commands:
+  list                 installed rootfs
+  catalog              known aliases and URLs
+  install NAME [URL]   download/extract a rootfs (--force replaces)
+  login NAME           interactive /bin/sh -l
+  run NAME CMD...      run one command
+  backup NAME [FILE]   tar.gz excluding /dev,/proc,/sys
+  restore NAME FILE    replace rootfs from backup (keeps old as .old.*)
+  reset NAME           backup, move old aside, install fresh
+  remove NAME --yes    move rootfs to .removed-* (no deletion)
+  doctor NAME          fastproot --doctor
+
+Launch options: --ephemeral (copy-on-run snapshot, discarded), --shared-tmp,
+--termux-home, --isolated (warning only; Android has no mount namespaces, so
+isolation is bind policy, not a jail).
+EOF
+}
+valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+path_for() { valid_name "${1:-}" || die "invalid rootfs name"; printf '%s/%s' "$ROOTDIR" "$1"; }
+archive_name() {
+    case $1 in
+        debian) echo debian-trixie ;;
+        ubuntu) echo ubuntu-questing ;;
+        *) echo "$1" ;;
+    esac
+}
+url_for() {
+    local a=$1
+    if [ "$a" = alpine ]; then
+        echo "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz"
+    elif [ "$a" = ubuntu-questing ]; then
+        echo "https://github.com/termux/proot-distro/releases/download/v4.30.1/ubuntu-questing-aarch64-pd-v4.30.1.tar.xz"
+    else
+        echo "https://github.com/termux/proot-distro/releases/download/$PD_VER/$a-aarch64-pd-$PD_VER.tar.xz"
+    fi
+}
+fallback_url() {
+    local a=$1
+    [ "$a" = alpine ] && return 0
+    echo "https://github.com/termux/proot-distro/releases/download/v4.29.0/$a-aarch64-pd-v4.29.0.tar.xz"
+}
+
+cmd_list() {
+    [ -d "$ROOTDIR" ] || return 0
+    for d in "$ROOTDIR"/*; do
+        [ -d "$d" ] || continue
+        [ -f "$d/etc/os-release" ] || [ -f "$d/etc/alpine-release" ] || continue
+        local id='?'
+        [ -f "$d/etc/os-release" ] && id=$(sed -n 's/^ID=//p' "$d/etc/os-release" | head -n1 | tr -d '"')
+        printf '%-20s %-16s %s\n' "$(basename "$d")" "${id:-?}" "$(du -sh "$d" 2>/dev/null | cut -f1)"
+    done
+}
+cmd_catalog() {
+    for a in debian ubuntu alpine archlinux fedora opensuse void; do
+        printf '%-12s %s\n' "$a" "$(url_for "$(archive_name "$a")")"
+    done
+}
+cmd_install() {
+    local name=$1; shift
+    local url='' force=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --force) force=1 ;;
+            *) [ -z "$url" ] || die "install NAME [URL] [--force]"; url=$1 ;;
+        esac
+        shift
+    done
+    valid_name "$name" || die "invalid name: $name"
+    local dest; dest=$(path_for "$name")
+    if [ -e "$dest" ] && [ "$force" != 1 ]; then die "$dest exists (use --force)"; fi
+    local archive; archive=$(archive_name "$name")
+    [ -n "$url" ] || url=$(url_for "$archive")
+    mkdir -p "$ROOTDIR"
+    local tmp dl; tmp=$(mktemp -d "$ROOTDIR/.install.XXXXXX"); dl=$(mktemp "$ROOTDIR/.download.XXXXXX")
+    trap 'rm -rf "$tmp"; rm -f "$dl"' EXIT
+    local file="$dl"
+    if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$url"; then
+        local alt; alt=$(fallback_url "$archive")
+        [ -n "$alt" ] && [ "$alt" != "$url" ] || die "download failed: $url"
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$alt" ||
+            die "download failed: $alt"
+    fi
+    local strip=1
+    [ "$archive" = alpine ] && strip=0
+    if tar -tzf "$file" >/dev/null 2>&1; then
+        tar -xzf "$file" --strip-components="$strip" -C "$tmp" || die "extract failed"
+    else
+        tar -xJf "$file" --strip-components="$strip" -C "$tmp" || die "extract failed"
+    fi
+    [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] ||
+        die "archive is not a rootfs"
+    mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
+    if [ -e "$dest" ]; then mv "$dest" "$dest.old.$(date +%s)"; fi
+    mv "$tmp" "$dest"
+    rm -f "$dl"
+    trap - EXIT
+    printf 'installed %s at %s\n' "$name" "$dest"
+}
+
+launch_args() {
+    LAUNCH=(-0 -L --clean-env -b /dev -b /proc -b /sys)
+    EPHEMERAL=0
+    for p in /system /apex /vendor; do [ -d "$p" ] && LAUNCH+=(-b "$p"); done
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --shared-tmp) [ -d "${TMPDIR:-/tmp}" ] && LAUNCH+=(-b "${TMPDIR:-/tmp}:/tmp"); shift ;;
+            --termux-home) [ -n "${HOME:-}" ] && LAUNCH+=(-b "$HOME:/root"); shift ;;
+            --ephemeral) EPHEMERAL=1; shift ;;
+            --isolated) printf 'fp-rootfs: --isolated is policy-only on Android\n' >&2; shift ;;
+            *) break ;;
+        esac
+    done
+    ARGS_REST=("$@")
+}
+
+exec_guest() {
+    local name=$1; shift
+    LAUNCH=(); launch_args "$@"
+    local root; root=$(path_for "$name")
+    if [ "$EPHEMERAL" = 1 ]; then
+        local snap child=0 rc=0 sig=0
+        snap=$(mktemp -d "${TMPDIR:-/tmp}/fp-ephemeral.XXXXXX")
+        trap 'rm -rf "$snap"' EXIT
+        trap 'sig=1; if [ "$child" -gt 0 ]; then kill -TERM "$child" 2>/dev/null; fi' HUP INT TERM
+        cp -a "$root/." "$snap/" || { [ "$sig" = 1 ] && exit 143; die "ephemeral copy failed"; }
+        [ "$sig" = 1 ] && exit 143
+        "$FP" "${LAUNCH[@]}" -r "$snap" "${ARGS_REST[@]}" <&0 &
+        child=$!
+        wait "$child" || rc=$?
+        while kill -0 "$child" 2>/dev/null; do wait "$child" || rc=$?; done
+        rm -rf "$snap"
+        trap - EXIT HUP INT TERM
+        exit "$rc"
+    fi
+    exec "$FP" "${LAUNCH[@]}" -r "$root" "${ARGS_REST[@]}"
+}
+
+cmd_backup() {
+    local name=$1 file=${2:-}
+    local src; src=$(path_for "$name")
+    [ -f "$src/etc/os-release" ] || [ -f "$src/etc/alpine-release" ] || die "not installed: $name"
+    [ -n "$file" ] || file="./$name-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar -C "$src" --exclude='./dev' --exclude='./proc' --exclude='./sys' \
+        -czf "$file" . || die "backup failed"
+    printf '%s\n' "$file"
+}
+cmd_restore() {
+    local name=$1 file=$2
+    valid_name "$name" || die "invalid name"
+    [ -f "$file" ] || die "no such backup: $file"
+    local dest; dest=$(path_for "$name")
+    mkdir -p "$ROOTDIR"
+    if tar -tzf "$file" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+        die "backup contains unsafe paths: $file"
+    fi
+    local tmp; tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX")
+    tar -xzf "$file" -C "$tmp" || die "restore extract failed"
+    [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] || die "backup is not a rootfs"
+    mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
+    if [ -e "$dest" ]; then mv "$dest" "$dest.old.$(date +%s)"; fi
+    mv "$tmp" "$dest"
+    printf 'restored %s\n' "$name"
+}
+cmd_remove() {
+    local name=$1 yes=${2:-}
+    [ "$yes" = --yes ] || die "refusing to remove without --yes"
+    local dest; dest=$(path_for "$name")
+    [ -d "$dest" ] || die "not installed: $name"
+    local trash="$ROOTDIR/.removed.$name.$(date +%s)"
+    mv "$dest" "$trash"
+    printf 'moved to %s\n' "$trash"
+}
+
+cmd=${1:-}; [ -n "$cmd" ] || { usage; exit 2; }; shift
+case $cmd in
+    list) cmd_list ;;
+    catalog) cmd_catalog ;;
+    install) [ $# -ge 1 ] || die "install NAME [URL]"; cmd_install "$@" ;;
+    login) [ $# -ge 1 ] || die "login NAME"; exec_guest "$1" "${@:2}" /bin/sh -l ;;
+    run) [ $# -ge 2 ] || die "run NAME CMD..."; name=$1; shift; exec_guest "$name" "$@" ;;
+    backup) [ $# -ge 1 ] || die "backup NAME [FILE]"; cmd_backup "$@" ;;
+    restore) [ $# -ge 2 ] || die "restore NAME FILE"; cmd_restore "$@" ;;
+    reset) [ $# -ge 1 ] || die "reset NAME"; name=$1; cmd_backup "$name" >/dev/null; cmd_remove "$name" --yes >/dev/null; cmd_install "$name" ;;
+    remove) [ $# -ge 1 ] || die "remove NAME --yes"; cmd_remove "$@" ;;
+    doctor) [ $# -ge 1 ] || die "doctor NAME"; exec "$FP" --doctor -r "$(path_for "$1")" ;;
+    -h|--help|help) usage ;;
+    *) die "unknown command: $cmd" ;;
+esac

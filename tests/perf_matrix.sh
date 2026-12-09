@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Wall-clock cost of identical guest workloads: proot (baseline) vs fastproot.
 # Usage: tests/perf_matrix.sh [--runs N] [roots...]
-#   default roots: tests/envs/roots/{debian-trixie,alpine}
+#   default roots: first glibc + first musl managed root
 #   --runs N: timed repetitions per workload (default 3, best run kept)
 # Each side gets one discarded warmup run, then min-of-N is reported.
 # Every run is timeboxed with `timeout 120`; a timed-out side is SKIP.
@@ -25,11 +25,17 @@ if [ "${#ROOTS[@]}" -gt 0 ]; then
     done
 fi
 if [ "${#ROOTS[@]}" -eq 0 ]; then
-    for n in debian-trixie alpine; do
-        [ -d "$ENVROOT/$n" ] && ROOTS+=("$ENVROOT/$n")
-    done
+    local_g= local_m=
+    while IFS= read -r d; do
+        case $(fp_libc "$d") in
+            glibc) [ -n "$local_g" ] || local_g=$d ;;
+            musl)  [ -n "$local_m" ] || local_m=$d ;;
+        esac
+    done < <(fp_default_roots)
+    [ -n "$local_g" ] && ROOTS+=("$local_g")
+    [ -n "$local_m" ] && ROOTS+=("$local_m")
     if [ "${#ROOTS[@]}" -eq 0 ]; then
-        for d in "$ENVROOT"/*/; do [ -d "$d" ] && ROOTS+=("${d%/}"); done
+        while IFS= read -r d; do ROOTS+=("$d"); done < <(fp_default_roots)
     fi
 fi
 [ "${#ROOTS[@]}" -gt 0 ] || { echo "no rootfs under $ENVROOT" >&2; exit 2; }

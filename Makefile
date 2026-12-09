@@ -5,13 +5,14 @@ LIBEXECDIR = $(DESTDIR)$(PREFIX)/libexec/fastproot
 CFLAGS ?= -O2 -Wall -Wextra -Iinclude
 FP_GIT_HASH := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' 
+LAUNCHER_LDFLAGS = -Wl,-z,max-page-size=16384
 LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28
-LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack
+LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so
 
 PRELOAD_CFLAGS = -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -fno-stack-protector -mno-outline-atomics -mgeneral-regs-only -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables -Iinclude
-PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-z,noexecstack
+PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 # Android/Termux cross build: bionic has no link-time libc on non-Android hosts.
 # ANDROID_SYSROOT = Termux ndk-sysroot (headers + crt*.o), ANDROID_STUBDIR =
 # empty libc.so/libdl.so carrying only SONAMEs, ANDROID_BUILTINS = compiler-rt.
@@ -21,7 +22,7 @@ ANDROID_BUILTINS ?=
 ifneq ($(ANDROID_SYSROOT),)
 ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -nostdinc -isystem $(ANDROID_SYSROOT)/include -isystem $(ANDROID_SYSROOT)/include/aarch64-linux-android -isystem $(shell $(CC) -print-resource-dir)/include -fuse-ld=lld
 ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
-LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,--unresolved-symbols=ignore-all -Wl,-z,noexecstack $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
+LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,--unresolved-symbols=ignore-all -Wl,-z,noexecstack $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
 endif
 ifneq ($(ANDROID_SYSROOT),)
 LOADER_CFLAGS += $(ANDROID_CFLAGS)
@@ -36,7 +37,7 @@ bin:
 	mkdir -p bin
 
 bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h | bin
-	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) src/fastproot.c) -o $@
+	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) $(LAUNCHER_LDFLAGS) src/fastproot.c) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
 bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/trap.c src/nr_policy.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h | bin
@@ -71,6 +72,9 @@ uninstall:
 
 unit:
 	bash tests/unit/run.sh
+
+docs-check: bin/fastproot
+	bash scripts/docs-check.sh
 
 # Static tooling gates.  Shell scripts gate on findings when shellcheck is
 # installed; the analyzer uses each translation unit's real build flags.
@@ -132,7 +136,7 @@ lint:
 perf-gate: all
 	bash tests/perf_gate.sh
 
-test: all unit
+test: all unit docs-check
 	bash tests/run_tests.sh
 
 golden: all
@@ -141,4 +145,4 @@ golden: all
 clean:
 	rm -rf bin
 
-.PHONY: all install uninstall unit test golden clean android-jnilibs lint perf-gate
+.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate

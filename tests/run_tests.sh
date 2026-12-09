@@ -49,6 +49,12 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if alpine_ready; then
+  echo "[0/10] Doctor preflight (Alpine)"
+  "$FP" --doctor -r "$ALPINE_ROOTFS" >/dev/null
+  FP="$FP" FP_ROOTFS_DIR="$ENVROOT" "$ROOT_DIR/scripts/fp-rootfs" run alpine /bin/true
+fi
+
 echo "[1/10] Static no-libc ELF test (getcwd, openat, execve chain)"
 mkdir -p "$TD/sroot/work" "$TD/sroot/tmp" "$TD/sroot/proc" "$TD/sroot/dev"
 cat > "$TD/static.c" << 'EOF'

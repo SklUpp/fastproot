@@ -418,7 +418,127 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
     return n > 0 ? 0 : -1;
 }
 
-/* Parse strict decimal "uid" or "uid:gid"; gid defaults to uid. */
+/* Human-readable preflight.  Reuses the same gate/probe helpers as --probe so
+ * doctor and the real launch cannot disagree about the kernel/runtime state. */
+static int doctor_item(const char *name, int ok, const char *detail, int *fail) {
+    printf("%-18s %-4s %s\n", name, ok ? "ok" : "FAIL", detail ? detail : "");
+    if (!ok) (*fail)++;
+    return ok;
+}
+
+static int doctor_shell_ok(const char *root, const char *guest_path) {
+    char pending[PATH_MAX], resolved[PATH_MAX] = "/";
+    snprintf(pending, sizeof(pending), "%s", guest_path);
+    for (int depth = 0; pending[0] && depth < 16; depth++) {
+        while (pending[0] == '/') memmove(pending, pending + 1, strlen(pending));
+        if (!pending[0]) break;
+        char *slash = strchr(pending, '/');
+        size_t clen = slash ? (size_t)(slash - pending) : strlen(pending);
+        char comp[PATH_MAX], remain[PATH_MAX];
+        snprintf(comp, sizeof(comp), "%.*s", (int)clen, pending);
+        snprintf(remain, sizeof(remain), "%s", slash ? slash + 1 : "");
+
+        if (!strcmp(comp, ".") || !strcmp(comp, "..")) {
+            if (!strcmp(comp, "..")) {
+                if (!resolved[0]) { resolved[0] = '/'; resolved[1] = '\0'; }
+                char *rs = strrchr(resolved, '/');
+                if (rs == resolved) resolved[1] = '\0';
+                else if (rs) *rs = '\0';
+            }
+            if (!slash) break;
+            memmove(pending, remain, strlen(remain) + 1);
+            continue;
+        }
+
+        size_t rl = strlen(resolved);
+        if (rl == 0 || resolved[rl - 1] != '/') {
+            if (rl + 1 >= sizeof(resolved)) return 0;
+            resolved[rl++] = '/';
+            resolved[rl] = '\0';
+        }
+        if (strlen(comp) >= sizeof(resolved) - rl) return 0;
+        snprintf(resolved + rl, sizeof(resolved) - rl, "%s", comp);
+
+        char host[PATH_MAX];
+        struct stat st;
+        snprintf(host, sizeof(host), "%s%s", root, resolved);
+        if (lstat(host, &st) != 0) return 0;
+        if (!S_ISLNK(st.st_mode)) {
+            if (!slash) break; /* final component */
+            memmove(pending, remain, strlen(remain) + 1);
+            continue;
+        }
+
+        char target[PATH_MAX];
+        ssize_t n = readlink(host, target, sizeof(target) - 1);
+        if (n <= 0) return 0;
+        target[n] = '\0';
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", resolved);
+        char *ps = strrchr(parent, '/');
+        if (ps == parent) ps[1] = '\0';
+        else if (ps) *ps = '\0';
+        else parent[0] = '\0';
+        if (target[0] == '/')
+            snprintf(pending, sizeof(pending), "%s%s%s", target,
+                     remain[0] ? "/" : "", remain);
+        else
+            snprintf(pending, sizeof(pending), "%s/%s%s%s", parent, target,
+                     remain[0] ? "/" : "", remain);
+        resolved[0] = '\0';
+    }
+    if (!resolved[0]) return 0;
+    char host[PATH_MAX];
+    struct stat st;
+    snprintf(host, sizeof(host), "%s%s", root, resolved);
+    return lstat(host, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0;
+}
+
+static int doctor_report(FpConfig *cfg) {
+    int fail = 0;
+    char path[PATH_MAX];
+    printf("fastproot doctor: aarch64 %s, ABI %u, page %llu\n",
+           FP_GIT_HASH, (unsigned)FP_LAUNCH_ABI, (unsigned long long)cfg->page_size);
+
+    doctor_item("rootfs", cfg->rootfs[0] && access(cfg->rootfs, R_OK | X_OK) == 0,
+                cfg->rootfs, &fail);
+    const char *shell = "/bin/sh";
+    if (!doctor_shell_ok(cfg->rootfs, shell)) shell = "/usr/bin/sh";
+    snprintf(path, sizeof(path), "%s%s", cfg->rootfs, shell);
+    doctor_item("guest-shell", doctor_shell_ok(cfg->rootfs, shell), path, &fail);
+    snprintf(path, sizeof(path), "%s/etc/os-release", cfg->rootfs);
+    doctor_item("os-release", access(path, R_OK) == 0, path, &fail);
+
+    doctor_item("loader", cfg->loader_path[0] && access(cfg->loader_path, X_OK) == 0,
+                cfg->loader_path[0] ? cfg->loader_path : "(not found)", &fail);
+    if (cfg->use_preload)
+        doctor_item("preload", cfg->preload_path[0] && access(cfg->preload_path, R_OK) == 0,
+                    cfg->preload_path[0] ? cfg->preload_path : "(not found)", &fail);
+    else
+        doctor_item("preload", 1, "disabled", &fail);
+
+    doctor_item("tmp-dir", cfg->tmp_dir[0] && access(cfg->tmp_dir, W_OK | X_OK) == 0,
+                cfg->tmp_dir, &fail);
+    int gate_ok = 0;
+    void *gp = map_gate_page(cfg);
+    if (gp) { gate_ok = 1; munmap(gp, (size_t)cfg->page_size); }
+    doctor_item("gate-page", gate_ok, "seccomp trampoline", &fail);
+
+    char feats[512], stats[96];
+    int feat_ok = probe_measure_features(cfg, feats, sizeof(feats),
+                                         stats, sizeof(stats)) == 0;
+    doctor_item("seccomp-probe", feat_ok, feat_ok ? stats : "loader probe failed", &fail);
+    doctor_item("svc-patch", 1, cfg->svc_patch ? "enabled" : "disabled", &fail);
+    doctor_item("android-compat", 1,
+                cfg->android_compat ? "enabled" : "disabled", &fail);
+    doctor_item("fake-proc-stat", 1,
+                cfg->fake_proc_stat ? "enabled" : "disabled", &fail);
+    if (feat_ok) printf("features: %s\n", feats);
+    printf("result: %s\n", fail ? "FAIL" : "ok");
+    return fail ? 1 : 0;
+}
+
+
 static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
     if (s[0] < '0' || s[0] > '9') return -1;
     char *end = NULL;
@@ -468,6 +588,7 @@ static void usage(FILE *out) {
         "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
         "                             gate_ok, seccomp_ok, tiers {bpf,preload,svc},\n"
         "                             features (loader-measured name=0/1 list)\n"
+        "      --doctor               Human-readable rootfs/runtime preflight and exit\n"
         "  -v, --verbose              Verbose logging\n"
         "  -h, --help                 Show this help\n"
         "      --version              Print version and exit\n");
@@ -501,6 +622,7 @@ int main(int argc, char **argv) {
     int have_rootfs = 0, have_pwd = 0, have_id = 0;
     int have_uname = 0, have_umask = 0;
     int do_probe = 0;
+    int do_doctor = 0;
     int cmd_idx = argc;
 
     for (int i = 1; i < argc; i++) {
@@ -521,6 +643,8 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(arg, "--probe") == 0) {
             do_probe = 1;
+        } else if (strcmp(arg, "--doctor") == 0) {
+            do_doctor = 1;
         } else if (strncmp(arg, "--loader=", 9) == 0) {
             snprintf(cli_loader, sizeof(cli_loader), "%s", arg + 9);
         } else if (strncmp(arg, "--preload=", 10) == 0) {
@@ -754,6 +878,7 @@ int main(int argc, char **argv) {
     if (access(tmp, W_OK | X_OK) != 0) tmp = "/tmp";
     normalize_path(tmp, cfg.tmp_dir, sizeof(cfg.tmp_dir));
 
+    if (do_doctor) return doctor_report(&cfg);
     if (do_probe) {
         void *gp = map_gate_page(&cfg);
         int gate_ok = (gp != NULL);
@@ -924,6 +1049,7 @@ int main(int argc, char **argv) {
         /* __FP_PROBE is launcher-internal: a value inherited from the caller
          * must never turn a real launch into the loader's measurement mode. */
         unsetenv(FP_PROBE_ENV);
+        unsetenv("__FP_MASK");
         char fd_env[32], file_env[PATH_MAX + 16], cwd_env[PATH_MAX + 16];
         char abi_env[16];
         snprintf(fd_env, sizeof(fd_env), "%d", cfd);

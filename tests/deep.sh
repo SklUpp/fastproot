@@ -3,7 +3,7 @@
 # FIFOs, mmap, POSIX locks, signals, rlimits, exec ladders, svc-site cap.
 # Usage: tests/deep.sh [roots...]
 #   full set runs in admin mode (-0 -L); the heavy subset repeats in plain
-#   (no -0/-L) and --no-svc-patch modes for debian-trixie and alpine.
+#   (no -0/-L) and --no-svc-patch modes for every known-libc root.
 STARTDIR=$PWD
 set -u
 cd "$(dirname "$0")" && . ./lib.sh
@@ -392,13 +392,12 @@ run_root() {
     sc_threads; sc_pythreads; sc_deep_path; sc_long_names; sc_many_entries
     sc_fifo; sc_sockets; sc_mmap; sc_locks; sc_signals; sc_rlimit
     sc_exec_ladder; sc_shebang_argv0; sc_svc_cap; sc_fork_chain
-    case "${R##*/}" in
-    debian-trixie | alpine)
+    if [ "$(fp_libc "$R")" != unknown ]; then
         for m in plain nosvc; do
             MODE=$m
             sc_threads; sc_many_entries; sc_exec_ladder; sc_fork_chain
-        done ;;
-    esac
+        done
+    fi
 }
 
 for R in "${ROOTS[@]}"; do

@@ -161,7 +161,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc);
 long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr);
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
-                        int dirfd, int flags);
+                        int dirfd, int flags, uint64_t exec_mask, int has_mask);
 
 /* Binary svc #0 patcher (svc_patch.c) */
 void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint);
