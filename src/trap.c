@@ -1535,14 +1535,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
                                      (char *const *)a2, FP_AT_FDCWD, 0);
         if (er == -FP_EFAULT) {
-            char *const *av = (char *const *)a1;
-            char d[160];
+            /* Registers only: the guest argv array is exactly what the kernel
+             * refused, so dereferencing it here could turn EFAULT into SIGSEGV. */
+            char d[128];
             int n = fp_snprintf(d, sizeof(d),
-                                "fastproot: execve EFAULT a0=%lx a1=%lx [%lx %lx %lx]\n",
-                                (unsigned long)a0, (unsigned long)a1,
-                                (unsigned long)(av && av[0] ? av[0] : 0),
-                                (unsigned long)(av && av[0] && av[1] ? av[1] : 0),
-                                (unsigned long)(av && av[0] && av[1] && av[2] ? av[2] : 0));
+                                "fastproot: execve: EFAULT resolving guest path a0=%lx a1=%lx\n",
+                                (unsigned long)a0, (unsigned long)a1);
             if (n > 0) fp_sc3(FP_NR_write, 2, (long)d, (long)n);
         }
         return er;
