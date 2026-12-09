@@ -682,21 +682,102 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
     return 0;
 }
 
+#ifndef DT_RELRSZ
+#define DT_RELRSZ 35
+#endif
+#ifndef DT_RELR
+#define DT_RELR 36
+#endif
+#ifndef DT_RELRENT
+#define DT_RELRENT 37
+#endif
+#ifndef DT_ANDROID_RELRSZ
+#define DT_ANDROID_RELRSZ 0x6fffe001
+#endif
+#ifndef DT_ANDROID_RELR
+#define DT_ANDROID_RELR 0x6fffe000
+#endif
+#ifndef DT_ANDROID_RELRENT
+#define DT_ANDROID_RELRENT 0x6fffe003
+#endif
+
+/* RELR packs relative relocations: an even word is one address (addend stored
+ * in the slot), an odd word is a bitmap advancing over 63 consecutive slots. */
+static void apply_relr(uintptr_t load_bias, const uint64_t *relr, size_t relrsz,
+                       uint64_t relent) {
+    if (!relr || relrsz == 0 || (relent != 0 && relent != 8)) return;
+    uintptr_t where = 0;
+    for (size_t i = 0; i < relrsz / 8; i++) {
+        uint64_t e = relr[i];
+        if ((e & 1) == 0) {
+            uint64_t *slot = (uint64_t *)(load_bias + e);
+            *slot += load_bias;
+            where = (uintptr_t)e + 8;
+            continue;
+        }
+        for (int k = 1; k < 64; k++) {
+            if ((e >> k) & 1) {
+                uint64_t *slot = (uint64_t *)(load_bias + where + 8 * (uintptr_t)(k - 1));
+                *slot += load_bias;
+            }
+        }
+        where += 8 * 63;
+    }
+}
+
 static void self_relocate(uintptr_t load_bias, const Elf64_Dyn *dyn) {
     const Elf64_Rela *rela = NULL;
     size_t relasz = 0;
+    const uint64_t *relr = NULL;
+    size_t relrsz = 0;
+    uint64_t relent = 0;
     for (size_t i = 0; dyn[i].d_tag != DT_NULL; i++) {
-        if (dyn[i].d_tag == DT_RELA)
+        switch (dyn[i].d_tag) {
+        case DT_RELA:
             rela = (const Elf64_Rela *)(load_bias + dyn[i].d_un.d_ptr);
-        else if (dyn[i].d_tag == DT_RELASZ)
+            break;
+        case DT_RELASZ:
             relasz = dyn[i].d_un.d_val;
+            break;
+        case DT_RELR:
+        case DT_ANDROID_RELR:
+            relr = (const uint64_t *)(load_bias + dyn[i].d_un.d_ptr);
+            break;
+        case DT_RELRSZ:
+        case DT_ANDROID_RELRSZ:
+            relrsz = dyn[i].d_un.d_val;
+            break;
+        case DT_RELRENT:
+        case DT_ANDROID_RELRENT:
+            relent = dyn[i].d_un.d_val;
+            break;
+        }
     }
-    if (!rela || relasz == 0) return;
-    size_t count = relasz / sizeof(Elf64_Rela);
-    for (size_t i = 0; i < count; i++) {
-        if (ELF64_R_TYPE(rela[i].r_info) == R_AARCH64_RELATIVE) {
-            uint64_t *slot = (uint64_t *)(load_bias + rela[i].r_offset);
-            *slot = (uint64_t)(load_bias + rela[i].r_addend);
+    if (rela && relasz) {
+        size_t count = relasz / sizeof(Elf64_Rela);
+        for (size_t i = 0; i < count; i++) {
+            if (ELF64_R_TYPE(rela[i].r_info) == R_AARCH64_RELATIVE) {
+                uint64_t *slot = (uint64_t *)(load_bias + rela[i].r_offset);
+                *slot = (uint64_t)(load_bias + rela[i].r_addend);
+            }
+        }
+    }
+    apply_relr(load_bias, relr, relrsz, relent);
+}
+
+/* Static PIE images carry R_AARCH64_RELATIVE / RELR entries that nothing else
+ * resolves: the kernel does not relocate ET_DYN without an interpreter, and
+ * there is no user-space startup code to do it. Apply them ourselves after
+ * mapping (annotated ET_DYN with PT_INTERP is relocated by ld.so). */
+static void relocate_static_pie(const LoadedElf *elf) {
+    if (elf->has_interp || elf->ehdr_copy.e_type != ET_DYN) return;
+    const Elf64_Ehdr *eh = &elf->ehdr_copy;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)elf->phdr_vaddr;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_DYNAMIC) {
+            self_relocate(elf->load_bias,
+                          (const Elf64_Dyn *)(elf->load_bias + ph[i].p_vaddr));
+            return;
         }
     }
 }
@@ -1019,6 +1100,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         fp_exec_fail("cannot load guest binary", host_target, -map_rc);
     }
 
+    relocate_static_pie(&main_elf);
     uintptr_t entry_pc = main_elf.entry;
     uintptr_t interp_base = 0;
 

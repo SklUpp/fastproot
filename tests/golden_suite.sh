@@ -277,7 +277,10 @@ void _start(void) {
     sc3(94, 13, 0, 0);
 }
 EOF
-clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
+# Force packed relative relocations: the guest argv pointers only survive if
+# the loader applies DT_RELR, and toolchains differ in whether they pack.
+clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker \
+    -Wl,-z,pack-relative-relocs "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
 for mode in "" "--no-svc-patch"; do
   # Keep the status: `out=$(...)` under `set -e` would abort silently.
   if out=$("$FP" -0 -L $mode -r "$TD/root" "${BINDS[@]}" \
