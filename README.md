@@ -145,7 +145,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `-i, --change-id=UID[:GID]` — эмуляция произвольных `UID`/`GID` (`GID` по умолчанию равен `UID`)
 - `-k, --kernel-release=REL` — эмуляция `utsname.release` без отключения vDSO
 - `-L, --link2symlink` — эмуляция hardlink через symlink при `EACCES`/`EPERM` (без флага первая такая ошибка печатает в `stderr` подсказку включить `-L` — `dpkg`/`apt` иначе падают с невнятным `Permission denied`) (через скрытый `.fp.l2s.*` с сохранением данных после `unlink`, прозрачным `lstat`/`stat` (включая `st_nlink=2`), фильтрацией `.fp.l2s.*` в `getdents64` и очисткой на `rmdir`)
-- `useradd`/`groupadd`/`adduser`/`dpkg --configure` с postinst-скриптами работают как в обычном дистрибутиве: Android запрещает `NETLINK_AUDIT` сокеты и настоящие hardlink, поэтому `socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT)` заменяется на route-сокет, а `-L` отдаёт `nlink=2` для эмулированных hardlink (протокол блокировок `shadow`, иначе `useradd: lock file already used`)
+- `useradd`/`groupadd`/`adduser`/`dpkg --configure` с postinst-скриптами работают как в обычном дистрибутиве: Android запрещает `NETLINK_AUDIT` сокеты и настоящие hardlink, поэтому `socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT)` отвечает `EPROTONOSUPPORT` (libaudit/shadow-utils считают, что аудита в ядре нет, и продолжают), а `-L` отдаёт `nlink=2` для эмулированных hardlink (протокол блокировок `shadow`, иначе `useradd: lock file already used`)
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
@@ -154,6 +154,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `FASTPROOT_DEBUG=1` — печатать keyed-диагностику загрузчика в stderr (`fastproot: <key>: ...`); фатальные ключи печатаются всегда
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
 - `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`/`musl`
+- `-b SRC:GUEST:ro` — read-only bind: open на запись, unlink/rename/mkdir/chmod/chown/utimens/truncate/xattr отвечают `EROFS`
 - `--fake-proc-stat=on|off` — синтезировать `/proc/stat`, `/proc/loadavg`, `/proc/uptime` на уровне open/stat/access вместо `EACCES` от Android SELinux для всех гостей (по умолчанию `on`; `off` — поведение ядра)
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
 - `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
