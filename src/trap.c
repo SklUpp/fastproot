@@ -1462,9 +1462,26 @@ static long ro_deny_open(const char *guest, int flags) {
 
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
+#define FP_FD_RO_MAX 4096
+/* 0 unknown, 1 read-only bind, 2 writable. Recorded when we hand out a
+ * descriptor, so a writable alias of the same host path stays writable while
+ * a descriptor opened through the read-only bind stays read-only. */
+static uint8_t g_fd_ro[FP_FD_RO_MAX];
+
+static int fd_ro_get(long fd) {
+    return fd >= 0 && fd < FP_FD_RO_MAX ? g_fd_ro[fd] : 0;
+}
+
+static void fd_ro_set(long fd, int state) {
+    if (fd >= 0 && fd < FP_FD_RO_MAX) g_fd_ro[fd] = (uint8_t)state;
+}
+
 static int fd_guest_ro(long fd, FpScratch *s) {
     if (fd < 0 || !s)
         return 0;
+    int known = fd_ro_get(fd);
+    if (known == 1) return 1;
+    if (known == 2) return 0;
     char link[64];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
@@ -1582,6 +1599,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (r >= 0 && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
+            fd_ro_set((int)r, fd_ro_get((int)a0));
         }
         return r;
     }
@@ -1591,6 +1609,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
+            fd_ro_set((int)r, fd_ro_get((int)a0));
         }
         return r;
     }
@@ -1922,9 +1941,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const char *upath = (const char *)a1;
         int fl = (int)a2;
         long fake = fake_proc_open(upath, fl, s);
-        if (fake >= 0) { res = fake; break; }
+        if (fake >= 0) { fd_ro_set(fake, 2); res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
+            if (res >= 0) fd_ro_set(res, 2);
             break;
         }
         if (!(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
@@ -1948,6 +1968,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 }
                 if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
                     res = open_tail(res, (int)a2, a3, s);
+                    if (res >= 0) fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
                     break;
                 }
             }
@@ -1961,6 +1982,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long ro = ro_deny_open(s->guest1, (int)a2);
         if (ro) { res = ro; break; }
         res = open_epilogue((int)a2, a3, special, s, NULL);
+        if (res >= 0) fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
         break;
     }
     case FP_NR_openat2: {
@@ -1972,10 +1994,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
          * cannot be preserved. Add dirfd-relative translation to support them. */
         if (how->resolve != 0) { res = -FP_ENOSYS; break; }
         long fake = fake_proc_open(upath, (int)how->flags, s);
-        if (fake >= 0) { res = fake; break; }
+        if (fake >= 0) { fd_ro_set(fake, 2); res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
                          (long)how->flags, (long)how->mode);
+            if (res >= 0) fd_ro_set(res, 2);
             break;
         }
         int fl = (int)how->flags;
@@ -1989,6 +2012,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (ro) { res = ro; break; }
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
                             fp_have(FP_FEAT_OPENAT2) ? how : NULL);
+        if (res >= 0) fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
         break;
     }
 
