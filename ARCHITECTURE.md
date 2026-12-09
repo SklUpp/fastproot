@@ -19,16 +19,14 @@ fastproot (CLI-лаунчер)
          │
          ▼
 fastproot-loader (static PIE, -nostdlib, без зависимости от glibc/musl/Bionic)
- ├── Саморелокация .rela.dyn/.relr.dyn (R_AARCH64_RELATIVE) по __ehdr_start
+ ├── Саморелокация .rela.dyn/.relr.dyn (R_AARCH64_RELATIVE) по __ehdr_start;
+     гостевые static-PIE релоцируют себя сами (как `ldconfig`), loader их не трогает
  ├── Мапит страницу-трамплин allow-gate по фиксированному адресу FP_GATE_ADDR (0x4000000000)
  ├── Инициализирует пул scratch-слотов (mmap, lock-free CAS, async-signal-safe)
  ├── Ставит обработчик SIGSYS (SA_SIGINFO | SA_NODEFER | SA_RESTORER)
  ├── Резолвит целевой бинарник: shebang (#!), PATH, ELF + PT_INTERP
  ├── Мапит PT_LOAD-сегменты (с обнулением хвоста BSS до конца страницы) и строит auxv/стек
  ├── Выполняет предстартовый svc-patch по PF_X (и кэширует по NT_GNU_BUILD_ID)
- ├── Применяет `DT_RELA`/`DT_RELR` (+Android-теги) для static-PIE гостя:
-     ядро не релоцирует `ET_DYN` без `PT_INTERP`, а своего startup-кода у
-     `-nostdlib` образа нет
  └── Передаёт управление на _start гостя (PT_INTERP или static entry)
 ```
 

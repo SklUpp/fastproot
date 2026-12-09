@@ -765,23 +765,6 @@ static void self_relocate(uintptr_t load_bias, const Elf64_Dyn *dyn) {
     apply_relr(load_bias, relr, relrsz, relent);
 }
 
-/* Static PIE images carry R_AARCH64_RELATIVE / RELR entries that nothing else
- * resolves: the kernel does not relocate ET_DYN without an interpreter, and
- * there is no user-space startup code to do it. Apply them ourselves after
- * mapping (annotated ET_DYN with PT_INTERP is relocated by ld.so). */
-static void relocate_static_pie(const LoadedElf *elf) {
-    if (elf->has_interp || elf->ehdr_copy.e_type != ET_DYN) return;
-    const Elf64_Ehdr *eh = &elf->ehdr_copy;
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)elf->phdr_vaddr;
-    for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type == PT_DYNAMIC) {
-            self_relocate(elf->load_bias,
-                          (const Elf64_Dyn *)(elf->load_bias + ph[i].p_vaddr));
-            return;
-        }
-    }
-}
-
 /* A launch-config problem must never degrade into a silent 126 or a
  * partially-trusted struct: name the exact invariant that failed. */
 static int cfg_reject(const char *msg) {
@@ -1100,7 +1083,6 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         fp_exec_fail("cannot load guest binary", host_target, -map_rc);
     }
 
-    relocate_static_pie(&main_elf);
     uintptr_t entry_pc = main_elf.entry;
     uintptr_t interp_base = 0;
 
