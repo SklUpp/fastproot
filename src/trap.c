@@ -1157,20 +1157,26 @@ static int proc_resolves_to_host(const char *upath) {
         const FpBind *b = &g_cfg->binds[i];
         size_t glen = fp_strlen(b->guest);
         if (glen > ulen) continue;
-        if (fp_strncmp(b->guest, upath, glen) != 0) continue;
-        if (glen && upath[glen] && upath[glen] != '/') continue;
+        int root_bind = (glen == 1 && b->guest[0] == '/');
+        if (!root_bind && fp_strncmp(b->guest, upath, glen) != 0) continue;
+        if (!root_bind && upath[glen] && upath[glen] != '/') continue;
         if (!best || glen > fp_strlen(best->guest)) best = b;
     }
     char resolved[FP_PATH_MAX];
     if (best) {
+        size_t glen = fp_strlen(best->guest);
         fp_snprintf(resolved, sizeof(resolved), "%s%s", best->host,
-                    best->guest[0] ? upath + fp_strlen(best->guest) : upath);
-    } else if (fp_strcmp(g_cfg->rootfs, "/") == 0) {
-        fp_snprintf(resolved, sizeof(resolved), "%s", upath);
-    } else {
-        fp_snprintf(resolved, sizeof(resolved), "%s%s", g_cfg->rootfs, upath);
+                    (glen == 1 && best->guest[0] == '/') ? upath : upath + glen);
+        return fp_strcmp(resolved, upath) == 0;
     }
-    return fp_strcmp(resolved, upath) == 0;
+    if (fp_strcmp(g_cfg->rootfs, "/") == 0) return 1;
+    fp_snprintf(resolved, sizeof(resolved), "%s%s", g_cfg->rootfs, upath);
+    if (fp_strcmp(resolved, upath) == 0) return 1;
+    /* The compat fallback redirects /proc to the host when the rootfs copy is
+     * absent or denied, which is the Android case this bridge exists for. */
+    struct fp_stat st;
+    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)resolved,
+                  (long)&st, 0) < 0;
 }
 
 static int is_proc_leaf(const char *p) {
@@ -1180,11 +1186,12 @@ static int is_proc_leaf(const char *p) {
 
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!g_cfg->fake_proc_stat || !upath || upath[0] != '/') return -1;
-    if (!proc_resolves_to_host(upath)) return -1;
     int kind = fp_strcmp(upath, "/proc/uptime") == 0 ? 1
              : fp_strcmp(upath, "/proc/loadavg") == 0 ? 2
              : fp_strcmp(upath, "/proc/stat") == 0 ? 3 : 0;
-    if (!kind || (fl & 3) != 0 ||
+    if (!kind) return -1;
+    if (!proc_resolves_to_host(upath)) return -1;
+    if ((fl & 3) != 0 ||
         (fl & (FP_O_CREAT | FP_O_TRUNC | FP_O_TMPFILE | FP_O_PATH)))
         return -1;
     char *b = s->scratch;
@@ -1220,7 +1227,10 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     long w = fp_sc3(FP_NR_write, fd, (long)b, n);
-    fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)tmp, 0600, 0); /* ignore guest umask */
+    /* aarch64 fchmod(2): apply to the open descriptor, so no path is
+     * re-resolved in a shared tmp_dir (and no registry row is needed for a
+     * loader-internal call). */
+    fp_sc3(52, fd, 0600, 0);
     fp_sc1(FP_NR_close, fd);
     if (w != n) { fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0); return -1; }
     long ro = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp, FP_O_RDONLY | cloexec, 0);
@@ -1232,10 +1242,10 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
  * host EACCES when open is synthesized.  Read-only regular file, 0444. */
 static int fake_proc_meta(const char *upath) {
     if (!g_cfg->fake_proc_stat || !upath) return 0;
-    if (upath[0] == '/' && !proc_resolves_to_host(upath)) return 0;
-    return fp_strcmp(upath, "/proc/uptime") == 0 ||
-           fp_strcmp(upath, "/proc/loadavg") == 0 ||
-           fp_strcmp(upath, "/proc/stat") == 0;
+    if (fp_strcmp(upath, "/proc/uptime") != 0 &&
+        fp_strcmp(upath, "/proc/loadavg") != 0 &&
+        fp_strcmp(upath, "/proc/stat") != 0) return 0;
+    return upath[0] == '/' ? proc_resolves_to_host(upath) : 1;
 }
 
 static void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
