@@ -1535,23 +1535,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
                                      (char *const *)a2, FP_AT_FDCWD, 0);
         if (er == -FP_EFAULT) {
-            /* Diagnostic for a CI-only EFAULT: dump the argv words we passed. */
-            char d[96] = "fastproot: execve EFAULT a1=";
-            size_t o = 28;
-            uint64_t v0 = (uint64_t)a0;
-            uint64_t v1 = (uint64_t)a1;
-            for (int k = 7; k >= 0; k--) { int h = (v0 >> (k * 4)) & 15; d[o++] = (char)(h < 10 ? '0' + h : 'a' + h - 10); }
-            d[o++] = ' '; d[o++] = '[';
-            for (int k = 7; k >= 0; k--) { int h = (v1 >> (k * 4)) & 15; d[o++] = (char)(h < 10 ? '0' + h : 'a' + h - 10); }
             char *const *av = (char *const *)a1;
-            for (int i = 0; i < 3 && av && av[i]; i++) {
-                d[o++] = ' '; d[o++] = '0'; d[o++] = 'x';
-                uint64_t w = (uint64_t)av[i];
-                for (int k = 7; k >= 0; k--) { int h = (w >> (k * 4)) & 15; d[o++] = (char)(h < 10 ? '0' + h : 'a' + h - 10); }
-                if (o > 88) break;
-            }
-            d[o++] = '\n';
-            fp_sc3(FP_NR_write, 2, (long)d, (long)o);
+            char d[160];
+            int n = fp_snprintf(d, sizeof(d),
+                                "fastproot: execve EFAULT a0=%lx a1=%lx [%lx %lx %lx]\n",
+                                (unsigned long)a0, (unsigned long)a1,
+                                (unsigned long)(av && av[0] ? av[0] : 0),
+                                (unsigned long)(av && av[0] && av[1] ? av[1] : 0),
+                                (unsigned long)(av && av[0] && av[1] && av[2] ? av[2] : 0));
+            if (n > 0) fp_sc3(FP_NR_write, 2, (long)d, (long)n);
         }
         return er;
     }
