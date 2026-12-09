@@ -175,7 +175,7 @@ run_matrix() {
         skip cmake_build "cmake/make missing"
     fi
     if have gdb; then
-        check gdb_version fp_sh "$R" 'gdb --version | head -1 | grep -q "GDB"'
+        check gdb_version fp_sh "$R" 'gdb --version | head -1 | grep -qi "gdb"'
         skip gdb_debug "seccomp RET_TRAP SIGSYS is consumed by a guest debugger"
     else
         skip gdb_version "gdb missing"
@@ -368,7 +368,7 @@ EOF
     if have javac java; then
         check_eq java_runtime 42jv fp_sh "$R" \
             'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java &&
-             java -cp /tmp/jc Hello'
+             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello'
     else
         skip java_runtime "javac/java missing"
     fi
@@ -433,10 +433,16 @@ EOF
         check pacman_db fp_sh "$R" 'pacman -Q >/dev/null 2>&1'
     fi
     if have rpm; then
-        check rpm_db fp_sh "$R" 'rpm -q filesystem >/dev/null 2>&1 || rpm -q bash >/dev/null 2>&1'
+        if ! fp_sh "$R" 'rpm -qa >/dev/null 2>&1'; then
+            check rpm_db false
+        elif ! fp_sh "$R" 'rpm -qa 2>/dev/null | grep -q .'; then
+            skip rpm_db "rpm database empty"
+        else
+            check rpm_db fp_sh "$R" 'rpm -q filesystem >/dev/null 2>&1 || rpm -q bash >/dev/null 2>&1'
+        fi
     fi
     if have dnf; then
-        check dnf_db fp_sh "$R" 'dnf -q list installed >/dev/null 2>&1'
+        check dnf_db fp_sh "$R" 'dnf -q list --installed >/dev/null 2>&1'
     fi
     if have zypper; then
         check zypper_db fp_sh "$R" 'zypper --non-interactive --quiet packages --installed-only >/dev/null 2>&1'

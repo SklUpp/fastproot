@@ -105,6 +105,7 @@ cmd_install() {
     fi
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] ||
         die "archive is not a rootfs"
+    chmod -R u+rwX "$tmp"
     mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
     if [ -e "$dest" ]; then mv "$dest" "$dest.old.$(date +%s)"; fi
     mv "$tmp" "$dest"

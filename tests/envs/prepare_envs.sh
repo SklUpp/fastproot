@@ -63,7 +63,7 @@ ALP_PKGS="build-base curl wget openssl rsync openssh-client vim file strace proc
 ALP_OPT="clang19 lld cmake ninja-build gdb nodejs npm go rust cargo openjdk17-jdk ruby php83 pkgconf autoconf automake libtool bison flex meson tmux patchelf"
 ARCH_PKGS="base-devel curl wget openssl rsync openssh vim file strace procps-ng util-linux sqlite lua perl git python xz zstd gawk tzdata"
 ARCH_OPT="clang lld cmake ninja gdb nodejs npm go rust jdk-openjdk ruby php pkgconf autoconf automake libtool bison flex meson tmux patchelf"
-FED_PKGS="gcc gcc-c++ make curl wget openssl rsync openssh-clients vim-enhanced file strace procps-ng util-linux sqlite perl git python3 xz zstd gawk tzdata"
+FED_PKGS="gcc gcc-c++ make curl wget openssl rsync openssh-clients vim-enhanced file strace procps-ng util-linux sqlite perl git python3 xz zstd gawk tzdata coreutils diffutils tar gzip"
 FED_OPT="clang lld cmake ninja-build gdb nodejs npm golang rust cargo java-17-openjdk-headless ruby php-cli pkgconf autoconf automake libtool bison flex meson tmux patchelf rpm"
 SUSE_PKGS="gcc gcc-c++ make curl wget openssl rsync openssh-clients vim file strace procps util-linux sqlite3 perl git python3 xz zstd gawk timezone"
 SUSE_OPT="clang lld cmake ninja gdb nodejs npm go rust cargo java-17-openjdk-headless ruby php8-cli pkg-config autoconf automake libtool bison flex meson tmux patchelf"
@@ -171,6 +171,11 @@ extract_root() { # <name> <archive>
     if [ "$fell_back" = 0 ] && [ "${tar_cmd[0]}" = sudo ]; then
         sudo chown -R "$(id -u):$(id -g)" "$tmp" || true
     fi
+    # Some proot-distro archives carry 0500 root-owned directories.  The
+    # runtime fakes uid 0 but host DAC still applies, so package managers
+    # could not create files under /usr.  Give the extracting owner write
+    # access while preserving executable bits.
+    chmod -R u+rwX "$tmp" 2>/dev/null || true
 
     if [ -e "$dest" ]; then
         if [ "$FORCE" = 1 ]; then

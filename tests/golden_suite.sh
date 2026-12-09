@@ -2231,7 +2231,7 @@ EOF
   echo "x" > "$TD/root/work/bench_target"
 
   for m in 0 1 2; do
-    p_out=$(proot -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m")
+    p_out=$(proot -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m" 2>/dev/null || echo "proot-failed")
     f_out=$("$FP" -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m")
     n_out=$("$FP" --no-svc-patch -r "$TD/root" "${BINDS[@]}" -w /work /work/bench "$m")
     printf "  proot: %-26s | fastproot: %-26s | no-svc: %s\n" "$p_out" "$f_out" "$n_out"
