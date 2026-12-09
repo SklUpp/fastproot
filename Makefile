@@ -7,8 +7,26 @@ LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so
+
 PRELOAD_CFLAGS = -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -fno-stack-protector -mno-outline-atomics -mgeneral-regs-only -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables -Iinclude
 PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-z,noexecstack
+# Android/Termux cross build: bionic has no link-time libc on non-Android hosts.
+# ANDROID_SYSROOT = Termux ndk-sysroot (headers + crt*.o), ANDROID_STUBDIR =
+# empty libc.so/libdl.so carrying only SONAMEs, ANDROID_BUILTINS = compiler-rt.
+ANDROID_TARGET ?= aarch64-linux-android28
+ANDROID_STUBDIR ?=
+ANDROID_BUILTINS ?=
+ifneq ($(ANDROID_SYSROOT),)
+ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -isystem $(ANDROID_SYSROOT)/include -fuse-ld=lld
+ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
+LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,--unresolved-symbols=ignore-all -Wl,-z,noexecstack $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
+endif
+ifneq ($(ANDROID_SYSROOT),)
+LOADER_CFLAGS += $(ANDROID_CFLAGS)
+LOADER_LDFLAGS += $(ANDROID_LDFLAGS)
+PRELOAD_CFLAGS += $(ANDROID_CFLAGS)
+PRELOAD_LDFLAGS += $(ANDROID_LDFLAGS)
+endif
 
 all: $(ALL_BINS)
 
@@ -16,7 +34,7 @@ bin:
 	mkdir -p bin
 
 bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h | bin
-	$(CC) $(CFLAGS) src/fastproot.c -o $@
+	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(CFLAGS) src/fastproot.c) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
 bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/trap.c src/nr_policy.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h | bin

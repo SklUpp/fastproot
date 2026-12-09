@@ -133,7 +133,9 @@ tests/run_all.sh                        # всё подряд с единым в
 - `fastproot/bin/libfp_preload.so` — freestanding Tier A `LD_PRELOAD`-библиотека для `glibc` и `musl` (автоматически подключается/снимается `fastproot-loader` по `PT_INTERP`).
 - `fastproot/bin/jnilibs/arm64-v8a/{libfastproot.so,libfastproot_loader.so,libfp_preload.so}` — готовая раскладка для Android APK (`nativeLibraryDir`, без `RUNPATH` на Termux).
 
-CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml) на `ubuntu-24.04-arm` (тег `v*` или ручной запуск) собирает `fastproot-termux-arm64.tar.gz` (`bin/fastproot` + `libexec/fastproot/*`), `fastproot-android-jnilibs-arm64-v8a.zip` (`arm64-v8a/lib*.so`) и `SHA256SUMS.txt`, прогоняет staged `make install` + `--probe` + static-ELF smoke через `--clean-env`, затем прикладывает файлы к GitHub Release.
+CI/релиз: [`.github/workflows/release.yml`](./.github/workflows/release.yml) на `ubuntu-24.04-arm` (тег `v*` или ручной запуск) собирает `fastproot-linux-arm64.tar.gz` (host `glibc`), `fastproot-termux-arm64.tar.gz` (`bin/fastproot` + `libexec/fastproot/*`) и `fastproot-android-jnilibs-arm64-v8a.zip` (`arm64-v8a/lib*.so`), затем прикладывает их вместе с `SHA256SUMS.txt` к GitHub Release.
+
+Android/Termux-артефакты кросс-собираются с `--target=aarch64-linux-android28`: заголовки и `crt*.o` берутся из Termux `ndk-sysroot`, `libc.so`/`libdl.so` — пустые stub-библиотеки с нужным `SONAME`, а символы разрешает `/system/bin/linker64` на устройстве. Актуальные импорты линкуются через `--unresolved-symbols=ignore-all`; итог проверяется `readelf` (bionic `INTERP`, `NEEDED libc.so`, отсутствие `ld-linux`), а отдельный job `user-smoke` запускает опубликованный Linux-архив «как пользователь» из чистого окружения.
 
 ## Опции CLI
 - `-r, --rootfs=PATH` — корень гостевой ФС (по умолчанию `/`)

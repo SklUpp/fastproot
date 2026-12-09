@@ -18,21 +18,41 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang make patchelf zip file
+          sudo apt-get install -y clang lld make patchelf zip file unzip
+
+      - name: Prepare Android/Termux cross toolchain
+        run: |
+          set -euo pipefail
+          # bionic libc is device-only; Termux ndk-sysroot supplies headers and
+          # crt*.o, empty libc.so/libdl.so stubs supply SONAMEs, and bionic's
+          # dynamic linker resolves the imports at runtime.
+          PKG=$(curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages |
+                awk '/^Package: ndk-sysroot$/{p=1;next} p&&/^Filename:/{print $2;exit}')
+          test -n "$PKG"
+          curl -fsSL -o "$RUNNER_TEMP/ndk-sysroot.deb" "https://packages.termux.dev/apt/termux-main/$PKG"
+          mkdir -p "$RUNNER_TEMP/ndk"
+          dpkg-deb -x "$RUNNER_TEMP/ndk-sysroot.deb" "$RUNNER_TEMP/ndk"
+          SYS="$RUNNER_TEMP/ndk/data/data/com.termux/files/usr"
+          test -f "$SYS/include/stdio.h" && test -f "$SYS/lib/crtbegin_dynamic.o"
+          mkdir -p "$RUNNER_TEMP/stub"
+          for l in libc.so libdl.so; do
+            clang --target=aarch64-linux-android28 -shared -nostdlib \
+              -Wl,-soname,$l -Wl,--unresolved-symbols=ignore-all \
+              -x c /dev/null -o "$RUNNER_TEMP/stub/$l"
+          done
+          BUILTINS=$(find "$(clang -print-resource-dir)/lib" -name 'libclang_rt.builtins-aarch64*.a' | head -n1)
+          test -n "$BUILTINS"
+          {
+            echo "ANDROID_SYSROOT=$SYS"
+            echo "ANDROID_STUBDIR=$RUNNER_TEMP/stub"
+            echo "ANDROID_BUILTINS=$BUILTINS"
+          } >> "$GITHUB_ENV"
 
       - name: Build
-        run: make clean && make && make android-jnilibs
+        run: make clean && make
 
       # `make test` targets Termux ($PREFIX, /data/data/...); only run its
       # portable successor here: staged install + preflight + static smoke.
-      - name: Verify jniLibs payload
-        run: |
-          set -euo pipefail
-          ls bin/jnilibs/arm64-v8a/*.so | wc -l | grep -qx 3
-          for f in bin/jnilibs/arm64-v8a/*.so; do
-            file "$f" | grep -q 'ELF 64-bit LSB.*ARM aarch64' || { echo "not aarch64 ELF: $f" >&2; exit 1; }
-          done
-
       - name: Install to staging prefix
         run: make DESTDIR="$PWD/stage" PREFIX=/usr install
 
@@ -60,11 +80,36 @@ jobs:
       - name: Package release artifacts
         run: |
           set -euo pipefail
+          mkdir -p dist/fastproot-linux-arm64/bin
+          mkdir -p dist/fastproot-linux-arm64/libexec/fastproot
+          cp bin/fastproot dist/fastproot-linux-arm64/bin/
+          cp bin/fastproot-loader bin/libfp_preload.so dist/fastproot-linux-arm64/libexec/fastproot/
+          tar -C dist -czf dist/fastproot-linux-arm64.tar.gz fastproot-linux-arm64
+
+          cd dist
+          sha256sum fastproot-linux-arm64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Cross-build Android/Termux payload
+        run: |
+          set -euo pipefail
+          make clean
+          make -j1 CC=clang
+          make CC=clang android-jnilibs
+          readelf -l bin/fastproot | grep -q 'Requesting program interpreter: /system/bin/linker64'
+          readelf -d bin/fastproot | grep -q 'NEEDED.*libc.so'
+          ! readelf -d bin/fastproot | grep -q 'ld-linux'
+          ! readelf -l bin/fastproot-loader | grep -q 'program interpreter'
+          ! readelf -l bin/libfp_preload.so | grep -q 'program interpreter'
+          ! readelf -d bin/libfp_preload.so | grep -q 'ld-linux'
+
+      - name: Package Android/Termux artifacts
+        run: |
+          set -euo pipefail
           mkdir -p dist/termux/fastproot-termux-arm64/bin
           mkdir -p dist/termux/fastproot-termux-arm64/libexec/fastproot
           cp bin/fastproot dist/termux/fastproot-termux-arm64/bin/
-          cp bin/fastproot-loader dist/termux/fastproot-termux-arm64/libexec/fastproot/
-          cp bin/libfp_preload.so dist/termux/fastproot-termux-arm64/libexec/fastproot/
+          cp bin/fastproot-loader bin/libfp_preload.so dist/termux/fastproot-termux-arm64/libexec/fastproot/
           tar -C dist/termux -czf dist/fastproot-termux-arm64.tar.gz fastproot-termux-arm64
 
           mkdir -p dist/jnilibs/arm64-v8a
@@ -72,7 +117,8 @@ jobs:
           (cd dist/jnilibs && zip -r ../fastproot-android-jnilibs-arm64-v8a.zip arm64-v8a)
 
           cd dist
-          sha256sum fastproot-termux-arm64.tar.gz \
+          sha256sum fastproot-linux-arm64.tar.gz \
+                      fastproot-termux-arm64.tar.gz \
                       fastproot-android-jnilibs-arm64-v8a.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -81,6 +127,7 @@ jobs:
         with:
           name: fastproot-arm64
           path: |
+            dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
             dist/SHA256SUMS.txt
@@ -91,6 +138,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
             dist/SHA256SUMS.txt
@@ -121,33 +169,34 @@ jobs:
           set -euo pipefail
           BASE="$RUNNER_TEMP/user"
           mkdir -p "$BASE" "$RUNNER_TEMP/elsewhere" "$RUNNER_TEMP/home" "$RUNNER_TEMP/tmp"
+          tar -C "$BASE" -xzf "$RUNNER_TEMP/artifact/fastproot-linux-arm64.tar.gz"
           tar -C "$BASE" -xzf "$RUNNER_TEMP/artifact/fastproot-termux-arm64.tar.gz"
           unzip -q "$RUNNER_TEMP/artifact/fastproot-android-jnilibs-arm64-v8a.zip" \
               -d "$RUNNER_TEMP/jni"
           test "$(find "$RUNNER_TEMP/jni/arm64-v8a" -name '*.so' | wc -l)" -eq 3
 
+
       - name: Probe from a clean shell outside the checkout
         working-directory: ${{ runner.temp }}/elsewhere
         run: |
           set -euo pipefail
-          FP="$RUNNER_TEMP/user/fastproot-termux-arm64/bin/fastproot"
+          FP="$RUNNER_TEMP/user/fastproot-linux-arm64/bin/fastproot"
           CLEAN=(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home" TMPDIR="$RUNNER_TEMP/tmp")
           file "$FP" | grep -q 'ARM aarch64'
+          readelf -l "$FP" | grep -q 'ld-linux-aarch64' ||
+              { echo "launcher is not a Linux/glibc build" >&2; exit 1; }
           "${CLEAN[@]}" "$FP" --version | grep -q '^fastproot '
           "${CLEAN[@]}" "$FP" --probe > probe.json
           jq -e '.ok and .abi == "aarch64" and .cfg_abi and .gate_ok and .seccomp_ok
                  and (.svc.nrs > 0) and (.svc.cache_gen > 0)
                  and (.features | length > 0)' probe.json >/dev/null
           "${CLEAN[@]}" "$FP" --help | grep -q -- '--clean-env'
-          JNI="$RUNNER_TEMP/jni/arm64-v8a"
-          "${CLEAN[@]}" "$JNI/libfastproot.so" --loader="$JNI/libfastproot_loader.so" \
-              --preload="$JNI/libfp_preload.so" --probe | jq -e '.ok' >/dev/null
 
       - name: Run guests like a user
         working-directory: ${{ runner.temp }}/elsewhere
         run: |
           set -euo pipefail
-          FP="$RUNNER_TEMP/user/fastproot-termux-arm64/bin/fastproot"
+          FP="$RUNNER_TEMP/user/fastproot-linux-arm64/bin/fastproot"
           CLEAN=(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home" TMPDIR="$RUNNER_TEMP/tmp")
           ROOT="$RUNNER_TEMP/rootfs"
           mkdir -p "$ROOT" "$RUNNER_TEMP/bind"
@@ -202,12 +251,34 @@ jobs:
           [ "$rc" = 7 ] && [ "$out" = "USER_OK" ] ||
               { echo "no-svc launch: rc=$rc out='$out'" >&2; exit 1; }
 
-      - name: Install/relocation sanity
+      - name: Android/Termux payload sanity
         run: |
           set -euo pipefail
-          BIN="$RUNNER_TEMP/user/fastproot-termux-arm64/bin/fastproot"
-          LOADER="$RUNNER_TEMP/user/fastproot-termux-arm64/libexec/fastproot/fastproot-loader"
-          readelf -d "$BIN" | grep -q NEEDED && { echo "launcher has dynamic deps" >&2; exit 1; } || true
+          # These run on bionic only, so the runner cannot execute them. Enforce
+          # the ELF contract the APK/Termux loaders rely on instead.
+          T="$RUNNER_TEMP/user/fastproot-termux-arm64"
+          J="$RUNNER_TEMP/jni/arm64-v8a"
+          for f in "$T/bin/fastproot" "$J/libfastproot.so"; do
+            readelf -l "$f" | grep -q 'Requesting program interpreter: /system/bin/linker64' ||
+                { echo "$f: not a bionic executable" >&2; exit 1; }
+            readelf -d "$f" | grep -q 'NEEDED.*libc\.so'
+            ! readelf -d "$f" | grep -q 'ld-linux'
+          done
+          for f in "$T/libexec/fastproot/fastproot-loader" \
+                   "$J/libfastproot_loader.so" "$J/libfp_preload.so"; do
+            ! readelf -l "$f" | grep -q 'program interpreter'
+            ! readelf -d "$f" | grep -q 'ld-linux'
+          done
+          # The published Termux launcher must not carry a glibc NEEDED entry.
+          ! readelf -d "$T/bin/fastproot" | grep -q 'ld-linux-aarch64'
+          sha256sum "$T/bin/fastproot" "$T/libexec/fastproot/fastproot-loader"
+
+      - name: Linux launcher relocation sanity
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/user/fastproot-linux-arm64/bin/fastproot"
+          LOADER="$RUNNER_TEMP/user/fastproot-linux-arm64/libexec/fastproot/fastproot-loader"
+          readelf -l "$BIN" | grep -q 'ld-linux-aarch64'
           readelf -d "$LOADER" | grep -q NEEDED && { echo "loader has dynamic deps" >&2; exit 1; } || true
           sha256sum "$BIN" "$LOADER"
 
