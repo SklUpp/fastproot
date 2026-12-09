@@ -1472,6 +1472,7 @@ static long ro_deny_open(const char *guest, int flags) {
  * by (dev, ino) rather than by fd number or current pathname. */
 static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
 static uint32_t g_ro_ino_n;
+static int g_ro_ino_full;
 
 static int ro_ino_has(long fd) {
     struct fp_stat st;
@@ -1487,10 +1488,17 @@ static void ro_ino_add(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return;
-    uint32_t slot = g_ro_ino_n < FP_RO_INO_MAX ? g_ro_ino_n : g_ro_ino_n % FP_RO_INO_MAX;
-    g_ro_ino[slot].dev = st.st_dev;
-    g_ro_ino[slot].ino = st.st_ino;
-    g_ro_ino_n++;
+    for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
+        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino)
+            return; /* repeated opens of one inode must not evict others */
+    if (g_ro_ino_n < FP_RO_INO_MAX) {
+        g_ro_ino[g_ro_ino_n].dev = st.st_dev;
+        g_ro_ino[g_ro_ino_n].ino = st.st_ino;
+        g_ro_ino_n++;
+    } else {
+        /* Out of slots: stop trusting pathnames for fd metadata entirely. */
+        g_ro_ino_full = 1;
+    }
 }
 
 static int fd_guest_ro(long fd, FpScratch *s) {
@@ -1498,6 +1506,8 @@ static int fd_guest_ro(long fd, FpScratch *s) {
         return 0;
     if (ro_ino_has(fd))
         return 1;
+    if (g_ro_ino_full)
+        return 1; /* fail closed once the inode table overflowed */
     char link[64];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
