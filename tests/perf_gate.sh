@@ -26,6 +26,7 @@ ROOT=${FP_PERF_ROOT:-}
 STARTUP_VERSION_BUDGET_MS=${FP_PERF_VERSION_MS:-${FP_PERF_STARTUP_MS:-400}}
 STARTUP_TRUE_BUDGET_MS=${FP_PERF_TRUE_MS:-${FP_PERF_STARTUP_MS:-600}}
 SYSCALL_BUDGET_NS=${FP_PERF_SYSCALL_NS:-40000}
+P99_BUDGET_NS=${FP_PERF_P99_NS:-$((SYSCALL_BUDGET_NS * 4))}
 RUNS=${FP_PERF_RUNS:-5}
 KREL=${FP_KREL:-6.6.0-fastproot}
 
@@ -178,6 +179,16 @@ static long once(void)
     long r = sc6(57, fd, 0, 0, 0, 0, 0);
     return r == 0 ? 0 : r;
 }
+#define SAMPLES 2000
+static long samples[SAMPLES];
+static void sort(long *v, long n)
+{
+    for (long i = 1; i < n; i++) {
+        long x = v[i], j = i;
+        while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j--; }
+        v[j] = x;
+    }
+}
 void _start(void)
 {
     /* A failed open/close is not a measurement: refuse to report a number. */
@@ -185,10 +196,24 @@ void _start(void)
     for (long i = 0; i < 2000; i++)
         if (once() != 0) die(2);
     long t0 = ts();
-    for (long i = 0; i < 20000; i++)
+    for (long i = 0; i < SAMPLES; i++) {
         if (once() != 0) die(2);
+        samples[i] = ts();
+    }
     long t1 = ts();
-    num((t1 - t0) / 20000);
+    long total = (t1 - t0) / SAMPLES;
+    long prev = t0;
+    for (long i = 0; i < SAMPLES; i++) {
+        long cur = samples[i];
+        samples[i] = cur - prev;
+        prev = cur;
+    }
+    sort(samples, SAMPLES);
+    num(total);
+    put(" p50=");
+    num(samples[SAMPLES / 2]);
+    put(" p99=");
+    num(samples[SAMPLES * 99 / 100]);
     put("\n");
     sc6(94, 0, 0, 0, 0, 0, 0);
     for (;;) {}
@@ -204,6 +229,8 @@ if ! "$CC_BIN" -O2 -fno-builtin -nostdlib -static -fPIE -Wl,-pie \
 fi
 
 best_ns=""
+best_p50=""
+best_p99=""
 for i in $(seq 1 "$RUNS"); do
     rc=0
     out=$(guest -b "$TD" "$TD/bench" 2>/dev/null) || rc=$?
@@ -212,10 +239,13 @@ for i in $(seq 1 "$RUNS"); do
         fail=1
         break
     fi
-    case $out in
+    avg=${out%% *}
+    case $avg in
         '' | *[!0-9]*) continue ;;
     esac
-    if [ -z "$best_ns" ] || [ "$out" -lt "$best_ns" ]; then best_ns=$out; fi
+    p50=$(printf '%s' "$out" | sed -n 's/.*p50=\([0-9][0-9]*\).*/\1/p')
+    p99=$(printf '%s' "$out" | sed -n 's/.*p99=\([0-9][0-9]*\).*/\1/p')
+    if [ -z "$best_ns" ] || [ "$avg" -lt "$best_ns" ]; then best_ns=$avg; best_p50=$p50; best_p99=$p99; fi
 done
 if [ "$fail" -ne 0 ]; then
     :
@@ -224,6 +254,10 @@ elif [ -z "$best_ns" ]; then
     fail=1
 else
     check_budget "openat+close" "$best_ns" "$SYSCALL_BUDGET_NS" " ns/call"
+    if [ -n "$best_p50" ]; then
+        check_budget "openat p50" "$best_p50" "$SYSCALL_BUDGET_NS" " ns"
+        check_budget "openat p99" "$best_p99" "$P99_BUDGET_NS" " ns"
+    fi
 fi
 
 if [ "$fail" -eq 0 ]; then

@@ -52,14 +52,21 @@ android-jnilibs: all
 	cp -f bin/fastproot bin/jnilibs/arm64-v8a/libfastproot.so
 	cp -f bin/fastproot-loader bin/jnilibs/arm64-v8a/libfastproot_loader.so
 	cp -f bin/libfp_preload.so bin/jnilibs/arm64-v8a/libfp_preload.so
+MANDIR = $(DESTDIR)$(PREFIX)/share/man/man1
+BASHCOMPDIR = $(DESTDIR)$(PREFIX)/share/bash-completion/completions
+
 install: all
 	install -d "$(BINDIR)" "$(LIBEXECDIR)"
 	install -m 755 bin/fastproot "$(BINDIR)/fastproot"
 	install -m 755 bin/fastproot-loader "$(LIBEXECDIR)/fastproot-loader"
 	install -m 755 bin/libfp_preload.so "$(LIBEXECDIR)/libfp_preload.so"
+	install -d "$(MANDIR)" "$(BASHCOMPDIR)"
+	install -m 644 contrib/fastproot.1 "$(MANDIR)/fastproot.1"
+	install -m 644 contrib/fastproot.bash "$(BASHCOMPDIR)/fastproot"
 
 uninstall:
 	rm -f "$(BINDIR)/fastproot" "$(LIBEXECDIR)/fastproot-loader" "$(LIBEXECDIR)/libfp_preload.so"
+	rm -f "$(MANDIR)/fastproot.1" "$(BASHCOMPDIR)/fastproot"
 	-rmdir "$(LIBEXECDIR)" 2>/dev/null || true
 
 unit:

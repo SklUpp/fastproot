@@ -140,12 +140,17 @@ static const char *find_env_val(char *const envp[], const char *key) {
 }
 
 static int g_diag_enabled;
+static int g_diag_json;
 static int g_diag_ready;
 
 __attribute__((used)) void fp_diag_init(char *const *envp) {
-    const char *v = NULL;
-    if (envp) v = find_env_val((char *const *)envp, "FASTPROOT_DEBUG");
+    const char *v = NULL, *j = NULL;
+    if (envp) {
+        v = find_env_val((char *const *)envp, "FASTPROOT_DEBUG");
+        j = find_env_val((char *const *)envp, "FASTPROOT_DIAG");
+    }
     g_diag_enabled = v && v[0] && !(v[0] == '0' && v[1] == '\0');
+    g_diag_json = j && fp_strcmp(j, "json") == 0;
     g_diag_ready = 1;
 }
 
@@ -154,9 +159,23 @@ int fp_diag_enabled(void) {
 }
 
 static void diag_write(const char *key, const char *detail) {
-    char line[256];
-    int n = fp_snprintf(line, sizeof(line), "fastproot: %s: %s\n",
-                        key, detail ? detail : "");
+    char line[320];
+    if (g_diag_json) {
+        char esc[192];
+        size_t o = 0;
+        for (const char *p = detail ? detail : ""; *p && o + 2 < sizeof(esc); p++) {
+            if (*p == '"' || *p == '\\') esc[o++] = '\\';
+            esc[o++] = *p;
+        }
+        esc[o] = '\0';
+        fp_snprintf(line, sizeof(line),
+                    "{\"fastproot\":\"diag\",\"key\":\"%s\",\"detail\":\"%s\"}\n",
+                    key, esc);
+    } else {
+        fp_snprintf(line, sizeof(line), "fastproot: %s: %s\n",
+                    key, detail ? detail : "");
+    }
+    int n = (int)fp_strlen(line);
     if (n > 0) fp_sc3(FP_NR_write, 2, (long)line, (long)n);
 }
 

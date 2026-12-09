@@ -24,7 +24,7 @@ aarch64 | arm64) ;;
 esac
 
 CC=${1:-${CC:-cc}}
-CFLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -I$ROOT/include -I$ROOT/tests/unit"
+CFLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter ${UNIT_CFLAGS:-} -I$ROOT/include -I$ROOT/tests/unit"
 
 fail=0
 run_one() {

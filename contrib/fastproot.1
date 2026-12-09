@@ -1,0 +1,75 @@
+.TH FASTPROOT 1 "2026-12-09" "fastproot 0.1.0" "User Commands"
+.SH NAME
+fastproot \- zero-ptrace Linux/Android aarch64 runtime
+.SH SYNOPSIS
+.B fastproot
+[\fIOPTIONS\fR] [\fB--\fR] [\fICOMMAND\fR [\fIARGS\fR...]]
+.SH DESCRIPTION
+.B fastproot
+runs a guest filesystem without \fBptrace\fR: a static-pie loader maps the
+guest, a seccomp filter and a \fIsvc #0\fR patcher translate paths, and a
+freestanding \fBLD_PRELOAD\fR handles glibc and musl guests.
+.SH OPTIONS
+.TP
+.BR \-r ", " \-\-rootfs =PATH
+Guest root directory (default \fB/\fR).
+.TP
+.BR \-b ", " \-\-bind =HOST[:GUEST]
+Bind a host path into the guest.
+.TP
+.BR \-w ", " \-\-pwd =PATH
+Initial guest working directory.
+.TP
+.BR \-0 ", " \-\-root\-id
+Emulate uid/gid 0.
+.TP
+.BR \-i ", " \-\-change\-id =UID[:GID]
+Emulate a uid/gid.
+.TP
+.BR \-k ", " \-\-kernel\-release =REL
+Override the guest \fBuname \-r\fR.
+.TP
+.BR \-L ", " \-\-link2symlink
+Emulate hard links with symlinks when the host returns EACCES/EPERM.
+.TP
+.B \-\-umask=MODE
+Set the guest umask.
+.TP
+.B \-\-clean\-env
+Start the guest with a sanitized environment.
+.TP
+.B \-\-fake\-proc\-stat=on|off
+Synthesize \fI/proc/stat\fR, \fI/proc/loadavg\fR and \fI/proc/uptime\fR
+(default on; needed on Android where SELinux denies them).
+.TP
+.B \-\-diag=json
+Emit keyed runtime diagnostics as JSON lines.
+.TP
+.B \-\-distro=NAME
+Use a proot-distro guest as rootfs.
+.TP
+.B \-\-loader=PATH, \-\-preload=PATH
+Override the loader or preload library.
+.TP
+.B \-\-no\-svc\-patch, \-\-no\-preload, \-\-no\-android\-compat
+Disable the corresponding runtime tier.
+.TP
+.B \-\-probe
+Print one line of preflight JSON and exit.
+.TP
+.B \-\-version, \-\-help
+Print version or help.
+.SH ENVIRONMENT
+.TP
+.B FASTPROOT_DEBUG=1
+Print keyed debug diagnostics (debug keys only).
+.TP
+.B FASTPROOT_DIAG=json
+JSON diagnostic format (normally set by \fB\-\-diag=json\fR).
+.TP
+.B FP_TMP_DIR, PROOT_TMP_DIR, TMPDIR
+Writable directory for runtime caches.
+.SH EXIT STATUS
+The guest's exit status; 126/127 for launch and exec failures.
+.SH SEE ALSO
+.BR proot (1)

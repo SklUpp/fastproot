@@ -52,15 +52,20 @@ jobs:
       - name: Package release artifacts
         run: |
           set -euo pipefail
-          mkdir -p dist/fastproot-linux-arm64/bin
-          mkdir -p dist/fastproot-linux-arm64/libexec/fastproot
+          EPOCH=${SOURCE_DATE_EPOCH:-0}
+          mkdir -p dist/fastproot-linux-arm64/bin dist/fastproot-linux-arm64/libexec/fastproot
           cp bin/fastproot dist/fastproot-linux-arm64/bin/
           cp bin/fastproot-loader bin/libfp_preload.so dist/fastproot-linux-arm64/libexec/fastproot/
-          tar -C dist -czf dist/fastproot-linux-arm64.tar.gz fastproot-linux-arm64
+          strip --strip-all dist/fastproot-linux-arm64/bin/fastproot \
+                          dist/fastproot-linux-arm64/libexec/fastproot/*
+          tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
+              -C dist -cf - fastproot-linux-arm64 | gzip -n > dist/fastproot-linux-arm64.tar.gz
 
-          cd dist
-          sha256sum fastproot-linux-arm64.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+      - name: Cache Termux ndk-sysroot
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ndk
+          key: ndk-sysroot-${{ runner.os }}-v30-aarch64
 
       - name: Prepare Android/Termux cross toolchain
         run: |
@@ -68,13 +73,15 @@ jobs:
           # bionic libc is device-only; Termux ndk-sysroot supplies headers and
           # crt*.o, empty libc.so/libdl.so stubs supply SONAMEs, and bionic's
           # dynamic linker resolves the imports at runtime.
-          PKG=$(curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages |
-                awk '/^Package: ndk-sysroot$/{p=1} p&&/^Filename:/{print $2; p=0}')
-          test -n "$PKG"
-          curl -fsSL -o "$RUNNER_TEMP/ndk-sysroot.deb" "https://packages.termux.dev/apt/termux-main/$PKG"
-          mkdir -p "$RUNNER_TEMP/ndk"
-          dpkg-deb -x "$RUNNER_TEMP/ndk-sysroot.deb" "$RUNNER_TEMP/ndk"
           SYS="$RUNNER_TEMP/ndk/data/data/com.termux/files/usr"
+          if [ ! -f "$SYS/include/stdio.h" ]; then
+            PKG=$(curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages |
+                  awk '/^Package: ndk-sysroot$/{p=1} p&&/^Filename:/{print $2; p=0}')
+            test -n "$PKG"
+            curl -fsSL -o "$RUNNER_TEMP/ndk-sysroot.deb" "https://packages.termux.dev/apt/termux-main/$PKG"
+            mkdir -p "$RUNNER_TEMP/ndk"
+            dpkg-deb -x "$RUNNER_TEMP/ndk-sysroot.deb" "$RUNNER_TEMP/ndk"
+          fi
           test -f "$SYS/include/stdio.h" && test -f "$SYS/lib/crtbegin_dynamic.o"
           mkdir -p "$RUNNER_TEMP/stub"
           for l in libc.so libdl.so; do
@@ -108,19 +115,44 @@ jobs:
           set -euo pipefail
           mkdir -p dist/termux/fastproot-termux-arm64/bin
           mkdir -p dist/termux/fastproot-termux-arm64/libexec/fastproot
+          EPOCH=${SOURCE_DATE_EPOCH:-0}
           cp bin/fastproot dist/termux/fastproot-termux-arm64/bin/
           cp bin/fastproot-loader bin/libfp_preload.so dist/termux/fastproot-termux-arm64/libexec/fastproot/
-          tar -C dist/termux -czf dist/fastproot-termux-arm64.tar.gz fastproot-termux-arm64
+          strip --strip-all dist/termux/fastproot-termux-arm64/bin/fastproot \
+                          dist/termux/fastproot-termux-arm64/libexec/fastproot/*
+          tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
+              -C dist/termux -cf - fastproot-termux-arm64 | gzip -n > dist/fastproot-termux-arm64.tar.gz
 
           mkdir -p dist/jnilibs/arm64-v8a
           cp bin/jnilibs/arm64-v8a/*.so dist/jnilibs/arm64-v8a/
-          (cd dist/jnilibs && zip -r ../fastproot-android-jnilibs-arm64-v8a.zip arm64-v8a)
+          touch -d "@$EPOCH" dist/jnilibs/arm64-v8a/*.so
+          (cd dist/jnilibs && find arm64-v8a -type f | sort | TZ=UTC zip -X -q -@ ../fastproot-android-jnilibs-arm64-v8a.zip)
 
           cd dist
           sha256sum fastproot-linux-arm64.tar.gz \
                       fastproot-termux-arm64.tar.gz \
                       fastproot-android-jnilibs-arm64-v8a.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Sign checksums (optional)
+        if: env.MINISIGN_SECRET_KEY != ''
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y minisign
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/SHA256SUMS.txt \
+                   -x dist/SHA256SUMS.txt.minisig
+          rm -f "$RUNNER_TEMP/minisign.key"
+
+      - name: Upload signature
+        if: hashFiles('dist/SHA256SUMS.txt.minisig') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastproot-signature
+          path: dist/SHA256SUMS.txt.minisig
+          if-no-files-found: error
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -281,6 +313,34 @@ jobs:
           readelf -l "$BIN" | grep -q 'ld-linux-aarch64'
           readelf -d "$LOADER" | grep -q NEEDED && { echo "loader has dynamic deps" >&2; exit 1; } || true
           sha256sum "$BIN" "$LOADER"
+
+  sanitizers:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make
+
+      - name: Build launcher with ASan/UBSan
+        run: make clean && make CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude'
+
+      - name: Unit tests under ASan/UBSan
+        env:
+          UNIT_CFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: bash tests/unit/run.sh clang
+
+      - name: Probe and argument fuzz under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          tests/probe_test.sh
+          tests/fuzz_args.sh --runs 1
 
   guest-tests:
     runs-on: ubuntu-24.04-arm

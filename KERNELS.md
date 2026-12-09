@@ -516,3 +516,26 @@ Android: [16 KB page sizes (AOSP)](https://source.android.com/docs/core/architec
     the next round and, if needed, an exec fallback. Risk: medium for tools that
     use `memfd` + `fexecve`. Test: probe `memfd_create` + `F_ADD_SEALS` +
     `execveat(AT_EMPTY_PATH)` and record the errno on each target device.
+
+## Android seccomp policy matrix (API level)
+
+Measured only on the reference device (kernel 5.4.147, Android 13/API 33);
+other columns are the documented app-seccomp policy, not runtime-verified.
+`fastproot` must keep working when the host answers `ENOSYS`/`EPERM` for any
+listed call; the loader probes each one and only uses the fallback path.
+
+| Syscall | API 28 | API 31 | API 34 | fastproot handling |
+|---|---|---|---|---|
+| `clone3` | ENOSYS | blocked (kernel/app) | blocked | retried as `clone` |
+| `rseq` | ENOSYS | ENOSYS | allowed (kernel 5.10+) | ignored, plain `|=` |
+| `openat2` | ENOSYS | ENOSYS | ENOSYS | re-issued as `openat` |
+| `faccessat2` | ENOSYS | ENOSYS | ENOSYS | re-issued as `faccessat` |
+| `fchmodat2` | ENOSYS | ENOSYS | ENOSYS | re-issued as `fchmodat` |
+| `futex_waitv` | ENOSYS | ENOSYS | ENOSYS | fallback `futex` |
+| `memfd_create` | allowed | allowed | allowed | used by the proc bridge |
+| `fanotify_mark` / `open_tree` / `*_mount` | ENOSYS/EPERM | ENOSYS/EPERM | ENOSYS/EPERM | fail-closed `ENOSYS` |
+| `/proc/{stat,loadavg,uptime}` | SELinux EACCES | EACCES | EACCES | synthesized (`--fake-proc-stat=on`) |
+
+Policy rows marked blocked must never be unblocked by the runtime: the probe
+result is cached in the loader and the fail-closed table answers `ENOSYS`
+without retrying.

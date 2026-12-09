@@ -434,6 +434,7 @@ static void usage(FILE *out) {
         "      --umask=MODE           Set guest initial umask (octal, e.g. 022)\n"
         "\nEnvironment and compatibility:\n"
         "      --clean-env            Start guest with a sanitized environment\n"
+        "      --diag=json            Emit keyed runtime diagnostics as JSON lines\n"
         "      --fake-proc-stat=on|off\n"
         "                             Synthesize /proc/{stat,loadavg,uptime} (default on)\n"
         "      --distro=NAME          Use proot-distro guest NAME for defaults\n"
@@ -477,6 +478,7 @@ int main(int argc, char **argv) {
     char cli_preload[PATH_MAX] = "";
     const char *distro = NULL;
     int clean_env = 0;
+    int diag_json = 0;
     int have_rootfs = 0, have_pwd = 0, have_id = 0;
     int have_uname = 0, have_umask = 0;
     int do_probe = 0;
@@ -595,6 +597,13 @@ int main(int argc, char **argv) {
             b->glen = (uint32_t)strlen(b->guest);
         } else if (strcmp(arg, "--clean-env") == 0) {
             clean_env = 1;
+        } else if (strcmp(arg, "--diag") == 0 || strncmp(arg, "--diag=", 7) == 0) {
+            const char *val = (arg[6] == '=') ? arg + 7 : (++i < argc ? argv[i] : NULL);
+            if (!val || strcmp(val, "json") != 0) {
+                fprintf(stderr, "fastproot: --diag expects json\n");
+                return 2;
+            }
+            diag_json = 1;
         } else if (strcmp(arg, "--fake-proc-stat") == 0 ||
                    strncmp(arg, "--fake-proc-stat=", 17) == 0) {
             const char *val = (arg[16] == '=') ? arg + 17 : (++i < argc ? argv[i] : NULL);
@@ -872,6 +881,7 @@ int main(int argc, char **argv) {
         setenv("FP_CFG_FILE", file_env, 1);
         setenv(FP_ABI_ENV, abi_env, 1);
         setenv("__FP_CWD", cwd_env, 1);
+        if (diag_json) setenv("FASTPROOT_DIAG", "json", 1);
         extern char **environ;
         char *clean_envp[20];
         char envbuf[3 * PATH_MAX + 512];
@@ -893,6 +903,7 @@ int main(int argc, char **argv) {
             FP_EADD("FP_CFG_FILE", cfg.cfg_file);
             FP_EADD(FP_ABI_ENV, abi_env);
             FP_EADD("__FP_CWD", init_cwd);
+            if (diag_json) FP_EADD("FASTPROOT_DIAG", "json");
             FP_EADD("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
             FP_EADD("HOME", (cfg.fake_id0 && cfg.target_uid == 0) ? "/root" : "/");
             const char *term = getenv("TERM");
