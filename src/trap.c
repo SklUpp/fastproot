@@ -50,6 +50,10 @@ static volatile uint32_t g_brk_lock = 0;
 /* Loader records the guest initial argv/envp/auxv before jumping, so the
  * synthesized /proc/self/{cmdline,environ,auxv} describe the guest rather
  * than the launcher the kernel actually exec'd. */
+#define FP_FD_RO_MAX 4096
+static uint8_t g_fd_ro[FP_FD_RO_MAX];
+static uint8_t g_fd_ro_saved[FP_FD_RO_MAX];
+
 uintptr_t fp_guest_argv_addr = 0;
 uintptr_t fp_guest_envp_addr = 0;
 uintptr_t fp_guest_auxv_addr = 0;
@@ -295,6 +299,7 @@ static void vfork_snapshot(FpScratch *vs) {
     fp_virtual_root_get(vs->host1, FP_PATH_MAX);
     fp_cwd_get(vs->guest1, FP_PATH_MAX);
     fp_memcpy(vs->scratch, g_dirfd_safe, sizeof(g_dirfd_safe));
+    fp_memcpy(g_fd_ro_saved, g_fd_ro, sizeof(g_fd_ro));
 }
 
 static void vfork_restore(const FpScratch *vs) {
@@ -308,6 +313,9 @@ static void vfork_restore(const FpScratch *vs) {
     fp_virtual_root_set(vs->host1);
     fp_cwd_set(vs->guest1);
     fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
+    /* The vfork child has a separate descriptor table: discard the identity it
+     * recorded for reused numbers and keep the suspended parent's view. */
+    fp_memcpy(g_fd_ro, g_fd_ro_saved, sizeof(g_fd_ro));
 }
 static int is_clean_single_component(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '/') return 0;
@@ -1469,11 +1477,9 @@ static long ro_deny_open(const char *guest, int flags) {
 
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
-#define FP_FD_RO_MAX 4096
 /* 0 unknown, 1 read-only bind, 2 writable. Recorded when we hand out a
  * descriptor, so a writable alias of the same host path stays writable while
  * a descriptor opened through the read-only bind stays read-only. */
-static uint8_t g_fd_ro[FP_FD_RO_MAX];
 
 static int fd_ro_get(long fd) {
     return fd >= 0 && fd < FP_FD_RO_MAX ? g_fd_ro[fd] : 0;
