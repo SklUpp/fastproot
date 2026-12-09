@@ -1276,6 +1276,56 @@ static void fake_proc_fill_statx(const char *upath, struct fp_statx *sx) {
     sx->stx_ctime.tv_sec = 0;
 }
 
+struct fp_termios {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+};
+
+struct fp_termios2 {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+    uint32_t c_ispeed, c_ospeed;
+};
+
+/* Android SELinux refuses termios2 on an app pty (glibc 2.42 builds isatty on
+ * TCGETS2). Fall back to the termios requests the policy allows; the shared
+ * 36-byte header carries every flag a caller checks. */
+static long ioctl_termios2(long fd, unsigned long req, void *arg) {
+    long r = fp_sc3(FP_NR_ioctl, fd, (long)req, (long)arg);
+    if (r != -FP_EACCES || !arg)
+        return r;
+    if (req == FP_TCGETS2) {
+        struct fp_termios t;
+        long g = fp_sc3(FP_NR_ioctl, fd, (long)FP_TCGETS, (long)&t);
+        if (g < 0)
+            return g;
+        struct fp_termios2 t2;
+        fp_memset(&t2, 0, sizeof(t2));
+        fp_memcpy(&t2, &t, sizeof(t));
+        t2.c_ispeed = t2.c_ospeed = 15; /* B38400 */
+        fp_memcpy(arg, &t2, sizeof(t2));
+        return 0;
+    }
+    unsigned long creq = (req == FP_TCSETS2)  ? FP_TCSETS
+                         : (req == FP_TCSETSW2) ? FP_TCSETSW
+                                                : FP_TCSETSF;
+    struct fp_termios t;
+    fp_memcpy(&t, arg, sizeof(t));
+    return fp_sc3(FP_NR_ioctl, fd, (long)creq, (long)&t);
+}
+
+static long ro_deny(const char *host) {
+    return fp_host_is_ro_bind(host) ? -FP_EROFS : 0;
+}
+
+static long ro_deny_open(const char *host, int flags) {
+    if ((flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC)) == 0)
+        return 0;
+    return ro_deny(host);
+}
+
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     const char *enosys_label = NULL;
@@ -1722,6 +1772,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             const char *bname = NULL;
             if (fp_translate_clean_fd((int)a0, upath, s->host1, s->guest1,
                                       &pfd, &pslot, &bname, s)) {
+                long deny = ro_deny_open(s->host1, (int)fl);
+                if (deny) { fp_fdcache_release(pslot); res = deny; break; }
                 if (pfd > 0 && bname) {
                     res = fp_sc4(FP_NR_openat, pfd, (long)bname, (long)(fl | FP_O_NOFOLLOW), a3);
                     fp_fdcache_release(pslot);
@@ -1745,6 +1797,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)a2, s);
         if (fake2 >= 0) { res = fake2; break; }
+        long ro = ro_deny_open(s->host1, (int)a2);
+        if (ro) { res = ro; break; }
         res = open_epilogue((int)a2, a3, special, s, NULL);
         break;
     }
@@ -1770,6 +1824,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
         if (fake2 >= 0) { res = fake2; break; }
+        long ro = ro_deny_open(s->host1, (int)how->flags);
+        if (ro) { res = ro; break; }
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
                             fp_have(FP_FEAT_OPENAT2) ? how : NULL);
         break;
@@ -2049,6 +2105,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_mkdirat: {
         int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
         if (res == 0) fp_dircache_invalidate();
         break;
@@ -2058,6 +2116,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
         if (res == -FP_ENOTEMPTY && g_cfg->link2symlink && (a2 & FP_AT_REMOVEDIR)) {
             long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
@@ -2107,6 +2167,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_mknodat: {
         int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, a2, a3);
         break;
     }
@@ -2123,6 +2185,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
         fp_strcpy(s->host1, s->xhost1);
         fp_strcpy(s->guest1, s->xguest1);
+        long ro = ro_deny(s->host1);
+        if (!ro) ro = ro_deny(s->host2);
+        if (ro) { res = ro; break; }
         if (nr == FP_NR_renameat2)
             res = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
         else
@@ -2134,6 +2199,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_symlinkat: {
         int rc = fp_translate_path((int)a1, (const char *)a2, 0, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc3(FP_NR_symlinkat, a0, FP_AT_FDCWD, (long)s->host1);
         if (res == 0) fp_dircache_invalidate();
         break;
@@ -2146,6 +2213,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if ((a4 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
             int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
             if (rc < 0) { res = rc; break; }
+            long ro = ro_deny(s->host2);
+            if (ro) { res = ro; break; }
             res = fp_sc5(FP_NR_linkat, a0, a1, FP_AT_FDCWD, (long)s->host2, a4);
             if (res == 0) fp_dircache_invalidate();
             break;
@@ -2159,6 +2228,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         if (rc < 0) { res = rc; break; }
         fp_strcpy(s->host1, s->xhost1);
         fp_strcpy(s->guest1, s->xguest1);
+        long ro = ro_deny(s->host2);
+        if (ro) { res = ro; break; }
         res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
         if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
             /* Android app storage refuses hardlinks across its FUSE/SELinux
@@ -2237,6 +2308,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
             /* Native fchmodat2 also owns the symlink EOPNOTSUPP case. */
             res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1, a2, a3);
@@ -2263,6 +2336,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int follow = !(a4 & FP_AT_SYMLINK_NOFOLLOW);
         int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         if (g_cfg->fake_id0) {
             struct fp_stat st;
             res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
@@ -2282,6 +2357,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
         int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2, a3);
         if (res < 0) {
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
@@ -2292,6 +2369,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_truncate: {
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc2(FP_NR_truncate, (long)s->host1, a1);
         if (res < 0) {
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
@@ -2327,6 +2406,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_lsetxattr: {
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_setxattr, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc5(nr, (long)s->host1, a1, a2, a3, a4);
         if (res < 0) {
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
@@ -2351,6 +2432,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_lremovexattr: {
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_removexattr, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->host1);
+        if (ro) { res = ro; break; }
         res = fp_sc2(nr, (long)s->host1, a1);
         if (res < 0) {
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
@@ -2539,14 +2622,36 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         break;
     }
 
+    case FP_NR_ioctl: {
+        unsigned long req = (unsigned long)a1;
+        void *arg = (void *)a2;
+        if (req == FP_TCGETS2 || req == FP_TCSETS2 ||
+            req == FP_TCSETSW2 || req == FP_TCSETSF2) {
+            res = ioctl_termios2((long)a0, req, arg);
+            break;
+        }
+        if (req == FP_TIOCGSID) {
+            res = fp_sc3(FP_NR_ioctl, a0, a1, a2);
+            if (res == -FP_EACCES && arg) {
+                long sid = fp_sc1(FP_NR_getsid, 0);
+                if (sid < 0) { res = sid; break; }
+                int v = (int)sid;
+                fp_memcpy(arg, &v, sizeof(v));
+                res = 0;
+            }
+            break;
+        }
+        res = fp_sc3(FP_NR_ioctl, a0, a1, a2);
+        break;
+    }
+
     case FP_NR_socket:
-        /* Android denies NETLINK_AUDIT to app uids, so useradd/adduser and any
-         * maintainer script that creates a system user abort with "Cannot open
-         * audit interface". Hand back a route netlink socket: bind/setsockopt
-         * keep working and audit records are simply not logged. */
+        /* Android denies NETLINK_AUDIT to app uids. Report the errno a kernel
+         * without audit support returns, which shadow-utils and libaudit treat
+         * as "no audit" and carry on (EACCES aborts every useradd). */
         if (a0 == FP_AF_NETLINK && (a1 & FP_SOCK_TYPE_MASK) == FP_SOCK_RAW &&
             a2 == FP_NETLINK_AUDIT) {
-            res = fp_sc3(FP_NR_socket, a0, a1, FP_NETLINK_ROUTE);
+            res = -FP_EPROTONOSUPPORT;
             break;
         }
         res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);

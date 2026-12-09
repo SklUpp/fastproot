@@ -58,6 +58,19 @@
 #define FP_NR_ppoll             73
 #define FP_NR_epoll_pwait       22
 #define FP_NR_ioctl             29
+#define FP_NR_getsid            156
+
+/* Android SELinux denies these ioctls on app ptys; emulated from the
+ * termios/TCGETS family the policy allows. */
+#define FP_TCGETS2              0x802C542AU
+#define FP_TCSETS2              0x402C542BU
+#define FP_TCSETSW2             0x402C542CU
+#define FP_TCSETSF2             0x402C542DU
+#define FP_TIOCGSID             0x5429U
+#define FP_TCGETS               0x5401U
+#define FP_TCSETS               0x5402U
+#define FP_TCSETSW              0x5403U
+#define FP_TCSETSF              0x5404U
 #define FP_NR_readlinkat        78
 #define FP_NR_newfstatat        79
 #define FP_NR_fstat             80
@@ -176,6 +189,7 @@
 #define FP_ERANGE       34
 #define FP_ENAMETOOLONG 36
 #define FP_ENOSYS       38
+#define FP_EPROTONOSUPPORT 93
 #define FP_ENOTEMPTY    39
 #define FP_ELOOP        40
 #define FP_EOPNOTSUPP   95

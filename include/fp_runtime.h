@@ -103,6 +103,8 @@ int fp_guest_to_host(const char *guest_path, char *host_out);
 int fp_detranslate_path(const char *host_path, char *guest_out);
 const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz);
 int fp_is_mountpoint(const char *guest_path);
+/* 1 when the host path lives on a bind mounted read-only. */
+int fp_host_is_ro_bind(const char *host_path);
 int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);

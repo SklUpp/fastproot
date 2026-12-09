@@ -235,8 +235,8 @@ guest binary, which is exactly what the Play/NDK warning is about.
   `/proc/stat` and `/proc/loadavg` are reported blocked on the same device
   family; only `/proc/uptime` was re-measured in §7, so treat those two as
   [I] until the probe covers them.
-- `NETLINK_AUDIT` socket: `EACCES` natively. fastproot rewrites it to
-  `NETLINK_ROUTE` (`trap.c:2240-2248`), so `useradd`/maintainer scripts work
+- `NETLINK_AUDIT` socket: `EACCES` natively. fastproot answers
+  `EPROTONOSUPPORT`, so `useradd`/maintainer scripts treat audit as absent
   (measured `netlink_audit_socket ok` in both guests).
 - `/dev/shm`: missing on the host. fastproot synthesizes it via
   `cfg.shm_dir` (`fastproot.c:744-746`); measured `dev_shm ok` in guests.

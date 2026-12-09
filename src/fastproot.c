@@ -196,9 +196,11 @@ static int install_seccomp(const FpConfig *cfg) {
     int early_sendto_insns = 6;
     int early_clone_insns = 8;
     int early_fcntl_insns = 5;
+    int early_ioctl_insns = 8;
     int prctl_insns = 6;
     /* Distance from the first fast_allow insn to ret_allow */
-    int after_fast_to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns;
+    int after_fast_to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns +
+                              early_ioctl_insns + n_traced + prctl_insns;
     if (after_fast_to_allow + n_fast_allow - 1 > 255) {
         fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
         return -1;
@@ -211,8 +213,8 @@ static int install_seccomp(const FpConfig *cfg) {
 
     /* Early sendto check (6 insns): if dest_addr == NULL, allow natively */
     {
-        int to_allow = 1 + early_clone_insns + early_fcntl_insns + n_traced + prctl_insns;
-        int to_gate = early_clone_insns + early_fcntl_insns + n_traced + prctl_insns + 1;
+        int to_allow = 1 + early_clone_insns + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
+        int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_sendto);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
@@ -224,10 +226,10 @@ static int install_seccomp(const FpConfig *cfg) {
      * child_stack == 0, both words) so post-fork/vfork state is isolated.
      * clone() with CLONE_THREAD or any explicit stack stays native. */
     {
-        int to_allow_from_js = 5 + early_fcntl_insns + n_traced + prctl_insns;
-        int to_allow_from_hi = 3 + early_fcntl_insns + n_traced + prctl_insns;
-        int to_allow_from_lo = 1 + early_fcntl_insns + n_traced + prctl_insns;
-        int to_gate = early_fcntl_insns + n_traced + prctl_insns + 1;
+        int to_allow_from_js = 5 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
+        int to_allow_from_hi = 3 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
+        int to_allow_from_lo = 1 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
+        int to_gate = early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_clone);                    /* 0 */
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));     /* 1 */
         bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, (uint8_t)to_allow_from_js, 0, FP_CLONE_THREAD); /* 2 */
@@ -240,12 +242,26 @@ static int install_seccomp(const FpConfig *cfg) {
 
     /* Early fcntl check (5 insns): only trap F_DUPFD / F_DUPFD_CLOEXEC to clear g_dirfd_safe/vdir */
     {
-        int to_allow = n_traced + prctl_insns;
-        int to_gate = n_traced + prctl_insns + 1;
+        int to_allow = early_ioctl_insns + n_traced + prctl_insns;
+        int to_gate = early_ioctl_insns + n_traced + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, FP_NR_fcntl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 2), 0, FP_F_DUPFD);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 1), 0, FP_F_DUPFD_CLOEXEC);
+        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
+    }
+    /* Early ioctl check (8 insns): only the termios2/TIOCGSID requests Android
+     * refuses on app ptys reach the gate; GPU and other ioctls stay native. */
+    {
+        int to_allow = n_traced + prctl_insns;
+        int to_gate = n_traced + prctl_insns + 1;
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_ioctl);
+        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 5), 0, FP_TCGETS2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 4), 0, FP_TCSETS2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 3), 0, FP_TCSETSW2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 2), 0, FP_TCSETSF2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 1), 0, FP_TIOCGSID);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
     for (int i = 0; i < n_traced; i++) {
@@ -425,7 +441,7 @@ static void usage(FILE *out) {
         "Usage: fastproot [options] [--] [command [args...]]\n"
         "\nCore:\n"
         "  -r, --rootfs=PATH          Guest rootfs directory (default /)\n"
-        "  -b, --bind=HOST[:GUEST]    Bind host path into guest\n"
+        "  -b, --bind=HOST[:GUEST[:ro]]  Bind host path into guest (ro = EROFS)\n"
         "  -w, --pwd=PATH             Initial guest working directory (default /)\n"
         "  -0, --root-id              Emulate uid/gid 0\n"
         "  -i, --change-id=UID[:GID]  Emulate uid/gid (gid defaults to uid)\n"
@@ -569,8 +585,33 @@ int main(int argc, char **argv) {
             const char *val = (arg[1] == 'k') ? (++i < argc ? argv[i] : NULL) : arg + 17;
             if (!val) { usage(stderr); return 2; }
             cfg.compat_uname = 1;
+            if (val[0] == '\\') {
+                /* proot-distro passes \sysname\nodename\release\...\; keep
+                 * the release field for uname(2). */
+                char buf[256];
+                snprintf(buf, sizeof(buf), "%s", val);
+                char *comps[8] = {0};
+                int n = 0;
+                char *save = NULL;
+                for (char *tok = strtok_r(buf, "\\", &save); tok && n < 8;
+                     tok = strtok_r(NULL, "\\", &save))
+                    comps[n++] = tok;
+                if (n > 2) val = comps[2];
+            }
             snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", val);
             have_uname = 1;
+        } else if (strcmp(arg, "--kill-on-exit") == 0 ||
+                   strcmp(arg, "--no-kill-on-exit") == 0 ||
+                   strcmp(arg, "--sysvipc") == 0 ||
+                   strcmp(arg, "--no-sysvipc") == 0 ||
+                   strcmp(arg, "--ashmem-memfd") == 0 ||
+                   strcmp(arg, "--shared-tmp") == 0 ||
+                   strcmp(arg, "-p") == 0) {
+            /* Accepted for proot-distro's PD_PROOT_BIN drop-in; the launcher
+             * already reaps its session and does not need these switches. */
+        } else if (strcmp(arg, "-q") == 0) {
+            fprintf(stderr, "fastproot: -q/--qemu is not supported\n");
+            return 2;
         } else if (strcmp(arg, "-b") == 0 || strncmp(arg, "--bind=", 7) == 0) {
             const char *val = (arg[1] == 'b') ? (++i < argc ? argv[i] : NULL) : arg + 7;
             if (!val) { usage(stderr); return 2; }
@@ -591,6 +632,11 @@ int main(int argc, char **argv) {
                 snprintf(graw, sizeof(graw), "%s", val);
             }
             FpBind *b = &cfg.binds[cfg.nbinds++];
+            size_t grawlen = strlen(graw);
+            if (grawlen > 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
+                graw[grawlen - 3] = '\0';
+                b->ro = 1;
+            }
             normalize_path(hraw, b->host, sizeof(b->host));
             normalize_guest_path(graw, b->guest, sizeof(b->guest));
             b->hlen = (uint32_t)strlen(b->host);

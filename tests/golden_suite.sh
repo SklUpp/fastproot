@@ -2016,6 +2016,38 @@ else
   echo "  SKIP: host-info bridge (no Debian rootfs)"
 fi
 
+echo "=== [4c/6] Read-only binds, audit errno, termios2 ==="
+if debian_ready; then
+  RO="$TD/ro"
+  mkdir -p "$RO"
+  echo keep > "$RO/f"
+  out=$("${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/cat /ro/f')
+  [ "$out" = "keep" ] || fail "ro bind: read failed: $out"
+  "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c 'echo x > /ro/g' 2>/dev/null &&
+    fail "ro bind: write succeeded"
+  "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/rm -f /ro/f' 2>/dev/null &&
+    fail "ro bind: unlink succeeded"
+  "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/mkdir /ro/d' 2>/dev/null &&
+    fail "ro bind: mkdir succeeded"
+  pass "ro bind: reads pass, write/unlink/mkdir answer EROFS"
+
+  if [ -x "$DEB_ROOTFS/usr/bin/python3" ]; then
+    audit=$("${HB[@]}" /usr/bin/python3 -c 'import socket
+try: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9)
+except OSError as e: print(e.errno)')
+    [ "$audit" = "93" ] || fail "audit socket errno: $audit (want EPROTONOSUPPORT)"
+    term=$("${HB[@]}" /usr/bin/python3 -c 'import fcntl,os
+m,s=os.openpty(); b=bytearray(44)
+fcntl.ioctl(m,0x802C542A,b,True); print("OK")')
+    [ "$term" = "OK" ] || fail "termios2 ioctl failed: $term"
+    pass "audit socket -> EPROTONOSUPPORT, termios2 ioctl works"
+  else
+    echo "  SKIP: audit/termios2 (no python3 in rootfs)"
+  fi
+else
+  echo "  SKIP: read-only binds (no Debian rootfs)"
+fi
+
 if debian_ready && [ -x "$DEB_ROOTFS/usr/bin/gcc" ]; then
   OR="$TD/origin"
   mkdir -p "$OR/bin" "$OR/lib" "$OR/tmp"

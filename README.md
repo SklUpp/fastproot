@@ -149,6 +149,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
+- `PD_PROOT_BIN=/path/to/fastproot proot-distro login NAME` — drop-in для `proot-distro`: принимаются его флаги (`--kill-on-exit`, `--link2symlink`, `--sysvipc`, `--kernel-release=\Linux\host\rel\...\`, `-L`, `-p`, `--ashmem-memfd`, `--shared-tmp`, `--change-id`, `--rootfs=`, `--cwd=`, `--bind=`); `-q` (чужой ELF) отклоняется явно
 - `--loader=PATH`, `--preload=PATH` — явные пути к загрузчику и preload-библиотеке (плюс `FASTPROOT_LOADER`/`FASTPROOT_PRELOAD`)
 - `FASTPROOT_DEBUG=1` — печатать keyed-диагностику загрузчика в stderr (`fastproot: <key>: ...`); фатальные ключи печатаются всегда
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)

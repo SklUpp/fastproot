@@ -22,7 +22,7 @@
  * Bump FP_LAUNCH_ABI whenever the payload layout or launch semantics change:
  * the loader refuses to consume any config field unless its own constant, the
  * environment value and the header all agree. */
-#define FP_LAUNCH_ABI    2U
+#define FP_LAUNCH_ABI    3U
 #define FP_ABI_ENV       "__FP_ABI"
 #define FP_PROBE_ENV     "__FP_PROBE"
 #define FP_CFG_HDR_MAGIC 0x46504348U /* "FPCH" */
@@ -40,6 +40,7 @@ typedef struct {
     char guest[FP_PATH_MAX];
     uint32_t hlen;
     uint32_t glen;
+    uint32_t ro; /* bind is read-only: mutations answer EROFS */
 } FpBind;
 
 typedef struct {

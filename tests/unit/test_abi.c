@@ -20,6 +20,7 @@ _Static_assert(FP_NR_openat2 == 437, "openat2 nr");
 _Static_assert(FP_NR_faccessat2 == 439, "faccessat2 nr");
 _Static_assert(FP_NR_fchmodat2 == 452, "fchmodat2 nr");
 _Static_assert(FP_NR_getpid == 172, "getpid nr");
+_Static_assert(FP_NR_getsid == 156, "getsid nr");
 
 /* Pinned errnos (UAPI). */
 _Static_assert(FP_ENOENT == 2, "ENOENT");
@@ -28,6 +29,9 @@ _Static_assert(FP_ENOTDIR == 20, "ENOTDIR");
 _Static_assert(FP_ENAMETOOLONG == 36, "ENAMETOOLONG");
 _Static_assert(FP_ELOOP == 40, "ELOOP");
 _Static_assert(FP_ENOSYS == 38, "ENOSYS");
+_Static_assert(FP_EPROTONOSUPPORT == 93, "EPROTONOSUPPORT");
+_Static_assert(FP_TCGETS2 == 0x802C542AU, "TCGETS2 layout");
+_Static_assert(FP_TIOCGSID == 0x5429U, "TIOCGSID");
 
 /* AT flag bits are pairwise disjoint. */
 _Static_assert((FP_AT_SYMLINK_NOFOLLOW & FP_AT_SYMLINK_FOLLOW) == 0,
