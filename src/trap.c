@@ -1473,24 +1473,31 @@ static long ro_deny_open(const char *guest, int flags) {
 static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
 static uint32_t g_ro_ino_n;
 static int g_ro_ino_full;
+static volatile uint32_t g_ro_lock;
 
 static int ro_ino_has(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return 0;
+    while (__atomic_exchange_n(&g_ro_lock, 1U, __ATOMIC_ACQUIRE)) { }
+    int found = g_ro_ino_full;
     for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
-        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino)
-            return 1;
-    return 0;
+        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
+            found = 1;
+            break;
+        }
+    __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
+    return found;
 }
 
 static void ro_ino_add(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return;
+    while (__atomic_exchange_n(&g_ro_lock, 1U, __ATOMIC_ACQUIRE)) { }
     for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
         if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino)
-            return; /* repeated opens of one inode must not evict others */
+            goto out; /* repeated opens of one inode must not evict others */
     if (g_ro_ino_n < FP_RO_INO_MAX) {
         g_ro_ino[g_ro_ino_n].dev = st.st_dev;
         g_ro_ino[g_ro_ino_n].ino = st.st_ino;
@@ -1499,6 +1506,8 @@ static void ro_ino_add(long fd) {
         /* Out of slots: stop trusting pathnames for fd metadata entirely. */
         g_ro_ino_full = 1;
     }
+out:
+    __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
 }
 
 static int fd_guest_ro(long fd, FpScratch *s) {
