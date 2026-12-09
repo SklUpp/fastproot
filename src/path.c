@@ -255,15 +255,15 @@ int fp_is_mountpoint(const char *guest_path) {
     return 0;
 }
 
-int fp_host_is_ro_bind(const char *host_path) {
-    size_t hlen = fp_strlen(host_path);
+int fp_guest_is_ro_bind(const char *guest_path) {
+    size_t glen = fp_strlen(guest_path);
     int best = -1;
     uint32_t best_len = 0;
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
         const FpBind *b = &g_cfg->binds[i];
-        if (b->hlen > best_len && path_is_prefix(b->host, b->hlen, host_path, hlen)) {
+        if (b->glen > best_len && path_is_prefix(b->guest, b->glen, guest_path, glen)) {
             best = (int)i;
-            best_len = b->hlen;
+            best_len = b->glen;
         }
     }
     return best >= 0 && g_cfg->binds[best].ro;

@@ -3,6 +3,13 @@
 #include "fp_limits.h"
 #include "fp_diag.h"
 
+extern uintptr_t fp_guest_argv_addr;
+extern uintptr_t fp_guest_envp_addr;
+extern uintptr_t fp_guest_auxv_addr;
+extern uint32_t fp_guest_argc;
+extern uint32_t fp_guest_envc;
+extern uint32_t fp_guest_auxv_words;
+
 void __clear_cache(void *start, void *end) {
     uintptr_t s = (uintptr_t)start & ~63ULL;
     uintptr_t e = (uintptr_t)end;
@@ -1316,6 +1323,12 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         stk[w++] = new_auxv[i].a_type;
         stk[w++] = new_auxv[i].a_un.a_val;
     }
+    fp_guest_argc = (uint32_t)guest_argc;
+    fp_guest_argv_addr = (uintptr_t)guest_argv;
+    fp_guest_envc = (uint32_t)guest_envc;
+    fp_guest_envp_addr = (uintptr_t)guest_envp;
+    fp_guest_auxv_addr = (uintptr_t)(stk + 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1);
+    fp_guest_auxv_words = (uint32_t)(naux * 2);
 
     /* Update comm name from guest basename */
     const char *bname = fp_strrchr(canon_guest, '/');

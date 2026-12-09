@@ -80,7 +80,7 @@ static void t_unique(void)
             if (table[i].nr == table[j].nr) dup++;
     }
     EXPECT(dup == 0);
-    EXPECT(TABLE_N == 119);
+    EXPECT(TABLE_N == 120);
     ENDCASE();
 }
 
@@ -107,7 +107,7 @@ static void t_traced(void)
         FP_NR_newfstatat, FP_NR_openat, FP_NR_statx, FP_NR_faccessat,
         FP_NR_readlinkat, FP_NR_getcwd, FP_NR_getdents64, FP_NR_mkdirat,
         FP_NR_unlinkat, FP_NR_renameat, FP_NR_renameat2, FP_NR_symlinkat,
-        FP_NR_linkat, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
+        FP_NR_linkat, FP_NR_fchmod, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
         FP_NR_utimensat, FP_NR_chdir, FP_NR_fchdir, FP_NR_chroot,
         FP_NR_execve, FP_NR_execveat, FP_NR_openat2, FP_NR_faccessat2,
         FP_NR_mknodat, FP_NR_truncate, FP_NR_statfs, FP_NR_getxattr,
@@ -138,7 +138,7 @@ static void t_traced(void)
         FP_NR_newfstatat, FP_NR_openat, FP_NR_statx, FP_NR_faccessat,
         FP_NR_readlinkat, FP_NR_getcwd, FP_NR_getdents64, FP_NR_mkdirat,
         FP_NR_unlinkat, FP_NR_renameat, FP_NR_renameat2, FP_NR_symlinkat,
-        FP_NR_linkat, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
+        FP_NR_linkat, FP_NR_fchmod, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
         FP_NR_utimensat, FP_NR_chdir, FP_NR_fchdir, FP_NR_chroot,
         FP_NR_execve, FP_NR_execveat, FP_NR_openat2, FP_NR_faccessat2,
         FP_NR_mknodat, FP_NR_truncate, FP_NR_statfs, FP_NR_getxattr,
@@ -168,10 +168,10 @@ static void t_traced(void)
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0) == 82);
-    EXPECT(count_traced(1, 0) == 83);
-    EXPECT(count_traced(0, 1) == 100);
-    EXPECT(count_traced(1, 1) == 101);
+    EXPECT(count_traced(0, 0) == 83);
+    EXPECT(count_traced(1, 0) == 84);
+    EXPECT(count_traced(0, 1) == 101);
+    EXPECT(count_traced(1, 1) == 102);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
     ENDCASE();

@@ -2017,35 +2017,70 @@ else
 fi
 
 echo "=== [4c/6] Read-only binds, audit errno, termios2 ==="
+PYHOST=$(command -v python3 || true)
+[ -n "$PYHOST" ] || fail "python3 is required for the audit/termios2 probes"
+RO="$TD/ro"
+mkdir -p "$RO"
+echo keep > "$RO/f"
 if debian_ready; then
-  RO="$TD/ro"
-  mkdir -p "$RO"
-  echo keep > "$RO/f"
-  out=$("${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/cat /ro/f')
+  out=$(LC_ALL=C "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/cat /ro/f')
   [ "$out" = "keep" ] || fail "ro bind: read failed: $out"
-  "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c 'echo x > /ro/g' 2>/dev/null &&
-    fail "ro bind: write succeeded"
-  "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/rm -f /ro/f' 2>/dev/null &&
-    fail "ro bind: unlink succeeded"
-  "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c '/bin/mkdir /ro/d' 2>/dev/null &&
-    fail "ro bind: mkdir succeeded"
+  for spec in 'echo x > /ro/g' '/bin/rm -f /ro/f' '/bin/mkdir /ro/d'; do
+    err=$(LC_ALL=C "${HB[@]}" -b "$RO:/ro:ro" /bin/sh -c "$spec" 2>&1 >/dev/null) || true
+    case "$err" in
+      *"Read-only file system"*) ;;
+      *) fail "ro bind: '$spec' did not answer EROFS: $err" ;;
+    esac
+  done
   pass "ro bind: reads pass, write/unlink/mkdir answer EROFS"
+else
+  echo "  SKIP: ro bind path mutations (no Debian rootfs)"
+fi
+# fd-scoped metadata must also see EROFS, through a host binary under rootfs /.
+fdout=$(LC_ALL=C "${FP}" --clean-env -b "$RO:/ro:ro" "$PYHOST" -c '
+import os
+fd = os.open("/ro/f", os.O_RDONLY)
+out = []
+for name, fn in (("fchmod", lambda: os.fchmod(fd, 0o600)),
+                 ("utime", lambda: os.utime(fd))):
+    try:
+        fn(); out.append(name + "=0")
+    except OSError as e:
+        out.append(name + "=" + str(e.errno))
+print(" ".join(out))')
+[ "$fdout" = "fchmod=30 utime=30" ] ||
+  fail "ro bind: fd metadata not EROFS: $fdout"
+pass "ro bind: fchmod/utimensat(fd) answer EROFS"
 
-  if [ -x "$DEB_ROOTFS/usr/bin/python3" ]; then
-    audit=$("${HB[@]}" /usr/bin/python3 -c 'import socket
+audit=$(LC_ALL=C "${FP}" --clean-env "$PYHOST" -c 'import socket
 try: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9)
 except OSError as e: print(e.errno)')
-    [ "$audit" = "93" ] || fail "audit socket errno: $audit (want EPROTONOSUPPORT)"
-    term=$("${HB[@]}" /usr/bin/python3 -c 'import fcntl,os
+[ "$audit" = "93" ] || fail "audit socket errno: $audit (want EPROTONOSUPPORT)"
+term=$(LC_ALL=C "${FP}" --clean-env "$PYHOST" -c 'import fcntl,os
 m,s=os.openpty(); b=bytearray(44)
 fcntl.ioctl(m,0x802C542A,b,True); print("OK")')
-    [ "$term" = "OK" ] || fail "termios2 ioctl failed: $term"
-    pass "audit socket -> EPROTONOSUPPORT, termios2 ioctl works"
-  else
-    echo "  SKIP: audit/termios2 (no python3 in rootfs)"
-  fi
+[ "$term" = "OK" ] || fail "termios2 ioctl failed: $term"
+if "$PYHOST" -c 'import fcntl,os
+m,s=os.openpty(); b=bytearray(44)
+fcntl.ioctl(m,0x802C542A,b,True)' >/dev/null 2>&1; then
+  pass "audit socket -> EPROTONOSUPPORT; termios2 native path also succeeds"
 else
-  echo "  SKIP: read-only binds (no Debian rootfs)"
+  pass "audit socket -> EPROTONOSUPPORT; termios2 fallback exercised (native EACCES)"
+fi
+
+echo "=== [4d] Guest /proc identity ==="
+if debian_ready; then
+  cmd=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/cmdline' | tr '\0' ' ' |
+        sed 's/ *$//')
+  [ "$cmd" = "/bin/cat /proc/self/cmdline" ] ||
+    fail "proc cmdline shows the launcher: $cmd"
+  env=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/environ' | tr '\0' '\n')
+  echo "$env" | grep -q '^HOME=/' || fail "proc environ missing guest HOME: $env"
+  mnt=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/mounts')
+  echo "$mnt" | grep -qF "$DEB_ROOTFS / " || fail "proc mounts missing rootfs: $mnt"
+  pass "proc identity: cmdline/environ/mounts describe the guest"
+else
+  echo "  SKIP: guest /proc identity (no Debian rootfs)"
 fi
 
 if debian_ready && [ -x "$DEB_ROOTFS/usr/bin/gcc" ]; then

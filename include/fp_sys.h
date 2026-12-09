@@ -44,6 +44,7 @@
 #define FP_NR_chdir             49
 #define FP_NR_fchdir            50
 #define FP_NR_chroot            51
+#define FP_NR_fchmod            52
 #define FP_NR_fchmodat          53
 #define FP_NR_fchownat          54
 #define FP_NR_fchown            55
@@ -151,6 +152,7 @@
 #define FP_NR_openat2           437
 #define FP_NR_faccessat2        439
 #define FP_NR_futex             98
+#define FP_NR_process_vm_readv  270
 #define FP_NR_process_vm_writev 271
 #define FP_NR_memfd_create      279
 #define FP_NR_pidfd_open        434

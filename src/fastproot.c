@@ -166,6 +166,9 @@ static int install_seccomp(const FpConfig *cfg) {
     for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
         const FpNrDesc *d = &nr_table[i];
         if (d->tiers & FP_TIER_FAST_ALLOW) {
+            /* ioctl is request-selective: the dedicated block below traps only
+             * the pty requests Android refuses and lets all others through. */
+            if (d->nr == FP_NR_ioctl) continue;
             if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
                 fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
                 return -1;
@@ -596,9 +599,11 @@ int main(int argc, char **argv) {
                 for (char *tok = strtok_r(buf, "\\", &save); tok && n < 8;
                      tok = strtok_r(NULL, "\\", &save))
                     comps[n++] = tok;
-                if (n > 2) val = comps[2];
+                snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s",
+                         n > 2 ? comps[2] : val);
+            } else {
+                snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", val);
             }
-            snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", val);
             have_uname = 1;
         } else if (strcmp(arg, "--kill-on-exit") == 0 ||
                    strcmp(arg, "--no-kill-on-exit") == 0 ||

@@ -88,6 +88,7 @@ typedef struct {
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_linkat, "linkat",                                                \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)            \
+    X(FP_NR_fchmod, "fchmod", FP_TIER_BPF_TRACED, 0)                \
     X(FP_NR_fchmodat, "fchmodat",                                            \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_fchmodat2, "fchmodat2",                                          \
