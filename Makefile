@@ -17,7 +17,7 @@ ANDROID_TARGET ?= aarch64-linux-android28
 ANDROID_STUBDIR ?=
 ANDROID_BUILTINS ?=
 ifneq ($(ANDROID_SYSROOT),)
-ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -isystem $(ANDROID_SYSROOT)/include -isystem $(ANDROID_SYSROOT)/include/aarch64-linux-android -fuse-ld=lld
+ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -nostdinc -isystem $(ANDROID_SYSROOT)/include -isystem $(ANDROID_SYSROOT)/include/aarch64-linux-android -isystem $(shell $(CC) -print-resource-dir)/include -fuse-ld=lld
 ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
 LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,--unresolved-symbols=ignore-all -Wl,-z,noexecstack $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
 endif
