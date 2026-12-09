@@ -1171,6 +1171,7 @@ static int proc_resolves_to_host(const char *upath) {
         if (!(glen == 1 && best->guest[0] == '/')) suffix = upath + glen;
     } else if (fp_strcmp(g_cfg->rootfs, "/") != 0) {
         host = g_cfg->rootfs;
+    } else {
         return 1;
     }
     size_t hlen = fp_strlen(host);
