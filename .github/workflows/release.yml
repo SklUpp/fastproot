@@ -20,34 +20,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld make patchelf zip file unzip
 
-      - name: Prepare Android/Termux cross toolchain
-        run: |
-          set -euo pipefail
-          # bionic libc is device-only; Termux ndk-sysroot supplies headers and
-          # crt*.o, empty libc.so/libdl.so stubs supply SONAMEs, and bionic's
-          # dynamic linker resolves the imports at runtime.
-          PKG=$(curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages |
-                awk '/^Package: ndk-sysroot$/{p=1} p&&/^Filename:/{print $2; p=0}')
-          test -n "$PKG"
-          curl -fsSL -o "$RUNNER_TEMP/ndk-sysroot.deb" "https://packages.termux.dev/apt/termux-main/$PKG"
-          mkdir -p "$RUNNER_TEMP/ndk"
-          dpkg-deb -x "$RUNNER_TEMP/ndk-sysroot.deb" "$RUNNER_TEMP/ndk"
-          SYS="$RUNNER_TEMP/ndk/data/data/com.termux/files/usr"
-          test -f "$SYS/include/stdio.h" && test -f "$SYS/lib/crtbegin_dynamic.o"
-          mkdir -p "$RUNNER_TEMP/stub"
-          for l in libc.so libdl.so; do
-            clang --target=aarch64-linux-android28 -shared -nostdlib \
-              -Wl,-soname,$l -Wl,--unresolved-symbols=ignore-all \
-              -x c /dev/null -o "$RUNNER_TEMP/stub/$l"
-          done
-          BUILTINS=$(find "$(clang -print-resource-dir)/lib" -name 'libclang_rt.builtins-aarch64*.a' | head -n1)
-          test -n "$BUILTINS"
-          {
-            echo "ANDROID_SYSROOT=$SYS"
-            echo "ANDROID_STUBDIR=$RUNNER_TEMP/stub"
-            echo "ANDROID_BUILTINS=$BUILTINS"
-          } >> "$GITHUB_ENV"
-
       - name: Build
         run: make clean && make
 
@@ -89,6 +61,34 @@ jobs:
           cd dist
           sha256sum fastproot-linux-arm64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Prepare Android/Termux cross toolchain
+        run: |
+          set -euo pipefail
+          # bionic libc is device-only; Termux ndk-sysroot supplies headers and
+          # crt*.o, empty libc.so/libdl.so stubs supply SONAMEs, and bionic's
+          # dynamic linker resolves the imports at runtime.
+          PKG=$(curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages |
+                awk '/^Package: ndk-sysroot$/{p=1} p&&/^Filename:/{print $2; p=0}')
+          test -n "$PKG"
+          curl -fsSL -o "$RUNNER_TEMP/ndk-sysroot.deb" "https://packages.termux.dev/apt/termux-main/$PKG"
+          mkdir -p "$RUNNER_TEMP/ndk"
+          dpkg-deb -x "$RUNNER_TEMP/ndk-sysroot.deb" "$RUNNER_TEMP/ndk"
+          SYS="$RUNNER_TEMP/ndk/data/data/com.termux/files/usr"
+          test -f "$SYS/include/stdio.h" && test -f "$SYS/lib/crtbegin_dynamic.o"
+          mkdir -p "$RUNNER_TEMP/stub"
+          for l in libc.so libdl.so; do
+            clang --target=aarch64-linux-android28 -shared -nostdlib \
+              -Wl,-soname,$l -Wl,--unresolved-symbols=ignore-all \
+              -x c /dev/null -o "$RUNNER_TEMP/stub/$l"
+          done
+          BUILTINS=$(find "$(clang -print-resource-dir)/lib" -name 'libclang_rt.builtins-aarch64*.a' | head -n1)
+          test -n "$BUILTINS"
+          {
+            echo "ANDROID_SYSROOT=$SYS"
+            echo "ANDROID_STUBDIR=$RUNNER_TEMP/stub"
+            echo "ANDROID_BUILTINS=$BUILTINS"
+          } >> "$GITHUB_ENV"
 
       - name: Cross-build Android/Termux payload
         run: |
