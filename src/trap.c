@@ -483,12 +483,15 @@ static void vdir_alias(int oldfd, int newfd) {
 
 /* Forget all guest bookkeeping for an fd number that now names a different
  * object (accepted, duplicated or SCM_RIGHTS-received descriptor). */
+static void fd_ro_set(long fd, int state);
+
 static void guest_fd_forget(int fd) {
     if (fd < 0 || fp_in_vfork_child()) return;
     if (fd < FP_DIRFD_SAFE_SZ)
         __atomic_store_n(&g_dirfd_safe[fd], 0, __ATOMIC_RELAXED);
     vdir_clear(fd);
     fp_fdcache_drop_dirfd(fd);
+    fd_ro_set(fd, 0);
 }
 
 /* accept/accept4: rewrite the returned guest sockaddr; the accepted fd is a
@@ -879,6 +882,9 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
  * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
  * vdir registration.  Kept in one place so openat's fast/slow paths and
  * openat2 cannot drift. */
+static long ro_deny(const char *guest);
+static void fd_ro_set(long fd, int state);
+
 static long open_tail(long res, int fl, long mode, FpScratch *s) {
     int is_tmpfile = ((fl & FP_O_TMPFILE) == FP_O_TMPFILE);
     int syn = 0;
@@ -891,6 +897,7 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
         }
     }
     if (res >= 0) {
+        fd_ro_set(res, ro_deny(s->guest1) ? 1 : 2);
         /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
         if (is_tmpfile || fp_in_vfork_child()) return res;
         if (res < FP_DIRFD_SAFE_SZ)
@@ -1555,7 +1562,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             }
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
-        if (r >= 0) {
+        if (r >= 0 && !(a2 & 4 /* CLOSE_RANGE_CLOEXEC: fds stay open */)) {
             unsigned lo = (unsigned)a0, hi = (unsigned)a1;
             if (hi >= FP_FD_RO_MAX) hi = FP_FD_RO_MAX - 1;
             for (unsigned fd = lo; fd <= hi && fd < FP_FD_RO_MAX; fd++)
@@ -1752,10 +1759,6 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     }
 
 
-    case FP_NR_close:
-        fd_ro_set(a0, 0);
-        return fp_sc1(FP_NR_close, a0);
-
     case FP_NR_openat: {
         int dfd = (int)a0;
         const char *upath = (const char *)a1;
@@ -1772,6 +1775,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     if (r < FP_DIRFD_SAFE_SZ)
                         __atomic_store_n(&g_dirfd_safe[r], (fl & FP_O_DIRECTORY) ? 1 : 0, __ATOMIC_RELAXED);
                     vdir_clear((int)r);
+                    /* Single-component open inherits the parent dir's mount. */
+                    fd_ro_set(r, fd_ro_get(dfd));
                 }
                 return r;
             }
@@ -1988,7 +1993,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)a2, s);
-        if (fake2 >= 0) { res = fake2; break; }
+        if (fake2 >= 0) { fd_ro_set(fake2, 2); res = fake2; break; }
         long ro = ro_deny_open(s->guest1, (int)a2);
         if (ro) { res = ro; break; }
         res = open_epilogue((int)a2, a3, special, s, NULL);
@@ -2017,7 +2022,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
-        if (fake2 >= 0) { res = fake2; break; }
+        if (fake2 >= 0) { fd_ro_set(fake2, 2); res = fake2; break; }
         long ro = ro_deny_open(s->guest1, (int)how->flags);
         if (ro) { res = ro; break; }
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
