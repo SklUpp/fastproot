@@ -46,7 +46,7 @@ static const struct fp_feat_args g_feat_args[FP_FEAT_COUNT] = {
 static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
 
 /* The probe/dump loops pair registry order with the FP_FEAT_* numbering. */
-#define FP_COUNT_FEAT(nr, name, tiers, path_args, enosys) \
+#define FP_COUNT_FEAT(nr, name, tiers, enosys) \
     + (((tiers) & FP_TIER_FEATURE_PROBE) ? 1 : 0)
 enum { FP_FEATURE_TABLE_COUNT = 0 FP_NR_TABLE(FP_COUNT_FEAT) };
 #undef FP_COUNT_FEAT
