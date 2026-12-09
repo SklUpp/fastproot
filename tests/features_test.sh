@@ -40,7 +40,7 @@ cp "$TD/probe" "$TD/root/probe"
 # Policy nrs are fail-closed by design: the loader reports them unavailable even
 # when the host supports them, so exclude them from native parity and assert
 # their ENOSYS behavior separately below.
-POLICY_NRS='landlock_create_ruleset|landlock_add_rule|landlock_restrict_self|memfd_secret|map_shadow_stack|statmount|listmount'
+POLICY_NRS='landlock_create_ruleset|landlock_add_rule|landlock_restrict_self|memfd_secret|map_shadow_stack|statmount|listmount|fanotify_mark'
 norm() { printf '%s\n' "$1" | tr ' ' '\n' | grep -v '^$' |
          grep -vE "^(${POLICY_NRS})=[01]$" | sort; }
 keys() { printf '%s\n' "${1#fastproot: features }" | tr ' ' '\n' |
@@ -110,6 +110,7 @@ void _start(void) {
     one("map_shadow_stack", 453, 0, 0, 0);
     one("statmount", 457, 0, 0, 0);
     one("listmount", 458, 0, 0, 0);
+    one("fanotify_mark", 301, -1, 0, 0);
     sc(64, 1, (long)b, n);
     sc(94, 0, 0, 0);
     for (;;) {}
@@ -123,9 +124,9 @@ CEOF
 for mode in "" "--no-svc-patch"; do
     out=$("$FP" --clean-env ${mode:+"$mode"} -0 -k 6.6.0-fastproot \
           -r "$TD/root" /policy 2>/dev/null) || fail "policy probe failed ($mode)"
-    [ "$(printf '%s\n' "$out" | wc -l)" -eq 7 ] ||
+    [ "$(printf '%s\n' "$out" | wc -l)" -eq 8 ] ||
         fail "policy probe output ($mode): '$out'"
-    [ "$(printf '%s\n' "$out" | grep -c '=-38$')" -eq 7 ] ||
+    [ "$(printf '%s\n' "$out" | grep -c '=-38$')" -eq 8 ] ||
         fail "policy nrs not ENOSYS with ${mode:-svc-patch}: '$out'"
 done
 
@@ -237,4 +238,4 @@ check_statx "fallback" "$fallback"
 grep -q 'features .*statx=0' "$fallback_err" ||
     fail "forced-fallback run did not measure statx=0"
 
-echo "features_test: PASS (17 features match native probe; 7 policy nrs ENOSYS; statx fallback flags)"
+echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx fallback flags)"

@@ -183,7 +183,8 @@ typedef struct {
       FP_TIER_BPF_TRACED, 0)                                        \
     X(FP_NR_unshare, "unshare", FP_TIER_BPF_TRACED, 0)                    \
     X(FP_NR_setns, "setns", FP_TIER_BPF_TRACED, 0)                        \
-    X(FP_NR_fanotify_mark, "fanotify_mark", FP_TIER_BPF_TRACED, 0)        \
+    X(FP_NR_fanotify_mark, "fanotify_mark",                                  \
+      FP_TIER_BPF_TRACED | FP_TIER_ENOSYS, "fanotify_mark")                  \
     /* Fail-closed policy: trapped everywhere and answered with ENOSYS. */   \
     X(FP_NR_landlock_create_ruleset, "landlock_create_ruleset",              \
       FP_TIER_BPF_TRACED | FP_TIER_ENOSYS | FP_TIER_FEATURE_PROBE,        \

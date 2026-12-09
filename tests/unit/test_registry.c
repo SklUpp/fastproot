@@ -220,6 +220,7 @@ static void t_enosys(void)
         FP_NR_landlock_create_ruleset, FP_NR_landlock_add_rule,
         FP_NR_landlock_restrict_self, FP_NR_memfd_secret,
         FP_NR_map_shadow_stack, FP_NR_statmount, FP_NR_listmount,
+        FP_NR_fanotify_mark,
     };
     check_plain_set("enosys", exp, sizeof(exp) / sizeof(exp[0]),
                     FP_TIER_ENOSYS);
@@ -234,7 +235,7 @@ static void t_enosys(void)
             EXPECT(d->enosys == 0);
         }
     }
-    EXPECT(labeled == 7);
+    EXPECT(labeled == 8);
     ENDCASE();
 }
 
@@ -311,6 +312,7 @@ static void t_enosys_bitmap(void)
         FP_NR_landlock_create_ruleset, FP_NR_landlock_add_rule,
         FP_NR_landlock_restrict_self, FP_NR_memfd_secret,
         FP_NR_map_shadow_stack, FP_NR_statmount, FP_NR_listmount,
+        FP_NR_fanotify_mark,
     };
     uint32_t bits[FP_NR_BITMAP_WORDS] = {0};
     for (size_t i = 0; i < TABLE_N; i++)
@@ -319,7 +321,7 @@ static void t_enosys_bitmap(void)
     int set = 0;
     for (size_t w = 0; w < FP_NR_BITMAP_WORDS; w++)
         set += __builtin_popcount(bits[w]);
-    EXPECT(set == 7);
+    EXPECT(set == 8);
     for (size_t i = 0; i < sizeof(exp) / sizeof(exp[0]); i++)
         EXPECT(fp_nr_bitmap_test(bits, (unsigned)exp[i]) == 1);
     /* Hot path: ordinary translated syscalls must miss without a row scan. */
@@ -351,6 +353,7 @@ static void t_bitmap_threads(void)
         FP_NR_landlock_create_ruleset, FP_NR_landlock_add_rule,
         FP_NR_landlock_restrict_self, FP_NR_memfd_secret,
         FP_NR_map_shadow_stack, FP_NR_statmount, FP_NR_listmount,
+        FP_NR_fanotify_mark,
     };
     memset(g_stress_bits, 0, sizeof(g_stress_bits));
     EXPECT(pthread_barrier_init(&g_stress_barrier, 0, 8) == 0);
@@ -366,7 +369,7 @@ static void t_bitmap_threads(void)
     for (unsigned w = 0; w < FP_NR_BITMAP_WORDS; w++)
         set += __builtin_popcount(g_stress_bits[w]);
     /* A plain |= builder can lose one of these under the barrier race. */
-    EXPECT(set == 7);
+    EXPECT(set == 8);
     for (size_t i = 0; i < sizeof(exp) / sizeof(exp[0]); i++)
         EXPECT(fp_nr_bitmap_test(g_stress_bits, (unsigned)exp[i]) == 1);
     EXPECT(fp_nr_bitmap_test(g_stress_bits, (unsigned)FP_NR_openat) == 0);
