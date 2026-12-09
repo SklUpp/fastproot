@@ -40,7 +40,7 @@ static void svc_stats_write(void) {
                         g_cache_hits, g_cache_misses, g_cache_evictions);
     if (n <= 0) return;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)path,
-                     FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC | FP_O_CLOEXEC, 0644);
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0644);
     if (fd < 0) return;
     fp_sc3(FP_NR_write, fd, (long)buf, n);
     fp_sc1(FP_NR_close, fd);
@@ -54,7 +54,8 @@ typedef struct {
 static void svc_cache_evict(void) {
     static unsigned writes;
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
-    if ((++writes & 15U) != 0U) return;
+    writes++;
+    if (writes != 1U && (writes & 15U) != 0U) return;
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (dfd < 0) return;
@@ -86,8 +87,7 @@ static void svc_cache_evict(void) {
             off += de->d_reclen;
         }
     }
-    fp_sc1(FP_NR_close, dfd);
-    if (nent <= FP_SVC_CACHE_MAX_FILES) return;
+    if (nent <= FP_SVC_CACHE_MAX_FILES) { fp_sc1(FP_NR_close, dfd); return; }
     /* Oldest-first insertion sort; eviction runs rarely and n stays small. */
     for (size_t i = 1; i < nent; i++) {
         FpSvcCacheEnt v = ents[i];
@@ -100,9 +100,10 @@ static void svc_cache_evict(void) {
     }
     size_t drop = nent - FP_SVC_CACHE_MAX_FILES;
     for (size_t i = 0; i < drop; i++) {
-        if (fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)ents[i].name, 0) == 0)
+        if (fp_sc3(FP_NR_unlinkat, dfd, (long)ents[i].name, 0) == 0)
             g_cache_evictions++;
     }
+    fp_sc1(FP_NR_close, dfd);
     svc_stats_write();
 }
 

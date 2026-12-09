@@ -1147,8 +1147,19 @@ static void enosys_warn(long nr, const char *label) {
  * app uids and the path map keeps them at the host /proc, so every guest tier
  * (static, bionic, glibc/musl) would see EACCES.  Serving a memfd here covers
  * all of them; --fake-proc-stat=off restores the kernel behavior. */
+static int proc_path_has_exact_bind(const char *upath) {
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (fp_strcmp(b->guest, upath) == 0 &&
+            fp_strcmp(b->host, b->guest) != 0)
+            return 1;
+    }
+    return 0;
+}
+
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!g_cfg->fake_proc_stat || !upath || upath[0] != '/') return -1;
+    if (proc_path_has_exact_bind(upath)) return -1;
     int kind = fp_strcmp(upath, "/proc/uptime") == 0 ? 1
              : fp_strcmp(upath, "/proc/loadavg") == 0 ? 2
              : fp_strcmp(upath, "/proc/stat") == 0 ? 3 : 0;
@@ -1174,21 +1185,28 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
                         "processes 0\nprocs_running 1\nprocs_blocked 0\n", btime);
     }
     if (n <= 0) return -1;
-    long fd = fp_sc3(FP_NR_memfd_create, (long)"fastproot-proc", 1, 0);
+    /* Android SELinux denies opening /proc/self/fd, so a memfd cannot be
+     * reopened read-only.  Use a named scratch file in tmp_dir instead: it
+     * gives an exact O_RDONLY descriptor, honours O_CLOEXEC, and is unlinked
+     * immediately after the reopen (the fd keeps it alive). */
+    int cloexec = (fl & FP_O_CLOEXEC) ? FP_O_CLOEXEC : 0;
+    char tmp[FP_PATH_MAX];
+    long pid = fp_sc0(FP_NR_getpid);
+    struct fp_timespec m = {0, 0};
+    fp_sc3(FP_NR_clock_gettime, 1, (long)&m, 0);
+    fp_snprintf(tmp, sizeof(tmp), "%s/.fp-proc-%ld-%ld", g_cfg->tmp_dir, pid, m.tv_nsec);
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     long w = fp_sc3(FP_NR_write, fd, (long)b, n);
-    fp_sc3(FP_NR_lseek, fd, 0, 0);
-    if (w != n) {
-        fp_sc1(FP_NR_close, fd);
-        return -1;
-    }
-    return fd;
+    fp_sc1(FP_NR_close, fd);
 }
 
 /* Metadata for the same three paths: stat/statx/access must not expose the
  * host EACCES when open is synthesized.  Read-only regular file, 0444. */
 static int fake_proc_meta(const char *upath) {
     if (!g_cfg->fake_proc_stat || !upath) return 0;
+    if (upath[0] == '/' && proc_path_has_exact_bind(upath)) return 0;
     return fp_strcmp(upath, "/proc/uptime") == 0 ||
            fp_strcmp(upath, "/proc/loadavg") == 0 ||
            fp_strcmp(upath, "/proc/stat") == 0;
@@ -1681,6 +1699,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
+        long fake2 = fake_proc_open(s->guest1, (int)a2, s);
+        if (fake2 >= 0) { res = fake2; break; }
         res = open_epilogue((int)a2, a3, special, s, NULL);
         break;
     }
@@ -1704,6 +1724,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
+        long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
+        if (fake2 >= 0) { res = fake2; break; }
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
                             fp_have(FP_FEAT_OPENAT2) ? how : NULL);
         break;
@@ -1899,6 +1921,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path((int)a0, upath, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
+        if (fake_proc_meta(s->guest1)) {
+            res = ((int)a2 & 2) ? -FP_EACCES : 0;
+            break;
+        }
         if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
             android_compat_host_override(s->guest1, s->host2)) {
             res = access_host(use2, s->host2, a2, a3);

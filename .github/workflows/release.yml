@@ -176,6 +176,13 @@ jobs:
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
 
+      - name: Attach signature to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') && hashFiles('dist/SHA256SUMS.txt.minisig') != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/SHA256SUMS.txt.minisig
+          fail_on_unmatched_files: true
+
   user-smoke:
     # Fresh-user acceptance: nothing from the checkout, only the published
     # artifacts and the commands from the README.
@@ -327,6 +334,14 @@ jobs:
       - name: Build launcher with ASan/UBSan
         run: make clean && make CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude'
 
+      - name: Fetch Alpine minirootfs
+        run: |
+          curl -fsSL -o /tmp/alpine.tar.gz \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz
+          mkdir -p "$RUNNER_TEMP/envs/roots/alpine"
+          sudo tar -xzf /tmp/alpine.tar.gz -C "$RUNNER_TEMP/envs/roots/alpine"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/envs/roots"
+
       - name: Unit tests under ASan/UBSan
         env:
           UNIT_CFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -336,11 +351,14 @@ jobs:
 
       - name: Probe and argument fuzz under sanitizers
         env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          TMPDIR: ${{ runner.temp }}
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
         run: |
           tests/probe_test.sh
           tests/fuzz_args.sh --runs 1
+          tests/fuzz_path.sh --seed 1 --cases 200 --runs 1
 
   guest-tests:
     runs-on: ubuntu-24.04-arm

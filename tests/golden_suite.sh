@@ -2000,7 +2000,9 @@ if debian_ready; then
   # EACCES on Android (SELinux) where this bridge exists.
   if cat /proc/stat >/dev/null 2>&1; then
     off=$("${HB[@]}" --fake-proc-stat=off /bin/cat /proc/uptime)
-    [ -n "$off" ] || fail "host-info: off lost native /proc/uptime"
+    native=$(cat /proc/uptime)
+    [ "$off" = "$native" ] ||
+      fail "host-info: off differs from native /proc/uptime: '$off' vs '$native'"
     pass "host-info bridge: --fake-proc-stat=off uses the kernel"
   else
     "${HB[@]}" --fake-proc-stat=off /bin/cat /proc/stat >/dev/null 2>&1 &&

@@ -163,9 +163,16 @@ static void diag_write(const char *key, const char *detail) {
     if (g_diag_json) {
         char esc[192];
         size_t o = 0;
-        for (const char *p = detail ? detail : ""; *p && o + 2 < sizeof(esc); p++) {
-            if (*p == '"' || *p == '\\') esc[o++] = '\\';
-            esc[o++] = *p;
+        for (const char *p = detail ? detail : ""; *p && o + 8 < sizeof(esc); p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c == '"' || c == '\\') esc[o++] = '\\';
+            if (c < 0x20) {
+                static const char hex[] = "0123456789abcdef";
+                esc[o++] = '\\'; esc[o++] = 'u'; esc[o++] = '0'; esc[o++] = '0';
+                esc[o++] = hex[c >> 4]; esc[o++] = hex[c & 15];
+                continue;
+            }
+            esc[o++] = (char)c;
         }
         esc[o] = '\0';
         fp_snprintf(line, sizeof(line),

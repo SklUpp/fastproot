@@ -27,13 +27,13 @@ else
 fi
 
 echo "== host-info bridge =="
-got=$("$FP" --clean-env /system/bin/sh -c 'cat /proc/loadavg' 2>&1) ||
+got=$("$FP" --clean-env /system/bin/sh -c '/system/bin/cat /proc/loadavg' 2>&1) ||
     bad "guest /proc/loadavg read failed: $got"
 case $got in
     0.00\ 0.00\ 0.00\ 1/*) ok "/proc/loadavg synthesized" ;;
     *) bad "unexpected /proc/loadavg: $got" ;;
 esac
-got=$("$FP" --clean-env /system/bin/sh -c 'cat /proc/uptime' 2>&1) ||
+got=$("$FP" --clean-env /system/bin/sh -c '/system/bin/cat /proc/uptime' 2>&1) ||
     bad "guest /proc/uptime read failed: $got"
 case $got in
     *.00\ 0.00) ok "/proc/uptime synthesized" ;;

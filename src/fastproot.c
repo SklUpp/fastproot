@@ -722,7 +722,9 @@ int main(int argc, char **argv) {
         unsigned chits = 0, cmisses = 0, cevict = 0, cfiles = 0;
         char stpath[PATH_MAX + 32];
         snprintf(stpath, sizeof(stpath), "%s/.fp-svc-stats", cfg.tmp_dir);
-        FILE *sf = fopen(stpath, "r");
+        int sfd = open(stpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        FILE *sf = sfd >= 0 ? fdopen(sfd, "r") : NULL;
+        if (!sf && sfd >= 0) close(sfd);
         if (sf) {
             if (fscanf(sf, "%u %u %u", &chits, &cmisses, &cevict) != 3)
                 chits = cmisses = cevict = 0;
