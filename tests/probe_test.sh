@@ -118,6 +118,9 @@ has '"seccomp_ok":'
 printf '%s\n' "$out" |
     grep -Eq '"tiers":\{"bpf":[01],"preload":[01],"svc":[01]\}' ||
     fail "malformed tiers object: $out"
+printf '%s\n' "$out" |
+    grep -Eq '"svc":\{"nrs":[1-9][0-9]*,"cache_gen":[1-9][0-9]*\}' ||
+    fail "malformed svc metrics: $out"
 
 feats=${out#*\"features\":\"}
 feats=${feats%%\"*}
@@ -166,7 +169,7 @@ expect_reject "truncated config" "truncated" \
 env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/valid.bin" __FP_PROBE=1 \
     "$LOADER" >"$TD/file.out" 2>"$TD/file.err" ||
     fail "FP_CFG_FILE fallback rejected a valid payload: $(cat "$TD/file.err")"
-direct=$(cat "$TD/file.out")
+direct=$(head -n 1 "$TD/file.out")
 [ -n "$direct" ] || fail "FP_CFG_FILE probe printed no feature table"
 bad=$(printf '%s\n' "$direct" | tr ' ' '\n' |
       grep -vE '^[a-z_][a-z0-9_]*=[01]$' || true)
@@ -222,4 +225,4 @@ else
     note "SKIP inherited __FP_PROBE launch test (no /bin/sh or /system/bin/sh)"
 fi
 
-echo "probe_test: PASS (probe JSON shape, $exp features, ABI mismatch rejection, file fallback)"
+echo "probe_test: PASS (probe JSON shape, svc metrics, $exp features, ABI mismatch rejection, file fallback)"

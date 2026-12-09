@@ -322,8 +322,10 @@ static void *map_gate_page(const FpConfig *cfg) {
  * or executes a guest; the launcher-side temp config is unlinked before the
  * fork, so --probe leaves no artifact and touches no rootfs.  Returns 0 with
  * `feat` filled on success. */
-static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz) {
+static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
+                                  char *stats, size_t stats_sz) {
     feat[0] = '\0';
+    stats[0] = '\0';
     if (!cfg->loader_path[0] || !cfg->tmp_dir[0]) return -1;
 
     char path[PATH_MAX];
@@ -383,6 +385,13 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz) {
         return -1;
     while (n > 0 && (feat[n - 1] == '\n' || feat[n - 1] == ' '))
         feat[--n] = '\0';
+    char *split = strchr(feat, '\n');
+    if (split) {
+        *split = '\0';
+        snprintf(stats, stats_sz, "%s", split + 1);
+        while (stats[0] && stats[strlen(stats) - 1] == ' ')
+            stats[strlen(stats) - 1] = '\0';
+    }
     return n > 0 ? 0 : -1;
 }
 
@@ -663,15 +672,18 @@ int main(int argc, char **argv) {
         /* Runtime features are only meaningful under the installed filter, so
          * run the loader itself; it exits right after measuring.  A mismatch
          * exits 126 with a diagnostic on stderr. */
-        char feats[512];
-        int feat_ok = probe_measure_features(&cfg, feats, sizeof(feats)) == 0;
+        char feats[512], stats[96];
+        int feat_ok = probe_measure_features(&cfg, feats, sizeof(feats),
+                                             stats, sizeof(stats)) == 0;
         int seccomp_ok = feat_ok;
+        unsigned svc_nrs = 0, cache_gen = 0;
+        if (feat_ok) sscanf(stats, "svc_nrs=%u cache_gen=%u", &svc_nrs, &cache_gen);
 
         int ok = gate_ok && seccomp_ok && cfg.loader_path[0] != '\0';
         printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
                "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
                "\"seccomp_ok\":%s,\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
-               "\"features\":\"%s\"}\n",
+               "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},\"features\":\"%s\"}\n",
                ok ? "true" : "false",
                (unsigned)FP_LAUNCH_ABI,
                (unsigned long long)cfg.page_size,
@@ -681,6 +693,7 @@ int main(int argc, char **argv) {
                seccomp_ok ? "true" : "false",
                cfg.preload_path[0] != '\0' ? 1 : 0,
                cfg.svc_patch ? 1 : 0,
+               svc_nrs, cache_gen,
                feats);
         return ok ? 0 : 1;
     }
