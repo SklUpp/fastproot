@@ -110,7 +110,7 @@ void _start(void) {
     one("map_shadow_stack", 453, 0, 0, 0);
     one("statmount", 457, 0, 0, 0);
     one("listmount", 458, 0, 0, 0);
-    one("fanotify_mark", 301, -1, 0, 0);
+    one("fanotify_mark", 263, -1, 0, 0);
     sc(64, 1, (long)b, n);
     sc(94, 0, 0, 0);
     for (;;) {}

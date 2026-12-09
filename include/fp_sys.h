@@ -104,7 +104,7 @@
 #define FP_NR_name_to_handle_at 264
 #define FP_NR_open_by_handle_at 265
 #define FP_NR_setns             268
-#define FP_NR_fanotify_mark     301
+#define FP_NR_fanotify_mark     263
 #define FP_NR_brk               214
 #define FP_NR_munmap            215
 #define FP_NR_clone             220
