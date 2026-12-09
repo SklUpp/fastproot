@@ -255,6 +255,23 @@ int fp_is_mountpoint(const char *guest_path) {
     return 0;
 }
 
+/* Conservative check for descriptor paths: an fd opened through a read-only
+ * bind must stay read-only even when the same host path is also reachable via
+ * the writable rootfs and detranslation picks that spelling. */
+int fp_host_is_ro_prefix(const char *host_path) {
+    size_t hlen = fp_strlen(host_path);
+    int best = -1;
+    uint32_t best_len = 0;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (b->hlen > best_len && path_is_prefix(b->host, b->hlen, host_path, hlen)) {
+            best = (int)i;
+            best_len = b->hlen;
+        }
+    }
+    return best >= 0 && g_cfg->binds[best].ro;
+}
+
 int fp_guest_is_ro_bind(const char *guest_path) {
     size_t glen = fp_strlen(guest_path);
     int best = -1;

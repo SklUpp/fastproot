@@ -1223,6 +1223,36 @@ static long write_full(long fd, const void *buf, size_t n) {
     return 0;
 }
 
+static long copy_in(void *dst, const void *src, size_t len) {
+    struct { void *base; size_t len; } local = { dst, len };
+    struct { void *base; size_t len; } remote = { (void *)src, len };
+    long pid = fp_sc0(FP_NR_getpid);
+    return fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
+                  (long)&remote, 1, 0);
+}
+
+static long write_lit(long fd, const char *s) {
+    return write_full(fd, s, fp_strlen(s));
+}
+
+/* Copy one guest string without ever dereferencing a guest pointer directly:
+ * the guest may unmap or shrink the original argv/environ pages. */
+static long write_guest_string(long fd, const char *guess, char *scratch) {
+    size_t off = 0;
+    while (off < FP_PATH_MAX) {
+        size_t chunk = 256;
+        if (off + chunk > FP_PATH_MAX) chunk = FP_PATH_MAX - off;
+        long r = copy_in(scratch + off, guess + off, chunk);
+        if (r <= 0) return -1;
+        for (size_t i = 0; i < (size_t)r; i++) {
+            if (scratch[off + i] == '\0')
+                return write_full(fd, scratch, off + i + 1);
+        }
+        off += (size_t)r;
+    }
+    return -1;
+}
+
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!upath || upath[0] != '/') return -1;
     int kind = 0;
@@ -1237,8 +1267,11 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
         kind = fp_strcmp(upath, "/proc/uptime") == 0 ? 1
              : fp_strcmp(upath, "/proc/loadavg") == 0 ? 2
              : fp_strcmp(upath, "/proc/stat") == 0 ? 3 : 0;
-        if (!kind || !proc_resolves_to_host(upath)) return -1;
+        if (!kind) return -1;
     }
+    /* An explicit or exact bind over /proc (or a readable rootfs copy) wins:
+     * synthesize only when this path really resolves to the host /proc. */
+    if (!proc_resolves_to_host(upath)) return -1;
     if ((fl & 3) != 0 ||
         (fl & (FP_O_CREAT | FP_O_TRUNC | FP_O_TMPFILE | FP_O_PATH)))
         return -1;
@@ -1287,26 +1320,37 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (identity) {
         wrote = 0;
         if (kind == 6) {
-            wrote = write_full(fd, (const void *)vec, (size_t)count * 8);
+            size_t bytes = (size_t)count * 8;
+            if (bytes > FP_PATH_MAX) { wrote = -1; }
+            else {
+                long r = copy_in(s->scratch2, (const void *)vec, bytes);
+                if (r != (long)bytes) wrote = -1;
+                else wrote = write_full(fd, s->scratch2, bytes);
+            }
         } else if (kind == 7) {
-            char line[320];
-            int ln = fp_snprintf(line, sizeof(line), "%s / ext4 rw 0 0\n",
-                                 g_cfg->rootfs);
-            if (ln <= 0 || write_full(fd, line, (size_t)ln) < 0) wrote = -1;
+            if (write_full(fd, g_cfg->rootfs, fp_strlen(g_cfg->rootfs)) < 0 ||
+                write_lit(fd, " / ext4 rw 0 0\n") < 0)
+                wrote = -1;
             for (uint32_t i = 0; wrote == 0 && i < g_cfg->nbinds; i++) {
-                const FpBind *b = &g_cfg->binds[i];
-                ln = fp_snprintf(line, sizeof(line), "%s %s none %s,bind 0 0\n",
-                                 b->host, b->guest, b->ro ? "ro" : "rw");
-                if (ln <= 0 || write_full(fd, line, (size_t)ln) < 0) wrote = -1;
+                const FpBind *bd = &g_cfg->binds[i];
+                if (write_full(fd, bd->host, fp_strlen(bd->host)) < 0 ||
+                    write_lit(fd, " ") < 0 ||
+                    write_full(fd, bd->guest, fp_strlen(bd->guest)) < 0 ||
+                    write_lit(fd, bd->ro ? " none ro,bind 0 0\n"
+                                         : " none rw,bind 0 0\n") < 0)
+                    wrote = -1;
             }
         } else {
-            char *const *v = (char *const *)vec;
             uint32_t lim = count > 4096 ? 4096 : count;
             for (uint32_t i = 0; i < lim; i++) {
-                const char *a = v[i];
-                if (!a) break;
-                size_t len = fp_strnlen(a, FP_PATH_MAX);
-                if (write_full(fd, a, len + 1) < 0) { wrote = -1; break; }
+                uintptr_t ap = 0;
+                if (copy_in(&ap, (const char *)vec + (size_t)i * 8, 8) != 8) {
+                    wrote = -1; break;
+                }
+                if (!ap) break;
+                if (write_guest_string(fd, (const char *)ap, s->scratch2) < 0) {
+                    wrote = -1; break;
+                }
             }
         }
     } else {
@@ -1415,21 +1459,21 @@ static long ro_deny_open(const char *guest, int flags) {
 
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
-static int fd_guest_ro(long fd) {
-    if (fd < 0)
+static int fd_guest_ro(long fd, FpScratch *s) {
+    if (fd < 0 || !s)
         return 0;
     char link[64];
-    char host[FP_PATH_MAX];
-    char guest[FP_PATH_MAX];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
-                    (long)host, FP_PATH_MAX - 1);
+                    (long)s->host1, FP_PATH_MAX - 1);
     if (n <= 0 || n >= FP_PATH_MAX)
         return 0;
-    host[n] = '\0';
-    if (fp_detranslate_path(host, guest) < 0)
+    s->host1[n] = '\0';
+    if (fp_host_is_ro_prefix(s->host1))
+        return 1;
+    if (fp_detranslate_path(s->host1, s->guest1) < 0)
         return 0;
-    return fp_guest_is_ro_bind(guest);
+    return fp_guest_is_ro_bind(s->guest1);
 }
 
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
@@ -1660,11 +1704,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_setgroups:
         return g_cfg->fake_id0 ? fake_setgroups() : fp_sc2(nr, a0, a1);
     case FP_NR_fchmod:
-        if (fd_guest_ro(a0)) return -FP_EROFS;
-        return fp_sc3(nr, a0, a1, a2);
-    case FP_NR_fchown:
-        if (fd_guest_ro(a0)) return -FP_EROFS;
-        return g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2);
+    case FP_NR_fchown: {
+        FpScratch *fs = fp_scratch_acquire();
+        int ro = fd_guest_ro(a0, fs);
+        if (fs) fp_scratch_release(fs);
+        if (ro) return -FP_EROFS;
+        return nr == FP_NR_fchmod
+                   ? fp_sc3(nr, a0, a1, a2)
+                   : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
+    }
     case FP_NR_fstat: {
         long r = fp_sc2(FP_NR_fstat, a0, a1);
         if (r == 0 && a1) {
@@ -2440,7 +2488,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_fchownat: {
         const char *upath = (const char *)a1;
         if ((a4 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
-            if (fd_guest_ro(a0)) { res = -FP_EROFS; break; }
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             res = g_cfg->fake_id0 ? fake_fchown(a0)
                                   : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
             break;
@@ -2463,7 +2511,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_utimensat: {
         const char *upath = (const char *)a1;
         if (!upath || ((a3 & FP_AT_EMPTY_PATH) && upath[0] == '\0')) {
-            if (fd_guest_ro(a0)) { res = -FP_EROFS; break; }
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             res = fp_sc4(FP_NR_utimensat, a0, a1, a2, a3);
             break;
         }
