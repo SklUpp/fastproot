@@ -269,7 +269,11 @@ void _start(void) {
     if (sc3(51 /* chroot */, (long)"/work", 0, 0) != 0) sc3(94, 12, 0, 0);
     const char *av[] = { "/chroot_exec", 0 };
     char *ev[] = { 0 };
-    sc3(221 /* execve */, (long)"/chroot_exec", (long)av, (long)ev);
+    long er = sc3(221 /* execve */, (long)"/chroot_exec", (long)av, (long)ev);
+    char msg[32] = "CHROOT_EXEC_ERR=??\n";
+    msg[17] = (char)('0' + ((-er) / 10) % 10);
+    msg[18] = (char)('0' + ((-er) % 10));
+    sc3(64 /* write */, 1, (long)msg, 19);
     sc3(94, 13, 0, 0);
 }
 EOF
