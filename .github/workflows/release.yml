@@ -379,11 +379,12 @@ jobs:
             -instr-profile="$RUNNER_TEMP/cov.profdata" \
             -ignore-filename-regex="$ign" | tee "$RUNNER_TEMP/cov.txt"
           pct=$(llvm-cov export "${bins[0]}" "${objs[@]}" \
-            -instr-profile="$RUNNER_TEMP/cov.profdata" -summary-only |
+            -instr-profile="$RUNNER_TEMP/cov.profdata" \
+            -ignore-filename-regex="$ign" -summary-only |
             jq -r '.data[0].totals.lines.percent')
           echo "unit line coverage: $pct%"
-          awk -v p="$pct" 'BEGIN { exit !(p >= 35) }' || {
-            echo "coverage below 35% (was $pct%)" >&2; exit 1; }
+          awk -v p="$pct" 'BEGIN { exit !(p >= 70) }' || {
+            echo "coverage below 70% (was $pct%)" >&2; exit 1; }
 
   guest-tests:
     runs-on: ubuntu-24.04-arm

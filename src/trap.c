@@ -1238,17 +1238,19 @@ static long write_lit(long fd, const char *s) {
 /* Copy one guest string without ever dereferencing a guest pointer directly:
  * the guest may unmap or shrink the original argv/environ pages. */
 static long write_guest_string(long fd, const char *guess, char *scratch) {
-    size_t off = 0;
-    while (off < FP_PATH_MAX) {
-        size_t chunk = 256;
-        if (off + chunk > FP_PATH_MAX) chunk = FP_PATH_MAX - off;
-        long r = copy_in(scratch + off, guess + off, chunk);
+    size_t total = 0;
+    while (total < (1U << 20)) {
+        long r = copy_in(scratch, guess, 256);
         if (r <= 0) return -1;
         for (size_t i = 0; i < (size_t)r; i++) {
-            if (scratch[off + i] == '\0')
-                return write_full(fd, scratch, off + i + 1);
+            if (scratch[i] == '\0') {
+                if (write_full(fd, scratch, i + 1) < 0) return -1;
+                return 0;
+            }
         }
-        off += (size_t)r;
+        if (write_full(fd, scratch, (size_t)r) < 0) return -1;
+        guess += r;
+        total += (size_t)r;
     }
     return -1;
 }
@@ -1375,7 +1377,8 @@ static int fake_proc_meta(const char *upath) {
         fp_strcmp(upath, "/proc/self/environ") == 0 ||
         fp_strcmp(upath, "/proc/self/auxv") == 0 ||
         fp_strcmp(upath, "/proc/self/mounts") == 0 ||
-        fp_strcmp(upath, "/proc/mounts") == 0) return 1;
+        fp_strcmp(upath, "/proc/mounts") == 0)
+        return proc_resolves_to_host(upath);
     if (!g_cfg->fake_proc_stat) return 0;
     if (fp_strcmp(upath, "/proc/uptime") != 0 &&
         fp_strcmp(upath, "/proc/loadavg") != 0 &&

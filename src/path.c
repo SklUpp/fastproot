@@ -260,16 +260,12 @@ int fp_is_mountpoint(const char *guest_path) {
  * the writable rootfs and detranslation picks that spelling. */
 int fp_host_is_ro_prefix(const char *host_path) {
     size_t hlen = fp_strlen(host_path);
-    int best = -1;
-    uint32_t best_len = 0;
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
         const FpBind *b = &g_cfg->binds[i];
-        if (b->hlen > best_len && path_is_prefix(b->host, b->hlen, host_path, hlen)) {
-            best = (int)i;
-            best_len = b->hlen;
-        }
+        if (b->ro && path_is_prefix(b->host, b->hlen, host_path, hlen))
+            return 1;
     }
-    return best >= 0 && g_cfg->binds[best].ro;
+    return 0;
 }
 
 int fp_guest_is_ro_bind(const char *guest_path) {
