@@ -390,7 +390,7 @@ else
   PROOT_BIN="$(command -v proot || true)"
   if [ -n "$PROOT_BIN" ]; then
     t0=$(date +%s%N)
-    n_proot=$(env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l)
+    n_proot=$(env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -k 6.6.0-fastproot -r "$DEB" -b /dev -b /proc -w / /usr/bin/find /usr 2>/dev/null | wc -l) || n_proot=0
     t1=$(date +%s%N)
     echo "find /usr proot:     ms=$(( (t1 - t0) / 1000000 )) entries=$n_proot"
   else

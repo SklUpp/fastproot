@@ -368,7 +368,8 @@ EOF
     if have javac java; then
         check_eq java_runtime 42jv fp_sh "$R" \
             'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java &&
-             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello'
+             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello >/tmp/jout;
+             rc=$?; cat /tmp/jout | tr -d "[:space:]"; exit "$rc"'
     else
         skip java_runtime "javac/java missing"
     fi

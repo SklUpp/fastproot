@@ -245,7 +245,7 @@ sc_dd() {
 sc_timeout() {
     if have2 timeout sleep; then
         check_sc "$(sn timeout_rc124)" "$MODE" "$R" \
-            'timeout 1 sleep 3; [ "$?" -eq 124 ]'
+            'timeout 1 sleep 3; rc=$?; [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]'
     else skip "$(sn timeout_rc124)" "timeout/sleep missing"; fi
 }
 

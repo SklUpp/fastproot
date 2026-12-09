@@ -256,6 +256,14 @@ install_tools() { # <name>
                 fp_sh "$r" "timeout 600 pacman -S --noconfirm --needed $p" >/dev/null 2>&1 || true
             done ;;
         dnf)
+            # systemd-sysusers cannot copy /etc/group permissions reliably in
+            # a translated rootfs.  Fedora ships a compatibility shell helper;
+            # it keeps all other scriptlets active and is best-effort by design.
+            if [ -x "$r/usr/lib/rpm/sysusers.sh" ]; then
+                mkdir -p "$r/etc/rpm" &&
+                    printf '%%__systemd_sysusers /usr/lib/rpm/sysusers.sh\n' \
+                        > "$r/etc/rpm/macros.fastproot"
+            fi
             fp_sh "$r" "dnf -y --setopt=install_weak_deps=False install $core" || rc=1
             for p in $opt; do
                 fp_sh "$r" "timeout 600 dnf -y --setopt=install_weak_deps=False install $p" >/dev/null 2>&1 || true
@@ -302,6 +310,7 @@ done
 if [ "$DO_INSTALL" = 1 ]; then
     for n in "${NAMES[@]}"; do
         root_ready "$n" || { echo "cannot install into $n: root not ready" >&2; status=1; continue; }
+        chmod -R u+rwX "$ENVROOT/$n" 2>/dev/null || true
         printf '== %s: installing tools\n' "$n"
         install_tools "$n" || { echo "package install failed for $n" >&2; status=1; }
     done
