@@ -1151,7 +1151,7 @@ int main(int argc, char **argv) {
 
     /* 4. openat2(O_NOFOLLOW) must unwrap link2symlink like openat does */
     {
-        struct { uint64_t flags, mode, resolve; } how = { O_RDONLY | O_NOFOLLOW, 0, 0 };
+        struct { unsigned long flags, mode, resolve; } how = { O_RDONLY | O_NOFOLLOW, 0, 0 };
         int of = (int)syscall(SYS_openat2, AT_FDCWD, "/work/edge_link", &how, sizeof(how));
         if (of < 0) return 60;
         close(of);
