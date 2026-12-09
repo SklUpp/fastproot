@@ -124,6 +124,7 @@ jobs:
           ENVROOT: ${{ runner.temp }}/envs/roots
           PREFIX: /usr
           TMPDIR: ${{ runner.temp }}
+          FP_CHROOT_STRACE: 1
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -207,6 +208,7 @@ jobs:
           ENVROOT: ${{ runner.temp }}/envs/roots
           PREFIX: /usr
           TMPDIR: ${{ runner.temp }}
+          FP_CHROOT_STRACE: 1
         run: |
           set -euo pipefail
           bash tests/run_tests.sh

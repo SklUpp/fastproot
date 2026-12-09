@@ -287,11 +287,15 @@ for mode in "" "--no-svc-patch"; do
     fail "edge test ($mode) exited $rc"
   fi
   [ "$out" = "NULL_ENV_CHILD_OK" ] || fail "edge test ($mode) got: $out"
-  if cout=$("$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec 2>&1); then
+  trace=()
+  [ "${FP_CHROOT_STRACE:-0}" = 1 ] && trace=(strace -f -s 200 -o "$TD/chroot.strace"
+    -e trace=execve,execveat,openat,openat2,readlinkat,read,pread64,newfstatat)
+  if cout=$("${trace[@]}" "$FP" -0 $mode -r "$TD/root" -w /work /work/chroot_exec 2>&1); then
     [ "$cout" = "CHROOT_EXEC_OK" ] || fail "chroot exec test ($mode) got: $cout"
   else
     rc=$?
     printf 'chroot exec failed rc=%s out=%q\n' "$rc" "$cout" >&2
+    [ -f "$TD/chroot.strace" ] && grep -n "EFAULT\|execve" "$TD/chroot.strace" | tail -n 25 >&2
     fail "chroot exec test ($mode) exited $rc"
   fi
   rm -f "$TD/root/work/loop_a" "$TD/root/work/loop_b" "$TD/root/work/abs_link" "$TD/root/work"/.fp.l2s.*
