@@ -1555,6 +1555,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             }
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
+        if (r >= 0) {
+            unsigned lo = (unsigned)a0, hi = (unsigned)a1;
+            if (hi >= FP_FD_RO_MAX) hi = FP_FD_RO_MAX - 1;
+            for (unsigned fd = lo; fd <= hi && fd < FP_FD_RO_MAX; fd++)
+                g_fd_ro[fd] = 0;
+        }
         if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
             uint32_t first = (uint32_t)a0;
             uint32_t last = (uint32_t)a1;
@@ -1745,6 +1751,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return r;
     }
 
+
+    case FP_NR_close:
+        fd_ro_set(a0, 0);
+        return fp_sc1(FP_NR_close, a0);
 
     case FP_NR_openat: {
         int dfd = (int)a0;
