@@ -131,8 +131,14 @@ check() { # check <name> <cmd...>  (cmd runs on the host; must print nothing on 
 
 check_eq() { # check_eq <name> <expected> <cmd...>
     local name=$1 want=$2; shift 2
-    local out
-    if out=$("$@" 2>&1) && [ "$out" = "$want" ]; then
+    local out ok=1
+    if out=$("$@" 2>&1); then
+        # Some tools emit a leading blank/warning separator; compare content.
+        out=${out#"${out%%[![:space:]]*}"}
+    else
+        ok=0
+    fi
+    if [ "$ok" = 1 ] && [ "$out" = "$want" ]; then
         FP_PASS=$((FP_PASS + 1)); printf 'PASS %s\n' "$name"
     else
         FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$name")

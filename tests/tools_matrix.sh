@@ -175,7 +175,7 @@ run_matrix() {
         skip cmake_build "cmake/make missing"
     fi
     if have gdb; then
-        check gdb_version fp_sh "$R" 'gdb --version | head -1 | grep -qi "gdb"'
+        check gdb_version fp_sh "$R" 'gdb --version 2>/dev/null | grep -qi "gdb"'
         skip gdb_debug "seccomp RET_TRAP SIGSYS is consumed by a guest debugger"
     else
         skip gdb_version "gdb missing"

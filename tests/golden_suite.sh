@@ -2240,16 +2240,18 @@ EOF
   if [ -d "$DEB_ROOTFS/usr" ]; then
     PROOT_BIN="$(command -v proot)"
     t0=$(date +%s%N)
-    env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
+    p_ms=unavailable
+    env -i PROOT_TMP_DIR="$PREFIX/tmp" PATH=/usr/bin:/bin "$PROOT_BIN" -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1 && p_ok=1 || p_ok=0
     t1=$(date +%s%N)
+    [ "$p_ok" = 1 ] && p_ms="$(((t1 - t0) / 1000000))ms"
     t2=$(date +%s%N)
     env -i PATH=/usr/bin:/bin "$FP" -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
     t3=$(date +%s%N)
     t4=$(date +%s%N)
     env -i PATH=/usr/bin:/bin "$FP" --no-preload -0 -L -w / -r "$DEB_ROOTFS" -b /dev -b /proc /usr/bin/find /usr >/dev/null 2>&1
     t5=$(date +%s%N)
-    printf "  find /usr (Debian): proot=%dms | fastproot=%dms | no-preload=%dms\n" \
-      "$(((t1 - t0) / 1000000))" "$(((t3 - t2) / 1000000))" "$(((t5 - t4) / 1000000))"
+    printf "  find /usr (Debian): proot=%s | fastproot=%dms | no-preload=%dms\n" \
+      "$p_ms" "$(((t3 - t2) / 1000000))" "$(((t5 - t4) / 1000000))"
   fi
 
   if [ -x "$PREFIX/bin/cargo" ]; then
