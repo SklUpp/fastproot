@@ -12,8 +12,13 @@ TMPBASE=${TMPDIR:-}
 if [ -z "$TMPBASE" ]; then
     if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ]; then TMPBASE=$PREFIX/tmp; else TMPBASE=/tmp; fi
 fi
-OUT=$(mktemp -d "$TMPBASE/fp-unit.XXXXXX") || exit 1
-trap 'rm -rf "$OUT"' EXIT INT TERM
+if [ -n "${UNIT_OUT:-}" ]; then
+    OUT=$UNIT_OUT
+    mkdir -p "$OUT" || exit 1
+else
+    OUT=$(mktemp -d "$TMPBASE/fp-unit.XXXXXX") || exit 1
+    trap 'rm -rf "$OUT"' EXIT INT TERM
+fi
 
 case $(uname -m) in
 aarch64 | arm64) ;;

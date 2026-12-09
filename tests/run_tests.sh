@@ -373,8 +373,8 @@ else
       # its lock with stat(lock).st_nlink == 2
       cd /root && rm -f hl hl2 && echo x > hl && ln hl hl2 && [ "$(stat -c %h hl2)" = 2 ] && echo "L2S_NLINK_OK"
       stat -c %h hl | grep -qx 2 && echo "L2S_NLINK_ORIG_OK"
-      # Android denies NETLINK_AUDIT; fastproot substitutes a route socket so
-      # account management and maintainer scripts that create users work
+      # Android denies NETLINK_AUDIT; fastproot answers EPROTONOSUPPORT, which
+      # account management treats as "kernel without audit" and continues
       useradd -r -M -s /usr/sbin/nologin fp_probe && getent passwd fp_probe | cut -d: -f1-3
       userdel fp_probe
       groupadd -r fp_probe_grp && getent group fp_probe_grp | cut -d: -f1-3
@@ -484,21 +484,18 @@ static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) 
 }
 struct sockaddr_nl { unsigned short nl_family; unsigned short nl_pad; unsigned int nl_pid; unsigned int nl_groups; };
 void _start(void) {
-    /* Android refuses NETLINK_AUDIT to app uids; useradd and every maintainer
-     * script that creates a system user would abort without the substitute. */
+    /* Android refuses NETLINK_AUDIT to app uids; the kernel-without-audit
+     * errno is what libaudit and shadow-utils expect. */
     long fd = sc6(198 /*socket*/, 16 /*AF_NETLINK*/, 3 /*SOCK_RAW*/, 9 /*NETLINK_AUDIT*/, 0, 0, 0);
-    if (fd < 0) sc6(94, 1, 0, 0, 0, 0, 0);
-    struct sockaddr_nl sa = { .nl_family = 16, .nl_pid = 0 };
-    if (sc6(200 /*bind*/, fd, (long)&sa, sizeof sa, 0, 0, 0) != 0) sc6(94, 2, 0, 0, 0, 0, 0);
-    sc6(57 /*close*/, fd, 0, 0, 0, 0, 0);
-    sc6(64 /*write*/, 1, (long)"AUDIT_SOCK_OK\n", 15, 0, 0, 0);
+    if (fd != -93 /* EPROTONOSUPPORT */) sc6(94, 3, 0, 0, 0, 0, 0);
+    sc6(64 /*write*/, 1, (long)"AUDIT_SOCK_EPROTONOSUPPORT\n", 27, 0, 0, 0);
     sc6(94, 0, 0, 0, 0, 0, 0);
     for (;;) {}
 }
 EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/audit.c" -o "$TD/sroot/work/audit_sock"
 out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/audit_sock)
-[ "$out" = "AUDIT_SOCK_OK" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
+[ "$out" = "AUDIT_SOCK_EPROTONOSUPPORT" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
 
 echo "[9/10] Runtime syscall feature table matches native probe"
 rc=0

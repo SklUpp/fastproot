@@ -149,6 +149,8 @@ static const char *find_env_val(char *const envp[], const char *key) {
 static int g_diag_enabled;
 static int g_diag_json;
 static int g_diag_ready;
+static int g_diag_fd = -1;
+static char g_diag_file[FP_PATH_MAX];
 
 __attribute__((used)) void fp_diag_init(char *const *envp) {
     const char *v = NULL, *j = NULL;
@@ -158,6 +160,13 @@ __attribute__((used)) void fp_diag_init(char *const *envp) {
     }
     g_diag_enabled = v && v[0] && !(v[0] == '0' && v[1] == '\0');
     g_diag_json = j && fp_strcmp(j, "json") == 0;
+    if (envp) {
+        const char *f = find_env_val((char *const *)envp, "FASTPROOT_DIAG_FILE");
+        if (f && f[0]) {
+            size_t n = fp_strlen(f);
+            if (n < sizeof(g_diag_file)) fp_memcpy(g_diag_file, f, n + 1);
+        }
+    }
     g_diag_ready = 1;
 }
 
@@ -190,7 +199,19 @@ static void diag_write(const char *key, const char *detail) {
                     key, detail ? detail : "");
     }
     int n = (int)fp_strlen(line);
-    if (n > 0) fp_sc3(FP_NR_write, 2, (long)line, (long)n);
+    if (n > 0) fp_sc3(FP_NR_write, g_diag_fd >= 0 ? g_diag_fd : 2, (long)line, (long)n);
+}
+
+void fp_diag_trap(long nr, long ret) {
+    if (g_diag_fd < 0 && g_diag_file[0])
+        g_diag_fd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_diag_file,
+                                FP_O_WRONLY | FP_O_CREAT | FP_O_APPEND | FP_O_CLOEXEC, 0600);
+    if (g_diag_fd < 0 && !fp_diag_enabled())
+        return;
+    char line[96];
+    int n = fp_snprintf(line, sizeof(line),
+                        "{\"fastproot\":\"trap\",\"nr\":%ld,\"ret\":%ld}\n", nr, ret);
+    if (n > 0) fp_sc3(FP_NR_write, g_diag_fd >= 0 ? g_diag_fd : 2, (long)line, (long)n);
 }
 
 void fp_diag_fatal(const char *key, const char *detail) {

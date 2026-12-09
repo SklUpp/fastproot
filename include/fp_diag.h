@@ -9,5 +9,6 @@ void fp_diag_init(char *const *envp);
 int fp_diag_enabled(void);
 void fp_diag_fatal(const char *key, const char *detail);
 void fp_diag_debug(const char *key, const char *detail);
+void fp_diag_trap(long nr, long ret);
 
 #endif

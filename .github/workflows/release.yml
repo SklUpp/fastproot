@@ -344,6 +344,41 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1
         run: bash tests/unit/run.sh clang
 
+  coverage:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm jq make
+
+      # The unit layer is the only part that links a sanitizer/coverage
+      # runtime: the launcher installs seccomp and the freestanding
+      # loader/preload cannot link libclang_rt.
+      - name: Unit tests with coverage
+        env:
+          UNIT_OUT: ${{ runner.temp }}/unit-cov
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/cov/%p.profraw
+          UNIT_CFLAGS: -fprofile-instr-generate -fcoverage-mapping -O0
+        run: |
+          mkdir -p "$RUNNER_TEMP/cov"
+          bash tests/unit/run.sh clang
+
+      - name: Coverage report
+        run: |
+          llvm-profdata merge -sparse "$RUNNER_TEMP"/cov/*.profraw -o "$RUNNER_TEMP/cov.profdata"
+          llvm-cov report "$RUNNER_TEMP"/unit-cov/test_* \
+            -instr-profile="$RUNNER_TEMP/cov.profdata" \
+            -ignore-filename-regex='tests/unit/|/usr/' | tee "$RUNNER_TEMP/cov.txt"
+          pct=$(llvm-cov export "$RUNNER_TEMP"/unit-cov/test_* \
+            -instr-profile="$RUNNER_TEMP/cov.profdata" -summary-only |
+            jq -r '.data[0].totals.lines.percent')
+          echo "unit line coverage: $pct%"
+          awk -v p="$pct" 'BEGIN { exit !(p >= 50) }' || {
+            echo "coverage below 50% (was $pct%)" >&2; exit 1; }
+
   guest-tests:
     runs-on: ubuntu-24.04-arm
     steps:

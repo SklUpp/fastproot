@@ -2079,6 +2079,11 @@ if debian_ready; then
   mnt=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/mounts')
   echo "$mnt" | grep -qF "$DEB_ROOTFS / " || fail "proc mounts missing rootfs: $mnt"
   pass "proc identity: cmdline/environ/mounts describe the guest"
+  DG="$TD/diag.log"
+  FASTPROOT_DIAG_FILE="$DG" "${HB[@]}" /bin/true >/dev/null 2>&1 ||
+    fail "diag run failed"
+  grep -q '"fastproot":"trap"' "$DG" || fail "diag file has no trap lines"
+  pass "trap diagnostics append JSON lines to FASTPROOT_DIAG_FILE"
 else
   echo "  SKIP: guest /proc identity (no Debian rootfs)"
 fi

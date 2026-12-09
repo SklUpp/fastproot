@@ -957,6 +957,10 @@ int main(int argc, char **argv) {
             FP_EADD(FP_ABI_ENV, abi_env);
             FP_EADD("__FP_CWD", init_cwd);
             if (diag_json) FP_EADD("FASTPROOT_DIAG", "json");
+            const char *df = getenv("FASTPROOT_DIAG_FILE");
+            if (df && df[0]) FP_EADD("FASTPROOT_DIAG_FILE", df);
+            const char *dbg = getenv("FASTPROOT_DEBUG");
+            if (dbg && dbg[0]) FP_EADD("FASTPROOT_DEBUG", dbg);
             FP_EADD("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
             FP_EADD("HOME", (cfg.fake_id0 && cfg.target_uid == 0) ? "/root" : "/");
             const char *term = getenv("TERM");

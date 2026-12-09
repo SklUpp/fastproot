@@ -157,6 +157,8 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `-b SRC:GUEST:ro` — read-only bind: open на запись, unlink/rename/mkdir/chmod/chown/utimens/truncate/xattr отвечают `EROFS`
 - `--fake-proc-stat=on|off` — синтезировать `/proc/stat`, `/proc/loadavg`, `/proc/uptime` на уровне open/stat/access вместо `EACCES` от Android SELinux для всех гостей (по умолчанию `on`; `off` — поведение ядра)
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
+- `FASTPROOT_DEBUG=1 FASTPROOT_DIAG_FILE=PATH` — журнал каждого перехваченного syscall в JSON-строках (`{"fastproot":"trap","nr":…,"ret":…}`); `--diag=json` переключает прочие сообщения на JSON
+- `/proc/self/{cmdline,environ,auxv,mounts}` и `/proc/mounts` синтезируются из argv/envp/auxv гостя и таблицы binds, поэтому гостевые `ps`, gdb и `df` видят гостевые значения, а не загрузчик
 - `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
 - `--version`, `-v, --verbose`, `-h, --help`
 
