@@ -168,7 +168,7 @@ static int install_seccomp(const FpConfig *cfg) {
         if (d->tiers & FP_TIER_FAST_ALLOW) {
             /* ioctl is request-selective: the dedicated block below traps only
              * the pty requests Android refuses and lets all others through. */
-            if (d->nr == FP_NR_ioctl || d->nr == FP_NR_close) continue;
+            if (d->nr == FP_NR_ioctl) continue;
             if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
                 fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
                 return -1;
