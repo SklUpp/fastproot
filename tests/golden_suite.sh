@@ -1381,7 +1381,19 @@ static void blocked_one(const char *name, long nr, long a0, long a1, long a2,
     errno = 0;
     long r = syscall(nr, a0, a1, a2, a3, a4, a5);
     if (r != -1 || (errno != ENOSYS && errno != EPERM)) {
-        fprintf(stderr, "%s not fail-closed: r=%ld errno=%d\n", name, r, errno);
+        char sb[2048];
+        int seccomp = -1, fd = open("/proc/self/status", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, sb, sizeof(sb) - 1);
+            close(fd);
+            if (n > 0) {
+                sb[n] = 0;
+                char *q = strstr(sb, "Seccomp:");
+                if (q) seccomp = atoi(q + 8);
+            }
+        }
+        fprintf(stderr, "%s not fail-closed: r=%ld errno=%d seccomp=%d\n",
+                name, r, errno, seccomp);
         exit(1);
     }
 }
