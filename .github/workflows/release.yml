@@ -27,7 +27,7 @@ jobs:
           # crt*.o, empty libc.so/libdl.so stubs supply SONAMEs, and bionic's
           # dynamic linker resolves the imports at runtime.
           PKG=$(curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages |
-                awk '/^Package: ndk-sysroot$/{p=1;next} p&&/^Filename:/{print $2;exit}')
+                awk '/^Package: ndk-sysroot$/{p=1} p&&/^Filename:/{print $2; p=0}')
           test -n "$PKG"
           curl -fsSL -o "$RUNNER_TEMP/ndk-sysroot.deb" "https://packages.termux.dev/apt/termux-main/$PKG"
           mkdir -p "$RUNNER_TEMP/ndk"
