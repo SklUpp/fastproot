@@ -553,7 +553,14 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         new_argv[na++] = (char *)exec_guest_copy;
     }
     new_argv[na] = NULL;
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1d\n", 5);
+    if (exec_fd >= 0) {
+        char pb[160];
+        int pn = fp_snprintf(pb, sizeof(pb), "EB1d envp=%lx argv=%lx env0=%lx\n",
+                             (unsigned long)envp, (unsigned long)argv,
+                             envp ? (unsigned long)envp[0] : 0UL);
+        if (pn > 0) fp_sc3(FP_NR_write, 2, (long)pb, (long)pn);
+        fp_sc3(FP_NR_write, 2, (long)"EB1d\n", 5);
+    }
 
     int ne = 0;
     if (envp) {
