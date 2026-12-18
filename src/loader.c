@@ -470,6 +470,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                char *shebang_prefix[], int shebang_cnt, int consume_argv0,
                                const char *cwd_buf, uint64_t exec_mask, int has_mask,
                                int exec_fd, FpScratch *s) {
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1\n", 4);
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
     size_t shebang_bytes = 0;
     for (int i = 0; i < shebang_cnt; i++)
@@ -596,12 +597,19 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         fp_scratch_release(s);
         return erc;
     }
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB2\n", 4);
     new_envp[ne] = NULL;
 
     /* The slot is not referenced by argv/envp: release it before execve so a
      * successful exec (which never returns) cannot leak it in a shared mm. */
     fp_scratch_release(s);
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB3\n", 4);
     long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
+    if (exec_fd >= 0) {
+        char eb[64];
+        int ebn = fp_snprintf(eb, sizeof(eb), "EB4 er=%ld\n", er);
+        if (ebn > 0) fp_sc3(FP_NR_write, 2, (long)eb, (long)ebn);
+    }
     if (heap_blk)
         fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
     return er;
