@@ -785,12 +785,23 @@ static int map_elf_fd(long fd, LoadedElf *out) {
     /* A segment claiming more file bytes than the file has maps a hole past
      * EOF that faults on the first read (SIGBUS); reject such images. */
     unsigned char stbuf[256];
-    if (fp_sc2(FP_NR_fstat, fd, (long)stbuf) != 0) {
+    long fsr = fp_sc2(FP_NR_fstat, fd, (long)stbuf);
+    if (fsr != 0) {
+        char dbg[96];
+        int dn = fp_snprintf(dbg, sizeof(dbg), "MAPFD4 fd=%ld fsr=%ld\n", fd, fsr);
+        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
     uint64_t st_size = 0;
     fp_memcpy(&st_size, stbuf + 48, 8);   /* struct stat: st_size at byte 48 */
+    {
+        char dbg[128];
+        int dn = fp_snprintf(dbg, sizeof(dbg), "MAPFD5 fd=%ld size=%lu p0off=%lu p0fsz=%lu ph0=%lx\n",
+                             fd, (unsigned long)st_size, (unsigned long)ph[0].p_offset,
+                             (unsigned long)ph[0].p_filesz, (unsigned long)ph[0].p_type);
+        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
+    }
 
     uint64_t min_va = UINT64_MAX, max_va = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
@@ -806,6 +817,13 @@ static int map_elf_fd(long fd, LoadedElf *out) {
                 ph[i].p_memsz > UINT64_MAX - ph[i].p_vaddr ||
                 (ph[i].p_filesz > 0 &&
                  (ph[i].p_offset > st_size || ph[i].p_filesz > st_size - ph[i].p_offset))) {
+                char dbg[160];
+                int dn = fp_snprintf(dbg, sizeof(dbg), "MAPFD6 i=%u off=%lu fsz=%lu msz=%lu size=%lu\n",
+                                     (unsigned)i, (unsigned long)ph[i].p_offset,
+                                     (unsigned long)ph[i].p_filesz,
+                                     (unsigned long)ph[i].p_memsz,
+                                     (unsigned long)st_size);
+                if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
                 fp_sc1(FP_NR_close, fd);
                 return -FP_ENOEXEC;
             }
@@ -816,6 +834,8 @@ static int map_elf_fd(long fd, LoadedElf *out) {
         }
     }
     if (min_va >= max_va) {
+        const char *m = "MAPFD7 empty-range\n";
+        fp_sc3(FP_NR_write, 2, (long)m, 20);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
@@ -857,11 +877,15 @@ static int map_elf_fd(long fd, LoadedElf *out) {
     /* On kernels before 4.17 MAP_FIXED_NOREPLACE is ignored; an occupied low
      * range would silently place ET_EXEC somewhere else. */
     if (!is_pie && (uintptr_t)base_res != (uintptr_t)min_va) {
+        const char *m = "MAPFD8 fixed-mismatch\n";
+        fp_sc3(FP_NR_write, 2, (long)m, 23);
         fp_sc2(FP_NR_munmap, base_res, (long)span);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
     if (is_pie && (uintptr_t)base_res < (uintptr_t)min_va) {
+        const char *m = "MAPFD9 pie-mismatch\n";
+        fp_sc3(FP_NR_write, 2, (long)m, 20);
         fp_sc2(FP_NR_munmap, base_res, (long)span);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;

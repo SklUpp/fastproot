@@ -110,9 +110,10 @@ CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
-        -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>&1)
+        -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
 if [ "$rc" -ne 0 ] || [ "$out" != "MEMFD_OK" ]; then
+    cat "$TD/probe.err" >&2
     echo "compat_matrix: failed (rc=$rc): $out" >&2
     exit 1
 fi
