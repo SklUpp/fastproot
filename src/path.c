@@ -340,6 +340,15 @@ int fp_is_virtual_bind_parent(const char *guest_path) {
     if (glen <= 1) return 0;
     if (g_cfg->android_compat && fp_strcmp(guest_path, "/linkerconfig") == 0)
         return 1;
+    if (g_cfg->android_compat && fp_strcmp(guest_path, "/dev") == 0) {
+        /* An explicit -b SRC:/dev is authoritative (compat with PRoot); without
+         * it the rootfs /dev is the directory that lists the device whitelist. */
+        for (uint32_t i = 0; i < g_cfg->nbinds; i++)
+            if (g_cfg->binds[i].glen == 4 &&
+                fp_strcmp(g_cfg->binds[i].guest, "/dev") == 0)
+                return 0;
+        return 1;
+    }
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
         const FpBind *b = &g_cfg->binds[i];
         if (b->glen > glen &&

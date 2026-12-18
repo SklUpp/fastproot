@@ -17,7 +17,10 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <utime.h>
 #include <unistd.h>
 #include "fp_config.h"
 #include "fp_sys.h"
@@ -583,6 +586,10 @@ static void usage(FILE *out) {
         "      --no-svc-patch         Disable binary svc #0 patching (SIGSYS-only)\n"
         "      --no-preload           Disable Tier A glibc LD_PRELOAD fastpath\n"
         "      --no-android-compat    Disable virtual /linkerconfig, /dev, /proc, resolv.conf stubs\n"
+        "      --isolate-abstract-sockets\n"
+        "                             Tag abstract AF_UNIX names per rootfs/config view\n"
+        "      --share-abstract-sockets\n"
+        "                             Share the host abstract AF_UNIX namespace (default)\n"
         "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"
         "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
@@ -682,6 +689,10 @@ int main(int argc, char **argv) {
             cfg.use_preload = 0;
         } else if (strcmp(arg, "--no-android-compat") == 0) {
             cfg.android_compat = 0;
+        } else if (strcmp(arg, "--isolate-abstract-sockets") == 0) {
+            cfg.isolate_abstract = 1;
+        } else if (strcmp(arg, "--share-abstract-sockets") == 0) {
+            cfg.isolate_abstract = 0;
         } else if (strncmp(arg, "--umask=", 8) == 0) {
             const char *s = arg + 8;
             char *end = NULL;

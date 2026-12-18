@@ -189,14 +189,13 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
 
 static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
                                   long addrlen, FpScratch *s) {
-    long path_len = fp_sockaddr_guest_name_len(addr, addrlen);
-    if (path_len < 0)
-        return fp_sc3(nr, sockfd, (long)addr, addrlen);
     struct fp_sockaddr_un kaddr;
     uint32_t klen = 0;
     int pin_fd = -1;
-    int rc = prepare_unix_sock_addr(addr, path_len, &kaddr, &klen, &pin_fd, s);
-    if (rc < 0) return rc;
+    long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s);
+    if (tr < 0) return tr;
+    if (tr == 0)
+        return fp_sc3(nr, sockfd, (long)addr, addrlen);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
     return r;
@@ -205,6 +204,23 @@ static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr
 /* Rewrite a kernel non-abstract AF_UNIX address back into guest space.  Shared
  * by accept/recvmsg/getsockname/getpeername so they cannot drift. */
 static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen, FpScratch *s) {
+    /* Strip our abstract-name tag so getsockname/getpeername/accept/recvmsg
+     * hand the guest back exactly the name it bound. */
+    if (g_cfg->isolate_abstract && *klen > 2 && kaddr->sun_family == FP_AF_UNIX &&
+        kaddr->sun_path[0] == '\0' && *klen > 2 + 1 + FP_ABS_PREFIX_LEN) {
+        char pref[FP_ABS_PREFIX_LEN + 1];
+        abstract_prefix(pref);
+        if (fp_memcmp(kaddr->sun_path + 1, pref, FP_ABS_PREFIX_LEN) == 0) {
+            size_t n = (size_t)(*klen - 2) - 1U - FP_ABS_PREFIX_LEN;
+            if (n > sizeof(kaddr->sun_path) - 1U) n = sizeof(kaddr->sun_path) - 1U;
+            for (size_t i = 0; i < n; i++)
+                kaddr->sun_path[1 + i] =
+                    kaddr->sun_path[1 + FP_ABS_PREFIX_LEN + i];
+            if (n < sizeof(kaddr->sun_path)) kaddr->sun_path[1 + n] = '\0';
+            *klen = (uint32_t)(2 + 1 + n);
+            return;
+        }
+    }
     long sl = fp_sockaddr_host_name_len(kaddr, *klen);
     if (sl < 0) return;
     size_t slen = (size_t)sl;
@@ -607,6 +623,39 @@ static long read_dents_filtered(int fd, void *buf, size_t sz) {
     }
 }
 
+static const char *const g_dev_whitelist[] = {
+    "null", "zero", "full", "random", "urandom", "tty", "ptmx", "console",
+    "pts", "shm", "fd", "stdin", "stdout", "stderr"
+};
+#define FP_DEV_WHITELIST_N (sizeof(g_dev_whitelist) / sizeof(g_dev_whitelist[0]))
+
+/* Host object currently backing a whitelisted /dev leaf, or NULL when this
+ * host does not offer it.  This mirrors android_compat_host_override() so the
+ * listing agrees with what an open of the same name resolves to. */
+static const char *dev_whitelist_host(const char *name, char *buf, size_t bufsz) {
+    if (fp_strcmp(name, "pts") == 0) { fp_strcpy(buf, "/dev/pts"); return buf; }
+    if (fp_strcmp(name, "shm") == 0) {
+        if (g_cfg->shm_dir[0]) { fp_strcpy(buf, g_cfg->shm_dir); return buf; }
+        fp_strcpy(buf, "/dev/shm");
+        return buf;
+    }
+    if (fp_strcmp(name, "fd") == 0) { fp_strcpy(buf, "/proc/self/fd"); return buf; }
+    if (fp_strcmp(name, "stdin") == 0) { fp_strcpy(buf, "/proc/self/fd/0"); return buf; }
+    if (fp_strcmp(name, "stdout") == 0) { fp_strcpy(buf, "/proc/self/fd/1"); return buf; }
+    if (fp_strcmp(name, "stderr") == 0) { fp_strcpy(buf, "/proc/self/fd/2"); return buf; }
+    if (fp_strcmp(name, "console") == 0) { fp_strcpy(buf, "/dev/tty"); return buf; }
+    if (fp_snprintf(buf, bufsz, "/dev/%s", name) < 0) return NULL;
+    return buf;
+}
+
+static int dev_has_explicit_bind(void) {
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++)
+        if (g_cfg->binds[i].glen == 4 &&
+            fp_strcmp(g_cfg->binds[i].guest, "/dev") == 0)
+            return 1;
+    return 0;
+}
+
 static long handle_getdents64(int fd, void *buf, size_t sz) {
     char dir_guest[256];
     int is_syn = 0;
@@ -676,7 +725,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
-    struct { const char *p; size_t n; } seen[FP_MAX_BINDS + 1];
+    struct { const char *p; size_t n; } seen[FP_MAX_BINDS + FP_DEV_WHITELIST_N + 1];
     int nseen = 0;
     struct fp_stat st;
 
@@ -843,8 +892,7 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
         fp_snprintf(out_host, FP_PATH_MAX, "%s%s", g_cfg->shm_dir, guest_path + 8);
         return 1;
     }
-    if (fp_strcmp(guest_path, "/dev") == 0 ||
-        fp_strcmp(guest_path, "/dev/null") == 0 ||
+    if (fp_strcmp(guest_path, "/dev/null") == 0 ||
         fp_strcmp(guest_path, "/dev/zero") == 0 ||
         fp_strcmp(guest_path, "/dev/full") == 0 ||
         fp_strcmp(guest_path, "/dev/urandom") == 0 ||
@@ -928,7 +976,9 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
             __atomic_store_n(&g_dirfd_safe[res],
                              (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
                              __ATOMIC_RELAXED);
-        if (has_bind_children(s->guest1)) vdir_register((int)res, s->guest1, syn);
+        if (has_bind_children(s->guest1) ||
+            (g_cfg->android_compat && fp_strcmp(s->guest1, "/dev") == 0))
+            vdir_register((int)res, s->guest1, syn);
         else vdir_clear((int)res);
     }
     return res;
@@ -3192,41 +3242,38 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
 
     case FP_NR_sendto: {
         const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
-        long path_len = fp_sockaddr_guest_name_len(ua, a5);
-        if (path_len >= 0) {
-            struct fp_sockaddr_un kaddr;
-            uint32_t klen = 0;
-            int pin_fd = -1;
-            int rc = prepare_unix_sock_addr(ua, path_len, &kaddr, &klen, &pin_fd, s);
-            if (rc < 0) { res = rc; break; }
-            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
-            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+        struct fp_sockaddr_un kaddr;
+        uint32_t klen = 0;
+        int pin_fd = -1;
+        long tr = prepare_unix_sock_addr_any(ua, a5, &kaddr, &klen, &pin_fd, s);
+        if (tr < 0) { res = tr; break; }
+        if (tr == 0) {
+            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, a4, a5);
             break;
         }
-        res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, a4, a5);
+        res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
+        if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
         break;
     }
 
     case FP_NR_sendmsg: {
         const struct fp_msghdr *umsg = (const struct fp_msghdr *)a1;
-        long path_len = (umsg && umsg->msg_name)
-                            ? fp_sockaddr_guest_name_len(
-                                  (const struct fp_sockaddr_un *)umsg->msg_name,
-                                  (long)umsg->msg_namelen)
-                            : -1;
-        if (path_len >= 0) {
+        if (umsg && umsg->msg_name) {
             const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)umsg->msg_name;
             struct fp_sockaddr_un kaddr;
             uint32_t klen = 0;
             int pin_fd = -1;
-            int rc = prepare_unix_sock_addr(ua, path_len, &kaddr, &klen, &pin_fd, s);
-            if (rc < 0) { res = rc; break; }
-            struct fp_msghdr kmsg = *umsg;
-            kmsg.msg_name = &kaddr;
-            kmsg.msg_namelen = klen;
-            res = fp_sc3(FP_NR_sendmsg, a0, (long)&kmsg, a2);
-            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
-            break;
+            long tr = prepare_unix_sock_addr_any(ua, (long)umsg->msg_namelen,
+                                                  &kaddr, &klen, &pin_fd, s);
+            if (tr < 0) { res = tr; break; }
+            if (tr > 0) {
+                struct fp_msghdr kmsg = *umsg;
+                kmsg.msg_name = &kaddr;
+                kmsg.msg_namelen = klen;
+                res = fp_sc3(FP_NR_sendmsg, a0, (long)&kmsg, a2);
+                if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+                break;
+            }
         }
         res = fp_sc3(FP_NR_sendmsg, a0, a1, a2);
         break;

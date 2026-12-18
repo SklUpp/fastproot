@@ -235,6 +235,7 @@ CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
 $CC $CFLAGS "$TD/scm.c" -o "$TD/root/work/scm" || exit 2
+$CC $CFLAGS "$TD/snapprobe.c" -o "$TD/root/work/snapprobe" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
         -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
@@ -250,6 +251,21 @@ scm_rc=$?
 if [ "$scm_rc" -ne 0 ]; then
     cat "$TD/scm.err" >&2
     echo "compat_matrix: SCM_RIGHTS RO probe failed (rc=$scm_rc): $scm_out" >&2
+    exit 1
+fi
+snap_out=$("$FP" --ephemeral --diff -r "$TD/root" -w /work /work/snapprobe 2>"$TD/snapprobe.err")
+snap_rc=$?
+if [ "$snap_rc" -ne 0 ] || [ "$snap_out" != "A work/snapfile" ] || [ -e "$TD/root/work/snapfile" ]; then
+    cat "$TD/snapprobe.err" >&2
+    echo "compat_matrix: ephemeral snapshot probe failed (rc=$snap_rc out=$snap_out)" >&2
+    exit 1
+fi
+mkdir -p "$TD/upper"
+upper_rc=0
+"$FP" --upper="$TD/upper" -r "$TD/root" -w /work /work/snapprobe 2>"$TD/upper.err" || upper_rc=$?
+if [ "$upper_rc" -ne 0 ] || [ ! -f "$TD/upper/work/snapfile" ]; then
+    cat "$TD/upper.err" >&2
+    echo "compat_matrix: upper snapshot probe failed (rc=$upper_rc)" >&2
     exit 1
 fi
 echo "COMPAT_MATRIX_OK"
