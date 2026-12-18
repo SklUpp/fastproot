@@ -432,6 +432,25 @@ void _start(void) {
 }
 EOF
 
+cat > "$TD/shmprobe.c" <<'EOF'
+static inline long sc(long n, long a, long b, long c, long d) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return x0;
+}
+void _start(void) {
+    long f = sc(56, -100, (long)"/dev/shm/shmleak", 0x241, 0600);
+    if (f < 0) sc(94, 1, 0, 0, 0);
+    if (sc(64, f, (long)"shm\n", 4, 0) != 4) sc(94, 2, 0, 0, 0);
+    sc(57, f, 0, 0, 0);
+    sc(94, 0, 0, 0, 0);
+}
+EOF
+
 CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
@@ -439,6 +458,7 @@ $CC $CFLAGS "$TD/scm.c" -o "$TD/root/work/scm" || exit 2
 $CC $CFLAGS "$TD/devprobe.c" -o "$TD/root/work/devprobe" || exit 2
 $CC $CFLAGS "$TD/absprobe.c" -o "$TD/root/work/absprobe" || exit 2
 $CC $CFLAGS "$TD/snapprobe.c" -o "$TD/root/work/snapprobe" || exit 2
+$CC $CFLAGS "$TD/shmprobe.c" -o "$TD/root/work/shmprobe" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
         -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
@@ -484,6 +504,25 @@ upper_rc=0
 if [ "$upper_rc" -ne 0 ] || [ ! -f "$TD/upper/work/snapfile" ]; then
     cat "$TD/upper.err" >&2
     echo "compat_matrix: upper snapshot probe failed (rc=$upper_rc)" >&2
+    exit 1
+fi
+shm_out=$("$FP" --ephemeral --diff -r "$TD/root" -w /work /work/shmprobe 2>"$TD/shmprobe.err")
+shm_rc=$?
+if [ "$shm_rc" -ne 0 ] || [ -n "$shm_out" ] ||
+   [ -e "$TD/root/dev/shm/shmleak" ]; then
+    cat "$TD/shmprobe.err" >&2
+    echo "compat_matrix: shm snapshot probe failed (rc=$shm_rc out=$shm_out)" >&2
+    exit 1
+fi
+mkdir -p "$TD/hostdev/shm"
+"$FP" --ephemeral -r "$TD/root" -b "$TD/hostdev:/dev" -w /work /work/shmprobe \
+    >/dev/null 2>"$TD/shmbind.err" || {
+    cat "$TD/shmbind.err" >&2
+    echo "compat_matrix: explicit /dev bind shm probe failed" >&2
+    exit 1
+}
+if [ ! -f "$TD/hostdev/shm/shmleak" ]; then
+    echo "compat_matrix: explicit /dev bind did not take precedence for /dev/shm" >&2
     exit 1
 fi
 ln -s "$TD/root" "$TD/upper-link"

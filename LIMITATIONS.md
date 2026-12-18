@@ -26,7 +26,7 @@ are open limitations.
 | svc patching | At most 8192 `svc #0` sites per exec image; one warning on overflow; cache header is self-describing (invariant 24 B + used offsets only, ~176 B for ld-linux vs 16 KiB before) | Trailing sites still work via `SIGSYS` (slower). Configurable only by rebuild |
 | execve arguments | argv/envp blocks up to 16 KiB stay on the guest stack; larger blocks up to 1 MiB use a private `mmap` that is unmapped after a failed exec | Beyond 1 MiB still fails with `E2BIG` |
 | `O_TMPFILE` + `linkat` | f2fs/app storage cannot relink an unnamed file | `dpkg`/`apk` paths were verified; some editors/tools may fail |
-| `/dev/shm` | Android has none | Virtual `tmp_dir/.fp-shm-*` with `-b` mapping semantics |
+| `/dev/shm` | Android has none | Virtual `tmp_dir/.fp-shm-*` for every unbound guest path (even when the Linux host has `/dev/shm`), so snapshot/ephemeral writes stay out of host shared memory and rootfs; an explicit covering `-b` remains authoritative |
 | Mount namespaces | `mount`, `umount2`, `pivot_root`, `unshare`, `setns`, `mount_setattr` → `ENOSYS` | Use `-b` bind mounts |
 | Architectures | `aarch64` only | No `armhf`/`x86_64` loader |
 | `vdir` (dirfd) slots | 64 concurrently tracked guest directories | Plenty for normal tools |

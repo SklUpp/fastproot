@@ -49,7 +49,6 @@ static void preset(void)
     stub_fd_alias(5, "/r/l");   /* O_PATH-style symlink descriptor */
     fp_dircache_drop_all_fds();
     fp_virtual_root_set("/");
-    g_host_shm_ok = -1;
     ts = fp_scratch_acquire();
 }
 
@@ -646,7 +645,6 @@ static void t_compat_shm(void)
     preset();
     g_cfg->android_compat = 1;
     fp_strcpy(g_cfg->shm_dir, "/s");
-    g_host_shm_ok = 0; /* pretend the host lacks a usable /dev/shm */
     EXPECT(fp_guest_to_host("/dev/shm/x", host) == 0);
     EXPECT_STREQ(host, "/s/x");
     EXPECT(fp_guest_to_host("/dev/shm", host) == 0);
@@ -678,6 +676,28 @@ static void t_compat_guest(void)
         EXPECT(fp_compat_guest_for_host("/proc/self/fd/3", tiny,
                                         sizeof(tiny)) == 0);
     }
+    postset();
+    ENDCASE();
+}
+
+static void t_compat_dev_whitelist(void)
+{
+    CASE("compat-dev-whitelist");
+    preset();
+    g_cfg->android_compat = 1;
+    char host[FP_PATH_MAX];
+    EXPECT(guest_dev_whitelist_host("/dev/null", host) == 1);
+    EXPECT_STREQ(host, "/dev/null");
+    EXPECT(guest_dev_whitelist_host("/dev/console", host) == 1);
+    EXPECT_STREQ(host, "/dev/tty");
+    EXPECT(guest_dev_whitelist_host("/dev/fd/3", host) == 1);
+    EXPECT_STREQ(host, "/proc/self/fd/3");
+    char longp[FP_PATH_MAX];
+    fp_memcpy(longp, "/dev/fd/", 8);
+    fp_memset(longp + 8, 'a', FP_PATH_MAX - 9);
+    longp[FP_PATH_MAX - 1] = '\0';
+    EXPECT(guest_dev_whitelist_host(longp, host) == -FP_ENAMETOOLONG);
+    EXPECT(fp_guest_has_covering_bind("/dev/shm/x") == 0);
     postset();
     ENDCASE();
 }
@@ -752,6 +772,7 @@ int main(void)
     t_l2s();
     t_clean_fd();
     t_compat_shm();
+    t_compat_dev_whitelist();
     t_compat_guest();
     t_proc_special();
     SUMMARY("path");

@@ -1110,16 +1110,20 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
         fp_strcpy(out_host, g_cfg->resolv_file);
         return 1;
     }
-    if (g_cfg->shm_dir[0] && fp_strncmp(guest_path, "/dev/shm", 8) == 0 &&
+    int dev_covered = fp_strncmp(guest_path, "/dev/", 5) == 0 &&
+                      fp_guest_has_covering_bind(guest_path);
+    if (g_cfg->shm_dir[0] && !dev_covered &&
+        fp_strncmp(guest_path, "/dev/shm", 8) == 0 &&
         (guest_path[8] == '\0' || guest_path[8] == '/')) {
         fp_snprintf(out_host, FP_PATH_MAX, "%s%s", g_cfg->shm_dir, guest_path + 8);
         return 1;
     }
-    if (fp_strcmp(guest_path, "/dev/console") == 0) {
+    if (dev_covered) {
+        /* Explicit bind remains authoritative for this /dev subtree. */
+    } else if (fp_strcmp(guest_path, "/dev/console") == 0) {
         fp_strcpy(out_host, "/dev/tty");
         return 1;
-    }
-    if (fp_strcmp(guest_path, "/dev/null") == 0 ||
+    } else if (fp_strcmp(guest_path, "/dev/null") == 0 ||
         fp_strcmp(guest_path, "/dev/zero") == 0 ||
         fp_strcmp(guest_path, "/dev/full") == 0 ||
         fp_strcmp(guest_path, "/dev/urandom") == 0 ||
@@ -1130,11 +1134,17 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
         fp_strncmp(guest_path, "/dev/pts/", 9) == 0) {
         fp_strcpy(out_host, guest_path);
         return 1;
-    }
-    if (fp_strcmp(guest_path, "/dev/stdin") == 0) { fp_strcpy(out_host, "/proc/self/fd/0"); return 1; }
-    if (fp_strcmp(guest_path, "/dev/stdout") == 0) { fp_strcpy(out_host, "/proc/self/fd/1"); return 1; }
-    if (fp_strcmp(guest_path, "/dev/stderr") == 0) { fp_strcpy(out_host, "/proc/self/fd/2"); return 1; }
-    if (fp_strcmp(guest_path, "/dev/fd") == 0 || fp_strncmp(guest_path, "/dev/fd/", 8) == 0) {
+    } else if (fp_strcmp(guest_path, "/dev/stdin") == 0) {
+        fp_strcpy(out_host, "/proc/self/fd/0");
+        return 1;
+    } else if (fp_strcmp(guest_path, "/dev/stdout") == 0) {
+        fp_strcpy(out_host, "/proc/self/fd/1");
+        return 1;
+    } else if (fp_strcmp(guest_path, "/dev/stderr") == 0) {
+        fp_strcpy(out_host, "/proc/self/fd/2");
+        return 1;
+    } else if (fp_strcmp(guest_path, "/dev/fd") == 0 ||
+               fp_strncmp(guest_path, "/dev/fd/", 8) == 0) {
         fp_snprintf(out_host, FP_PATH_MAX, "/proc/self/fd%s", guest_path + 7);
         return 1;
     }

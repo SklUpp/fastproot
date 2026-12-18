@@ -114,6 +114,8 @@ const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz);
 int fp_is_mountpoint(const char *guest_path);
 /* 1 when the guest path lives on a bind mounted read-only. */
 int fp_guest_is_ro_bind(const char *guest_path);
+/* 1 when the guest path is covered by an explicit bind (including a file bind). */
+int fp_guest_has_covering_bind(const char *guest_path);
 int fp_host_is_ro_prefix(const char *host_path);
 int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);
