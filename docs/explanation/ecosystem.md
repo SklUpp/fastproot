@@ -96,7 +96,7 @@ user namespaces они недоступны. Поэтому fastproot продо
   `--share-abstract-sockets`), snapshot-режимы `--ephemeral`/`--upper=DIR` с
   `--diff` и ускорением `FICLONE` → `copy_file_range` → `read/write`.
 - Остаётся: pathname-сокеты >108 байт, истинный layered overlay (copy-on-write
-  без полной копии), проверка default JDK spawn на glibc JDK 21 в CI,
+  без полной копии), исправление default JDK `posix_spawn` (libnio/JNI) на glibc JDK 21 (`vfork`/`fork` работают и используются матрицей),
   реальный Android 16 KiB E2E и APK instrumentation. Вне текущего объёма:
   resource controls, rtnetlink-эмуляция, SysV/POSIX-mq broker и guest
   `ptrace`/debugger.
