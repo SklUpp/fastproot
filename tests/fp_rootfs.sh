@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# fp-rootfs launch profile matrix:
+# fp-rootfs launch profile and lifecycle matrix:
 #   default, --isolated, --minimal, --shared-tmp/--shared-home precedence,
-#   mutual-exclusion error, and native --ephemeral --diff delegation.
+#   mutual-exclusion error, native --ephemeral --diff delegation, and
+#   deterministic install/backup/restore/remove cleanup and collision checks.
 set -u
 
 ROOT_DIR=$(cd -- "$(dirname -- "$0")/.." && pwd)
@@ -122,5 +123,117 @@ if find "$TD/fp-tmp" -maxdepth 1 -name '.fp-ephemeral-*' -print -quit | grep -q 
 fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS ephemeral_diff\n'
+
+# --- lifecycle: deterministic local install, backup/restore, cleanup ---------
+
+run_lifecycle() {
+    env FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/life-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+}
+lifecycle_fail() {
+    echo "fp_rootfs: $*" >&2
+    exit 1
+}
+
+stage="$TD/life-stage"
+mkdir -p "$stage/etc" || exit 2
+printf 'ID=lifecycle\n' > "$stage/etc/os-release"
+tar -czf "$TD/life.tar.gz" -C "$stage" . || exit 2
+rm -rf "$stage"
+
+if ! run_lifecycle install life "file://$TD/life.tar.gz" >"$TD/install.out" 2>"$TD/install.err"; then
+    cat "$TD/install.err" >&2
+    lifecycle_fail "install from local archive failed"
+fi
+[ -f "$TD/life-roots/life/etc/os-release" ] || lifecycle_fail "installed rootfs is missing os-release"
+if ! run_lifecycle list | grep -q '^life[[:space:]]'; then
+    lifecycle_fail "installed rootfs not listed"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_install\n'
+
+printf 'dev-only\n' > "$TD/life-roots/life/dev/marker"
+mkdir -p "$TD/life-roots/life/proc" "$TD/life-roots/life/sys"
+printf 'proc-only\n' > "$TD/life-roots/life/proc/marker"
+printf 'sys-only\n' > "$TD/life-roots/life/sys/marker"
+if ! run_lifecycle backup life "$TD/life-backup.tar.gz" >"$TD/backup.out" 2>"$TD/backup.err"; then
+    cat "$TD/backup.err" >&2
+    lifecycle_fail "backup failed"
+fi
+if tar -tzf "$TD/life-backup.tar.gz" | grep -Eq '^\./(dev|proc|sys)(/|$)'; then
+    lifecycle_fail "backup included excluded virtual directories"
+fi
+if ! tar -tzf "$TD/life-backup.tar.gz" | grep -qx './etc/os-release'; then
+    lifecycle_fail "backup missed rootfs payload"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_backup\n'
+
+printf 'changed\n' > "$TD/life-roots/life/etc/changed"
+if ! run_lifecycle restore life "$TD/life-backup.tar.gz" >"$TD/restore.out" 2>"$TD/restore.err"; then
+    cat "$TD/restore.err" >&2
+    lifecycle_fail "restore failed"
+fi
+[ ! -e "$TD/life-roots/life/etc/changed" ] || lifecycle_fail "restore left changed file"
+if find "$TD/life-roots" -maxdepth 1 -name '.restore.*' -print -quit | grep -q .; then
+    lifecycle_fail "restore left staging directory"
+fi
+first_old=$(find "$TD/life-roots" -maxdepth 1 -name 'life.old.*' -type d -print -quit)
+[ -n "$first_old" ] || lifecycle_fail "restore did not keep previous rootfs"
+printf 'changed2\n' > "$TD/life-roots/life/etc/changed2"
+if ! run_lifecycle restore life "$TD/life-backup.tar.gz" >/dev/null 2>"$TD/restore2.err"; then
+    cat "$TD/restore2.err" >&2
+    lifecycle_fail "second restore failed"
+fi
+old_count=$(find "$TD/life-roots" -maxdepth 1 -name 'life.old.*' -type d | wc -l | tr -d ' ')
+[ "$old_count" -ge 2 ] || lifecycle_fail "second restore collided with previous backup dir"
+[ -f "$first_old/etc/os-release" ] || lifecycle_fail "previous rootfs was nested instead of kept aside"
+if [ -e "$first_old/life" ]; then
+    lifecycle_fail "collision nested rootfs inside previous backup dir"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_restore\n'
+
+# A failed restore must remove its staging directory (the old trap referenced
+# function-local variables after bash had discarded them under set -u).
+mkdir -p "$TD/bad-stage/etc"
+printf 'not-a-rootfs\n' > "$TD/bad-stage/etc/other"
+tar -czf "$TD/bad.tar.gz" -C "$TD/bad-stage" .
+rm -rf "$TD/bad-stage"
+if run_lifecycle restore life "$TD/bad.tar.gz" >"$TD/badrestore.out" 2>"$TD/badrestore.err"; then
+    lifecycle_fail "restore accepted archive without a rootfs marker"
+fi
+if find "$TD/life-roots" -maxdepth 1 -name '.restore.*' -print -quit | grep -q .; then
+    lifecycle_fail "failed restore leaked staging directory"
+fi
+if run_lifecycle install bad "file://$TD/bad.tar.gz" >"$TD/badinstall.out" 2>"$TD/badinstall.err"; then
+    lifecycle_fail "install accepted archive without a rootfs marker"
+fi
+if find "$TD/life-roots" -maxdepth 1 \( -name '.install.*' -o -name '.download.*' \) -print -quit | grep -q .; then
+    lifecycle_fail "failed install leaked temporary files"
+fi
+mkdir -p "$TD/unsafe-stage/etc"
+printf 'ID=unsafe\n' > "$TD/unsafe-stage/etc/os-release"
+tar -czf "$TD/unsafe.tar.gz" --transform='s|^\./|../|' -C "$TD/unsafe-stage" . || exit 2
+if run_lifecycle install unsafe "file://$TD/unsafe.tar.gz" >"$TD/unsafe.out" 2>"$TD/unsafe.err"; then
+    lifecycle_fail "install accepted archive with .. member path"
+fi
+if ! grep -q 'unsafe paths' "$TD/unsafe.err"; then
+    cat "$TD/unsafe.err" >&2
+    lifecycle_fail "install missing unsafe-path diagnostic"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_failure_cleanup\n'
+
+if ! run_lifecycle remove life --yes >"$TD/remove.out" 2>"$TD/remove.err"; then
+    cat "$TD/remove.err" >&2
+    lifecycle_fail "remove failed"
+fi
+[ ! -e "$TD/life-roots/life" ] || lifecycle_fail "remove left rootfs in place"
+if ! find "$TD/life-roots" -maxdepth 1 -name '.removed.life.*' -type d -print -quit | grep -q .; then
+    lifecycle_fail "remove did not move rootfs aside"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_remove\n'
 
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"

@@ -10,6 +10,45 @@ PD_VER=${FP_PD_VER:-v4.29.0}
 ARCH=aarch64
 
 die() { printf 'fp-rootfs: %s\n' "$*" >&2; exit 1; }
+
+# Temp paths live in globals because bash drops function locals before running
+# an EXIT trap; referencing local temp variables there would fail under `set -u`
+# and leak partial install/restore trees.
+INSTALL_TMP=''
+INSTALL_DL=''
+RESTORE_TMP=''
+cleanup_install() {
+    [ -n "$INSTALL_TMP" ] && rm -rf -- "$INSTALL_TMP"
+    [ -n "$INSTALL_DL" ] && rm -f -- "$INSTALL_DL"
+    INSTALL_TMP=''
+    INSTALL_DL=''
+}
+cleanup_restore() {
+    [ -n "$RESTORE_TMP" ] && rm -rf -- "$RESTORE_TMP"
+    RESTORE_TMP=''
+}
+unique_side_path() { # <base-prefix>: timestamped sibling that cannot collide
+    local base=$1 i=0 candidate
+    candidate="$base.$(date +%s)"
+    while [ -e "$candidate" ] || [ -L "$candidate" ]; do
+        i=$((i + 1))
+        candidate="$base.$(date +%s).$$.$i"
+    done
+    printf '%s' "$candidate"
+}
+validate_archive_paths() { # <archive>: reject absolute/.. member names before extraction
+    local file=$1 listing
+    if listing=$(tar -tzf "$file" 2>/dev/null); then
+        :
+    elif listing=$(tar -tJf "$file" 2>/dev/null); then
+        :
+    else
+        die "cannot read archive: $file"
+    fi
+    if printf '%s\n' "$listing" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+        die "archive contains unsafe paths: $file"
+    fi
+}
 usage() {
     cat <<EOF
 Usage: fp-rootfs <command> [options]
@@ -89,8 +128,12 @@ cmd_install() {
     local archive; archive=$(archive_name "$name")
     [ -n "$url" ] || url=$(url_for "$archive")
     mkdir -p "$ROOTDIR"
-    local tmp dl; tmp=$(mktemp -d "$ROOTDIR/.install.XXXXXX"); dl=$(mktemp "$ROOTDIR/.download.XXXXXX")
-    trap 'rm -rf "$tmp"; rm -f "$dl"' EXIT
+    local tmp dl
+    tmp=$(mktemp -d "$ROOTDIR/.install.XXXXXX") || die "cannot create install temp directory"
+    INSTALL_TMP=$tmp
+    dl=$(mktemp "$ROOTDIR/.download.XXXXXX") || { cleanup_install; die "cannot create download temp file"; }
+    INSTALL_DL=$dl
+    trap cleanup_install EXIT
     local file="$dl"
     if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$url"; then
         local alt; alt=$(fallback_url "$archive")
@@ -100,6 +143,7 @@ cmd_install() {
     fi
     local strip=1
     [ "$archive" = alpine ] && strip=0
+    validate_archive_paths "$file"
     if tar -tzf "$file" >/dev/null 2>&1; then
         tar -xzf "$file" --strip-components="$strip" -C "$tmp" || die "extract failed"
     else
@@ -109,9 +153,11 @@ cmd_install() {
         die "archive is not a rootfs"
     chmod -R u+rwX "$tmp"
     mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
-    if [ -e "$dest" ]; then mv "$dest" "$dest.old.$(date +%s)"; fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        mv "$dest" "$(unique_side_path "$dest.old")"
+    fi
     mv "$tmp" "$dest"
-    rm -f "$dl"
+    cleanup_install
     trap - EXIT
     printf 'installed %s at %s\n' "$name" "$dest"
 }
@@ -186,15 +232,20 @@ cmd_restore() {
     [ -f "$file" ] || die "no such backup: $file"
     local dest; dest=$(path_for "$name")
     mkdir -p "$ROOTDIR"
-    if tar -tzf "$file" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
-        die "backup contains unsafe paths: $file"
-    fi
-    local tmp; tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX")
+    validate_archive_paths "$file"
+    trap cleanup_restore EXIT
+    local tmp
+    tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX") || die "cannot create restore temp directory"
+    RESTORE_TMP=$tmp
     tar -xzf "$file" -C "$tmp" || die "restore extract failed"
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] || die "backup is not a rootfs"
     mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
-    if [ -e "$dest" ]; then mv "$dest" "$dest.old.$(date +%s)"; fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        mv "$dest" "$(unique_side_path "$dest.old")"
+    fi
     mv "$tmp" "$dest"
+    RESTORE_TMP=''
+    trap - EXIT
     printf 'restored %s\n' "$name"
 }
 cmd_remove() {
@@ -203,7 +254,7 @@ cmd_remove() {
     local dest; dest=$(path_for "$name")
     [ -d "$dest" ] || die "not installed: $name"
     local trash
-    trash="$ROOTDIR/.removed.$name.$(date +%s)"
+    trash=$(unique_side_path "$ROOTDIR/.removed.$name")
     mv "$dest" "$trash"
     printf 'moved to %s\n' "$trash"
 }
