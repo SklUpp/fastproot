@@ -138,6 +138,8 @@ lifecycle_fail() {
 stage="$TD/life-stage"
 mkdir -p "$stage/etc" || exit 2
 printf 'ID=lifecycle\n' > "$stage/etc/os-release"
+ln -s etc "$stage/etc-link" || exit 2
+ln -s /etc "$stage/abs-link" || exit 2
 tar -czf "$TD/life.tar.gz" -C "$stage" . || exit 2
 rm -rf "$stage"
 
@@ -175,6 +177,8 @@ if ! run_lifecycle restore life "$TD/life-backup.tar.gz" >"$TD/restore.out" 2>"$
     lifecycle_fail "restore failed"
 fi
 [ ! -e "$TD/life-roots/life/etc/changed" ] || lifecycle_fail "restore left changed file"
+[ "$(readlink "$TD/life-roots/life/etc-link")" = etc ] || lifecycle_fail "restore lost relative symlink"
+[ "$(readlink "$TD/life-roots/life/abs-link")" = /etc ] || lifecycle_fail "restore lost absolute symlink"
 if find "$TD/life-roots" -maxdepth 1 -name '.restore.*' -print -quit | grep -q .; then
     lifecycle_fail "restore left staging directory"
 fi
@@ -221,6 +225,21 @@ fi
 if ! grep -q 'unsafe paths' "$TD/unsafe.err"; then
     cat "$TD/unsafe.err" >&2
     lifecycle_fail "install missing unsafe-path diagnostic"
+fi
+mkdir -p "$TD/sym-stage" "$TD/sym-outside"
+ln -s "$TD/sym-outside" "$TD/sym-stage/payload" || exit 2
+printf 'would-escape\n' > "$TD/sym-stage/payload/file"
+(cd "$TD/sym-stage" && tar -czf "$TD/sym.tar.gz" payload payload/file) || exit 2
+rm -f "$TD/sym-outside/file"
+if run_lifecycle restore life "$TD/sym.tar.gz" >"$TD/sym.out" 2>"$TD/sym.err"; then
+    lifecycle_fail "restore accepted archive with symlink traversal"
+fi
+if [ -e "$TD/sym-outside/file" ]; then
+    lifecycle_fail "restore extracted through an archive-created symlink"
+fi
+if ! grep -q 'unsafe paths' "$TD/sym.err"; then
+    cat "$TD/sym.err" >&2
+    lifecycle_fail "missing symlink-traversal diagnostic"
 fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_failure_cleanup\n'

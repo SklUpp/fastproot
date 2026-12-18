@@ -43,13 +43,17 @@ checks the default/isolated/minimal matrix, sharing precedence and native
 ephemeral/diff delegation.
 
 `backup` excludes `/dev`, `/proc` and `/sys`; `restore` extracts into a staging
-directory and keeps the previous tree as `NAME.old.<epoch>` (with a unique
-`.PID.N` suffix if that timestamp path already exists). `install` and `restore`
-reject archive member names containing absolute paths or `..`, and failed
-operations remove their `.install.*`, `.download.*` and `.restore.*` staging
-paths instead of leaving partial trees behind. `doctor` runs the same preflight
-as `fastproot --doctor`, including rootfs shell, loader, seccomp/gate probe and
-feature table.
+directory and keeps the previous tree as `NAME.old.<epoch>.<pid>.<n>` using an
+atomic `mv -T` reservation so concurrent or same-second restores cannot nest one
+rootfs inside another. `install` and `restore` validate archive member names
+before extraction: absolute paths and `..` are rejected, hardlink targets must
+stay inside the archive, escaping relative symlink targets are rejected, and no
+member may descend through a symlink created by the same archive (absolute
+symlinks remain supported because they resolve against the guest rootfs).
+Failed operations remove their `.install.*`, `.download.*` and `.restore.*`
+staging paths instead of leaving partial trees behind. `doctor` runs the same
+preflight as `fastproot --doctor`, including rootfs shell, loader,
+seccomp/gate probe and feature table.
 
 The lifecycle ideas (not code) are inspired by proot-distro (GPL-2.0) and
 uProot (MPL-2.0). Namespaces are intentionally not used.

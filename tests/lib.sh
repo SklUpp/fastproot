@@ -167,6 +167,20 @@ fp_copy_root() { # <src> <dst>
     mkdir -p "$2/dev" || return 1
 }
 
+fp_move_aside() { # <dest> <base-prefix>: atomic collision-safe sibling path
+    local dest=$1 base=$2 i=0 cand
+    while :; do
+        cand="$base.$(date +%s).$$.$i"
+        if mv -T -- "$dest" "$cand" 2>/dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+        [ -e "$cand" ] || [ -L "$cand" ] || return 1
+        i=$((i + 1))
+        [ "$i" -lt 1000 ] || return 1
+    done
+}
+
 fp_net_probe() {
     NET=0
     [ "${FP_OFFLINE:-0}" = 1 ] && return 0

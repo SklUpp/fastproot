@@ -47,10 +47,11 @@ freestanding ELF loader, AArch64, Apache-2.0. В README и `docs/DESIGN.md` оп
 - явная граница модели угроз: containment, а не sandbox; гость делит
   адресное пространство с runtime.
 
-Из этого набора для fastproot приоритетны `maps`/`status` и `/dev`+getdents;
-абстрактные сокеты и guest `ptrace` требуют отдельного проектирования и
-ADR. SysV IPC остаётся осознанно fail-closed (см. ADR 0006), пока не появится
-per-namespace broker.
+В fastproot уже реализованы `maps`/`status`, whitelist `/dev` с синтетическим
+getdents, opt-in abstract `AF_UNIX` и длинные pathname-сокеты. Остаются
+эмуляция `rtnetlink`, guest `ptrace`/debugger и явный ADR для оставшихся
+namespace-поверхностей; SysV IPC остаётся осознанно fail-closed (см. ADR 0006),
+пока не появится per-namespace broker.
 
 ## wahyuzero/uproot
 

@@ -177,9 +177,9 @@ extract_root() { # <name> <archive>
     # access while preserving executable bits.
     chmod -R u+rwX "$tmp" 2>/dev/null || true
 
-    if [ -e "$dest" ]; then
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
         if [ "$FORCE" = 1 ]; then
-            mv "$dest" "$dest.old.$(date +%s)" || { rm -rf "$tmp"; return 1; }
+            fp_move_aside "$dest" "$dest.old" >/dev/null || { rm -rf "$tmp"; return 1; }
         else
             echo "$dest exists but is not a valid root; rerun with --force" >&2
             rm -rf "$tmp"

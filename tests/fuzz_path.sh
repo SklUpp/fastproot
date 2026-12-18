@@ -64,7 +64,7 @@ if [ "${#ROOTS[@]}" -eq 0 ]; then
         fi
     else
         for n in debian-trixie alpine; do
-            d="/data/data/com.termux/files/home/tmp/fastproot/tests/envs/roots/$n"
+            d="$FPROOT_REPO/tests/envs/roots/$n"
             [ -d "$d" ] && ROOTS+=("$d")
         done
     fi

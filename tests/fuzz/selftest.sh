@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.." && . ./lib.sh
 PARENT=${1:-${ENVROOT:-}}
 if [ "${1:-}" = "" ] && [ ! -d "$PARENT" ]; then
     for cand in "${FP_FUZZ_ROOTBASE:-}" \
-                /data/data/com.termux/files/home/tmp/fastproot/tests/envs/roots; do
+                "$FPROOT_REPO/tests/envs/roots"; do
         [ -d "$cand" ] && { PARENT=$cand; break; }
     done
 fi

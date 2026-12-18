@@ -27,26 +27,130 @@ cleanup_restore() {
     [ -n "$RESTORE_TMP" ] && rm -rf -- "$RESTORE_TMP"
     RESTORE_TMP=''
 }
-unique_side_path() { # <base-prefix>: timestamped sibling that cannot collide
-    local base=$1 i=0 candidate
-    candidate="$base.$(date +%s)"
-    while [ -e "$candidate" ] || [ -L "$candidate" ]; do
-        i=$((i + 1))
+MOVED_PATH=''
+move_aside() { # <dest> <base-prefix>: atomically move a rootfs aside without nesting
+    local dest=$1 base=$2 i=0 candidate
+    while :; do
         candidate="$base.$(date +%s).$$.$i"
+        # mv -T makes the destination exact (never "move into existing dir"):
+        # concurrent restores with the same timestamp cannot nest one rootfs
+        # inside another, and a racing EEXIST is retried with a new suffix.
+        if mv -T -- "$dest" "$candidate" 2>/dev/null; then
+            MOVED_PATH=$candidate
+            return 0
+        fi
+        if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+            die "cannot move aside: $dest"
+        fi
+        i=$((i + 1))
+        [ "$i" -lt 1000 ] || die "cannot find unique side path for $dest"
     done
-    printf '%s' "$candidate"
 }
-validate_archive_paths() { # <archive>: reject absolute/.. member names before extraction
-    local file=$1 listing
-    if listing=$(tar -tzf "$file" 2>/dev/null); then
+validate_archive_paths() { # <archive> <strip-components>: validate names and links before extraction
+    local file=$1 strip=${2:-0} listing
+    if listing=$(tar -tvzf "$file" --numeric-owner 2>/dev/null); then
         :
-    elif listing=$(tar -tJf "$file" 2>/dev/null); then
+    elif listing=$(tar -tvJf "$file" --numeric-owner 2>/dev/null); then
         :
     else
         die "cannot read archive: $file"
     fi
-    if printf '%s\n' "$listing" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
-        die "archive contains unsafe paths: $file"
+    if ! printf '%s\n' "$listing" | awk -v strip="$strip" '
+        BEGIN { bad = 0; strip = strip + 0 }
+        function norm_plain(p,   n, a, i, c, stack) {
+            n = split(p, a, "/")
+            stack = ""
+            for (i = 1; i <= n; i++) {
+                c = a[i]
+                if (c == "" || c == ".") continue
+                if (c == "..") {
+                    if (stack == "") return "\001"
+                    sub(/\/?[^\/]+$/, "", stack)
+                    continue
+                }
+                stack = (stack == "" ? c : stack "/" c)
+            }
+            return stack
+        }
+        function norm_member(p,   n, a, i, out) {
+            # Reject escaping/absolute names before strip-components can
+            # remove the leading ".." (tar extraction also rejects these).
+            if (p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/) return "\001"
+            n = split(p, a, "/")
+            out = ""
+            for (i = strip + 1; i <= n; i++)
+                out = (out == "" ? a[i] : out "/" a[i])
+            return out == "" ? "" : norm_plain(out)
+        }
+        {
+            line = $0
+            if (!match(line, /^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/)) {
+                bad = 1
+                next
+            }
+            mode = substr(line, 1, 1)
+            rest = substr(line, RLENGTH + 1)
+            name = rest
+            target = ""
+            if (mode == "l" || mode == "h") {
+                sep = index(rest, mode == "h" ? " link to " : " -> ")
+                if (sep == 0) {
+                    bad = 1
+                    next
+                }
+                name = substr(rest, 1, sep - 1)
+                target = substr(rest, sep + (mode == "h" ? 9 : 4))
+            }
+            path = norm_member(name)
+            if (path == "\001") { bad = 1; next }
+            if (path == "") next
+            members[path] = 1
+            if (mode == "l") {
+                symlinks[path] = 1
+                if (target == "") { bad = 1; next }
+                if (target ~ /^\//) {
+                    if (target ~ /(^|\/)\.\.(\/|$)/) bad = 1
+                } else {
+                    base = path
+                    sub(/\/?[^\/]+$/, "", base)
+                    full = (base == "" ? target : base "/" target)
+                    if (norm_plain(full) == "\001") bad = 1
+                }
+            } else if (mode == "h") {
+                if (target ~ /^\// || norm_member(target) == "\001" ||
+                    norm_member(target) == "") bad = 1
+                else
+                    hardlinks[norm_member(target)] = 1
+            }
+            if (bad) next
+        }
+        END {
+            if (!bad) {
+                for (m in members) {
+                    n = split(m, parts, "/")
+                    pre = ""
+                    for (i = 1; i < n; i++) {
+                        pre = (pre == "" ? parts[i] : pre "/" parts[i])
+                        if (pre in symlinks) { bad = 1; break }
+                    }
+                    if (bad) break
+                }
+            }
+            if (!bad) {
+                for (h in hardlinks) {
+                    n = split(h, parts, "/")
+                    pre = ""
+                    for (i = 1; i < n; i++) {
+                        pre = (pre == "" ? parts[i] : pre "/" parts[i])
+                        if (pre in symlinks) { bad = 1; break }
+                    }
+                    if (bad) break
+                }
+            }
+            if (bad) exit 1
+        }
+    '; then
+        die "archive contains unsafe paths or links: $file"
     fi
 }
 usage() {
@@ -124,7 +228,7 @@ cmd_install() {
     done
     valid_name "$name" || die "invalid name: $name"
     local dest; dest=$(path_for "$name")
-    if [ -e "$dest" ] && [ "$force" != 1 ]; then die "$dest exists (use --force)"; fi
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ "$force" != 1 ]; then die "$dest exists (use --force)"; fi
     local archive; archive=$(archive_name "$name")
     [ -n "$url" ] || url=$(url_for "$archive")
     mkdir -p "$ROOTDIR"
@@ -143,7 +247,7 @@ cmd_install() {
     fi
     local strip=1
     [ "$archive" = alpine ] && strip=0
-    validate_archive_paths "$file"
+    validate_archive_paths "$file" "$strip"
     if tar -tzf "$file" >/dev/null 2>&1; then
         tar -xzf "$file" --strip-components="$strip" -C "$tmp" || die "extract failed"
     else
@@ -154,7 +258,7 @@ cmd_install() {
     chmod -R u+rwX "$tmp"
     mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-        mv "$dest" "$(unique_side_path "$dest.old")"
+        move_aside "$dest" "$dest.old"
     fi
     mv "$tmp" "$dest"
     cleanup_install
@@ -232,7 +336,7 @@ cmd_restore() {
     [ -f "$file" ] || die "no such backup: $file"
     local dest; dest=$(path_for "$name")
     mkdir -p "$ROOTDIR"
-    validate_archive_paths "$file"
+    validate_archive_paths "$file" 0
     trap cleanup_restore EXIT
     local tmp
     tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX") || die "cannot create restore temp directory"
@@ -241,7 +345,7 @@ cmd_restore() {
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] || die "backup is not a rootfs"
     mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-        mv "$dest" "$(unique_side_path "$dest.old")"
+        move_aside "$dest" "$dest.old"
     fi
     mv "$tmp" "$dest"
     RESTORE_TMP=''
@@ -253,10 +357,8 @@ cmd_remove() {
     [ "$yes" = --yes ] || die "refusing to remove without --yes"
     local dest; dest=$(path_for "$name")
     [ -d "$dest" ] || die "not installed: $name"
-    local trash
-    trash=$(unique_side_path "$ROOTDIR/.removed.$name")
-    mv "$dest" "$trash"
-    printf 'moved to %s\n' "$trash"
+    move_aside "$dest" "$ROOTDIR/.removed.$name"
+    printf 'moved to %s\n' "$MOVED_PATH"
 }
 
 cmd=${1:-}; [ -n "$cmd" ] || { usage; exit 2; }; shift
