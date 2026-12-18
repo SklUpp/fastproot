@@ -483,6 +483,13 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                        * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
                       + exec_guest_len + fp_strlen(g_cfg_file) + 448;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
+    if (exec_fd >= 0) {
+        char sb[128];
+        int sn = fp_snprintf(sb, sizeof(sb), "EB1a blk=%lu argc=%d envc=%d cwd=%lu\n",
+                             (unsigned long)blk_sz, argc_orig, envc_orig,
+                             (unsigned long)cwd_len);
+        if (sn > 0) fp_sc3(FP_NR_write, 2, (long)sb, (long)sn);
+    }
     /* The block must live on the stack for the common case: execve() reads
      * argv/envp after the scratch slot is released (a slot could be reused by
      * another thread mid-exec).  The stack cap keeps the SIGSYS handler inside
@@ -512,6 +519,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         fp_scratch_release(s);
         return -FP_E2BIG;
     }
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1b\n", 5);
     char **new_envp = new_argv + (argc_orig + 24);
     int ne_cap = envc_orig + 24;
     char *str_pool  = (char *)new_argv + ptrs_bytes;
@@ -521,6 +529,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     fp_memcpy(str_pool + pool_off, exec_guest, exec_guest_len);
     const char *exec_guest_copy = str_pool + pool_off;
     pool_off += exec_guest_len;
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1c\n", 5);
 
     for (int i = 0; i < shebang_cnt; i++) {
         size_t sl = fp_strlen(shebang_prefix[i]) + 1;
@@ -544,6 +553,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         new_argv[na++] = (char *)exec_guest_copy;
     }
     new_argv[na] = NULL;
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1d\n", 5);
 
     int ne = 0;
     if (envp) {
@@ -562,6 +572,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
             new_envp[ne++] = envp[i];
         }
     }
+    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1e\n", 5);
 
     int erc = 0;
     if (g_cfg_fd >= 0)
