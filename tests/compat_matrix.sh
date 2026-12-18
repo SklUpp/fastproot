@@ -119,15 +119,102 @@ void _start(void) {
 }
 EOF
 
+cat > "$TD/scm.c" <<'EOF'
+static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+struct iov { void *base; unsigned long len; };
+struct msghdr {
+    void *name; int namelen; int pad;
+    struct iov *iov; unsigned long iovlen;
+    void *control; unsigned long controllen; int flags; int pad2;
+};
+static int sv[2];
+static char rx_byte;
+static char cbuf[64];
+static struct iov iov;
+static struct msghdr msg;
+static int status;
+static int child_exec(void) {
+    sc6(57, sv[0], 0, 0, 0, 0, 0);
+    rx_byte = 0;
+    for (int i = 0; i < 64; i++) cbuf[i] = 0;
+    iov.base = &rx_byte; iov.len = 1;
+    msg.name = 0; msg.namelen = 0; msg.pad = 0;
+    msg.iov = &iov; msg.iovlen = 1;
+    msg.control = cbuf; msg.controllen = sizeof(cbuf);
+    msg.flags = 0; msg.pad2 = 0;
+    long r = sc6(212, sv[1], (long)&msg, 0, 0, 0, 0);
+    if (r <= 0) return r == 0 ? 100 : (int)(-r);
+    int fd = -1;
+    /* SCM_RIGHTS control message: len=20, level=SOL_SOCKET, type=1, fd */
+    if (cbuf[8] == 1 && cbuf[9] == 0 && cbuf[10] == 0 && cbuf[11] == 0 &&
+        cbuf[12] == 1 && cbuf[13] == 0 && cbuf[14] == 0 && cbuf[15] == 0) {
+        for (int i = 0; i < 4; i++)
+            ((char *)&fd)[i] = cbuf[16 + i];
+    }
+    long tr = fd >= 0 ? sc6(46, fd, 1, 0, 0, 0, 0) : -1;
+    return tr == -30 ? 0 : 42;
+}
+void _start(void) {
+    if (sc6(199, 1, 1, 0, (long)sv, 0, 0) < 0) sc6(94, 51, 0, 0, 0, 0, 0);
+    long pid = sc6(220, 17, 0, 0, 0, 0, 0);
+    if (pid < 0) sc6(94, 52, 0, 0, 0, 0, 0);
+    if (pid == 0) sc6(94, child_exec(), 0, 0, 0, 0, 0);
+    sc6(57, sv[1], 0, 0, 0, 0, 0);
+    long fd = sc6(56, -100, (long)"/work/ro/ro.txt", 0, 0, 0, 0);
+    if (fd < 0) sc6(94, 53, 0, 0, 0, 0, 0);
+    /* Rename through the writable alias so the fd no longer resolves via RO. */
+    if (sc6(276, -100, (long)"/work/rw/ro.txt", -100,
+            (long)"/work/rw/moved.txt", 0, 0) < 0)
+        sc6(94, 54, 0, 0, 0, 0, 0);
+    for (int i = 0; i < 64; i++) cbuf[i] = 0;
+    *(unsigned long *)(cbuf + 0) = 20;
+    *(int *)(cbuf + 8) = 1;
+    *(int *)(cbuf + 12) = 1;
+    *(int *)(cbuf + 16) = (int)fd;
+    char byte = 'x';
+    iov.base = &byte; iov.len = 1;
+    msg.name = 0; msg.namelen = 0; msg.pad = 0;
+    msg.iov = &iov; msg.iovlen = 1;
+    msg.control = cbuf; msg.controllen = 20;
+    msg.flags = 0; msg.pad2 = 0;
+    if (sc6(211, sv[0], (long)&msg, 0, 0, 0, 0) < 0) sc6(94, 55, 0, 0, 0, 0, 0);
+    long w = sc6(260, pid, (long)&status, 0, 0, 0, 0);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    if (w != pid) sc6(94, 56, 0, 0, 0, 0, 0);
+    int code = (status >> 8) & 0xff;
+    sc6(94, code, 0, 0, 0, 0, 0);
+}
+EOF
+
 CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
+$CC $CFLAGS "$TD/scm.c" -o "$TD/root/work/scm" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
         -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
 if [ "$rc" -ne 0 ] || [ "$out" != "MEMFD_OK" ]; then
     cat "$TD/probe.err" >&2
     echo "compat_matrix: failed (rc=$rc): $out" >&2
+    exit 1
+fi
+scm_out=$("$FP" -r "$TD/root" -b /dev -b /proc \
+        -b "$TD/rohost:/work/ro:ro" -b "$TD/rohost:/work/rw" -w /work \
+        /work/scm 2>"$TD/scm.err")
+scm_rc=$?
+if [ "$scm_rc" -ne 0 ]; then
+    cat "$TD/scm.err" >&2
+    echo "compat_matrix: SCM_RIGHTS RO probe failed (rc=$scm_rc): $scm_out" >&2
     exit 1
 fi
 echo "COMPAT_MATRIX_OK"

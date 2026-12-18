@@ -1604,6 +1604,93 @@ static uint32_t g_ro_ino_n;
 static int g_ro_ino_full;
 static volatile uint32_t g_ro_lock;
 
+/* Cross-process read-only inode registry.  A descriptor can cross process
+ * boundaries (SCM_RIGHTS) or change its pathname after a read-only open; the
+ * per-process table alone cannot see that identity.  A small append-only file
+ * in tmp_dir keyed by the rootfs + bind configuration is shared by every
+ * process of the same runtime instance.  Each record is {dev, ino}; the
+ * all-ones record is an overflow sentinel that denies metadata writes
+ * fail-closed. */
+#define FP_RO_GLOBAL_REC 16UL
+#define FP_RO_GLOBAL_MAX 65536UL
+static char g_ro_file[FP_PATH_MAX + 80];
+static int g_ro_file_on;
+
+static void ro_registry_init(void) {
+    g_ro_file[0] = '\0';
+    g_ro_file_on = 0;
+    if (!g_cfg || !g_cfg->tmp_dir[0] || !g_cfg->rootfs[0])
+        return;
+    uint64_t h = 1469598103934665603ULL;
+#define FP_RO_MIX_BYTE(c) do { h ^= (uint8_t)(c); h *= 1099511628211ULL; } while (0)
+    for (const char *q = g_cfg->rootfs; *q; q++) FP_RO_MIX_BYTE(*q);
+    FP_RO_MIX_BYTE(0);
+    uint32_t nb = g_cfg->nbinds;
+    for (uint32_t i = 0; i < nb && i < FP_MAX_BINDS; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        for (const char *q = b->host; *q; q++) FP_RO_MIX_BYTE(*q);
+        FP_RO_MIX_BYTE(1);
+        for (const char *q = b->guest; *q; q++) FP_RO_MIX_BYTE(*q);
+        FP_RO_MIX_BYTE(b->ro ? 2 : 3);
+    }
+#undef FP_RO_MIX_BYTE
+    fp_snprintf(g_ro_file, sizeof(g_ro_file), "%s/.fp-ro-%016lx",
+                g_cfg->tmp_dir, (unsigned long)h);
+    g_ro_file_on = 1;
+}
+
+static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return 0;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    int found = 0;
+    uint64_t rec[2];
+    for (;;) {
+        long n = fp_sc3(FP_NR_read, fd, (long)rec, (long)sizeof(rec));
+        if (n != (long)sizeof(rec)) break;
+        if (rec[0] == ~(uint64_t)0 && rec[1] == ~(uint64_t)0) {
+            found = 1;
+            break;
+        }
+        if (rec[0] == dev && rec[1] == ino) {
+            found = 1;
+            break;
+        }
+    }
+    fp_sc1(FP_NR_close, fd);
+    return found;
+}
+
+static void ro_global_write_rec(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_APPEND | FP_O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    uint64_t rec[2] = { dev, ino };
+    fp_sc3(FP_NR_write, fd, (long)rec, (long)sizeof(rec));
+    fp_sc1(FP_NR_close, fd);
+}
+
+static void ro_global_add_stat(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return;
+    if (ro_global_has_stat(dev, ino)) return;
+    /* Bound growth; once full, publish the all-ones sentinel and fail closed. */
+    struct fp_stat st;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    uint64_t sz = 0;
+    if (fd >= 0) {
+        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0)
+            fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
+        fp_sc1(FP_NR_close, fd);
+    }
+    if (sz >= FP_RO_GLOBAL_MAX)
+        ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
+    else
+        ro_global_write_rec(dev, ino);
+}
+
 static int ro_ino_has(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
@@ -1623,20 +1710,28 @@ static void ro_ino_add(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return;
+    int added = 0;
     while (__atomic_exchange_n(&g_ro_lock, 1U, __ATOMIC_ACQUIRE)) { }
     for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
-        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino)
-            goto out; /* repeated opens of one inode must not evict others */
+        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
+            /* repeated opens of one inode must not evict others */
+            __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
+            return;
+        }
     if (g_ro_ino_n < FP_RO_INO_MAX) {
         g_ro_ino[g_ro_ino_n].dev = st.st_dev;
         g_ro_ino[g_ro_ino_n].ino = st.st_ino;
         g_ro_ino_n++;
+        added = 1;
     } else {
         /* Out of slots: stop trusting pathnames for fd metadata entirely. */
         g_ro_ino_full = 1;
     }
-out:
     __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
+    if (added)
+        ro_global_add_stat(st.st_dev, st.st_ino);
+    else
+        ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
 }
 
 static int fd_guest_ro(long fd, FpScratch *s) {
@@ -1644,6 +1739,12 @@ static int fd_guest_ro(long fd, FpScratch *s) {
         return 0;
     if (ro_ino_has(fd))
         return 1;
+    if (g_ro_file_on) {
+        struct fp_stat st;
+        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0 &&
+            ro_global_has_stat(st.st_dev, st.st_ino))
+            return 1;
+    }
     if (g_ro_ino_full)
         return 1; /* fail closed once the inode table overflowed */
     char link[64];
@@ -3195,6 +3296,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
 
 void fp_trap_init(void) {
     g_proc_pid = (int)fp_sc0(FP_NR_getpid);
+    ro_registry_init();
     struct fp_runtime_altstack alt;
     alt.ss_sp = g_runtime_altstack;
     alt.ss_flags = 0;
