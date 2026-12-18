@@ -470,7 +470,6 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                char *shebang_prefix[], int shebang_cnt, int consume_argv0,
                                const char *cwd_buf, uint64_t exec_mask, int has_mask,
                                int exec_fd, FpScratch *s) {
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1\n", 4);
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
     size_t shebang_bytes = 0;
     for (int i = 0; i < shebang_cnt; i++)
@@ -483,13 +482,6 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                        * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
                       + exec_guest_len + fp_strlen(g_cfg_file) + 448;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
-    if (exec_fd >= 0) {
-        char sb[128];
-        int sn = fp_snprintf(sb, sizeof(sb), "EB1a blk=%lu argc=%d envc=%d cwd=%lu\n",
-                             (unsigned long)blk_sz, argc_orig, envc_orig,
-                             (unsigned long)cwd_len);
-        if (sn > 0) fp_sc3(FP_NR_write, 2, (long)sb, (long)sn);
-    }
     /* The block must live on the stack for the common case: execve() reads
      * argv/envp after the scratch slot is released (a slot could be reused by
      * another thread mid-exec).  The stack cap keeps the SIGSYS handler inside
@@ -519,7 +511,6 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         fp_scratch_release(s);
         return -FP_E2BIG;
     }
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1b\n", 5);
     char **new_envp = new_argv + (argc_orig + 24);
     int ne_cap = envc_orig + 24;
     char *str_pool  = (char *)new_argv + ptrs_bytes;
@@ -529,7 +520,6 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     fp_memcpy(str_pool + pool_off, exec_guest, exec_guest_len);
     const char *exec_guest_copy = str_pool + pool_off;
     pool_off += exec_guest_len;
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1c\n", 5);
 
     for (int i = 0; i < shebang_cnt; i++) {
         size_t sl = fp_strlen(shebang_prefix[i]) + 1;
@@ -553,14 +543,6 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         new_argv[na++] = (char *)exec_guest_copy;
     }
     new_argv[na] = NULL;
-    if (exec_fd >= 0) {
-        char pb[160];
-        int pn = fp_snprintf(pb, sizeof(pb), "EB1d envp=%lx argv=%lx env0=%lx\n",
-                             (unsigned long)envp, (unsigned long)argv,
-                             envp ? (unsigned long)envp[0] : 0UL);
-        if (pn > 0) fp_sc3(FP_NR_write, 2, (long)pb, (long)pn);
-        fp_sc3(FP_NR_write, 2, (long)"EB1d\n", 5);
-    }
 
     int ne = 0;
     if (envp) {
@@ -579,7 +561,6 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
             new_envp[ne++] = envp[i];
         }
     }
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB1e\n", 5);
 
     int erc = 0;
     if (g_cfg_fd >= 0)
@@ -615,19 +596,12 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         fp_scratch_release(s);
         return erc;
     }
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB2\n", 4);
     new_envp[ne] = NULL;
 
     /* The slot is not referenced by argv/envp: release it before execve so a
      * successful exec (which never returns) cannot leak it in a shared mm. */
     fp_scratch_release(s);
-    if (exec_fd >= 0) fp_sc3(FP_NR_write, 2, (long)"EB3\n", 4);
     long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
-    if (exec_fd >= 0) {
-        char eb[64];
-        int ebn = fp_snprintf(eb, sizeof(eb), "EB4 er=%ld\n", er);
-        if (ebn > 0) fp_sc3(FP_NR_write, 2, (long)eb, (long)ebn);
-    }
     if (heap_blk)
         fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
     return er;
@@ -666,10 +640,6 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         }
         if (fp_detranslate_path(s->scratch, s->guest2) < 0)
             fp_strcpy(s->guest2, s->scratch);
-        char dbg[256];
-        fp_snprintf(dbg, sizeof(dbg), "dirfd=%d host=%s guest=%s dup=%d",
-                    dirfd, s->scratch, s->guest2, exec_fd);
-        fp_diag_debug("exec-request", dbg);
         size_t glen = fp_strlen(s->guest2) + 1;
         if (glen >= arg_pool_sz) {
             if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
@@ -1303,8 +1273,6 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     int orig_argc = (int)orig_sp[0];
     char **orig_argv = (char **)&orig_sp[1];
     char **orig_envp = orig_argv + orig_argc + 1;
-    if (find_env_val(orig_envp, "__FP_EXE_FD"))
-        fp_sc3(FP_NR_write, 2, (long)"LSTART\n", 7);
     fp_diag_init(orig_envp);
 
     Elf64_auxv_t *orig_auxv = (Elf64_auxv_t *)orig_envp;
@@ -1342,14 +1310,10 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (fp_scratch_init() < 0 || load_config(orig_envp) < 0) {
         fp_sc1(FP_NR_exit_group, 126);
     }
-    if (find_env_val(orig_envp, "__FP_EXE_FD"))
-        fp_sc3(FP_NR_write, 2, (long)"LCFG\n", 5);
 
     /* Measure the host's syscall surface before any guest code runs; the
      * translation layer routes emulation/fallback from this table. */
     fp_features_probe();
-    if (find_env_val(orig_envp, "__FP_EXE_FD"))
-        fp_sc3(FP_NR_write, 2, (long)"LFEAT\n", 6);
     if (g_cfg->verbose) fp_features_dump();
 
     if (probe_mode_requested(orig_envp)) {
@@ -1393,10 +1357,6 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (fd_env && fd_env[0])
         exec_fd = (int)parse_dec(fd_env);
     if (exec_fd >= 0) {
-        char dbg[96];
-        int dn = fp_snprintf(dbg, sizeof(dbg), "LFD1 fd=%d target=%s\n", exec_fd, raw_target);
-        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
-        fp_diag_debug("exec-fd", "found");
         fp_strcpy(canon_guest, raw_target);
         fp_strcpy(host_target, raw_target);
     } else {
@@ -1437,16 +1397,6 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         map_rc = map_elf_file(host_target, &main_elf);
     if (map_rc < 0) {
         fp_exec_fail("cannot load guest binary", host_target, -map_rc);
-    }
-    if (exec_fd >= 0) {
-        const char *m = "LFD2 mapped\n";
-        fp_sc3(FP_NR_write, 2, (long)m, 12);
-        char dbg[192];
-        fp_snprintf(dbg, sizeof(dbg), "entry=%lx bias=%lx end=%lx target=%s",
-                    (unsigned long)main_elf.entry, (unsigned long)main_elf.load_bias,
-                    (unsigned long)main_elf.end_va, host_target);
-        fp_diag_debug("exec-fd", dbg);
-        fp_diag_debug("exec-fd", "mapped");
     }
 
     uintptr_t entry_pc = main_elf.entry;
@@ -1631,10 +1581,5 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_memcpy(comm, bname, fp_strnlen(bname, 15));
     fp_sc2(FP_NR_prctl, FP_PR_SET_NAME, (long)comm);
 
-    if (exec_fd >= 0) {
-        const char *m = "LFD3 jump\n";
-        fp_sc3(FP_NR_write, 2, (long)m, 10);
-    }
-    fp_diag_debug("exec-fd", "jump");
     fp_jump_to_guest((uint64_t)entry_pc, (uint64_t)guest_sp);
 }

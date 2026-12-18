@@ -12,6 +12,17 @@ uint64_t g_page_size = 4096;
 /* Scratch slot pool (mmap'd once, async-signal-safe) */
 static FpScratch *g_scratch_pool = NULL;
 
+/* Kernel requires ss_sp aligned; keep it in the loader's BSS so it stays
+ * mapped for the lifetime of the guest image and every exec installs a fresh
+ * one (the old image's address is not valid after exec). */
+struct fp_runtime_altstack {
+    void *ss_sp;
+    int ss_flags;
+    size_t ss_size;
+};
+static unsigned char g_runtime_altstack[FP_RUNTIME_ALTSTACK_SIZE]
+    __attribute__((aligned(16)));
+
 int fp_scratch_init(void) {
     size_t sz = (size_t)FP_SCRATCH_SLOTS * sizeof(FpScratch);
     long p = fp_sc6(FP_NR_mmap, 0, (long)sz,
@@ -3175,6 +3186,11 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
 
 void fp_trap_init(void) {
     g_proc_pid = (int)fp_sc0(FP_NR_getpid);
+    struct fp_runtime_altstack alt;
+    alt.ss_sp = g_runtime_altstack;
+    alt.ss_flags = 0;
+    alt.ss_size = sizeof(g_runtime_altstack);
+    fp_sc2(FP_NR_sigaltstack, (long)&alt, 0);
     struct fp_k_sigaction sa;
     fp_memset(&sa, 0, sizeof(sa));
     sa.sa_handler_fn = (void *)fp_sigsys_handler;
