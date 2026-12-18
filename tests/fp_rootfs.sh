@@ -241,6 +241,16 @@ if ! grep -q 'unsafe paths' "$TD/sym.err"; then
     cat "$TD/sym.err" >&2
     lifecycle_fail "missing symlink-traversal diagnostic"
 fi
+mkdir -p "$TD/name-stage"
+ln -s ../outside "$TD/name-stage/a -> b" || exit 2
+tar -czf "$TD/name.tar.gz" -C "$TD/name-stage" . || exit 2
+if run_lifecycle restore life "$TD/name.tar.gz" >"$TD/name.out" 2>"$TD/name.err"; then
+    lifecycle_fail "restore accepted symlink name with ambiguous delimiter"
+fi
+if ! grep -q 'unsafe paths' "$TD/name.err"; then
+    cat "$TD/name.err" >&2
+    lifecycle_fail "missing ambiguous-link diagnostic"
+fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_failure_cleanup\n'
 

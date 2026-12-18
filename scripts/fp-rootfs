@@ -82,6 +82,14 @@ validate_archive_paths() { # <archive> <strip-components>: validate names and li
                 out = (out == "" ? a[i] : out "/" a[i])
             return out == "" ? "" : norm_plain(out)
         }
+        function count_sub(s, needle,   pos, n) {
+            n = 0
+            while ((pos = index(s, needle)) > 0) {
+                n++
+                s = substr(s, pos + length(needle))
+            }
+            return n
+        }
         {
             line = $0
             if (!match(line, /^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/)) {
@@ -93,13 +101,17 @@ validate_archive_paths() { # <archive> <strip-components>: validate names and li
             name = rest
             target = ""
             if (mode == "l" || mode == "h") {
-                sep = index(rest, mode == "h" ? " link to " : " -> ")
-                if (sep == 0) {
+                sepneedle = (mode == "h" ? " link to " : " -> ")
+                sep = index(rest, sepneedle)
+                # GNU tar does not quote the delimiter in verbose listings;
+                # repeated separators make a link name/target ambiguous (for
+                # example a symlink named "x -> y" targeting "../outside").
+                if (sep == 0 || count_sub(rest, sepneedle) != 1) {
                     bad = 1
                     next
                 }
                 name = substr(rest, 1, sep - 1)
-                target = substr(rest, sep + (mode == "h" ? 9 : 4))
+                target = substr(rest, sep + length(sepneedle))
             }
             path = norm_member(name)
             if (path == "\001") { bad = 1; next }
