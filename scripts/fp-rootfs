@@ -86,7 +86,7 @@ validate_archive_paths() { # <archive> <strip-components>: validate names and li
             n = 0
             while ((pos = index(s, needle)) > 0) {
                 n++
-                s = substr(s, pos + length(needle))
+                s = substr(s, pos + 1)
             }
             return n
         }

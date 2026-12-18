@@ -251,6 +251,20 @@ if ! grep -q 'unsafe paths' "$TD/name.err"; then
     cat "$TD/name.err" >&2
     lifecycle_fail "missing ambiguous-link diagnostic"
 fi
+mkdir -p "$TD/overlap-stage/dir"
+ln -s ../outside "$TD/overlap-stage/link" || exit 2
+printf 'payload\n' > "$TD/overlap-stage/dir/payload"
+(cd "$TD/overlap-stage" && tar -czf "$TD/overlap.tar.gz" \
+    --transform='s|^link$|x ->|' \
+    --transform='s|^dir$|x ->|' \
+    --transform='s|^dir/|x ->/|' link dir) || exit 2
+if run_lifecycle restore life "$TD/overlap.tar.gz" >"$TD/overlap.out" 2>"$TD/overlap.err"; then
+    lifecycle_fail "restore accepted overlapping-delimiter symlink traversal"
+fi
+if ! grep -q 'unsafe paths' "$TD/overlap.err"; then
+    cat "$TD/overlap.err" >&2
+    lifecycle_fail "missing overlapping-delimiter diagnostic"
+fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_failure_cleanup\n'
 
