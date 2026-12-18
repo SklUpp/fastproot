@@ -26,7 +26,7 @@ profiles `--minimal`/`--isolated` как готовые наборы bind/фла
 [chroot-ng](https://github.com/sylirre/fake-chroot-ng) — близкий по духу
 container: seccomp `RET_TRAP` + `SIGSYS` вместо ptrace, собственный
 freestanding ELF loader, AArch64, Apache-2.0. В README и `docs/DESIGN.md` описаны
-функции, которых пока нет у fastproot:
+функции, которые fastproot уже частично реализует или держит в roadmap:
 
 - полноценная виртуализация `/proc`: скрытие host-процессов, синтез
   `mounts`/`mountinfo`/`maps`/`status`, общий реестр процессов для
@@ -35,8 +35,8 @@ freestanding ELF loader, AArch64, Apache-2.0. В README и `docs/DESIGN.md` оп
   `ptmx`, `pts/*`, `shm/*`, `fd/*`), а не широкий bind `/dev`; `getdents64`
   дописывает синтетические имена и точки bind-монтирования;
 - изоляция abstract `AF_UNIX`-сокетов по rootfs с опцией
-  `--share-abstract-sockets`, а также сохранение pathname-сокетов через
-  открытый handle bind-каталога (обход 108-байтного лимита `sun_path`);
+  `--share-abstract-sockets`, а также сохранение длинных pathname-сокетов
+  (в fastproot — через стабильный alias в приватном runtime-каталоге, переживающий закрытие bind-fd);
 - эмуляция `rtnetlink` для Android-доменов, где ядро отвечает `EACCES`;
 - SysV IPC (shm/sem/msg) через per-namespace broker на `memfd`/`ashmem`,
   POSIX mq → `ENOSYS`;
@@ -93,9 +93,10 @@ user namespaces они недоступны. Поэтому fastproot продо
   реестр и `SCM_RIGHTS`-пин, `memfd_create`+`execveat`, clone-потоки получают
   собственный altstack, `/dev` whitelist + синтетический `getdents64`,
   opt-in изоляция abstract `AF_UNIX` (`--isolate-abstract-sockets` /
-  `--share-abstract-sockets`), snapshot-режимы `--ephemeral`/`--upper=DIR` с
-  `--diff` и ускорением `FICLONE` → `copy_file_range` → `read/write`.
-- Остаётся: pathname-сокеты >108 байт, истинный layered overlay (copy-on-write
+  `--share-abstract-sockets`), pathname `AF_UNIX` >108 байт через стабильный
+  приватный runtime alias, snapshot-режимы `--ephemeral`/`--upper=DIR` с `--diff` и
+  ускорением `FICLONE` → `copy_file_range` → `read/write`.
+- Остаётся: истинный layered overlay (copy-on-write
   без полной копии), исправление default JDK `posix_spawn` (libnio/JNI) на glibc JDK 21 (`vfork`/`fork` работают и используются матрицей),
   реальный Android 16 KiB E2E и APK instrumentation. Вне текущего объёма:
   resource controls, rtnetlink-эмуляция, SysV/POSIX-mq broker и guest

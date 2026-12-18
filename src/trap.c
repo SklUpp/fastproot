@@ -57,14 +57,20 @@ void fp_scratch_release(FpScratch *s) {
 
 /* Virtualized SIGSYS action for guest */
 static struct fp_k_sigaction g_guest_sigsys_act;
-static volatile uint32_t g_sigact_lock = 0;
+/* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
+ * 32-bit owner tid.  The owner is published atomically with the held bit. */
+static volatile uint64_t g_sigact_word = 0;
+/* The handler runs asynchronously and only needs the guest function pointer.
+ * Publish it separately with an atomic store so a concurrent guest
+ * rt_sigaction() cannot tear or race the unlocked handler read. */
+static void *volatile g_guest_sigsys_fn = NULL;
 
 /* Virtualized brk heap (256 MiB anonymous region, committed/released on demand) */
 #define FP_BRK_MAX (256ULL * 1024ULL * 1024ULL)
 static uintptr_t g_brk_base = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_committed = 0;
-static volatile uint32_t g_brk_lock = 0;
+static volatile uint64_t g_brk_word = 0;
 
 /* Loader records the guest initial argv/envp/auxv before jumping, so the
  * synthesized /proc/self/{cmdline,environ,auxv} describe the guest rather
@@ -76,13 +82,51 @@ uint32_t fp_guest_argc = 0;
 uint32_t fp_guest_envc = 0;
 uint32_t fp_guest_auxv_words = 0;
 
+static int tid_lock_acquire(volatile uint64_t *word, uint32_t tid) {
+    /* The critical sections can be interrupted by a guest handler that calls
+     * the same syscall again.  Never spin forever on our own lock: self
+     * re-entry (or a dead peer past the bound) fails without touching shared
+     * state.  One CAS publishes the owner and the held bit together, closing
+     * the exchange-then-owner-store self-detection window. */
+    for (long spins = 0;; spins++) {
+        uint64_t s = __atomic_load_n(word, __ATOMIC_RELAXED);
+        if (!(s & 1U)) {
+            uint64_t want = ((uint64_t)tid << 32) |
+                            (uint64_t)((uint32_t)s + 1U);
+            if (__atomic_compare_exchange_n(word, &s, want, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 1;
+            continue;
+        }
+        if ((uint32_t)(s >> 32) == tid || spins > (1L << 22))
+            return 0;
+        __asm__ __volatile__("yield" ::: "memory");
+    }
+}
+
+static void tid_lock_release(volatile uint64_t *word) {
+    uint64_t s = __atomic_load_n(word, __ATOMIC_RELAXED);
+    __atomic_store_n(word, (uint64_t)(((uint32_t)s + 1U) & ~1U),
+                     __ATOMIC_RELEASE);
+}
+
+static int brk_lock_acquire(uint32_t my_tid) {
+    return tid_lock_acquire(&g_brk_word, my_tid);
+}
+
+static void brk_lock_release(void) {
+    tid_lock_release(&g_brk_word);
+}
+
 static long emulate_brk(uintptr_t req) {
-    while (__atomic_exchange_n(&g_brk_lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+    uint32_t my_tid = (uint32_t)fp_sc0(FP_NR_gettid);
+    if (!brk_lock_acquire(my_tid))
+        return (long)__atomic_load_n(&g_brk_cur, __ATOMIC_RELAXED);
     if (g_brk_base == 0) {
         long p = fp_sc6(FP_NR_mmap, 0, (long)FP_BRK_MAX,
                         FP_PROT_NONE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
         if (p < 0) {
-            __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+            brk_lock_release();
             return 0;
         }
         g_brk_base = (uintptr_t)p;
@@ -91,7 +135,7 @@ static long emulate_brk(uintptr_t req) {
     }
     if (req == 0 || req < g_brk_base || req > g_brk_base + FP_BRK_MAX) {
         uintptr_t cur = g_brk_cur;
-        __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+        brk_lock_release();
         return (long)cur;
     }
     uintptr_t aligned = (req + g_page_size - 1) & ~(g_page_size - 1);
@@ -100,7 +144,7 @@ static long emulate_brk(uintptr_t req) {
                    (long)(aligned - g_brk_committed),
                    FP_PROT_READ | FP_PROT_WRITE) < 0) {
             uintptr_t cur = g_brk_cur;
-            __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+            brk_lock_release();
             return (long)cur;
         }
         g_brk_committed = aligned;
@@ -110,7 +154,7 @@ static long emulate_brk(uintptr_t req) {
         g_brk_committed = aligned;
     }
     g_brk_cur = req;
-    __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
+    brk_lock_release();
     return (long)req;
 }
 
@@ -146,6 +190,110 @@ static int trailing_fd_number(const char *path) {
     return (int)v;
 }
 
+/* Short, shared rendezvous for host AF_UNIX pathnames longer than sun_path.
+ * The kernel stores the string passed to bind/connect and resolves symlinks in
+ * directory components, so a stable symlink in the launcher's private
+ * runtime unix_dir to the long host parent directory lets every process in
+ * this runtime use the same short "<unix_dir>/.fp-ux-<hash>/<basename>"
+ * spelling.  unix_dir is created outside the rootfs and every bind source
+ * (or remains empty when no private directory is available), so guest path
+ * translation cannot reach the mutable symlinks.  Unlike the /proc/self/fd
+ * fallback below, this survives across processes and after the syscall fd is
+ * closed. */
+static const char unix_hex[] = "0123456789abcdef";
+
+static int unix_alias_prefix(char *out, size_t out_sz) {
+    if (!g_cfg->unix_dir[0]) return -FP_ENOENT;
+    int n = fp_snprintf(out, out_sz, "%s/.fp-ux-", g_cfg->unix_dir);
+    if (n < 0 || (size_t)n >= out_sz) return -FP_ENAMETOOLONG;
+    return n;
+}
+
+static uint64_t unix_parent_hash(const char *parent) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *q = parent; *q; q++) {
+        h ^= (unsigned char)*q;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Ensure unix_dir/.fp-ux-<hash> is a symlink to parent; put its path in s->scratch. */
+static int unix_parent_alias(const char *parent, FpScratch *s) {
+    int pn = unix_alias_prefix(s->scratch, FP_PATH_MAX);
+    if (pn < 0) return pn;
+    if ((size_t)pn + 16 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    uint64_t h = unix_parent_hash(parent);
+    for (int i = 0; i < 16; i++)
+        s->scratch[pn + i] = unix_hex[(h >> (60 - 4 * i)) & 15ULL];
+    s->scratch[pn + 16] = '\0';
+    struct fp_stat st;
+    long lr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                     (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+    if (lr == 0) {
+        if (!FP_S_ISLNK(st.st_mode)) return -FP_EEXIST;
+        long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->scratch,
+                         (long)s->scratch2, FP_PATH_MAX - 1);
+        if (rl < 0) return (int)rl;
+        if ((size_t)rl != fp_strlen(parent) ||
+            fp_memcmp(s->scratch2, parent, (size_t)rl) != 0)
+            return -FP_EEXIST;
+        return 0;
+    }
+    if (lr != -FP_ENOENT) return (int)lr;
+    long sr = fp_sc3(FP_NR_symlinkat, (long)parent, FP_AT_FDCWD, (long)s->scratch);
+    if (sr == 0) return 0;
+    if (sr != -FP_EEXIST) return (int)sr;
+    /* Another process won the symlink/create race: recheck its target. */
+    lr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+    if (lr != 0 || !FP_S_ISLNK(st.st_mode)) return -FP_EEXIST;
+    long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->scratch,
+                     (long)s->scratch2, FP_PATH_MAX - 1);
+    if (rl < 0) return (int)rl;
+    return ((size_t)rl == fp_strlen(parent) &&
+            fp_memcmp(s->scratch2, parent, (size_t)rl) == 0) ? 0 : -FP_EEXIST;
+}
+
+/* Map a bound alias path back to the long host path; returns 0 on success. */
+static int unix_alias_to_host(const char *path, FpScratch *s) {
+    int pn = unix_alias_prefix(s->scratch, FP_PATH_MAX);
+    if (pn < 0) return -1;
+    if (fp_strncmp(path, s->scratch, (size_t)pn) != 0) return -1;
+    const char *q = path + pn;
+    const char *slash = q;
+    while (*slash && *slash != '/') slash++;
+    if (*slash != '/' || (size_t)(slash - q) != 16) return -1;
+    for (int i = 0; i < 16; i++) {
+        char c = q[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -1;
+    }
+    size_t alen = (size_t)(slash - path);
+    if (alen >= FP_PATH_MAX) return -1;
+    fp_memcpy(s->scratch, path, alen);
+    s->scratch[alen] = '\0';
+    long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->scratch,
+                     (long)s->host2, FP_PATH_MAX - 1);
+    if (rl <= 0) return -1;
+    s->host2[rl] = '\0';
+    /* Never trust an alias symlink that does not match the hash encoded in
+     * its name; the alias directory is private, but a damaged or replaced
+     * symlink must fail closed rather than redirect bind/connect. */
+    if (s->host2[0] != '/') return -1;
+    uint64_t want = unix_parent_hash(s->host2);
+    for (int i = 0; i < 16; i++)
+        if (q[i] != unix_hex[(want >> (60 - 4 * i)) & 15ULL]) return -1;
+    size_t blen = (size_t)rl;
+    size_t rest = fp_strlen(slash);
+    if (blen + rest >= FP_PATH_MAX) return -1;
+    if (blen == 1 && s->host2[0] == '/' && slash[1]) {
+        fp_memcpy(s->host2, slash, rest + 1);
+    } else {
+        fp_memcpy(s->host2 + blen, slash, rest + 1);
+    }
+    return 0;
+}
+
 static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_len,
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
                                   int *pin_fd_out, FpScratch *s) {
@@ -166,15 +314,26 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
     if (fp_sockaddr_host_path_fits(hlen)) {
         fp_memcpy(kaddr->sun_path, s->host1, hlen + 1);
     } else {
-        /* Pin parent dir via O_PATH so /proc/self/fd/<fd>/<base> fits inside 108 bytes */
         const char *sl = fp_strrchr(s->host1, '/');
-        if (!sl) return -FP_ENAMETOOLONG;
+        if (!sl || !sl[1]) return -FP_ENAMETOOLONG;
         size_t plen = (size_t)(sl - s->host1);
         fp_memcpy(s->host2, s->host1, plen ? plen : 1);
         s->host2[plen ? plen : 1] = '\0';
+        /* Prefer a persistent symlink alias so the bound name resolves in
+         * another process too.  Fall back to an O_PATH pin only when the
+         * private unix_dir alias cannot be represented inside sun_path. */
+        int ar = unix_parent_alias(s->host2, s);
+        if (ar == 0) {
+            int n = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
+                                "%s/%s", s->scratch, sl + 1);
+            if (n > 0 && (size_t)n < sizeof(kaddr->sun_path)) {
+                *klen_out = (uint32_t)(2 + (size_t)n + 1);
+                return 0;
+            }
+        }
         int pfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
                               FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-        if (pfd < 0) return pfd;
+        if (pfd < 0) return ar < 0 ? ar : pfd;
         int n = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
                             "/proc/self/fd/%d/%s", pfd, sl + 1);
         if (n < 0 || (size_t)n >= sizeof(kaddr->sun_path)) {
@@ -373,6 +532,8 @@ static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen
     size_t slen = (size_t)sl;
     fp_memcpy(s->host1, kaddr->sun_path, slen);
     s->host1[slen] = '\0';
+    if (unix_alias_to_host(s->host1, s) == 0)
+        fp_strcpy(s->host1, s->host2);
     if (fp_detranslate_path(s->host1, s->guest1) == 0) {
         size_t glen = fp_strlen(s->guest1);
         if (fp_sockaddr_guest_path_fits(glen)) {
@@ -2375,10 +2536,16 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
         struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
         if (sig == FP_SIGSYS) {
-            while (__atomic_exchange_n(&g_sigact_lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
+            uint32_t tid = (uint32_t)fp_sc0(FP_NR_gettid);
+            if (!tid_lock_acquire(&g_sigact_word, tid))
+                return -FP_EBUSY;
             if (oldact) *oldact = g_guest_sigsys_act;
-            if (act) g_guest_sigsys_act = *act;
-            __atomic_store_n(&g_sigact_lock, 0U, __ATOMIC_RELEASE);
+            if (act) {
+                g_guest_sigsys_act = *act;
+                __atomic_store_n(&g_guest_sigsys_fn, (void *)act->sa_handler_fn,
+                                 __ATOMIC_RELEASE);
+            }
+            tid_lock_release(&g_sigact_word);
             return 0;
         }
         struct fp_k_sigaction clean_act;
@@ -2577,8 +2744,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             if (!(cflags & FP_CLONE_VM)) {
                 g_proc_pid = (int)fp_sc0(FP_NR_getpid);
                 __atomic_store_n(&g_vfork_active, 0U, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_brk_lock, 0U, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_sigact_lock, 0U, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_brk_word, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_sigact_word, 0ULL, __ATOMIC_RELEASE);
                 fp_locks_reset_after_fork();
                 for (int i = 0; i < FP_MAX_VDIRS; i++)
                     __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
@@ -3691,29 +3858,26 @@ long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, l
  * Deliberately not scaled by page size: an active altstack below this cannot
  * hold the frame on any kernel. */
 
+static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
+    void *fn = __atomic_load_n(&g_guest_sigsys_fn, __ATOMIC_ACQUIRE);
+    if (fn && (uintptr_t)fn > 1)
+        ((void (*)(int, const struct fp_siginfo *, void *))fn)(FP_SIGSYS, info, uctx);
+}
+
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;
     struct fp_ucontext *uc = (struct fp_ucontext *)uctx;
 
     if (!info || info->si_code != FP_SYS_SECCOMP) {
-        if (g_guest_sigsys_act.sa_handler_fn &&
-            (uintptr_t)g_guest_sigsys_act.sa_handler_fn > 1) {
-            void (*fn)(int, struct fp_siginfo *, void *) =
-                (void (*)(int, struct fp_siginfo *, void *))g_guest_sigsys_act.sa_handler_fn;
-            fn(FP_SIGSYS, info, uctx);
-        }
+        replay_guest_sigsys(info, uctx);
         return;
     }
 
     uint16_t tag = (uint16_t)(info->si_errno & 0xffff);
     if (tag != 0 && tag != FP_TRAP_TAG) {
-        if (g_guest_sigsys_act.sa_handler_fn &&
-            (uintptr_t)g_guest_sigsys_act.sa_handler_fn > 1) {
-            void (*fn)(int, struct fp_siginfo *, void *) =
-                (void (*)(int, struct fp_siginfo *, void *))g_guest_sigsys_act.sa_handler_fn;
-            fn(FP_SIGSYS, info, uctx);
-            return;
-        }
+        if (__atomic_load_n(&g_guest_sigsys_fn, __ATOMIC_ACQUIRE))
+            replay_guest_sigsys(info, uctx);
+        return;
     }
     long nr = (long)uc->regs[8];
     uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;

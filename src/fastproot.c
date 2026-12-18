@@ -31,9 +31,12 @@
 #endif
 
 static volatile sig_atomic_t g_child_pid = -1;
+static volatile sig_atomic_t g_snapshot_signal = 0;
+static char g_unix_cleanup[PATH_MAX];
 static void forward_signal(int sig) {
     pid_t p = (pid_t)g_child_pid;
     if (p > 0) kill(p, sig);
+    else g_snapshot_signal = sig;
 }
 static void die(const char *msg) {
     fprintf(stderr, "fastproot: %s: %s\n", msg, strerror(errno));
@@ -552,6 +555,7 @@ static int doctor_report(FpConfig *cfg) {
  * copy-on-run isolation on filesystems that support reflinks without adding a
  * second path engine to the trap layer. */
 static int copy_file_fast(const char *src, const char *dst, const struct stat *st) {
+    if (g_snapshot_signal) { errno = EINTR; return -1; }
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return -1;
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
@@ -565,11 +569,13 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
 #ifdef __NR_copy_file_range
         off_t off_in = 0, off_out = 0;
         for (;;) {
+            if (g_snapshot_signal) { saved = EINTR; break; }
             ssize_t n = syscall(__NR_copy_file_range, in, &off_in, out, &off_out,
                                 (size_t)64 * 1024, 0);
             if (n > 0) continue;
             if (n == 0) { ok = 1; break; }
             if (errno == EINTR) continue;
+            saved = errno;
             break;
         }
         if (!ok && off_out > 0) {
@@ -580,6 +586,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
         if (!ok) {
             char buf[65536];
             for (;;) {
+                if (g_snapshot_signal) { if (!saved) saved = EINTR; break; }
                 ssize_t n = read(in, buf, sizeof(buf));
                 if (n < 0) {
                     if (errno == EINTR) continue;
@@ -589,6 +596,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
                 if (n == 0) { ok = 1; break; }
                 ssize_t done = 0;
                 while (done < n) {
+                    if (g_snapshot_signal) { if (!saved) saved = EINTR; break; }
                     ssize_t w = write(out, buf + done, (size_t)(n - done));
                     if (w < 0) {
                         if (errno == EINTR) continue;
@@ -623,6 +631,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
 }
 
 static int copy_tree(const char *src, const char *dst) {
+    if (g_snapshot_signal) { errno = EINTR; return -1; }
     struct stat st;
     if (lstat(src, &st) != 0) return -1;
     if (S_ISDIR(st.st_mode)) {
@@ -637,6 +646,7 @@ static int copy_tree(const char *src, const char *dst) {
         int rc = 0;
         struct dirent *de;
         while (rc == 0 && (de = readdir(d)) != NULL) {
+            if (g_snapshot_signal) { errno = EINTR; rc = -1; break; }
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
             char sp[PATH_MAX], dp[PATH_MAX];
@@ -719,6 +729,34 @@ static void cleanup_ephemeral_atexit(void) {
     }
 }
 
+static void cleanup_unix_atexit(void) {
+    if (g_unix_cleanup[0]) {
+        (void)remove_tree(g_unix_cleanup);
+        g_unix_cleanup[0] = '\0';
+    }
+}
+
+static void cleanup_launcher_temp(FpConfig *cfg) {
+    if (cfg->cfg_file[0]) unlink(cfg->cfg_file);
+    if (cfg->linkerconfig_file[0]) unlink(cfg->linkerconfig_file);
+    if (cfg->resolv_file[0]) unlink(cfg->resolv_file);
+    if (cfg->shm_dir[0]) {
+        DIR *sd = opendir(cfg->shm_dir);
+        if (sd) {
+            struct dirent *de;
+            while ((de = readdir(sd)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                char sp[PATH_MAX];
+                snprintf(sp, sizeof(sp), "%s/%s", cfg->shm_dir, de->d_name);
+                unlink(sp);
+            }
+            closedir(sd);
+        }
+        rmdir(cfg->shm_dir);
+    }
+    cleanup_unix_atexit();
+}
+
 static int dir_is_empty(const char *path) {
     DIR *d = opendir(path);
     if (!d) return 0;
@@ -780,6 +818,53 @@ static int path_within(const char *child, const char *parent) {
     if (plen == 1 && parent[0] == '/') return 1;
     return strncmp(child, parent, plen) == 0 &&
            (child[plen] == '/' || child[plen] == '\0');
+}
+
+/* The long AF_UNIX alias directory must not be reachable by guest path
+ * translation: guest processes share our uid and could otherwise replace an
+ * alias symlink between validation and bind/connect.  A rootfs of "/" has no
+ * containment boundary to escape, so it may use the ordinary tmp tree. */
+static int path_guest_exposed(const char *dir, const FpConfig *cfg,
+                              const char *orig_rootfs) {
+    if (strcmp(cfg->rootfs, "/") == 0) return 0;
+    if (path_within(dir, cfg->rootfs)) return 1;
+    if (orig_rootfs && orig_rootfs[0] && path_within(dir, orig_rootfs)) return 1;
+    for (uint32_t i = 0; i < cfg->nbinds; i++) {
+        const char *h = cfg->binds[i].host;
+        if (h[0] && (strcmp(h, "/") == 0 || path_within(dir, h))) return 1;
+    }
+    return 0;
+}
+
+static void setup_unix_alias_dir(FpConfig *cfg, const char *orig_rootfs) {
+    cfg->unix_dir[0] = '\0';
+    if (!cfg->tmp_dir[0]) return;
+    char base[PATH_MAX];
+    if (snprintf(base, sizeof(base), "%s", cfg->tmp_dir) >= (int)sizeof(base))
+        return;
+    for (;;) {
+        char resolved[PATH_MAX];
+        if (!realpath(base, resolved)) return;
+        if (!path_guest_exposed(resolved, cfg, orig_rootfs)) {
+            char tmpl[PATH_MAX];
+            if (snprintf(tmpl, sizeof(tmpl), "%s/.fp-ux-XXXXXX", resolved) <
+                    (int)sizeof(tmpl) &&
+                mkdtemp(tmpl) != NULL) {
+                (void)chmod(tmpl, 0700);
+                snprintf(cfg->unix_dir, sizeof(cfg->unix_dir), "%s", tmpl);
+                snprintf(g_unix_cleanup, sizeof(g_unix_cleanup), "%s", tmpl);
+                atexit(cleanup_unix_atexit);
+                return;
+            }
+        }
+        if (strcmp(resolved, "/") == 0) return;
+        char *sl = strrchr(resolved, '/');
+        if (sl == resolved) snprintf(base, sizeof(base), "/");
+        else {
+            *sl = '\0';
+            snprintf(base, sizeof(base), "%s", resolved);
+        }
+    }
 }
 
 static int same_symlink_target(const char *op, const char *sp) {
@@ -1251,7 +1336,8 @@ int main(int argc, char **argv) {
     const char *tmp = getenv("FP_TMP_DIR");
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("PROOT_TMP_DIR");
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("TMPDIR");
-    if ((!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) && strcmp(cfg.rootfs, "/") != 0) {
+    if ((!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) &&
+        strcmp(cfg.rootfs, "/") != 0 && !ephemeral && !upper_dir) {
         snprintf(rootfs_tmp, sizeof(rootfs_tmp), "%s/tmp", cfg.rootfs);
         if (access(rootfs_tmp, W_OK | X_OK) == 0) tmp = rootfs_tmp;
     }
@@ -1317,6 +1403,20 @@ int main(int argc, char **argv) {
                feats);
         return ok ? 0 : 1;
     }
+
+    struct sigaction sa_fwd, sa_ign;
+    memset(&sa_fwd, 0, sizeof(sa_fwd));
+    sa_fwd.sa_handler = forward_signal;
+    sigemptyset(&sa_fwd.sa_mask);
+    sa_fwd.sa_flags = SA_RESTART;
+    sigaction(SIGTERM, &sa_fwd, NULL);
+    sigaction(SIGINT, &sa_fwd, NULL);
+    sigaction(SIGHUP, &sa_fwd, NULL);
+    sigaction(SIGWINCH, &sa_fwd, NULL);
+    memset(&sa_ign, 0, sizeof(sa_ign));
+    sa_ign.sa_handler = SIG_IGN;
+    sigaction(SIGTTOU, &sa_ign, NULL);
+    sigaction(SIGTTIN, &sa_ign, NULL);
 
     /* --ephemeral/--upper are launcher-side full-tree snapshots.  They keep
      * the trap path engine single-rootfs while still giving copy-on-run
@@ -1420,12 +1520,32 @@ int main(int argc, char **argv) {
                 struct timespec ots[2] = { upper_orig.st_atim, upper_orig.st_mtim };
                 (void)utimensat(AT_FDCWD, snapshot_root, ots, 0);
             }
+            if (g_snapshot_signal) {
+                int sig = (int)g_snapshot_signal;
+                if (snapshot_ephemeral) g_ephemeral_cleanup[0] = '\0';
+                cleanup_unix_atexit();
+                signal(sig, SIG_DFL);
+                raise(sig);
+                return 128 + sig;
+            }
             fprintf(stderr, "fastproot: snapshot copy failed: %s\n", strerror(e));
             return 2;
         }
         snprintf(cfg.rootfs, sizeof(cfg.rootfs), "%s", snapshot_root);
         cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
         snapshot_active = 1;
+    }
+    setup_unix_alias_dir(&cfg, orig_rootfs);
+    if (g_snapshot_signal) {
+        int sig = (int)g_snapshot_signal;
+        cleanup_unix_atexit();
+        if (snapshot_active && snapshot_ephemeral) {
+            (void)remove_tree(snapshot_root);
+            g_ephemeral_cleanup[0] = '\0';
+        }
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return 128 + sig;
     }
     if (cfg.android_compat) {
         snprintf(cfg.linkerconfig_file, sizeof(cfg.linkerconfig_file),
@@ -1505,19 +1625,18 @@ int main(int argc, char **argv) {
     int cfd = open(cfg.cfg_file, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (cfd < 0) die("create cfg_file");
     if (write_cfg_payload(cfd, &cfg) != 0) die("write cfg_file");
-    struct sigaction sa_fwd, sa_ign;
-    memset(&sa_fwd, 0, sizeof(sa_fwd));
-    sa_fwd.sa_handler = forward_signal;
-    sigemptyset(&sa_fwd.sa_mask);
-    sa_fwd.sa_flags = SA_RESTART;
-    sigaction(SIGTERM, &sa_fwd, NULL);
-    sigaction(SIGINT, &sa_fwd, NULL);
-    sigaction(SIGHUP, &sa_fwd, NULL);
-    sigaction(SIGWINCH, &sa_fwd, NULL);
-    memset(&sa_ign, 0, sizeof(sa_ign));
-    sa_ign.sa_handler = SIG_IGN;
-    sigaction(SIGTTOU, &sa_ign, NULL);
-    sigaction(SIGTTIN, &sa_ign, NULL);
+    if (g_snapshot_signal) {
+        int sig = (int)g_snapshot_signal;
+        close(cfd);
+        cleanup_launcher_temp(&cfg);
+        if (snapshot_active && snapshot_ephemeral) {
+            (void)remove_tree(snapshot_root);
+            g_ephemeral_cleanup[0] = '\0';
+        }
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return 128 + sig;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -1665,23 +1784,7 @@ int main(int argc, char **argv) {
         if (errno != EINTR) break;
     }
     g_child_pid = -1;
-    unlink(cfg.cfg_file);
-    if (cfg.linkerconfig_file[0]) unlink(cfg.linkerconfig_file);
-    if (cfg.resolv_file[0]) unlink(cfg.resolv_file);
-    if (cfg.shm_dir[0]) {
-        DIR *sd = opendir(cfg.shm_dir);
-        if (sd) {
-            struct dirent *de;
-            while ((de = readdir(sd)) != NULL) {
-                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-                char sp[PATH_MAX];
-                snprintf(sp, sizeof(sp), "%s/%s", cfg.shm_dir, de->d_name);
-                unlink(sp);
-            }
-            closedir(sd);
-        }
-        rmdir(cfg.shm_dir);
-    }
+    cleanup_launcher_temp(&cfg);
     if (snapshot_active && do_diff) {
         diff_tree("", orig_rootfs, snapshot_root);
     }

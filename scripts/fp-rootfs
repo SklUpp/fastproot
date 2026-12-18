@@ -26,9 +26,9 @@ Commands:
   remove NAME --yes    move rootfs to .removed-* (no deletion)
   doctor NAME          fastproot --doctor
 
-Launch options: --ephemeral (copy-on-run snapshot, discarded), --shared-tmp,
---termux-home, --isolated (warning only; Android has no mount namespaces, so
-isolation is bind policy, not a jail).
+Launch options: --ephemeral (copy-on-run snapshot, discarded), --diff (A/D/M
+summary with --ephemeral), --shared-tmp, --termux-home, --isolated (warning only;
+Android has no mount namespaces, so isolation is bind policy, not a jail).
 EOF
 }
 valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
@@ -123,6 +123,7 @@ launch_args() {
             --shared-tmp) [ -d "${TMPDIR:-/tmp}" ] && LAUNCH+=(-b "${TMPDIR:-/tmp}:/tmp"); shift ;;
             --termux-home) [ -n "${HOME:-}" ] && LAUNCH+=(-b "$HOME:/root"); shift ;;
             --ephemeral) EPHEMERAL=1; shift ;;
+            --diff) LAUNCH+=(--diff); shift ;;
             --isolated) printf 'fp-rootfs: --isolated is policy-only on Android\n' >&2; shift ;;
             *) break ;;
         esac
@@ -135,19 +136,10 @@ exec_guest() {
     LAUNCH=(); launch_args "$@"
     local root; root=$(path_for "$name")
     if [ "$EPHEMERAL" = 1 ]; then
-        local snap child=0 rc=0 sig=0
-        snap=$(mktemp -d "${TMPDIR:-/tmp}/fp-ephemeral.XXXXXX")
-        trap 'rm -rf "$snap"' EXIT
-        trap 'sig=1; if [ "$child" -gt 0 ]; then kill -TERM "$child" 2>/dev/null; fi' HUP INT TERM
-        cp -a "$root/." "$snap/" || { [ "$sig" = 1 ] && exit 143; die "ephemeral copy failed"; }
-        [ "$sig" = 1 ] && exit 143
-        "$FP" "${LAUNCH[@]}" -r "$snap" "${ARGS_REST[@]}" <&0 &
-        child=$!
-        wait "$child" || rc=$?
-        while kill -0 "$child" 2>/dev/null; do wait "$child" || rc=$?; done
-        rm -rf "$snap"
-        trap - EXIT HUP INT TERM
-        exit "$rc"
+        # Delegate to the runtime's native snapshot path (FICLONE /
+        # copy_file_range and signal-safe cleanup), instead of duplicating a
+        # slower cp -a + rm -rf lifecycle in this shell wrapper.
+        exec "$FP" "${LAUNCH[@]}" --ephemeral -r "$root" "${ARGS_REST[@]}"
     fi
     exec "$FP" "${LAUNCH[@]}" -r "$root" "${ARGS_REST[@]}"
 }

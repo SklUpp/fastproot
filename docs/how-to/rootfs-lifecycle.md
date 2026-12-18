@@ -25,8 +25,9 @@ Launch options for `login`/`run`:
 
 - `--shared-tmp` bind the host temp directory at `/tmp`;
 - `--termux-home` bind `$HOME` at `/root`;
-- `--ephemeral` copy the rootfs to a temporary snapshot for this launch and
-  discard it on exit (copy cost, not a kernel overlay);
+- `--ephemeral` use fastproot's native temporary snapshot for this launch and
+  discard it on exit (`FICLONE`/`copy_file_range` acceleration when available;
+  not a kernel overlay); `--diff` prints a relative A/D/M summary;
 - `--isolated` is accepted but only changes bind policy: Android has no
   unprivileged mount namespaces, so this is not a security jail.
 

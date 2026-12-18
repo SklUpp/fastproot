@@ -25,7 +25,66 @@ static FpDirEntry g_dircache[FP_DIR_CACHE_SZ];
 static FpFdEntry g_fdcache[FP_FD_CACHE_SZ];
 static volatile uint32_t g_dir_epoch = 1;
 static uint64_t g_cntfrq = 0;
-static volatile uint32_t g_cwd_seq = 0;
+/* Low 32 bits are the seqlock sequence; high 32 bits hold the writer's tid
+ * while odd.  One aligned 64-bit atomic acquisition makes ownership and the
+ * odd sequence visible together, so a signal handler interrupting its own
+ * thread can recognise self re-entry instead of spinning forever. */
+static volatile uint64_t g_cwd_word = 0;
+static inline uint32_t cwd_word_seq(uint64_t w) { return (uint32_t)w; }
+/* A signal handler on the lock owner cannot wait for the interrupted outer
+ * chdir writer, and must not overwrite its partially copied buffer.  Nested
+ * updates are published here and drained by the outer writer before it
+ * releases the seqlock.  Only the owner thread writes these slots. */
+#define FP_CWD_PENDING_SLOTS 8
+typedef struct {
+    volatile uint64_t seq;
+    uint32_t tid;
+    char cwd[FP_PATH_MAX];
+} FpCwdPending;
+static FpCwdPending g_cwd_pending[FP_CWD_PENDING_SLOTS];
+static volatile uint64_t g_cwd_pending_seq = 0;
+
+static int cwd_has_pending(uint32_t tid, uint64_t seen) {
+    for (int i = 0; i < FP_CWD_PENDING_SLOTS; i++) {
+        FpCwdPending *p = &g_cwd_pending[i];
+        uint64_t q = __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE);
+        if (q > seen && __atomic_load_n(&p->tid, __ATOMIC_RELAXED) == tid)
+            return 1;
+    }
+    return 0;
+}
+
+static void cwd_enqueue_pending(const char *cwd, uint32_t tid) {
+    uint64_t n = __atomic_add_fetch(&g_cwd_pending_seq, 1ULL, __ATOMIC_ACQ_REL);
+    FpCwdPending *p = &g_cwd_pending[n % FP_CWD_PENDING_SLOTS];
+    __atomic_store_n(&p->seq, 0ULL, __ATOMIC_RELAXED);
+    p->tid = tid;
+    fp_strcpy(p->cwd, cwd);
+    __atomic_store_n(&p->seq, n, __ATOMIC_RELEASE);
+}
+
+static void cwd_drain_pending(uint32_t tid, uint64_t *seen) {
+    for (;;) {
+        uint64_t best = 0;
+        int bi = -1;
+        for (int i = 0; i < FP_CWD_PENDING_SLOTS; i++) {
+            FpCwdPending *p = &g_cwd_pending[i];
+            uint64_t q = __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE);
+            if (q > *seen && q > best &&
+                __atomic_load_n(&p->tid, __ATOMIC_RELAXED) == tid) {
+                best = q;
+                bi = i;
+            }
+        }
+        if (bi < 0) return;
+        FpCwdPending *p = &g_cwd_pending[bi];
+        fp_strcpy(g_state.guest_cwd, p->cwd);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&p->seq, __ATOMIC_ACQUIRE) != best)
+            continue;
+        *seen = best;
+    }
+}
 /* Double-buffered virtual root: the writer publishes a slot only after it is
  * fully copied, so a reader (or a forked child) always sees one coherent value
  * and never needs the seqlock retry that used to lose the chroot prefix. */
@@ -74,7 +133,8 @@ void fp_locks_reset_after_fork(void) {
         __atomic_store_n(&g_fdcache[i].refs, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fdcache[i].lock, 0U, __ATOMIC_RELEASE);
     }
-    uint32_t cs = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED);
+    uint64_t cw = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
+    uint32_t cs = cwd_word_seq(cw);
     if (cs & 1U) {
         /* A writer was mid-copy and its thread does not exist in the child: the
          * lock can never be released here, so repair the buffer directly (a CAS
@@ -90,8 +150,14 @@ void fp_locks_reset_after_fork(void) {
         } else {
             fp_memcpy(g_state.guest_cwd, "/", 2);
         }
-        __atomic_store_n(&g_cwd_seq, (cs & ~1U) + 2U, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_cwd_word, (uint64_t)((cs & ~1U) + 2U),
+                         __ATOMIC_RELEASE);
     }
+    /* Pending nested chdir slots belonged to threads that do not exist in the
+     * child; clear them so stale sequence numbers cannot be drained later. */
+    for (int i = 0; i < FP_CWD_PENDING_SLOTS; i++)
+        __atomic_store_n(&g_cwd_pending[i].seq, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cwd_pending_seq, 0ULL, __ATOMIC_RELEASE);
     /* The virtual root needs no data repair: a half-copied slot is never
      * published, so the child inherits the last committed prefix.  Only the
      * writer lock must be released, otherwise the child's next chroot() spins
@@ -140,7 +206,8 @@ void fp_cwd_get(char *out, size_t out_sz) {
     if (fp_in_vfork_child() && vfork_cwd_get(out, out_sz))
         return;
     for (int spins = 0;; spins++) {
-        uint32_t s1 = __atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE);
+        uint64_t w = __atomic_load_n(&g_cwd_word, __ATOMIC_ACQUIRE);
+        uint32_t s1 = cwd_word_seq(w);
         if (s1 & 1U) {
             if (spins < FP_SEQ_SPIN) continue;
         } else {
@@ -148,7 +215,7 @@ void fp_cwd_get(char *out, size_t out_sz) {
             fp_memcpy(out, g_state.guest_cwd, len);
             out[len] = '\0';
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&g_cwd_seq, __ATOMIC_ACQUIRE) == s1)
+            if (cwd_word_seq(__atomic_load_n(&g_cwd_word, __ATOMIC_ACQUIRE)) == s1)
                 return;
             if (spins < FP_SEQ_SPIN) continue;
         }
@@ -160,20 +227,45 @@ void fp_cwd_get(char *out, size_t out_sz) {
 }
 
 void fp_cwd_set(const char *cwd) {
-    /* Odd = another writer is copying.  Retry with the value the failing CAS
-     * stored (which may be odd), but never feed that odd value into the CAS as
-     * the expected value: that would "acquire" the lock without owning it. */
-    uint32_t s;
+    const uint32_t my_tid = (uint32_t)fp_sc0(FP_NR_gettid);
+    const uint64_t owner = (uint64_t)my_tid << 32;
+    uint64_t seen = __atomic_load_n(&g_cwd_pending_seq, __ATOMIC_ACQUIRE);
+    int copied = 0;
     for (;;) {
-        s = __atomic_load_n(&g_cwd_seq, __ATOMIC_RELAXED);
-        if (s & 1U) continue;
-        if (__atomic_compare_exchange_n(&g_cwd_seq, &s, s + 1U, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            break;
+        for (;;) {
+            uint64_t s = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
+            if (!(cwd_word_seq(s) & 1U)) {
+                uint64_t want = owner | (uint64_t)(cwd_word_seq(s) + 1U);
+                if (__atomic_compare_exchange_n(&g_cwd_word, &s, want, 0,
+                                                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                    break;
+                continue;
+            }
+            if ((uint32_t)(s >> 32) == my_tid) {
+                /* Self re-entry on the lock owner: buffer the update for
+                 * the interrupted writer instead of touching its partial
+                 * copy or clearing its odd sequence. */
+                cwd_enqueue_pending(cwd, my_tid);
+                return;
+            }
+            /* A live foreign owner always releases; wait rather than
+             * overwriting its in-progress copy. */
+            fp_cpu_relax();
+        }
+        if (!copied) {
+            fp_strcpy(g_state.guest_cwd, cwd);
+            copied = 1;
+        }
+        /* Apply any nested chdir calls that interrupted our copy or an earlier
+         * drain.  A signal arriving after this scan is caught after release. */
+        cwd_drain_pending(my_tid, &seen);
+        uint64_t cur = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_cwd_word,
+                         (uint64_t)(((uint32_t)cur + 1U) & ~1U),
+                         __ATOMIC_RELEASE);
+        if (!cwd_has_pending(my_tid, seen))
+            return;
     }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    fp_strcpy(g_state.guest_cwd, cwd);
-    __atomic_store_n(&g_cwd_seq, (s & ~1U) + 2U, __ATOMIC_RELEASE);
 }
 
 static int fp_vroot_is_root(void) {

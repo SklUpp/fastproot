@@ -59,9 +59,9 @@ The loader has three state lifetimes, and most bugs come from confusing them:
 | `g_fdcache`, `g_dirfd_safe` | path/trap | mutable | yes (non-blocking) | lost (pins close: CLOEXEC) | shared; child writes refused |
 | `g_vdirs`, `g_vdir_mask` | trap | mutable | yes (spin locks) | lost | shared; **not** guarded on register |
 | `g_brk_*` | trap | mutable | yes (spin lock) | lost (region dies) | shared; **not** snapshotted |
-| `g_cwd_seq`, `g_vroot_*` | path | mutable | yes (seqlock) | view via `__FP_CWD`/`__FP_ROOT` | shared; snapshot/restore |
+| `g_cwd_word`, `g_cwd_pending`, `g_vroot_*` | path | mutable | yes (owner-tagged 64-bit seqlock + pending ring) | view via `__FP_CWD`/`__FP_ROOT` | shared; snapshot/restore; forked child repairs odd sequence and clears pending ring |
 | `g_vfork_active`, `g_proc_pid` | trap | mutable | yes | re-init (`getpid`) | counter inherited, pid differs |
-| `g_guest_sigsys_act` | trap | mutable | read in handler | lost (guest must reinstall) | shared |
+| `g_guest_sigsys_act`, `g_guest_sigsys_fn` | trap | mutable | handler reads atomic `g_guest_sigsys_fn` | lost (guest must reinstall) | shared |
 | `g_enosys_bits`, `g_enosys_bits_ready`, `g_enosys_warned` | trap | built once, then read-only | yes (syscall-free build) | rebuilt | shared; atomic ORs make rebuild idempotent |
 
 ## 3. Object contracts
@@ -353,7 +353,9 @@ use of the same slot):
 - Semantics: 256 MiB `PROT_NONE` reservation created lazily on the first `brk`,
   committed/released page-wise with `mprotect`/`madvise`. Base is allocated once and
   never moved.
-- Writers: `emulate_brk` under `g_brk_lock` (spin). Readers: same code.
+- Writers: `emulate_brk` under `g_brk_lock` with a tid owner and bounded wait; a
+  self-reentrant handler or timed-out contender returns the current break without
+  mutating it instead of spinning forever. Readers: same code.
 - Signal context: yes (dispatch). The lock is held across two gate syscalls, but gate
   syscalls are allowed by the filter and do not re-enter the handler.
 - Survives exec: no; the reservation is part of the mm and the new image starts with
@@ -361,17 +363,24 @@ use of the same slot):
 - Visible to vfork child: shared and **not snapshotted**. A vfork child that calls
   `brk`/`malloc` mutates the parent's `cur`/`committed` and the shared region.
 - Invariants: `base == 0` or `req ∈ [base, base + FP_BRK_MAX]`;
-  `base <= cur <= committed <= base + FP_BRK_MAX`; updates only under the lock; fork
+  `base <= cur <= committed <= base + FP_BRK_MAX`; updates only under the owner-tagged
+  lock; a self-reentrant or bounded-timeout caller observes `cur` unchanged; fork
   children inherit the addresses correctly (COW keeps the same vaddrs), so the state
   must not be reset on fork.
 - Note: the lock reset on fork (`src/trap.c:1554`) is a lock repair, not a state reset.
 
-### 3.12 cwd / virtual-root publication: `g_cwd_seq`, `g_vroot_slot`, `g_vroot_cur`
+### 3.12 cwd / virtual-root publication: `g_cwd_word`, `g_vroot_slot`, `g_vroot_cur`
 
-- Definitions: `src/path.c:28-39`.
-- cwd: `fp_cwd_set` is a seqlock writer (`src/path.c:162-177`); `fp_cwd_get` is the
-  reader with a bounded spin (`src/path.c:139-160`). The vfork child bypasses the
-  cache and reads `/proc/self/cwd` (`src/path.c:120-137`).
+- Definitions: `src/path.c:28-42`.
+- cwd: one aligned 64-bit word holds the sequence in the low 32 bits and the writer
+  tid in the high 32 bits while odd. `fp_cwd_set` acquires with one CAS; a same-thread
+  signal handler that re-enters `chdir` enqueues its pathname in an 8-slot
+  `g_cwd_pending` ring instead of touching the shared buffer, and the outer owner
+  drains the latest matching entry while holding the odd sequence (re-acquiring after
+  release if a signal arrived in the final window). Foreign owners are waited for, so
+  the shared buffer is never written unlocked. `fp_cwd_get` is the reader with a
+  bounded spin. Forked children repair an odd word from host `getcwd` and clear stale
+  pending slots. The vfork child bypasses the cache and reads `/proc/self/cwd`.
 - virtual root: double-buffered slots; a writer copies into the inactive slot and
   publishes the index last (`src/path.c:191-236`); readers index and copy
   (`src/path.c:184-189`, `:605-618`). Writer serialization has a bounded wait and a
@@ -384,11 +393,13 @@ use of the same slot):
   but `chroot` writes the virtual root, the cwd and `g_dirfd_safe` unconditionally
   (`src/trap.c:2310-2312`); the parent restores them from the snapshot after the child
   execs (`src/trap.c:1566-1569`).
-- Invariants: after startup, `g_state.guest_cwd` is mutated only by the seqlock writer.
-  `fp_virtual_root_set` normally publishes a complete slot under `g_vroot_wlock`, but
-  it deliberately bypasses the lock on provable self-re-entry and after the bounded
-  spin expires; that path may expose a torn publish (`src/path.c:205-230`, comment at
-  `:216-219`). `fp_cwd_set` has **no** self-re-entry escape (see H4).
+- Invariants: after startup, `g_state.guest_cwd` is mutated only while the owner holds
+  the odd `g_cwd_word`; self-reentry only enqueues pending data and the owner drains it
+  before publishing an even sequence. `fp_virtual_root_set` normally publishes a
+  complete slot under `g_vroot_wlock`, but it deliberately bypasses the lock on
+  provable self-re-entry and after the bounded spin expires; that path may expose a
+  torn publish. H4 is resolved for the cwd seqlock (residual only the fixed 8-slot
+  pending-ring capacity under extremely deep nested re-entry).
 
 ### 3.13 vfork state: `g_vfork_active`, `g_proc_pid`, snapshot, altstack
 
@@ -430,22 +441,24 @@ use of the same slot):
   4. `g_proc_pid` is written before any guest code (`src/trap.c:2569`) and by fork
      children only; the vfork child intentionally keeps the parent's value.
 
-### 3.14 Guest SIGSYS action: `g_guest_sigsys_act`, `g_sigact_lock`
+### 3.14 Guest SIGSYS action: `g_guest_sigsys_act`, `g_guest_sigsys_fn`, `g_sigact_word`
 
-- Definition: `src/trap.c:38-39`.
-- Writers: virtualized `rt_sigaction(SIGSYS, ...)` stores the guest's action under a
-  spin lock (`src/trap.c:1348-1361`). The kernel action is never replaced by the guest.
-- Readers: the handler, **without** the lock, at the non-seccomp and foreign-tag exits
-  (`src/trap.c:2473-2491`); the dispatcher reads it for the `oldact` return
-  (`src/trap.c:1354-1356`).
+- Definition: `src/trap.c:58-66`.
+- Writers: virtualized `rt_sigaction(SIGSYS, ...)` stores the guest's action under an
+  owner-tagged lock word (`g_sigact_word`). If the lock cannot be acquired (self
+  re-entry or a dead peer past the bound) the syscall returns `-EBUSY` without
+  mutating shared action state. The kernel action is never replaced by the guest.
+- Readers: the handler replays the atomically published `g_guest_sigsys_fn` without
+  the lock at the non-seccomp and foreign-tag exits; the dispatcher copies the full
+  action under the lock for the `oldact` return.
 - Signal context: yes.
 - Survives exec: no; a guest must reinstall SIGSYS after exec (caught dispositions are
   reset by `execve` [I]).
 - Visible to vfork child: yes.
-- Invariants: the kernel disposition installed by `fp_trap_init`
-  (`src/trap.c:2568-2576`) is the only one that performs translation; the guest's
-  action is replayed only for traps the loader does not own. The handler's unlocked
-  read races with a concurrent `rt_sigaction` from another thread (H9).
+- Invariants: the kernel disposition installed by `fp_trap_init` is the only one that
+  performs translation; the guest's action is replayed only for traps the loader does
+  not own. The function pointer is published atomically and action-state writers never
+  mutate shared fields without the lock (H9 resolved).
 
 ### 3.15 Lazy ENOSYS registry
 
@@ -506,11 +519,11 @@ re-entry behaviour:
 | Lock | Holder blocks on | Handler-side risk |
 |---|---|---|
 | scratch `in_use` CAS | nobody | none (non-blocking) |
-| `g_brk_lock` | spin | self-deadlock if the interrupted thread held it and the handler calls `brk` (H10) |
-| `g_sigact_lock` | spin | tiny window; re-entry only via guest `rt_sigaction(SIGSYS)` |
+| `g_brk_word` | bounded spin + tid self-reentry | self-reentry/timed-out handler returns current break unchanged (H10 residual) |
+| `g_sigact_word` | bounded spin + tid self-reentry | failed acquire returns `-EBUSY` without mutating action state; function pointer is atomic |
 | `g_vdirs[i].lock` | spin | self-deadlock on nested access to the same fd |
 | `g_fdcache[i].lock` | non-blocking | miss, never deadlock |
-| `g_cwd_seq` write side | spin | self-deadlock on re-entrant `chdir` (H4) |
+| `g_cwd_word` write side | wait foreign owner; self-reentry buffers in `g_cwd_pending` | self-reentry never writes shared cwd; owner drains pending ring before even publish (H4 resolved, 8-slot residual) |
 | `g_vroot_wlock` | bounded spin + tid self-re-entry | degrades to torn publish, never hangs |
 
 ## 5. Hazards
@@ -542,12 +555,14 @@ signal semantics for the duration of a potentially blocking syscall. On a fresh 
 image no altstack exists at all (`sigaltstack` is never called; exec resets it [I]), so
 every vfork is demoted to fork until the guest installs one.
 
-**H4. `fp_cwd_set` can self-deadlock.** The writer loop retries forever while
-`g_cwd_seq` is odd (`src/path.c:167-173`). If a guest signal handler interrupts the
-same thread inside the 4 KiB `fp_strcpy` and calls `chdir`, the nested writer waits for
-a writer that cannot resume. The virtual-root writer solved exactly this case with a
-tid owner and a bounded wait (`src/path.c:196-225`); `fp_cwd_set` did not. Readers are
-bounded (`src/path.c:142-158`), writers are not.
+**H4 (resolved, residual).** `fp_cwd_set` used to spin forever on an odd
+`g_cwd_seq`; a signal handler interrupting the same thread inside `chdir` deadlocked.
+It now acquires an owner-tagged 64-bit word with one CAS, detects same-tid
+self-reentry, and buffers nested pathnames in `g_cwd_pending`; the owner drains the
+latest entry while holding the odd sequence and re-checks after release. Foreign
+owners are waited for, so the shared buffer is never written unlocked. Residual: the
+pending ring has 8 slots, so more than 8 nested re-entrant `chdir` calls before the
+outer writer returns can overwrite an older pending entry.
 
 **H5. fd ownership between guest and loader caches.** `close(2)` is Tier 0
 (`include/fp_nr_table.h:58`), so the loader never learns that the guest closed a cached
@@ -582,17 +597,18 @@ point `FP_CFG_FILE`/`FP_CFG_FD` at a crafted struct with a valid header
 that the file is 0600 and created by the launcher. Dispatch also dereferences it
 unconditionally (`src/trap.c:2500`), so the non-NULL invariant from 3.1 is load-bearing.
 
-**H9. `g_guest_sigsys_act` is read unlocked in the handler.** Writers copy the whole
-32-byte action under `g_sigact_lock` (`src/trap.c:1348-1361`); the handler reads the
-function pointer and later fields without it (`src/trap.c:2473-2491`). A concurrent
-`rt_sigaction(SIGSYS)` from another thread can tear the function pointer/mask pair.
-The handler also calls the guest function synchronously, so a recycled action can be
-invoked with a stale mask.
+**H9 (resolved).** Writers copy the whole 32-byte action under the owner-tagged
+`g_sigact_word` and publish the handler pointer separately with an atomic store
+(`g_guest_sigsys_fn`); the handler loads only that pointer before replaying. A failed
+lock acquisition returns `-EBUSY` without mutating shared action state, so concurrent
+or nested `rt_sigaction(SIGSYS)` calls cannot tear the pointer or overwrite a live
+copy; synchronous guest-function replay remains unlocked by design.
 
-**H10. `brk` emulation lock is not re-entrant.** `emulate_brk` holds `g_brk_lock`
-across `mmap`/`mprotect`/`madvise` (`src/trap.c:48-83`). A guest signal handler that
-allocates while the interrupted thread is inside `emulate_brk` spins forever on the
-same lock (`src/trap.c:51`). There is no owner check or bounded wait.
+**H10 (resolved, residual).** `brk` emulation uses an owner-tagged 64-bit lock word
+(`g_brk_word`) acquired with one CAS; a self-reentrant signal handler or a timed-out
+contender returns the current break without mutating shared state instead of spinning
+forever. Residual: a fallback `brk` during an in-flight `mprotect` observes the
+pre-update break, matching the unmodified Linux `brk` failure contract.
 
 **H11. Scratch exhaustion under nesting.** Each dispatch takes one slot; the Tier B
 path takes two (`stk` + `s`), vfork takes `vs` on top, and a guest signal handler can
@@ -669,15 +685,13 @@ FP_ASSERT(blk_sz + 4096 <= sizeof(s->stack_pad));           /* frame + argv */
 /* cwd writer (path.c:162): an odd seq alone is normal cross-thread contention, so a
  * bare even-seq assert would abort under load; a separate owner word written before
  * the CAS is also wrong, because a contender would overwrite the holder's tid and then
- * read "odd + own tid" as a false self-reentry (and hide the real one). FP_STRICT
- * protocol: replace g_cwd_seq with one lock-free 64-bit word
- * w = seq | (owner_tid << 32) (8-byte aligned, single-copy atomic on aarch64; tid is
- * nonzero, so owner 0 means "none"). Acquire with one CAS using the loaded even word as
- * the expected value and w' = (seq+1) | (my_tid << 32): the winning CAS publishes
- * ownership and the odd seq atomically, and a losing contender writes nothing. Release
- * stores (seq+2) | 0 with RELEASE. While odd, owner_tid is therefore exactly the
- * holder: odd with its own tid is a real self-reentry and asserts before spinning;
- * odd with another tid is normal contention and spins without touching ownership.
+ * read "odd + own tid" as a false self-reentry (and hide the real one). Implemented:
+ * one lock-free 64-bit word w = seq | (owner_tid << 32) (8-byte aligned, single-copy
+ * atomic on aarch64). Acquire uses one CAS with the loaded even word as expected and
+ * w' = (seq+1) | (my_tid << 32); a losing contender writes nothing. Release stores
+ * (seq+2) | 0 with RELEASE. While odd, owner_tid is exactly the holder: odd with its
+ * own tid is a real self-reentry (bounded escape), odd with another tid is normal
+ * contention.
  * Even always implies owner_tid == 0, so no stale identity survives release.
  * Equivalent alternative: a per-thread reentry depth (increment at entry, assert the
  * previous depth was 0, decrement on exit), which never touches shared ownership and

@@ -19,7 +19,11 @@ TMPBASE=${TMPDIR:-${PREFIX:-/tmp}/tmp}
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
 TD=$(mktemp -d "$TMPBASE/fp-compat.XXXXXX") || exit 2
 trap 'chmod -R u+rwX "$TD" 2>/dev/null; rm -rf "$TD"' EXIT INT TERM
+mkdir -p "$TD/tmp"
+export FP_TMP_DIR="$TD/tmp"
 mkdir -p "$TD/root/work/sub" "$TD/root/dev/shm" "$TD/root/proc" "$TD/rohost" "$TD/root/locked"
+LONGDIR=$(printf '%*s' 95 '' | tr ' ' a)
+mkdir -p "$TD/root/work/$LONGDIR"
 printf 'locked\n' > "$TD/root/locked/file"
 chmod 0555 "$TD/root/locked"
 printf 'data\n' > "$TD/rohost/ro.txt"
@@ -451,6 +455,59 @@ void _start(void) {
 }
 EOF
 
+cat > "$TD/longsock.c" <<'EOF'
+static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+struct sa { unsigned short fam; char path[108]; };
+static const char gp[] = "/work/@LONGDIR@/s";
+static void fail(long code) { sc6(94, code, 0, 0, 0, 0, 0); }
+void _start(void) {
+    struct sa a;
+    a.fam = 1;
+    unsigned int n = 0;
+    while (gp[n]) { a.path[n] = gp[n]; n++; }
+    a.path[n] = 0;
+    if (n <= 90) fail(1);
+    long fd = sc6(198, 1, 1, 0, 0, 0, 0);
+    if (fd < 0) fail(2);
+    long r = sc6(200, fd, (long)&a, 3 + n, 0, 0, 0);
+    if (r < 0) fail(10 + (int)(-r > 20 ? 20 : -r));
+    struct sa got;
+    unsigned int gl = sizeof(got);
+    if (sc6(204, fd, (long)&got, (long)&gl, 0, 0, 0) < 0) fail(3);
+    if (gl != 3 + n) fail(4);
+    for (unsigned int i = 0; i < n; i++) if (got.path[i] != gp[i]) fail(5);
+    if (sc6(201, fd, 4, 0, 0, 0, 0) < 0) fail(6);
+    /* Connect from a second process after bind: the short alias must remain
+     * valid without any inherited /proc/self/fd pin. */
+    long pid = sc6(220, 17, 0, 0, 0, 0, 0);
+    if (pid < 0) fail(7);
+    if (pid == 0) {
+        long cf = sc6(198, 1, 1, 0, 0, 0, 0);
+        if (cf < 0) fail(8);
+        long cr = sc6(203, cf, (long)&a, 3 + n, 0, 0, 0);
+        if (cr < 0) fail(30 + (int)(-cr > 20 ? 20 : -cr));
+        sc6(57, cf, 0, 0, 0, 0, 0);
+        sc6(94, 0, 0, 0, 0, 0, 0);
+    }
+    long st = 0;
+    long w = sc6(260, pid, (long)&st, 0, 0, 0, 0);
+    if (w != pid || st != 0) fail(9);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+sed -i "s|@LONGDIR@|$LONGDIR|g" "$TD/longsock.c"
+
 CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
@@ -459,6 +516,7 @@ $CC $CFLAGS "$TD/devprobe.c" -o "$TD/root/work/devprobe" || exit 2
 $CC $CFLAGS "$TD/absprobe.c" -o "$TD/root/work/absprobe" || exit 2
 $CC $CFLAGS "$TD/snapprobe.c" -o "$TD/root/work/snapprobe" || exit 2
 $CC $CFLAGS "$TD/shmprobe.c" -o "$TD/root/work/shmprobe" || exit 2
+$CC $CFLAGS "$TD/longsock.c" -o "$TD/root/work/longsock" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
         -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
@@ -544,6 +602,17 @@ rel_rc=0
 ( cd "$TD" && "$FP" --upper=root/relnew -r root -w /work /work/snapprobe >/dev/null 2>&1 ) || rel_rc=$?
 if [ "$rel_rc" -ne 2 ] || [ -e "$TD/root/relnew" ]; then
     echo "compat_matrix: relative-rootfs overlapping --upper was not rejected (rc=$rel_rc)" >&2
+    exit 1
+fi
+long_rc=0
+"$FP" -r "$TD/root" -w /work /work/longsock 2>"$TD/longsock.err" || long_rc=$?
+if [ "$long_rc" -ne 0 ]; then
+    cat "$TD/longsock.err" >&2
+    echo "compat_matrix: long pathname AF_UNIX probe failed (rc=$long_rc)" >&2
+    exit 1
+fi
+if ls "$TD/tmp"/.fp-ux-* >/dev/null 2>&1; then
+    echo "compat_matrix: private AF_UNIX alias directory was not cleaned up" >&2
     exit 1
 fi
 echo "COMPAT_MATRIX_OK"
