@@ -181,6 +181,7 @@ PY
 }
 
 sc_threads() {
+    if ! have gcc; then skip threads8_pthread "gcc missing"; return; fi
     check_eq "threads8_pthread" threads=24000/24000 \
         run_mode "$MODE" "$R" 'cd /work/deep && gcc -O2 -pthread -o th threads.c && ./th'
 }
@@ -199,6 +200,11 @@ print(\"py-ok\" if acc==[3000]*8 else \"py-bad\")"' \
 }
 
 sc_deep_path() {
+    if ! have python3; then
+        skip deep_dirs "python3 missing"
+        skip deep_eloop "python3 missing"
+        return
+    fi
     check_eq deep_dirs 30 run_mode "$MODE" "$R" \
         'python3 -c "
 import os,shutil
@@ -223,6 +229,7 @@ shutil.rmtree(p)"'
 }
 
 sc_long_names() {
+    if ! have python3; then skip long_unicode "python3 missing"; return; fi
     check_eq long_unicode ok run_mode "$MODE" "$R" \
         'python3 -c "
 import os,shutil
@@ -237,6 +244,7 @@ print(\"ok\"); shutil.rmtree(d)"'
 }
 
 sc_many_entries() {
+    if ! have python3; then skip many_entries "python3 missing"; return; fi
     check_eq many_entries 5000 run_mode "$MODE" "$R" \
         'python3 -c "
 import os,shutil
@@ -261,11 +269,13 @@ sc_sockets() {
 }
 
 sc_mmap() {
+    if ! have gcc; then skip mmap_shared "gcc missing"; return; fi
     check_eq mmap_shared mmap-ok run_mode "$MODE" "$R" \
         'cd /work/deep && gcc -O2 -o mm mmap.c && ./mm && echo mmap-ok'
 }
 
 sc_locks() {
+    if ! have python3; then skip fcntl_locks "python3 missing"; return; fi
     check_eq fcntl_locks 200 run_mode "$MODE" "$R" \
         'printf 0 > /tmp/deep.lock
         python3 /work/deep/fcntl_lock.py /tmp/deep.lock 100 &
@@ -276,11 +286,13 @@ sc_locks() {
 }
 
 sc_signals() {
+    if ! have gcc; then skip signals "gcc missing"; return; fi
     check_eq signals "sig-ok" run_mode "$MODE" "$R" \
         'cd /work/deep && gcc -O2 -o sg sigs.c && ./sg'
 }
 
 sc_rlimit() {
+    if ! have python3; then skip rlimit_emfile "python3 missing"; return; fi
     check_eq rlimit_emfile EMFILE run_mode "$MODE" "$R" \
         'ulimit -n 64
         python3 -c "

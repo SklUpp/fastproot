@@ -227,7 +227,7 @@ run_matrix() {
     elif have vim.tiny; then
         check vim_batch fp_sh "$R" 'cd /work/tm && printf "one two\n" > v.txt && vim.tiny -es -u NONE -c "%s/two/2/" -c wq v.txt && grep -qx "one 2" v.txt'
     else skip vim_batch "vim missing"; fi
-    if have file; then check file_elf fp_sh "$R" 'file -b /work/tm/h | grep -qi elf'; fi
+    if have file; then check file_elf fp_sh "$R" 'file -b "$(command -v file)" | grep -qi elf'; fi
     if have strace; then
         check strace_chain fp_sh "$R" 'strace -f -qq -e trace=execve -o /tmp/st sh -c "true" 2>/dev/null; [ "$(grep -c execve /tmp/st)" -ge 1 ]'
     fi
@@ -258,14 +258,14 @@ run_matrix() {
     if have xargs && have diff; then
         check xargs_chain fp_sh "$R" 'printf "1\n2\n3\n" | xargs -n1 -I{} echo x{} > /tmp/xa && printf "x1\nx2\nx3\n" > /tmp/xw && diff /tmp/xa /tmp/xw'
     fi
-    check base64_rt fp_sh "$R" 'base64 /work/tm/payload.bin | base64 -d | cmp - /work/tm/payload.bin'
-    if have tee; then check tee_fanout fp_sh "$R" 'printf hi | tee /tmp/t1 /tmp/t2 >/dev/null && cmp /tmp/t1 /tmp/t2'; fi
+    if have base64 && have cmp; then check base64_rt fp_sh "$R" 'base64 /work/tm/payload.bin | base64 -d | cmp - /work/tm/payload.bin'; else skip base64_rt "base64/cmp missing"; fi
+    if have tee && have cmp; then check tee_fanout fp_sh "$R" 'printf hi | tee /tmp/t1 /tmp/t2 >/dev/null && cmp /tmp/t1 /tmp/t2'; else skip tee_fanout "tee/cmp missing"; fi
 
     # ---- compression roundtrips
-    check tar_rt fp_sh "$R" 'rm -rf /tmp/tx && mkdir /tmp/tx && tar cf - -C /work/tm rsrc | tar xf - -C /tmp/tx && diff -r /work/tm/rsrc /tmp/tx/rsrc'
-    check gzip_rt fp_sh "$R" 'gzip -c /work/tm/rand.bin | gzip -dc | cmp - /work/tm/rand.bin'
-    if have xz; then check xz_rt fp_sh "$R" 'xz -c /work/tm/rand.bin | xz -dc | cmp - /work/tm/rand.bin'; fi
-    if have zstd; then check zstd_rt fp_sh "$R" 'zstd -q -c /work/tm/rand.bin | zstd -qdc | cmp - /work/tm/rand.bin'; fi
+    if have tar && have diff; then check tar_rt fp_sh "$R" 'rm -rf /tmp/tx && mkdir /tmp/tx && tar cf - -C /work/tm rsrc | tar xf - -C /tmp/tx && diff -r /work/tm/rsrc /tmp/tx/rsrc'; else skip tar_rt "tar/diff missing"; fi
+    if have gzip && have cmp; then check gzip_rt fp_sh "$R" 'gzip -c /work/tm/rand.bin | gzip -dc | cmp - /work/tm/rand.bin'; else skip gzip_rt "gzip/cmp missing"; fi
+    if have xz && have cmp; then check xz_rt fp_sh "$R" 'xz -c /work/tm/rand.bin | xz -dc | cmp - /work/tm/rand.bin'; else skip xz_rt "xz/cmp missing"; fi
+    if have zstd && have cmp; then check zstd_rt fp_sh "$R" 'zstd -q -c /work/tm/rand.bin | zstd -qdc | cmp - /work/tm/rand.bin'; else skip zstd_rt "zstd/cmp missing"; fi
 
     # ---- databases / scripting
     if have sqlite3; then

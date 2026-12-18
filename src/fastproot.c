@@ -626,9 +626,12 @@ static int copy_tree(const char *src, const char *dst) {
     struct stat st;
     if (lstat(src, &st) != 0) return -1;
     if (S_ISDIR(st.st_mode)) {
-        if (mkdir(dst, (mode_t)(st.st_mode & 07777)) != 0 && errno != EEXIST)
+        /* Keep the destination writable while copying children: rootfs trees
+         * legitimately contain 0555/0500 directories with files inside, and
+         * chmod-ing to the final mode before traversal would fail with EACCES. */
+        if (mkdir(dst, 0700) != 0 && errno != EEXIST)
             return -1;
-        (void)chmod(dst, (mode_t)(st.st_mode & 07777));
+        if (chmod(dst, 0700) != 0) return -1;
         DIR *d = opendir(src);
         if (!d) return -1;
         int rc = 0;
@@ -645,6 +648,7 @@ static int copy_tree(const char *src, const char *dst) {
         }
         closedir(d);
         if (rc != 0) return -1;
+        if (chmod(dst, (mode_t)(st.st_mode & 07777)) != 0) return -1;
         struct timespec ts[2] = { st.st_atim, st.st_mtim };
         (void)utimensat(AT_FDCWD, dst, ts, 0);
         return 0;

@@ -94,7 +94,7 @@ bad()  { FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$1"); printf 'FAIL %-24s %
 SVCSRC="$FPROOT_REPO/src/svc_patch.c"
 [ -r "$SVCSRC" ] || { printf 'prerequisite: cannot read %s\n' "$SVCSRC" >&2; exit 2; }
 magic_hex=$(sed -n 's/.*#define[[:space:]]\{1,\}SVC_CACHE_MAGIC[[:space:]]\{1,\}\(0x[0-9a-fA-F]\{1,\}\).*/\1/p' "$SVCSRC" | head -n1)
-CACHE_CAPACITY=$(sed -n 's/.*#define[[:space:]]\{1,\}MAX_SVC_SITES[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' "$SVCSRC" | head -n1)
+CACHE_CAPACITY=$(sed -n 's/.*#define[[:space:]]\{1,\}FP_SVC_MAX_SITES[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' "$FPROOT_REPO/include/fp_limits.h" | head -n1)
 CACHE_GEN=$(sed -n 's/.*#define[[:space:]]\{1,\}FP_SVC_CACHE_GEN[[:space:]]\{1,\}\([0-9]\{1,\}\)U\{0,1\}.*/\1/p' "$SVCSRC" | head -n1)
 [ -n "$magic_hex" ] && [ -n "$CACHE_CAPACITY" ] && [ -n "$CACHE_GEN" ] || {
     printf 'prerequisite: cannot parse cache defines in %s\n' "$SVCSRC" >&2; exit 2; }
@@ -201,6 +201,7 @@ round() { # <round-number>
     finals=() tmps=()
     for p in "$CACHE"/*; do
         case ${p##*/} in
+            .fp-svc-stats) ;;
             .fp-svc-*.tmp.*) tmps+=("${p##*/}") ;;
             .fp-svc-*) finals+=("$p") ;;
         esac

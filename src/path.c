@@ -382,6 +382,48 @@ static int probe_host_shm(const char *guest_path, const char *host_out, size_t g
     return (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)base, (long)&st, 0) == 0 &&
             FP_S_ISDIR(st.st_mode)) ? 1 : 0;
 }
+/* Android compat whitelist: without an explicit bind covering the path, guest
+ * /dev leaves such as null/zero/console must resolve to the host device rather
+ * than a rootfs-created regular file (O_CREAT redirections like 2>/dev/null
+ * otherwise poison the rootfs /dev directory).  /dev itself stays rootfs-backed
+ * so directory listings can be synthesized; unlisted names keep normal rootfs
+ * translation and never expose arbitrary host device nodes. */
+static int guest_dev_whitelist_host(const char *guest_path, char *host_out) {
+    if (!g_cfg->android_compat) return 0;
+    if (fp_strncmp(guest_path, "/dev/", 5) != 0) return 0;
+    const char *leaf = guest_path + 5;
+    if (leaf[0] == '\0') return 0;
+    if (fp_strcmp(leaf, "console") == 0) {
+        fp_strcpy(host_out, "/dev/tty");
+        return 1;
+    }
+    if (fp_strcmp(leaf, "null") == 0 ||
+        fp_strcmp(leaf, "zero") == 0 ||
+        fp_strcmp(leaf, "full") == 0 ||
+        fp_strcmp(leaf, "random") == 0 ||
+        fp_strcmp(leaf, "urandom") == 0 ||
+        fp_strcmp(leaf, "tty") == 0 ||
+        fp_strcmp(leaf, "ptmx") == 0 ||
+        fp_strcmp(leaf, "pts") == 0 ||
+        fp_strncmp(leaf, "pts/", 4) == 0 ||
+        fp_strcmp(leaf, "shm") == 0 ||
+        fp_strncmp(leaf, "shm/", 4) == 0) {
+        fp_strcpy(host_out, guest_path);
+        return 1;
+    }
+    if (fp_strcmp(leaf, "stdin") == 0) { fp_strcpy(host_out, "/proc/self/fd/0"); return 1; }
+    if (fp_strcmp(leaf, "stdout") == 0) { fp_strcpy(host_out, "/proc/self/fd/1"); return 1; }
+    if (fp_strcmp(leaf, "stderr") == 0) { fp_strcpy(host_out, "/proc/self/fd/2"); return 1; }
+    if (fp_strcmp(leaf, "fd") == 0) { fp_strcpy(host_out, "/proc/self/fd"); return 1; }
+    if (fp_strncmp(leaf, "fd/", 3) == 0) {
+        if (4 + fp_strlen(leaf) >= FP_PATH_MAX) return 0;
+        fp_strcpy(host_out, "/proc/self/fd");
+        fp_strcpy(host_out + 13, leaf + 2);
+        return 1;
+    }
+    return 0;
+}
+
 int fp_guest_to_host(const char *guest_path, char *host_out) {
     size_t glen = fp_strlen(guest_path);
     uint32_t matched_glen = 0;
@@ -404,15 +446,17 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
         }
     }
     if (matched_glen == 0) {
-        if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
-            fp_strcpy(host_out, guest_path);
-        } else if (fp_strcmp(guest_path, "/") == 0) {
-            fp_strcpy(host_out, g_cfg->rootfs);
-        } else {
-            if (g_cfg->rootfs_len + glen >= FP_PATH_MAX)
-                return -FP_ENAMETOOLONG;
-            fp_memcpy(host_out, g_cfg->rootfs, g_cfg->rootfs_len);
-            fp_strcpy(host_out + g_cfg->rootfs_len, guest_path);
+        if (!guest_dev_whitelist_host(guest_path, host_out)) {
+            if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
+                fp_strcpy(host_out, guest_path);
+            } else if (fp_strcmp(guest_path, "/") == 0) {
+                fp_strcpy(host_out, g_cfg->rootfs);
+            } else {
+                if (g_cfg->rootfs_len + glen >= FP_PATH_MAX)
+                    return -FP_ENAMETOOLONG;
+                fp_memcpy(host_out, g_cfg->rootfs, g_cfg->rootfs_len);
+                fp_strcpy(host_out + g_cfg->rootfs_len, guest_path);
+            }
         }
     }
     if (g_cfg->android_compat && g_cfg->shm_dir[0] && matched_glen < 8 &&

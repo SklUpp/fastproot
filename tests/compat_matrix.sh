@@ -18,8 +18,10 @@ CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
 TMPBASE=${TMPDIR:-${PREFIX:-/tmp}/tmp}
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
 TD=$(mktemp -d "$TMPBASE/fp-compat.XXXXXX") || exit 2
-trap 'rm -rf "$TD"' EXIT INT TERM
-mkdir -p "$TD/root/work/sub" "$TD/root/dev" "$TD/root/proc" "$TD/rohost"
+trap 'chmod -R u+rwX "$TD" 2>/dev/null; rm -rf "$TD"' EXIT INT TERM
+mkdir -p "$TD/root/work/sub" "$TD/root/dev" "$TD/root/proc" "$TD/rohost" "$TD/root/locked"
+printf 'locked\n' > "$TD/root/locked/file"
+chmod 0555 "$TD/root/locked"
 printf 'data\n' > "$TD/rohost/ro.txt"
 printf 'data\n' > "$TD/root/work/sub/file"
 ln -s sub/file "$TD/root/work/link"
@@ -283,6 +285,13 @@ void _start(void) {
     long n = sc6(56, -100, (long)"/dev/null", 2, 0, 0, 0);
     if (n < 0) sc6(94, 5, 0, 0, 0, 0, 0);
     sc6(57, n, 0, 0, 0, 0, 0);
+    /* Shell redirections commonly O_CREAT|O_TRUNC /dev/null; with a rootfs
+     * /dev directory present this must still target the host device, not
+     * create a regular file in the rootfs. */
+    long cn = sc6(56, -100, (long)"/dev/null", 0x241, 0644, 0, 0);
+    if (cn < 0) sc6(94, 7, 0, 0, 0, 0, 0);
+    if (sc6(64, cn, (long)"x", 1, 0, 0, 0) != 1) sc6(94, 8, 0, 0, 0, 0, 0);
+    sc6(57, cn, 0, 0, 0, 0, 0);
     if (sc6(56, -100, (long)"/dev/no-such-device", 0, 0, 0, 0) >= 0) sc6(94, 6, 0, 0, 0, 0, 0);
     sc6(94, 0, 0, 0, 0, 0, 0);
 }
@@ -450,7 +459,7 @@ fi
 
 dev_out=$("$FP" -r "$TD/root" -w /work /work/devprobe 2>"$TD/devprobe.err")
 dev_rc=$?
-if [ "$dev_rc" -ne 0 ]; then
+if [ "$dev_rc" -ne 0 ] || [ -e "$TD/root/dev/null" ]; then
     cat "$TD/devprobe.err" >&2
     echo "compat_matrix: dev whitelist probe failed (rc=$dev_rc)" >&2
     exit 1

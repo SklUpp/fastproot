@@ -106,7 +106,7 @@ fp_load_bins() {
                  sqlite3 lua5.4 lua perl git python3 pip3 node npm npx go cargo rustc \
                  javac java ruby php php83 php8 php8.3 \
                  dpkg dpkg-deb apt-get apk pacman dnf rpm zypper xbps-install xbps-query \
-                 diff xargs tee flock timeout unshare base64 dd column mktemp \
+                 diff xargs tee flock timeout unshare base64 dd column mktemp cmp \
                  addgroup adduser getent groupdel userdel busybox dash bash zsh tmux screen; do
             command -v "$b" >/dev/null 2>&1 && printf "%s\n" "$b"
         done' 2>/dev/null)
