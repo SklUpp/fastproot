@@ -19,7 +19,7 @@ TMPBASE=${TMPDIR:-${PREFIX:-/tmp}/tmp}
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
 TD=$(mktemp -d "$TMPBASE/fp-compat.XXXXXX") || exit 2
 trap 'chmod -R u+rwX "$TD" 2>/dev/null; rm -rf "$TD"' EXIT INT TERM
-mkdir -p "$TD/root/work/sub" "$TD/root/dev" "$TD/root/proc" "$TD/rohost" "$TD/root/locked"
+mkdir -p "$TD/root/work/sub" "$TD/root/dev/shm" "$TD/root/proc" "$TD/rohost" "$TD/root/locked"
 printf 'locked\n' > "$TD/root/locked/file"
 chmod 0555 "$TD/root/locked"
 printf 'data\n' > "$TD/rohost/ro.txt"
@@ -523,6 +523,14 @@ mkdir -p "$TD/hostdev/shm"
 }
 if [ ! -f "$TD/hostdev/shm/shmleak" ]; then
     echo "compat_matrix: explicit /dev bind did not take precedence for /dev/shm" >&2
+    exit 1
+fi
+noc_out=$("$FP" --no-android-compat --ephemeral --diff -r "$TD/root" -w /work /work/shmprobe 2>"$TD/nocompat.err")
+noc_rc=$?
+if [ "$noc_rc" -ne 0 ] || [ "$noc_out" != "A dev/shm/shmleak" ] ||
+   [ -e "$TD/root/dev/shm/shmleak" ]; then
+    cat "$TD/nocompat.err" >&2
+    echo "compat_matrix: --no-android-compat shm snapshot failed (rc=$noc_rc out=$noc_out)" >&2
     exit 1
 fi
 ln -s "$TD/root" "$TD/upper-link"
