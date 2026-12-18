@@ -93,14 +93,20 @@ void _start(void) {
     /* memfd + execveat(AT_EMPTY_PATH) */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
+    mark('4');
     long n = sc6(63, pfd, (long)buf, sizeof(buf), 0, 0, 0);
     if (n <= 0) fail(12);
+    mark('5');
     sc6(57, pfd, 0, 0, 0, 0, 0);
+    mark('6');
     long mfd = sc6(279, (long)"payload", 0, 0, 0, 0, 0);
     if (mfd < 0) fail(13);
+    mark('7');
     if (sc6(64, mfd, (long)buf, n, 0, 0, 0) != n) fail(14);
+    mark('8');
     char *argv[2] = {"payload", 0};
     char *envp[2] = {"PATH=/bin", 0};
+    mark('9');
     sc6(281, mfd, (long)"", (long)argv, (long)envp, 0x1000, 0);
     fail(15);
 }
