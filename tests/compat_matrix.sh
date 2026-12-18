@@ -272,11 +272,11 @@ static int has_name(long fd, const char *w) {
     return found;
 }
 void _start(void) {
-    long fd = sc6(56, -100, (long)"/dev", 0x10000, 0, 0, 0);
+    long fd = sc6(56, -100, (long)"/dev", 040000, 0, 0, 0);
     if (fd < 0) sc6(94, 2, 0, 0, 0, 0, 0);
     if (!has_name(fd, "null")) sc6(94, 3, 0, 0, 0, 0, 0);
     sc6(57, fd, 0, 0, 0, 0, 0);
-    long fd2 = sc6(56, -100, (long)"/dev", 0x10000, 0, 0, 0);
+    long fd2 = sc6(56, -100, (long)"/dev", 040000, 0, 0, 0);
     if (fd2 < 0) sc6(94, 2, 0, 0, 0, 0, 0);
     if (!has_name(fd2, "urandom")) sc6(94, 4, 0, 0, 0, 0, 0);
     sc6(57, fd2, 0, 0, 0, 0, 0);
@@ -386,6 +386,20 @@ void _start(void) {
         sc6(94, 37, 0, 0, 0, 0, 0);
     sc6(57, rcli, 0, 0, 0, 0, 0);
     sc6(57, rsrv, 0, 0, 0, 0, 0);
+
+    /* Explicit family-only bind(addrlen == 2) is Linux's autobind request;
+     * under isolation it must receive a tagged guest-visible abstract name. */
+    long ab = sc6(198, 1, 2, 0, 0, 0, 0);
+    if (ab < 0) sc6(94, 41, 0, 0, 0, 0, 0);
+    a.fam = 1;
+    if (sc6(200, ab, (long)&a, 2, 0, 0, 0) < 0) sc6(94, 42, 0, 0, 0, 0, 0);
+    unsigned int abl = sizeof(got);
+    got.path[0] = 7;
+    if (sc6(204, ab, (long)&got, (long)&abl, 0, 0, 0) < 0) sc6(94, 43, 0, 0, 0, 0, 0);
+    if (abl <= 3 || got.path[0] != 0) sc6(94, 44, 0, 0, 0, 0, 0);
+    if (got.path[1] != 'a' || got.path[2] != 'u' || got.path[3] != 't' ||
+        got.path[4] != 'o' || got.path[5] != '-') sc6(94, 45, 0, 0, 0, 0, 0);
+    sc6(57, ab, 0, 0, 0, 0, 0);
     sc6(94, 0, 0, 0, 0, 0, 0);
 }
 EOF

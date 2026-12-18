@@ -687,6 +687,25 @@ static int remove_tree(const char *path) {
     return rmdir(path) == 0 ? 0 : -1;
 }
 
+static int clear_directory_children(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    int failed = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char p[PATH_MAX];
+        if (snprintf(p, sizeof(p), "%s/%s", path, de->d_name) >= (int)sizeof(p)) {
+            failed = 1;
+            continue;
+        }
+        if (remove_tree(p) != 0) failed = 1;
+    }
+    closedir(d);
+    return failed ? -1 : 0;
+}
+
 static char g_ephemeral_cleanup[PATH_MAX];
 
 static void cleanup_ephemeral_atexit(void) {
@@ -1328,6 +1347,8 @@ int main(int argc, char **argv) {
         }
         int fresh_snapshot = 1;
         int upper_existed = 0;
+        struct stat upper_orig;
+        memset(&upper_orig, 0, sizeof(upper_orig));
         if (ephemeral) {
             if (snprintf(snapshot_root, sizeof(snapshot_root), "%s/.fp-ephemeral-XXXXXX",
                          cfg.tmp_dir) >= (int)sizeof(snapshot_root) ||
@@ -1359,6 +1380,7 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 upper_existed = 1;
+                upper_orig = ust;
                 fresh_snapshot = dir_is_empty(snapshot_root);
             } else if (errno != ENOENT) {
                 fprintf(stderr, "fastproot: cannot inspect upper %s: %s\n",
@@ -1386,10 +1408,13 @@ int main(int argc, char **argv) {
             int e = errno;
             if (snapshot_ephemeral || !upper_existed) (void)remove_tree(snapshot_root);
             else {
-                /* Restore the caller's pre-existing empty directory if the copy
-                 * left it partially populated. */
-                (void)remove_tree(snapshot_root);
-                (void)mkdir(snapshot_root, 0700);
+                /* Keep the caller's pre-existing directory (and its xattrs)
+                 * but empty it and restore the metadata copy_tree() changed. */
+                (void)chmod(snapshot_root, 0700);
+                (void)clear_directory_children(snapshot_root);
+                (void)chmod(snapshot_root, (mode_t)(upper_orig.st_mode & 07777));
+                struct timespec ots[2] = { upper_orig.st_atim, upper_orig.st_mtim };
+                (void)utimensat(AT_FDCWD, snapshot_root, ots, 0);
             }
             fprintf(stderr, "fastproot: snapshot copy failed: %s\n", strerror(e));
             return 2;
