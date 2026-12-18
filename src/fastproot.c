@@ -542,6 +542,338 @@ static int doctor_report(FpConfig *cfg) {
 }
 
 
+#ifndef FICLONE
+#define FICLONE 0x40049409UL
+#endif
+
+/* Snapshot helpers for --ephemeral/--upper/--diff.  A snapshot is a full
+ * filesystem tree, not a kernel mount: regular files try FICLONE and
+ * copy_file_range before a portable read/write fallback.  This gives cheap
+ * copy-on-run isolation on filesystems that support reflinks without adding a
+ * second path engine to the trap layer. */
+static int copy_file_fast(const char *src, const char *dst, const struct stat *st) {
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                   (mode_t)(st->st_mode & 07777));
+    if (out < 0) { int e = errno; close(in); errno = e; return -1; }
+    int ok = 0;
+    int saved = 0;
+    if (ioctl(out, FICLONE, in) == 0) {
+        ok = 1;
+    } else {
+#ifdef __NR_copy_file_range
+        off_t off_in = 0, off_out = 0;
+        for (;;) {
+            ssize_t n = syscall(__NR_copy_file_range, in, &off_in, out, &off_out,
+                                (size_t)64 * 1024, 0);
+            if (n > 0) continue;
+            if (n == 0) { ok = 1; break; }
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!ok && off_out > 0) {
+            (void)ftruncate(out, 0);
+            (void)lseek(in, 0, SEEK_SET);
+        }
+#endif
+        if (!ok) {
+            char buf[65536];
+            for (;;) {
+                ssize_t n = read(in, buf, sizeof(buf));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (!saved) saved = errno;
+                    break;
+                }
+                if (n == 0) { ok = 1; break; }
+                ssize_t done = 0;
+                while (done < n) {
+                    ssize_t w = write(out, buf + done, (size_t)(n - done));
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        if (!saved) saved = errno;
+                        break;
+                    }
+                    done += w;
+                }
+                if (done != n) break;
+            }
+        }
+    }
+    if (ok && fchmod(out, (mode_t)(st->st_mode & 07777)) != 0) {
+        saved = errno;
+        ok = 0;
+    }
+    if (ok) {
+        struct timespec ts[2] = { st->st_atim, st->st_mtim };
+        if (utimensat(AT_FDCWD, dst, ts, 0) != 0) {
+            saved = errno;
+            ok = 0;
+        }
+    }
+    close(out);
+    close(in);
+    if (!ok) {
+        unlink(dst);
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int copy_tree(const char *src, const char *dst) {
+    struct stat st;
+    if (lstat(src, &st) != 0) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdir(dst, (mode_t)(st.st_mode & 07777)) != 0 && errno != EEXIST)
+            return -1;
+        (void)chmod(dst, (mode_t)(st.st_mode & 07777));
+        DIR *d = opendir(src);
+        if (!d) return -1;
+        int rc = 0;
+        struct dirent *de;
+        while (rc == 0 && (de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            char sp[PATH_MAX], dp[PATH_MAX];
+            if (snprintf(sp, sizeof(sp), "%s/%s", src, de->d_name) >= (int)sizeof(sp) ||
+                snprintf(dp, sizeof(dp), "%s/%s", dst, de->d_name) >= (int)sizeof(dp)) {
+                errno = ENAMETOOLONG; rc = -1; break;
+            }
+            if (copy_tree(sp, dp) != 0) rc = -1;
+        }
+        closedir(d);
+        if (rc != 0) return -1;
+        struct timespec ts[2] = { st.st_atim, st.st_mtim };
+        (void)utimensat(AT_FDCWD, dst, ts, 0);
+        return 0;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(src, target, sizeof(target) - 1);
+        if (n < 0) return -1;
+        target[n] = '\0';
+        return symlink(target, dst) == 0 ? 0 : -1;
+    }
+    if (S_ISREG(st.st_mode)) return copy_file_fast(src, dst, &st);
+    return 0; /* sockets/fifos/devices are runtime-only nodes */
+}
+
+static int remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 ? 0 : -1;
+    /* A guest under fake-id0 (or a hostile rootfs) can leave directories with
+     * mode 000.  Restore owner rwx before descending so ephemeral cleanup
+     * cannot silently leak the snapshot. */
+    (void)chmod(path, 0700);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    int failed = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char p[PATH_MAX];
+        if (snprintf(p, sizeof(p), "%s/%s", path, de->d_name) >= (int)sizeof(p)) {
+            failed = 1;
+            continue;
+        }
+        if (remove_tree(p) != 0) failed = 1;
+    }
+    closedir(d);
+    if (failed) return -1;
+    return rmdir(path) == 0 ? 0 : -1;
+}
+
+static char g_ephemeral_cleanup[PATH_MAX];
+
+static void cleanup_ephemeral_atexit(void) {
+    if (g_ephemeral_cleanup[0]) {
+        (void)remove_tree(g_ephemeral_cleanup);
+        g_ephemeral_cleanup[0] = '\0';
+    }
+}
+
+static int dir_is_empty(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    int empty = 1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) {
+            empty = 0;
+            break;
+        }
+    }
+    closedir(d);
+    return empty;
+}
+
+/* Canonicalize a destination that may not exist yet: resolve the parent and
+ * append the final component.  Returns 0 on success, -1 with errno on error. */
+static int canonicalize_new_path(const char *in, char *out, size_t out_sz) {
+    if (!in || !in[0]) { errno = EINVAL; return -1; }
+    char buf[PATH_MAX];
+    if (snprintf(buf, sizeof(buf), "%s", in) >= (int)sizeof(buf)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    trim_trailing_slashes(buf);
+    struct stat lst;
+    if (lstat(buf, &lst) == 0) {
+        if (!realpath(buf, out)) return -1;
+        return 0;
+    }
+    if (errno != ENOENT) return -1;
+    char parent[PATH_MAX];
+    const char *base = buf;
+    char *slash = strrchr(buf, '/');
+    if (slash) {
+        base = slash + 1;
+        if (slash == buf) snprintf(parent, sizeof(parent), "/");
+        else {
+            *slash = '\0';
+            snprintf(parent, sizeof(parent), "%s", buf);
+        }
+    } else {
+        snprintf(parent, sizeof(parent), ".");
+    }
+    if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    char pbuf[PATH_MAX];
+    if (!realpath(parent, pbuf)) return -1;
+    int n = snprintf(out, out_sz, "%s%s%s", pbuf,
+                     strcmp(pbuf, "/") == 0 ? "" : "/", base);
+    if (n < 0 || (size_t)n >= out_sz) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
+
+static int path_within(const char *child, const char *parent) {
+    size_t plen = strlen(parent);
+    if (plen == 1 && parent[0] == '/') return 1;
+    return strncmp(child, parent, plen) == 0 &&
+           (child[plen] == '/' || child[plen] == '\0');
+}
+
+static int same_symlink_target(const char *op, const char *sp) {
+    char a[PATH_MAX], b[PATH_MAX];
+    ssize_t an = readlink(op, a, sizeof(a) - 1);
+    ssize_t bn = readlink(sp, b, sizeof(b) - 1);
+    if (an < 0 || bn < 0 || an != bn) return 0;
+    a[an] = b[bn] = '\0';
+    return memcmp(a, b, (size_t)an) == 0;
+}
+
+/* Report changed paths between the original rootfs and a snapshot.  The
+ * comparison is metadata-first (type/mode/size/mtime); changed regular files
+ * are reported as M, added entries as A, removed entries as D. */
+static int path_join3(const char *root, const char *rel, const char *name,
+                      char *out, size_t osz) {
+    int n;
+    if (rel && rel[0]) {
+        if (name && name[0]) n = snprintf(out, osz, "%s/%s/%s", root, rel, name);
+        else n = snprintf(out, osz, "%s/%s", root, rel);
+    } else if (name && name[0]) {
+        n = snprintf(out, osz, "%s/%s", root, name);
+    } else {
+        n = snprintf(out, osz, "%s", root);
+    }
+    return n >= 0 && (size_t)n < osz ? 0 : -1;
+}
+
+static void diff_list_side(const char *root, const char *rel, const char *tag) {
+    char rp[PATH_MAX];
+    if (path_join3(root, rel, NULL, rp, sizeof(rp)) != 0) return;
+    DIR *d = opendir(rp);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char nr[PATH_MAX];
+        if (rel[0]) {
+            if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+                continue;
+        } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+            continue;
+        }
+        printf("%s %s\n", tag, nr);
+        char child[PATH_MAX];
+        struct stat st;
+        if (path_join3(root, nr, NULL, child, sizeof(child)) == 0 &&
+            lstat(child, &st) == 0 && S_ISDIR(st.st_mode))
+            diff_list_side(root, nr, tag);
+    }
+    closedir(d);
+}
+
+static void diff_tree(const char *rel, const char *orig, const char *snap) {
+    char op[PATH_MAX], sp[PATH_MAX];
+    if (path_join3(orig, rel, NULL, op, sizeof(op)) != 0 ||
+        path_join3(snap, rel, NULL, sp, sizeof(sp)) != 0)
+        return;
+    struct stat os, ss;
+    int oh = lstat(op, &os) == 0, sh = lstat(sp, &ss) == 0;
+    if (!oh && !sh) return;
+    if (oh && !sh) {
+        printf("D %s\n", rel[0] ? rel : "/");
+        if (S_ISDIR(os.st_mode)) diff_list_side(orig, rel, "D");
+        return;
+    }
+    if (!oh && sh) {
+        printf("A %s\n", rel[0] ? rel : "/");
+        if (S_ISDIR(ss.st_mode)) diff_list_side(snap, rel, "A");
+        return;
+    }
+    int changed = (os.st_mode & S_IFMT) != (ss.st_mode & S_IFMT) ||
+                  (os.st_mode & 07777) != (ss.st_mode & 07777) ||
+                  (S_ISREG(os.st_mode) &&
+                   (os.st_size != ss.st_size ||
+                    os.st_mtim.tv_sec != ss.st_mtim.tv_sec ||
+                    os.st_mtim.tv_nsec != ss.st_mtim.tv_nsec)) ||
+                  (S_ISLNK(os.st_mode) && !same_symlink_target(op, sp));
+    if (changed) printf("M %s\n", rel[0] ? rel : "/");
+    if (S_ISDIR(os.st_mode) && S_ISDIR(ss.st_mode)) {
+        DIR *d = opendir(op);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                char nr[PATH_MAX];
+                if (rel[0]) {
+                    if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+                        continue;
+                } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+                    continue;
+                }
+                diff_tree(nr, orig, snap);
+            }
+            closedir(d);
+        }
+        d = opendir(sp);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                char nr[PATH_MAX], och[PATH_MAX];
+                if (rel[0]) {
+                    if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+                        continue;
+                } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+                    continue;
+                }
+                if (path_join3(orig, nr, NULL, och, sizeof(och)) != 0) continue;
+                struct stat ost;
+                if (lstat(och, &ost) != 0) diff_tree(nr, orig, snap);
+            }
+            closedir(d);
+        }
+    }
+}
+
 static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
     if (s[0] < '0' || s[0] > '9') return -1;
     char *end = NULL;
@@ -590,6 +922,9 @@ static void usage(FILE *out) {
         "                             Tag abstract AF_UNIX names per rootfs/config view\n"
         "      --share-abstract-sockets\n"
         "                             Share the host abstract AF_UNIX namespace (default)\n"
+        "      --ephemeral            Run in a temporary full-tree rootfs snapshot (discard on exit)\n"
+        "      --upper=DIR            Run in a persistent snapshot directory (initialized from -r)\n"
+        "      --diff                 After --ephemeral/--upper, print added/removed/changed paths\n"
         "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"
         "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
@@ -630,6 +965,9 @@ int main(int argc, char **argv) {
     int have_uname = 0, have_umask = 0;
     int do_probe = 0;
     int do_doctor = 0;
+    int ephemeral = 0;
+    int do_diff = 0;
+    const char *upper_dir = NULL;
     int cmd_idx = argc;
 
     for (int i = 1; i < argc; i++) {
@@ -693,6 +1031,15 @@ int main(int argc, char **argv) {
             cfg.isolate_abstract = 1;
         } else if (strcmp(arg, "--share-abstract-sockets") == 0) {
             cfg.isolate_abstract = 0;
+        } else if (strcmp(arg, "--ephemeral") == 0) {
+            ephemeral = 1;
+        } else if (strcmp(arg, "--diff") == 0) {
+            do_diff = 1;
+        } else if (strncmp(arg, "--upper=", 8) == 0) {
+            upper_dir = arg + 8;
+        } else if (strcmp(arg, "--upper") == 0) {
+            upper_dir = (++i < argc) ? argv[i] : NULL;
+            if (!upper_dir) { usage(stderr); return 2; }
         } else if (strncmp(arg, "--umask=", 8) == 0) {
             const char *s = arg + 8;
             char *end = NULL;
@@ -948,6 +1295,100 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
 
+    /* --ephemeral/--upper are launcher-side full-tree snapshots.  They keep
+     * the trap path engine single-rootfs while still giving copy-on-run
+     * isolation and cheap reflink/copy_file_range initialization where the
+     * host filesystem supports it. */
+    char orig_rootfs[PATH_MAX] = "";
+    char snapshot_root[PATH_MAX] = "";
+    int snapshot_ephemeral = 0;
+    int snapshot_active = 0;
+    if (ephemeral && upper_dir) {
+        fprintf(stderr, "fastproot: --ephemeral and --upper are mutually exclusive\n");
+        return 2;
+    }
+    if (do_diff && !ephemeral && !upper_dir) {
+        fprintf(stderr, "fastproot: --diff requires --ephemeral or --upper=DIR\n");
+        return 2;
+    }
+    if (ephemeral || upper_dir) {
+        if (strcmp(cfg.rootfs, "/") == 0) {
+            fprintf(stderr, "fastproot: snapshot mode requires an explicit rootfs (-r PATH), not /\n");
+            return 2;
+        }
+        snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
+        int fresh_snapshot = 1;
+        int upper_existed = 0;
+        if (ephemeral) {
+            if (snprintf(snapshot_root, sizeof(snapshot_root), "%s/.fp-ephemeral-XXXXXX",
+                         cfg.tmp_dir) >= (int)sizeof(snapshot_root) ||
+                !mkdtemp(snapshot_root)) {
+                fprintf(stderr, "fastproot: cannot create ephemeral snapshot in %s: %s\n",
+                        cfg.tmp_dir, strerror(errno));
+                return 2;
+            }
+            char resolved[PATH_MAX];
+            if (realpath(snapshot_root, resolved))
+                snprintf(snapshot_root, sizeof(snapshot_root), "%s", resolved);
+            snapshot_ephemeral = 1;
+            snprintf(g_ephemeral_cleanup, sizeof(g_ephemeral_cleanup), "%s", snapshot_root);
+            atexit(cleanup_ephemeral_atexit);
+        } else {
+            if (!upper_dir || !upper_dir[0]) {
+                fprintf(stderr, "fastproot: --upper requires a directory\n");
+                return 2;
+            }
+            if (canonicalize_new_path(upper_dir, snapshot_root, sizeof(snapshot_root)) != 0) {
+                fprintf(stderr, "fastproot: cannot resolve upper %s: %s\n",
+                        upper_dir, strerror(errno));
+                return 2;
+            }
+            struct stat ust;
+            if (lstat(snapshot_root, &ust) == 0) {
+                if (!S_ISDIR(ust.st_mode)) {
+                    fprintf(stderr, "fastproot: --upper is not a directory: %s\n", snapshot_root);
+                    return 2;
+                }
+                upper_existed = 1;
+                fresh_snapshot = dir_is_empty(snapshot_root);
+            } else if (errno != ENOENT) {
+                fprintf(stderr, "fastproot: cannot inspect upper %s: %s\n",
+                        snapshot_root, strerror(errno));
+                return 2;
+            }
+        }
+        /* Reject overlap in both directions before creating a directory or
+         * copying anything; a snapshot inside (or containing) the rootfs would
+         * otherwise recursively copy itself and mutate the source tree. */
+        if (path_within(snapshot_root, orig_rootfs) || path_within(orig_rootfs, snapshot_root)) {
+            fprintf(stderr, "fastproot: snapshot directory must not overlap rootfs: %s\n",
+                    snapshot_root);
+            if (snapshot_ephemeral) remove_tree(snapshot_root);
+            return 2;
+        }
+        if (!ephemeral && !upper_existed) {
+            if (mkdir(snapshot_root, 0700) != 0) {
+                fprintf(stderr, "fastproot: cannot create upper %s: %s\n",
+                        snapshot_root, strerror(errno));
+                return 2;
+            }
+        }
+        if (fresh_snapshot && copy_tree(orig_rootfs, snapshot_root) != 0) {
+            int e = errno;
+            if (snapshot_ephemeral || !upper_existed) (void)remove_tree(snapshot_root);
+            else {
+                /* Restore the caller's pre-existing empty directory if the copy
+                 * left it partially populated. */
+                (void)remove_tree(snapshot_root);
+                (void)mkdir(snapshot_root, 0700);
+            }
+            fprintf(stderr, "fastproot: snapshot copy failed: %s\n", strerror(e));
+            return 2;
+        }
+        snprintf(cfg.rootfs, sizeof(cfg.rootfs), "%s", snapshot_root);
+        cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
+        snapshot_active = 1;
+    }
     if (cfg.android_compat) {
         snprintf(cfg.linkerconfig_file, sizeof(cfg.linkerconfig_file),
                  "%s/.fp-ldcfg-%d.txt", cfg.tmp_dir, (int)getpid());
@@ -1202,6 +1643,14 @@ int main(int argc, char **argv) {
             closedir(sd);
         }
         rmdir(cfg.shm_dir);
+    }
+    if (snapshot_active && do_diff) {
+        diff_tree("", orig_rootfs, snapshot_root);
+    }
+    if (snapshot_active && snapshot_ephemeral) {
+        if (remove_tree(snapshot_root) == 0) g_ephemeral_cleanup[0] = '\0';
+        else fprintf(stderr, "fastproot: warning: failed to remove ephemeral snapshot %s: %s\n",
+                     snapshot_root, strerror(errno));
     }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);

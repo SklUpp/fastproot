@@ -187,6 +187,129 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
     return 0;
 }
 
+/* Abstract AF_UNIX names have no filesystem node, so path translation cannot
+ * scope them.  In opt-in isolation mode the host name is
+ *   NUL + ".fp-abs-" + 8-hex-config-hash + ":" + guest-name
+ * which gives same-rootfs processes a rendezvous point while keeping the host
+ * and other rootfs/config views separate.  The guest spelling is restored on
+ * readback.  The tag costs 17 bytes of the 107-byte abstract-name budget. */
+#define FP_ABS_PREFIX_LEN 17U
+#define FP_ABS_MAX_NAME   (sizeof(((struct fp_sockaddr_un *)0)->sun_path) - 1U - FP_ABS_PREFIX_LEN)
+
+static void abstract_prefix(char out[FP_ABS_PREFIX_LEN + 1]) {
+    uint64_t h = 1469598103934665603ULL;
+    const char *r = g_cfg->rootfs;
+    for (size_t i = 0; r[i]; i++) {
+        h ^= (unsigned char)r[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xff;
+    h *= 1099511628211ULL;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        const char *parts[3] = { b->guest, b->host, b->ro ? "1" : "0" };
+        for (int k = 0; k < 3; k++) {
+            for (size_t j = 0; parts[k][j]; j++) {
+                h ^= (unsigned char)parts[k][j];
+                h *= 1099511628211ULL;
+            }
+            h ^= 0x1f;
+            h *= 1099511628211ULL;
+        }
+    }
+    static const char hex[] = "0123456789abcdef";
+    fp_memcpy(out, ".fp-abs-", 8);
+    for (int i = 0; i < 8; i++)
+        out[8 + i] = hex[(h >> (uint32_t)(28 - 4 * i)) & 0xfU];
+    out[16] = ':';
+    out[17] = '\0';
+}
+
+/* 1 when addr names an abstract AF_UNIX socket; *name_len receives the bytes
+ * after the leading NUL (bounded by sun_path). */
+static int guest_abstract_name(const struct fp_sockaddr_un *addr, long addrlen,
+                               size_t *name_len) {
+    if (!addr || addrlen <= 3 || addr->sun_family != FP_AF_UNIX ||
+        addr->sun_path[0] != '\0')
+        return 0;
+    size_t n = (size_t)addrlen - 3;
+    if (n > sizeof(addr->sun_path) - 1U) n = sizeof(addr->sun_path) - 1U;
+    *name_len = n;
+    return 1;
+}
+
+static long prepare_abstract_addr(const struct fp_sockaddr_un *addr, long addrlen,
+                                  struct fp_sockaddr_un *kaddr, uint32_t *klen) {
+    size_t n = 0;
+    if (!g_cfg->isolate_abstract ||
+        !guest_abstract_name(addr, addrlen, &n))
+        return 0; /* not isolated abstract: pass through or handled as path */
+    if (n > FP_ABS_MAX_NAME) return -FP_ENAMETOOLONG;
+    char pref[FP_ABS_PREFIX_LEN + 1];
+    abstract_prefix(pref);
+    fp_memset(kaddr, 0, sizeof(*kaddr));
+    kaddr->sun_family = FP_AF_UNIX;
+    kaddr->sun_path[0] = '\0';
+    fp_memcpy(kaddr->sun_path + 1, pref, FP_ABS_PREFIX_LEN);
+    fp_memcpy(kaddr->sun_path + 1 + FP_ABS_PREFIX_LEN, addr->sun_path + 1, n);
+    *klen = (uint32_t)(2 + 1 + FP_ABS_PREFIX_LEN + n);
+    return 1;
+}
+
+static uint32_t g_abs_autobind_seq;
+
+/* Linux autobinds an unbound AF_UNIX datagram socket to an untagged abstract
+ * host name on its first send/connect.  In isolate mode that name is visible to
+ * the host and cannot be reconstructed by a guest reply, so bind a tagged
+ * guest-visible "auto-<pid>-<seq>" name before the operation.  Sockets already
+ * bound to a pathname or abstract name are left untouched. */
+static void ensure_abstract_autobind(long sockfd) {
+    if (!g_cfg->isolate_abstract) return;
+    struct fp_sockaddr_storage sa;
+    uint32_t sl = (uint32_t)sizeof(sa);
+    fp_memset(&sa, 0, sizeof(sa));
+    if (fp_sc3(FP_NR_getsockname, sockfd, (long)&sa, (long)&sl) < 0) return;
+    if (sl < 2 || sa.ss_family != FP_AF_UNIX) return;
+    if (sl > 2) return; /* already bound (pathname or abstract) */
+    char pref[FP_ABS_PREFIX_LEN + 1];
+    abstract_prefix(pref);
+    long pid = fp_sc1(FP_NR_getpid, 0);
+    if (pid <= 0) pid = 1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint32_t seq = __atomic_fetch_add(&g_abs_autobind_seq, 1U, __ATOMIC_RELAXED);
+        char gname[48];
+        int n = fp_snprintf(gname, sizeof(gname), "auto-%ld-%u", pid, (unsigned)seq);
+        if (n <= 0 || (size_t)n > FP_ABS_MAX_NAME) return;
+        struct fp_sockaddr_un k;
+        fp_memset(&k, 0, sizeof(k));
+        k.sun_family = FP_AF_UNIX;
+        k.sun_path[0] = '\0';
+        fp_memcpy(k.sun_path + 1, pref, FP_ABS_PREFIX_LEN);
+        fp_memcpy(k.sun_path + 1 + FP_ABS_PREFIX_LEN, gname, (size_t)n);
+        uint32_t klen = (uint32_t)(2 + 1 + FP_ABS_PREFIX_LEN + (size_t)n);
+        long br = fp_sc3(FP_NR_bind, sockfd, (long)&k, (long)klen);
+        if (br == 0) return;
+        if (br != -98 /* EADDRINUSE */) return;
+    }
+}
+
+/* Translate any guest AF_UNIX address we own.  Returns 1 and fills kaddr on
+ * success, 0 when the syscall must pass the original address through, or a
+ * negative errno for a fail-closed refusal (oversized isolated abstract name). */
+static long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
+                                       struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
+                                       int *pin_fd_out, FpScratch *s) {
+    *pin_fd_out = -1;
+    if (!addr || addrlen <= 2) return 0;
+    if (addr->sun_family == FP_AF_UNIX && addr->sun_path[0] == '\0') {
+        return prepare_abstract_addr(addr, addrlen, kaddr, klen_out);
+    }
+    long path_len = fp_sockaddr_guest_name_len(addr, addrlen);
+    if (path_len < 0) return 0;
+    int rc = prepare_unix_sock_addr(addr, path_len, kaddr, klen_out, pin_fd_out, s);
+    return rc < 0 ? rc : 1;
+}
+
 static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
                                   long addrlen, FpScratch *s) {
     struct fp_sockaddr_un kaddr;
@@ -196,6 +319,8 @@ static long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr
     if (tr < 0) return tr;
     if (tr == 0)
         return fp_sc3(nr, sockfd, (long)addr, addrlen);
+    if (nr == FP_NR_connect)
+        ensure_abstract_autobind(sockfd);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
     return r;
@@ -623,6 +748,19 @@ static long read_dents_filtered(int fd, void *buf, size_t sz) {
     }
 }
 
+static unsigned char dirent_type_from_mode(unsigned mode) {
+    switch (mode & 0170000U) {
+    case 0010000U: return 1;  /* FIFO */
+    case 0020000U: return 2;  /* CHR */
+    case 0040000U: return 4;  /* DIR */
+    case 0060000U: return 6;  /* BLK */
+    case 0100000U: return 8;  /* REG */
+    case 0120000U: return 10; /* LNK */
+    case 0140000U: return 12; /* SOCK */
+    default: return 0;        /* DT_UNKNOWN */
+    }
+}
+
 static const char *const g_dev_whitelist[] = {
     "null", "zero", "full", "random", "urandom", "tty", "ptmx", "console",
     "pts", "shm", "fd", "stdin", "stdout", "stderr"
@@ -821,6 +959,69 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         cursor++;
     }
 
+    /* /dev is a whitelist zone unless an explicit -b SRC:/dev was supplied:
+     * the rootfs (or the synthetic fallback) owns the directory, and entries
+     * that exist only as compat path-resolution overlays are spliced in at
+     * EOF.  Names already present in the rootfs are skipped below. */
+    if (!truncated && g_cfg->android_compat && dlen == 4 &&
+        fp_memcmp(dir_guest, "/dev", 4) == 0 && !dev_has_explicit_bind()) {
+        char hostbuf[FP_PATH_MAX];
+        for (size_t di = 0; di < FP_DEV_WHITELIST_N && !truncated; di++) {
+            const char *name = g_dev_whitelist[di];
+            size_t nlen = fp_strlen(name);
+            const char *hostp = dev_whitelist_host(name, hostbuf, sizeof(hostbuf));
+            if (!hostp) continue;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)hostp,
+                       (long)&st, FP_AT_SYMLINK_NOFOLLOW) != 0)
+                continue;
+            int dup = 0;
+            for (int si = 0; si < nseen; si++)
+                if (seen[si].n == nlen && fp_memcmp(seen[si].p, name, nlen) == 0) {
+                    dup = 1;
+                    break;
+                }
+            if (dup) continue;
+            if (!is_syn) {
+                /* A real rootfs /dev entry is listed by the kernel already;
+                 * only absent names are spliced in. */
+                struct fp_stat rst;
+                int present = 0;
+                if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
+                    fp_snprintf(cand_guest, FP_PATH_MAX, "/dev/%s", name);
+                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                      (long)cand_guest, (long)&rst,
+                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
+                } else if (g_cfg->rootfs_len + 5 + nlen < FP_PATH_MAX) {
+                    fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s/dev/%s",
+                                g_cfg->rootfs, name);
+                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                      (long)cand_rootfs, (long)&rst,
+                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
+                }
+                if (present) continue;
+                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)hostp,
+                           (long)&st, FP_AT_SYMLINK_NOFOLLOW) != 0)
+                    continue;
+            }
+            seen[nseen].p = name;
+            seen[nseen].n = nlen;
+            nseen++;
+            size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
+            if (idx++ < emitted) continue;
+            if (out_off + reclen > sz) { truncated = 1; break; }
+            struct fp_linux_dirent64 *de =
+                (struct fp_linux_dirent64 *)((char *)buf + out_off);
+            de->d_ino = 0x46510000ULL + (uint64_t)di;
+            de->d_off = (int64_t)(FP_SYNTH_BASE + total_items + di + 1);
+            de->d_reclen = (uint16_t)reclen;
+            de->d_type = dirent_type_from_mode((unsigned)st.st_mode);
+            fp_memcpy(de->d_name, name, nlen);
+            de->d_name[nlen] = '\0';
+            out_off += reclen;
+            cursor++;
+        }
+    }
+
     vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos);
     fp_scratch_release(s);
     return (long)out_off;
@@ -890,6 +1091,10 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
     if (g_cfg->shm_dir[0] && fp_strncmp(guest_path, "/dev/shm", 8) == 0 &&
         (guest_path[8] == '\0' || guest_path[8] == '/')) {
         fp_snprintf(out_host, FP_PATH_MAX, "%s%s", g_cfg->shm_dir, guest_path + 8);
+        return 1;
+    }
+    if (fp_strcmp(guest_path, "/dev/console") == 0) {
+        fp_strcpy(out_host, "/dev/tty");
         return 1;
     }
     if (fp_strcmp(guest_path, "/dev/null") == 0 ||
@@ -3251,6 +3456,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, a4, a5);
             break;
         }
+        ensure_abstract_autobind(a0);
         res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
         if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
         break;
@@ -3270,6 +3476,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 struct fp_msghdr kmsg = *umsg;
                 kmsg.msg_name = &kaddr;
                 kmsg.msg_namelen = klen;
+                ensure_abstract_autobind(a0);
                 res = fp_sc3(FP_NR_sendmsg, a0, (long)&kmsg, a2);
                 if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
                 break;
@@ -3293,29 +3500,44 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         break;
 
     case FP_NR_recvmsg: {
-        /* The kernel fills msg_name and any SCM_RIGHTS fds: both are host
-         * artifacts that must be rewritten/forgotten before the guest sees
-         * them.  A pathname AF_UNIX msg_name is detranslated; abstract
-         * addresses pass through unchanged.  Capture the guest buffer
-         * capacity first; after the call msg_namelen is the kernel's address
-         * length, not the capacity. */
+        /* Capture the guest name buffer capacity before the call; a tagged
+         * abstract name is 17 bytes longer, so receive into a full local
+         * sockaddr_storage and copy_out_sock_addr() truncates after stripping
+         * the tag.  SCM_RIGHTS control data still lands in the guest buffer. */
         struct fp_msghdr *umsg = (struct fp_msghdr *)a1;
-        uint32_t ncap = (umsg && umsg->msg_name) ? umsg->msg_namelen : 0;
-        long r = fp_sc3(FP_NR_recvmsg, a0, a1, a2);
-        if (r >= 0 && umsg) {
-            sock_rights_forget(umsg, s);
-            if (umsg->msg_name && umsg->msg_namelen > 2 && ncap > 2) {
-                uint32_t orig_klen = umsg->msg_namelen;
-                if (orig_klen <= ncap) {
-                    struct fp_sockaddr_storage kaddr;
-                    uint32_t cap = orig_klen < sizeof(kaddr) ? orig_klen : (uint32_t)sizeof(kaddr);
-                    fp_memset(&kaddr, 0, sizeof(kaddr));
-                    fp_memcpy(&kaddr, umsg->msg_name, cap);
-                    if (fp_sockaddr_host_name_len(
-                            (const struct fp_sockaddr_un *)&kaddr, cap) >= 0)
-                        copy_out_sock_addr(umsg->msg_name, ncap, &umsg->msg_namelen,
-                                           &kaddr, cap, s);
+        if (!umsg) {
+            res = fp_sc3(FP_NR_recvmsg, a0, a1, a2);
+            break;
+        }
+        uint32_t orig_ncap = umsg->msg_name ? umsg->msg_namelen : 0;
+        int local_name = (umsg->msg_name != NULL && orig_ncap > 0);
+        struct fp_msghdr kmsg = *umsg;
+        struct fp_sockaddr_storage kaddr;
+        if (local_name) {
+            fp_memset(&kaddr, 0, sizeof(kaddr));
+            kmsg.msg_name = &kaddr;
+            kmsg.msg_namelen = (uint32_t)sizeof(kaddr);
+        }
+        long r = fp_sc3(FP_NR_recvmsg, a0, local_name ? (long)&kmsg : a1, a2);
+        if (r >= 0) {
+            if (local_name) {
+                umsg->msg_namelen = kmsg.msg_namelen;
+                umsg->msg_controllen = kmsg.msg_controllen;
+                umsg->msg_flags = kmsg.msg_flags;
+                sock_rights_forget(umsg, s);
+                if (kmsg.msg_namelen > 0) {
+                    if (kaddr.ss_family == FP_AF_UNIX) {
+                        copy_out_sock_addr(umsg->msg_name, orig_ncap,
+                                           &umsg->msg_namelen, &kaddr,
+                                           kmsg.msg_namelen, s);
+                    } else {
+                        uint32_t cpy = kmsg.msg_namelen < orig_ncap
+                                           ? kmsg.msg_namelen : orig_ncap;
+                        fp_memcpy(umsg->msg_name, &kaddr, cpy);
+                    }
                 }
+            } else {
+                sock_rights_forget(umsg, s);
             }
         }
         res = r;

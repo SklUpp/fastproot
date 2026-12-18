@@ -91,7 +91,12 @@ user namespaces они недоступны. Поэтому fastproot продо
 - Реализовано: `/proc/self/status`/`maps`, `openat2 RESOLVE_NO_XDEV` (по
   `st_dev`, bind на одной ФС остаётся границей), `NO_SYMLINKS`, общий RO-inode
   реестр и `SCM_RIGHTS`-пин, `memfd_create`+`execveat`, clone-потоки получают
-  собственный altstack.
-- Остаётся: `/dev` whitelist + `getdents64`, опциональная изоляция abstract
-  `AF_UNIX` и pathname-сокеты >108 байт, overlay/ephemeral rootfs, JDK lazy
-  `libnio`, реальный Android 16 KiB/APK E2E.
+  собственный altstack, `/dev` whitelist + синтетический `getdents64`,
+  opt-in изоляция abstract `AF_UNIX` (`--isolate-abstract-sockets` /
+  `--share-abstract-sockets`), snapshot-режимы `--ephemeral`/`--upper=DIR` с
+  `--diff` и ускорением `FICLONE` → `copy_file_range` → `read/write`.
+- Остаётся: pathname-сокеты >108 байт, истинный layered overlay (copy-on-write
+  без полной копии), проверка default JDK spawn на glibc JDK 21 в CI,
+  реальный Android 16 KiB E2E и APK instrumentation. Вне текущего объёма:
+  resource controls, rtnetlink-эмуляция, SysV/POSIX-mq broker и guest
+  `ptrace`/debugger.
