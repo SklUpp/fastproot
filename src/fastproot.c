@@ -36,7 +36,7 @@ static char g_unix_cleanup[PATH_MAX];
 static void forward_signal(int sig) {
     pid_t p = (pid_t)g_child_pid;
     if (p > 0) kill(p, sig);
-    else g_snapshot_signal = sig;
+    else if (sig != SIGWINCH) g_snapshot_signal = sig;
 }
 static void die(const char *msg) {
     fprintf(stderr, "fastproot: %s: %s\n", msg, strerror(errno));
@@ -1637,10 +1637,35 @@ int main(int argc, char **argv) {
         raise(sig);
         return 128 + sig;
     }
+    sigset_t term_mask, old_mask;
+    sigemptyset(&term_mask);
+    sigaddset(&term_mask, SIGTERM);
+    sigaddset(&term_mask, SIGINT);
+    sigaddset(&term_mask, SIGHUP);
+    (void)sigprocmask(SIG_BLOCK, &term_mask, &old_mask);
+    if (g_snapshot_signal) {
+        int sig = (int)g_snapshot_signal;
+        (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        close(cfd);
+        cleanup_launcher_temp(&cfg);
+        if (snapshot_active && snapshot_ephemeral) {
+            (void)remove_tree(snapshot_root);
+            g_ephemeral_cleanup[0] = '\0';
+        }
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return 128 + sig;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
+        (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
         unlink(cfg.cfg_file);
+        cleanup_launcher_temp(&cfg);
+        if (snapshot_active && snapshot_ephemeral) {
+            (void)remove_tree(snapshot_root);
+            g_ephemeral_cleanup[0] = '\0';
+        }
         die("fork");
     }
     if (pid == 0) {
@@ -1654,6 +1679,7 @@ int main(int argc, char **argv) {
         sigaction(SIGWINCH, &sa_dfl, NULL);
         sigaction(SIGTTOU, &sa_dfl, NULL);
         sigaction(SIGTTIN, &sa_dfl, NULL);
+        (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         /* __FP_PROBE is launcher-internal: a value inherited from the caller
          * must never turn a real launch into the loader's measurement mode. */
@@ -1778,6 +1804,7 @@ int main(int argc, char **argv) {
     }
 
     g_child_pid = pid;
+    (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
     close(cfd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {

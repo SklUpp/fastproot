@@ -161,8 +161,9 @@ The loader has three state lifetimes, and most bugs come from confusing them:
   cover ids, umask, dumpable, virtual root, cwd and `g_dirfd_safe`
   (`src/trap.c:288-311`), not `guest_exe`.
 - Invariants:
-  1. After startup, `guest_cwd` is written only while holding the `g_cwd_seq` write
-     side (`src/path.c:162-177`); every other writer must be single-threaded.
+  1. After startup, `guest_cwd` is written only by the owner holding the odd
+     `g_cwd_word` (`src/path.c`); self-reentrant updates go through `g_cwd_pending`
+     and are drained before the owner publishes the even sequence.
   2. `guest_exe` is a NUL-terminated guest path shorter than `FP_PATH_MAX`
      (written by `fp_strcpy`).
   3. Fake ids are meaningful only when `g_cfg->fake_id0`; getters branch on it
@@ -353,9 +354,9 @@ use of the same slot):
 - Semantics: 256 MiB `PROT_NONE` reservation created lazily on the first `brk`,
   committed/released page-wise with `mprotect`/`madvise`. Base is allocated once and
   never moved.
-- Writers: `emulate_brk` under `g_brk_lock` with a tid owner and bounded wait; a
-  self-reentrant handler or timed-out contender returns the current break without
-  mutating it instead of spinning forever. Readers: same code.
+- Writers: `emulate_brk` under the owner-tagged `g_brk_word` lock with a bounded
+  wait; a self-reentrant handler or timed-out contender returns the current break
+  without mutating it instead of spinning forever. Readers: same code.
 - Signal context: yes (dispatch). The lock is held across two gate syscalls, but gate
   syscalls are allowed by the filter and do not re-enter the handler.
 - Survives exec: no; the reservation is part of the mm and the new image starts with
@@ -682,20 +683,17 @@ _Static_assert(sizeof(((FpScratch *)0)->stack_pad) >= FP_ALTSTACK_FRAME_MIN,
 FP_ASSERT(blk_sz <= 16384);
 FP_ASSERT(blk_sz + 4096 <= sizeof(s->stack_pad));           /* frame + argv */
 
-/* cwd writer (path.c:162): an odd seq alone is normal cross-thread contention, so a
- * bare even-seq assert would abort under load; a separate owner word written before
- * the CAS is also wrong, because a contender would overwrite the holder's tid and then
- * read "odd + own tid" as a false self-reentry (and hide the real one). Implemented:
- * one lock-free 64-bit word w = seq | (owner_tid << 32) (8-byte aligned, single-copy
- * atomic on aarch64). Acquire uses one CAS with the loaded even word as expected and
- * w' = (seq+1) | (my_tid << 32); a losing contender writes nothing. Release stores
- * (seq+2) | 0 with RELEASE. While odd, owner_tid is exactly the holder: odd with its
- * own tid is a real self-reentry (bounded escape), odd with another tid is normal
- * contention.
- * Even always implies owner_tid == 0, so no stale identity survives release.
- * Equivalent alternative: a per-thread reentry depth (increment at entry, assert the
- * previous depth was 0, decrement on exit), which never touches shared ownership and
- * detects self-reentry before the spin. */
+/* cwd writer: an odd word with another tid is normal cross-thread contention; odd
+ * with our own tid is self-reentry from a signal handler and must not wait for the
+ * interrupted writer. Implemented with one 64-bit word w = seq | (owner_tid << 32)
+ * (8-byte aligned, single-copy atomic on aarch64). Acquire uses one CAS with the
+ * loaded even word as expected and w' = (seq+1) | (my_tid << 32); a losing contender
+ * writes nothing. Release stores (seq+2) | 0 with RELEASE. A self-reentrant writer
+ * never touches the shared cwd: it publishes into the g_cwd_pending ring, which the
+ * owner drains (highest sequence for its tid) while holding the odd word, publishing
+ * an even sequence only after the latest nested update is copied and re-checking
+ * pending entries after release. Even always implies owner_tid == 0, so no stale
+ * identity survives release. */
 
 /* handler gate branch (trap.c:2495) */
 FP_ASSERT(g_cfg && g_cfg->magic == FP_MAGIC && g_cfg->version == FP_VERSION);
