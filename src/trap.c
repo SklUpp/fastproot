@@ -3553,7 +3553,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long r = fp_sc3(FP_NR_recvmsg, a0, local_name ? (long)&kmsg : a1, a2);
         if (r >= 0) {
             if (local_name) {
-                sock_rights_forget(umsg, s);
+                /* The kernel updated msg_controllen only in our local kmsg;
+                 * scan only the control bytes it actually filled. */
+                struct fp_msghdr cm = *umsg;
+                cm.msg_controllen = kmsg.msg_controllen;
+                sock_rights_forget(&cm, s);
                 uint32_t new_namelen = kmsg.msg_namelen;
                 if (kmsg.msg_namelen > 0) {
                     if (kaddr.ss_family == FP_AF_UNIX) {
