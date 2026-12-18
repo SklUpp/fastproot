@@ -345,6 +345,21 @@ jobs:
           readelf -d "$LOADER" | grep -q NEEDED && { echo "loader has dynamic deps" >&2; exit 1; } || true
           sha256sum "$BIN" "$LOADER"
 
+  lint:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld make shellcheck
+
+      - name: Build and lint
+        run: |
+          make CC=clang
+          make lint
+
   sanitizers:
     runs-on: ubuntu-24.04-arm
     steps:

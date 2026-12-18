@@ -40,6 +40,7 @@
 #define FP_NR_pivot_root        41
 #define FP_NR_statfs            43
 #define FP_NR_truncate          45
+#define FP_NR_ftruncate         46
 #define FP_NR_faccessat         48
 #define FP_NR_chdir             49
 #define FP_NR_fchdir            50
@@ -380,6 +381,14 @@ struct fp_open_how {
     uint64_t mode;
     uint64_t resolve;
 };
+
+#define FP_RESOLVE_NO_XDEV      0x01
+#define FP_RESOLVE_NO_MAGICLINKS 0x02
+#define FP_RESOLVE_NO_SYMLINKS  0x04
+#define FP_RESOLVE_BENEATH      0x08
+#define FP_RESOLVE_IN_ROOT      0x10
+#define FP_RESOLVE_CACHED       0x20
+#define FP_RESOLVE_VALID        0x3f
 
 struct fp_msghdr {
     void         *msg_name;

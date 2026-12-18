@@ -118,7 +118,9 @@ make -C fastproot                 # бинарники в fastproot/bin/
 make -C fastproot install         # установка в $PREFIX/bin и $PREFIX/libexec/fastproot
 make -C fastproot android-jnilibs # раскладка bin/jnilibs/arm64-v8a/lib*.so для APK
 make -C fastproot test            # быстрый набор (static, sockets, Alpine, Debian, node, cargo)
+make -C fastproot lint            # docs-check + статический анализ (shellcheck, если установлен)
 make -C fastproot golden          # полный golden-прогон + бенчмарки vs proot
+tests/compat_matrix.sh             # ftruncate RO, removed cwd, openat2 scope, memfd execveat
 ```
 Расширенные наборы (rootfs-образы рядом с проектом в `tests/envs/roots/`, см. `tests/ENVIRONMENTS.md`):
 ```sh
@@ -156,7 +158,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `FASTPROOT_DEBUG=1` — печатать keyed-диагностику загрузчика в stderr (`fastproot: <key>: ...`); фатальные ключи печатаются всегда
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
 - `--no-preload` — отключить Tier A `libfp_preload.so` для `glibc`/`musl`
-- `-b SRC:GUEST:ro` — read-only bind: open на запись, unlink/rename/mkdir/chmod/chown/utimens/truncate/xattr отвечают `EROFS`
+- `-b SRC:GUEST:ro` — read-only bind: open на запись, unlink/rename/mkdir/chmod/chown/utimens/truncate/ftruncate/xattr отвечают `EROFS`
 - `--fake-proc-stat=on|off` — синтезировать `/proc/stat`, `/proc/loadavg`, `/proc/uptime` на уровне open/stat/access вместо `EACCES` от Android SELinux для всех гостей (по умолчанию `on`; `off` — поведение ядра)
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
 - `FASTPROOT_DEBUG=1 FASTPROOT_DIAG_FILE=PATH` — журнал каждого перехваченного syscall в JSON-строках (`{"fastproot":"trap","nr":…,"ret":…}`); `--diag=json` переключает прочие сообщения на JSON
@@ -176,6 +178,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
   - `Alpine (musl)` + `Debian Trixie (glibc)` + `Ubuntu 25.10 (Questing)`: Tier A `LD_PRELOAD` для `glibc` и `musl` (`ld-musl-aarch64`), `accept4`/`recvfrom`/`recvmsg` (`SCM_RIGHTS` + `AF_UNIX`), `O_TMPFILE` (ссылку через `linkat(AT_EMPTY_PATH)` создаёт только при наличии прав; на Android без `CAP_DAC_READ_SEARCH` — `ENOENT`, см. `KERNELS.md`), `creat`/`creat64`, `-i uid[:gid]`, `--clean-env`, `--distro=NAME`, fail-closed блок (`io_uring_*`, `mount`, `unshare`, `setns`, `open_by_handle_at`, `fanotify_mark`), `_FORTIFY_SOURCE=2`.
   - `rust-agent` паттерны: `l2s` (`git gc --prune=now`, `git fsck --strict`, `rmdir`) + `open(O_NOFOLLOW)` + `renameat2(RENAME_NOREPLACE)` + `fcntl(F_DUPFD_CLOEXEC)` + `UnixDatagram::recv_from` + 4-thread `fork()+setsid()+execve()`, 8-поточный walk+read по `/data/data/com.termux/files/home/rust-agent` (`200` dirs / `1,172` files): `proot 429.87 ms` → `fastproot 16.06 ms` (**26.8×**), `cargo metadata`: `114 ms` (`native 86 ms`, `proot 127 ms`)
 - **Инструменты внутри `fastproot`**: Debian Trixie (`apt-get`, `dpkg`, `python3.13`, `git gc/fsck`, `curl`, `jq`, `sqlite3`, `file`, `perl`, `openssl`), Ubuntu 25.10 (`apt 3.1.6`, `dpkg 1.22.21`, zero-bind + `--clean-env` + `--no-preload` + `--no-svc-patch`), Termux `node v24.22.2`, `rustc`/`cargo 1.99.1` (`UnixDatagram::recv_from`).
+- **Новая совместимость**: `memfd_create` + `execveat(AT_EMPTY_PATH)` для ELF (загрузчик мапит переданный fd), `openat2` с `RESOLVE_BENEATH`/`IN_ROOT`/`NO_MAGICLINKS`/`CACHED`, `getcwd()` после удаления cwd возвращает `ENOENT`, `ftruncate(fd)` на read-only bind возвращает `EROFS`; `argv/envp` до 1 MiB через приватный `mmap`. Покрыто `tests/compat_matrix.sh`.
 
 ## Troubleshooting
 - **`CANNOT LINK EXECUTABLE`** — в гостя протекли переменные хоста (`LD_LIBRARY_PATH`, `LD_PRELOAD`, `LIBRARY_PATH` и т.п.). Запускайте с `--clean-env` (или `env -i fastproot ...`); обёртка `contrib/android/Fastproot.kt` делает это через `cleanEnv = true`.

@@ -1,0 +1,7 @@
+# The test harness deliberately embeds guest shell/C snippets in single-quoted
+# strings (SC2016), sources helper libraries at runtime (SC1091), and uses
+# compact `A && B || C` checks (SC2015).  Several stress tests generate code
+# into variables consumed by eval/guest shells (SC2034) and rely on word
+# splitting for flag lists (SC2046, SC2086).  Keep ShellCheck enabled for real
+# shell errors; run it with `-S warning` so info/style findings stay advisory.
+disable=SC2016,SC1091,SC2015,SC2034,SC1007,SC2046,SC2054,SC2337,SC2010

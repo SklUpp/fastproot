@@ -469,7 +469,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                const char *exec_guest, const char *cur_vroot,
                                char *shebang_prefix[], int shebang_cnt, int consume_argv0,
                                const char *cwd_buf, uint64_t exec_mask, int has_mask,
-                               FpScratch *s) {
+                               int exec_fd, FpScratch *s) {
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
     size_t shebang_bytes = 0;
     for (int i = 0; i < shebang_cnt; i++)
@@ -482,15 +482,29 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                        * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
                       + exec_guest_len + fp_strlen(g_cfg_file) + 448;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
-    /* The block must live on the stack: execve() reads argv/envp after the
-     * scratch slot is released (a slot could be reused by another thread
-     * mid-exec). The cap keeps the SIGSYS handler inside a 32 KiB gsignal
-     * altstack; guests with a smaller altstack dispatch on their own stack. */
-    if (blk_sz > FP_EXEC_BLOCK_MAX) {
+    /* The block must live on the stack for the common case: execve() reads
+     * argv/envp after the scratch slot is released (a slot could be reused by
+     * another thread mid-exec).  The stack cap keeps the SIGSYS handler inside
+     * a 32 KiB gsignal altstack; larger environments use a private mapping,
+     * which the kernel still copies before replacing the address space. */
+    if (blk_sz > FP_EXEC_BLOCK_HARD_MAX) {
         fp_scratch_release(s);
         return -FP_E2BIG;
     }
-    char blk[blk_sz];
+    char stack_blk[blk_sz <= FP_EXEC_BLOCK_MAX ? blk_sz : 1];
+    char *blk = stack_blk;
+    int heap_blk = 0;
+    if (blk_sz > FP_EXEC_BLOCK_MAX) {
+        long p = fp_sc6(FP_NR_mmap, 0, (long)blk_sz,
+                        FP_PROT_READ | FP_PROT_WRITE,
+                        FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if (p < 0) {
+            fp_scratch_release(s);
+            return -FP_ENOMEM;
+        }
+        blk = (char *)p;
+        heap_blk = 1;
+    }
     char **new_argv = (char **)(((uintptr_t)blk + 15) & ~(uintptr_t)15);
     size_t align_adj = (size_t)((char *)new_argv - blk);
     if (align_adj + ptrs_bytes + str_need > blk_sz) {
@@ -534,6 +548,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     if (envp) {
         for (int i = 0; envp[i]; i++) {
             if (fp_strncmp(envp[i], "__FP_EXE=", 9) == 0 ||
+                fp_strncmp(envp[i], "__FP_EXE_FD=", 12) == 0 ||
                 fp_strncmp(envp[i], "__FP_CWD=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_ROOT=", 10) == 0 ||
                 fp_strncmp(envp[i], "__FP_IDS=", 9) == 0 ||
@@ -574,6 +589,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     if (!erc && has_mask)
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_MASK=%lx", (unsigned long)exec_mask);
+    if (!erc && exec_fd >= 0)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_EXE_FD=%d", exec_fd);
     if (erc < 0) {
         fp_scratch_release(s);
         return erc;
@@ -583,7 +601,10 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     /* The slot is not referenced by argv/envp: release it before execve so a
      * successful exec (which never returns) cannot leak it in a shared mm. */
     fp_scratch_release(s);
-    return fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
+    long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
+    if (heap_blk)
+        fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
+    return er;
 }
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
@@ -598,6 +619,8 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
 
     char *arg_pool = s->stack_pad;
     size_t arg_pool_sz = sizeof(s->stack_pad);
+    int exec_fd = -1;
+    int fd_elf = 0;
     if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
         char fdlink[48];
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
@@ -605,10 +628,24 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
                         (long)s->scratch, FP_PATH_MAX - 1);
         if (n < 0) { fp_scratch_release(s); return n; }
         s->scratch[n] = '\0';
+        unsigned char magic[4];
+        long mn = fp_sc4(FP_NR_pread64, dirfd, (long)magic, 4, 0);
+        if (mn == 4 && magic[0] == 0x7f && magic[1] == 'E' &&
+            magic[2] == 'L' && magic[3] == 'F') {
+            long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
+            if (dup >= 0) {
+                exec_fd = (int)dup;
+                fd_elf = 1;
+            }
+        }
         if (fp_detranslate_path(s->scratch, s->guest2) < 0)
             fp_strcpy(s->guest2, s->scratch);
         size_t glen = fp_strlen(s->guest2) + 1;
-        if (glen >= arg_pool_sz) { fp_scratch_release(s); return -FP_ENAMETOOLONG; }
+        if (glen >= arg_pool_sz) {
+            if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
+            fp_scratch_release(s);
+            return -FP_ENAMETOOLONG;
+        }
         fp_memcpy(s->stack_pad, s->guest2, glen);
         user_path = s->stack_pad;
         arg_pool = s->stack_pad + glen;
@@ -619,13 +656,17 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     char *shebang_prefix[16];
     int shebang_cnt = 0;
     int consume_argv0 = 0;
-    int search_path = (find_env_val(envp, "__FP_EXE") == NULL) && (g_state.guest_exe[0] == '\0');
-    int rc = resolve_exec_target(user_path, dirfd, search_path, argv, envp,
+    int rc = 0;
+    if (!fd_elf) {
+        int search_path = (find_env_val(envp, "__FP_EXE") == NULL) && (g_state.guest_exe[0] == '\0');
+        rc = resolve_exec_target(user_path, dirfd, search_path, argv, envp,
                                  s->guest2, s->host2,
                                  !(flags & FP_AT_SYMLINK_NOFOLLOW),
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
                                  arg_pool, arg_pool_sz, s);
+    }
     if (rc < 0) {
+        if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
         char d[160];
         fp_snprintf(d, sizeof(d), "guest=%s rc=%d",
                     user_path ? user_path : "(null)", (int)rc);
@@ -644,10 +685,12 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
             exec_guest = (exec_guest[vl] == '\0') ? "/" : exec_guest + vl;
     }
     fp_cwd_get(s->scratch2, FP_PATH_MAX);
-    return exec_build_and_run(argv, envp, argc_orig, envc_orig,
+    long er = exec_build_and_run(argv, envp, argc_orig, envc_orig,
                               exec_guest, cur_vroot,
                               shebang_prefix, shebang_cnt, consume_argv0,
-                              s->scratch2, exec_mask, has_mask, s);
+                              s->scratch2, exec_mask, has_mask, exec_fd, s);
+    if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
+    return er;
 }
 
 typedef struct {
@@ -701,13 +744,12 @@ static int pread_exact(long fd, void *dst, size_t len, uint64_t off) {
     return 0;
 }
 
-static int map_elf_file(const char *host_path, LoadedElf *out) {
+static int map_elf_fd(long fd, LoadedElf *out) {
     fp_memset(out, 0, sizeof(*out));
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host_path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return (int)fd;
+    if (fd < 0) return -FP_EBADF;
 
     Elf64_Ehdr eh;
-    if (fp_sc3(FP_NR_read, fd, (long)&eh, sizeof(eh)) != sizeof(eh)) {
+    if (fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0) != sizeof(eh)) {
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
@@ -917,6 +959,16 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
         break;
     }
     return 0;
+}
+
+static int map_elf_file(const char *host_path, LoadedElf *out) {
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host_path,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) {
+        fp_memset(out, 0, sizeof(*out));
+        return (int)fd;
+    }
+    return map_elf_fd(fd, out);
 }
 
 #ifndef DT_RELRSZ
@@ -1300,13 +1352,22 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     char *shebang_prefix[16];
     int shebang_cnt = 0;
     int consume_argv0 = 0;
-    int search_path = (find_env_val(orig_envp, "__FP_EXE") == NULL);
-    int rc = resolve_exec_target(raw_target, FP_AT_FDCWD, search_path, raw_argv, orig_envp,
-                                 canon_guest, host_target, 1,
-                                 shebang_prefix, &shebang_cnt, &consume_argv0,
-                                 shebang_pool, FP_SHEBANG_POOL_MAX, s);
-    if (rc < 0) {
-        fp_exec_fail("cannot execute", raw_target, -rc);
+    int exec_fd = -1;
+    const char *fd_env = find_env_val(orig_envp, "__FP_EXE_FD");
+    if (fd_env && fd_env[0])
+        exec_fd = (int)parse_dec(fd_env);
+    if (exec_fd >= 0) {
+        fp_strcpy(canon_guest, raw_target);
+        fp_strcpy(host_target, raw_target);
+    } else {
+        int search_path = (find_env_val(orig_envp, "__FP_EXE") == NULL);
+        int rc = resolve_exec_target(raw_target, FP_AT_FDCWD, search_path, raw_argv, orig_envp,
+                                     canon_guest, host_target, 1,
+                                     shebang_prefix, &shebang_cnt, &consume_argv0,
+                                     shebang_pool, FP_SHEBANG_POOL_MAX, s);
+        if (rc < 0) {
+            fp_exec_fail("cannot execute", raw_target, -rc);
+        }
     }
 
     int raw_argc = orig_argc - 2;
@@ -1329,7 +1390,11 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_strcpy(g_state.guest_exe, canon_guest);
 
     LoadedElf main_elf, interp_elf;
-    long map_rc = map_elf_file(host_target, &main_elf);
+    long map_rc;
+    if (exec_fd >= 0)
+        map_rc = map_elf_fd((long)exec_fd, &main_elf);
+    else
+        map_rc = map_elf_file(host_target, &main_elf);
     if (map_rc < 0) {
         fp_exec_fail("cannot load guest binary", host_target, -map_rc);
     }
@@ -1394,6 +1459,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         for (int i = 0; i < envc; i++) {
             const char *ev = orig_envp[i];
             if (fp_strncmp(ev, "__FP_EXE=", 9) == 0 ||
+                fp_strncmp(ev, "__FP_EXE_FD=", 12) == 0 ||
                 fp_strncmp(ev, "__FP_CWD=", 9) == 0 ||
                 fp_strncmp(ev, "__FP_ROOT=", 10) == 0 ||
                 fp_strncmp(ev, "__FP_IDS=", 9) == 0 ||

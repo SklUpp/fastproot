@@ -80,7 +80,7 @@ static void t_unique(void)
             if (table[i].nr == table[j].nr) dup++;
     }
     EXPECT(dup == 0);
-    EXPECT(TABLE_N == 120);
+    EXPECT(TABLE_N == 121);
     ENDCASE();
 }
 
@@ -110,7 +110,7 @@ static void t_traced(void)
         FP_NR_linkat, FP_NR_fchmod, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
         FP_NR_utimensat, FP_NR_chdir, FP_NR_fchdir, FP_NR_chroot,
         FP_NR_execve, FP_NR_execveat, FP_NR_openat2, FP_NR_faccessat2,
-        FP_NR_mknodat, FP_NR_truncate, FP_NR_statfs, FP_NR_getxattr,
+        FP_NR_mknodat, FP_NR_truncate, FP_NR_ftruncate, FP_NR_statfs, FP_NR_getxattr,
         FP_NR_lgetxattr, FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_listxattr,
         FP_NR_llistxattr, FP_NR_removexattr, FP_NR_lremovexattr,
         FP_NR_inotify_add_watch, FP_NR_bind, FP_NR_connect, FP_NR_sendmsg,
@@ -141,7 +141,7 @@ static void t_traced(void)
         FP_NR_linkat, FP_NR_fchmod, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
         FP_NR_utimensat, FP_NR_chdir, FP_NR_fchdir, FP_NR_chroot,
         FP_NR_execve, FP_NR_execveat, FP_NR_openat2, FP_NR_faccessat2,
-        FP_NR_mknodat, FP_NR_truncate, FP_NR_statfs, FP_NR_getxattr,
+        FP_NR_mknodat, FP_NR_truncate, FP_NR_ftruncate, FP_NR_statfs, FP_NR_getxattr,
         FP_NR_lgetxattr, FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_listxattr,
         FP_NR_llistxattr, FP_NR_removexattr, FP_NR_lremovexattr,
         FP_NR_inotify_add_watch, FP_NR_bind, FP_NR_connect, FP_NR_sendmsg,
@@ -168,10 +168,10 @@ static void t_traced(void)
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0) == 83);
-    EXPECT(count_traced(1, 0) == 84);
-    EXPECT(count_traced(0, 1) == 101);
-    EXPECT(count_traced(1, 1) == 102);
+    EXPECT(count_traced(0, 0) == 84);
+    EXPECT(count_traced(1, 0) == 85);
+    EXPECT(count_traced(0, 1) == 102);
+    EXPECT(count_traced(1, 1) == 103);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
     ENDCASE();
@@ -194,7 +194,7 @@ static const int svc_pre_refactor[] = {
     FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendto,
     FP_NR_recvmsg, FP_NR_recvfrom, FP_NR_accept, FP_NR_accept4,
     FP_NR_getsockname, FP_NR_getpeername, FP_NR_bind, FP_NR_connect,
-    FP_NR_mknodat, FP_NR_truncate, FP_NR_brk, FP_NR_close_range,
+    FP_NR_mknodat, FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range,
     FP_NR_fstat, FP_NR_getuid, FP_NR_geteuid, FP_NR_getgid,
     FP_NR_getegid, FP_NR_getresuid, FP_NR_getresgid, FP_NR_getgroups,
     FP_NR_uname, FP_NR_rt_sigaction, FP_NR_rt_sigprocmask, FP_NR_prctl,
@@ -289,7 +289,7 @@ static void t_svc_matrix(void)
         }
         g_cfg->fake_id0 = 0;
     }
-    /* 67 entries with fake_id0, 66 without. */
+    /* 68 entries with fake_id0, 67 without. */
     int f0 = 0, f1 = 0;
     for (int nr = -1; nr <= 512; nr++) {
         g_cfg->fake_id0 = 0;
@@ -298,8 +298,8 @@ static void t_svc_matrix(void)
         f1 += fp_svc_is_supported_nr(nr) != 0;
     }
     g_cfg->fake_id0 = 0;
-    EXPECT(f0 == 66);
-    EXPECT(f1 == 67);
+    EXPECT(f0 == 67);
+    EXPECT(f1 == 68);
     EXPECT(mismatches[0] == 0);
     EXPECT(mismatches[1] == 0);
     ENDCASE();

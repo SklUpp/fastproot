@@ -215,7 +215,7 @@ static void t_supported_nr(void)
         FP_NR_statfs, FP_NR_getxattr, FP_NR_chdir, FP_NR_getcwd,
         FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg,
         FP_NR_accept4, FP_NR_bind, FP_NR_connect, FP_NR_mknodat,
-        FP_NR_truncate, FP_NR_brk, FP_NR_close_range, FP_NR_fstat,
+        FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range, FP_NR_fstat,
         FP_NR_getuid, FP_NR_uname, FP_NR_rt_sigaction, FP_NR_prctl,
     };
     for (size_t i = 0; i < sizeof(yes) / sizeof(yes[0]); i++)

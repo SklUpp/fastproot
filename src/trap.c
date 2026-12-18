@@ -1459,6 +1459,117 @@ static long ro_deny(const char *guest) {
     return fp_guest_is_ro_bind(guest) ? -FP_EROFS : 0;
 }
 
+/* Resolve a dirfd to its guest spelling for openat2 RESOLVE_BENEATH/IN_ROOT. */
+static int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s) {
+    if (dfd == FP_AT_FDCWD) {
+        fp_cwd_get(out, outsz);
+        return 0;
+    }
+    if (dfd >= 0 && fp_vdir_guest(dfd, out, outsz))
+        return 0;
+    char link[48];
+    fp_snprintf(link, sizeof(link), "/proc/self/fd/%d", dfd);
+    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
+                    (long)s->host2, FP_PATH_MAX - 1);
+    if (n <= 0) return n < 0 ? (int)n : -FP_ENOENT;
+    s->host2[n] = '\0';
+    if (fp_detranslate_path(s->host2, out) == 0)
+        return 0;
+    const char *cg = fp_compat_guest_for_host(s->host2, s->guest2, FP_PATH_MAX);
+    if (cg) {
+        fp_strcpy(out, cg);
+        return 0;
+    }
+    return -FP_ENOENT;
+}
+
+static int guest_path_within(const char *base, const char *path) {
+    size_t bl = fp_strlen(base);
+    if (bl == 1 && base[0] == '/')
+        return path[0] == '/';
+    if (fp_strncmp(base, path, bl) != 0)
+        return 0;
+    return path[bl] == '\0' || path[bl] == '/';
+}
+
+/* Lexically compose a path under base.  IN_ROOT clamps ".." at base;
+ * BENEATH rejects absolute names and any escape. */
+static int open2_compose(const char *base, const char *path, int in_root,
+                         char *out, size_t outsz) {
+    if (!path || !path[0]) return -FP_ENOENT;
+    if (!in_root && path[0] == '/') return -FP_EXDEV;
+    size_t bl = fp_strlen(base);
+    if (bl == 0 || bl >= outsz) return -FP_ENAMETOOLONG;
+    fp_memcpy(out, base, bl);
+    out[bl] = '\0';
+    size_t len = bl;
+    const char *p = path;
+    if (in_root && *p == '/') p++;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = fp_strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : fp_strlen(p);
+        const char *next = slash ? slash + 1 : p + clen;
+        if (clen == 1 && p[0] == '.') {
+            p = next;
+            continue;
+        }
+        if (clen == 2 && p[0] == '.' && p[1] == '.') {
+            if (!in_root) return -FP_EXDEV;
+            while (len > bl && out[len - 1] != '/') len--;
+            if (len > bl) len--;
+            out[len] = '\0';
+            p = next;
+            continue;
+        }
+        if (len + 1 + clen >= outsz) return -FP_ENAMETOOLONG;
+        if (len == 0 || out[len - 1] != '/') out[len++] = '/';
+        fp_memcpy(out + len, p, clen);
+        len += clen;
+        out[len] = '\0';
+        p = next;
+    }
+    if (len == 0) {
+        if (outsz < 2) return -FP_ENAMETOOLONG;
+        out[0] = '/';
+        out[1] = '\0';
+    }
+    return 0;
+}
+
+static int path_has_magiclink(const char *path) {
+    if (!path) return 0;
+    if (fp_strstr(path, "/dev/fd/") != NULL) return 1;
+    const char *p = path;
+    while ((p = fp_strstr(p, "/proc/")) != NULL) {
+        const char *q = p + 6;
+        const char *seg = q;
+        while (*q && *q != '/') q++;
+        if (q - seg == 4 && fp_strncmp(seg, "self", 4) == 0) {
+            if (fp_strncmp(q, "/fd", 3) == 0 &&
+                (q[3] == '\0' || q[3] == '/'))
+                return 1;
+            if (fp_strncmp(q, "/root", 5) == 0 &&
+                (q[5] == '\0' || q[5] == '/'))
+                return 1;
+        } else if (*seg >= '0' && *seg <= '9') {
+            const char *d = seg;
+            while (*d >= '0' && *d <= '9') d++;
+            if (*d == '\0' || *d == '/') {
+                if (fp_strncmp(d, "/fd", 3) == 0 &&
+                    (d[3] == '\0' || d[3] == '/'))
+                    return 1;
+                if (fp_strncmp(d, "/root", 5) == 0 &&
+                    (d[5] == '\0' || d[5] == '/'))
+                    return 1;
+            }
+        }
+        p += 6;
+    }
+    return 0;
+}
+
 static long ro_deny_open(const char *guest, int flags) {
     if ((flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC)) == 0)
         return 0;
@@ -1467,7 +1578,7 @@ static long ro_deny_open(const char *guest, int flags) {
 
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
-#define FP_RO_INO_MAX 256
+#define FP_RO_INO_MAX 1024
 /* Renaming or unlinking an fd does not change its inode, so identity is kept
  * by (dev, ino) rather than by fd number or current pathname. */
 static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
@@ -1955,6 +2066,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         char *buf = (char *)a0;
         size_t size = (size_t)a1;
         if (!buf) { res = -FP_EFAULT; break; }
+        long cl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/cwd",
+                         (long)s->host2, FP_PATH_MAX - 1);
+        if (cl > 0) {
+            s->host2[cl] = '\0';
+            if (fp_strstr(s->host2, " (deleted)") != NULL) {
+                res = -FP_ENOENT;
+                break;
+            }
+        }
         fp_cwd_get(s->host1, FP_PATH_MAX);
         fp_vroot_strip(s->host1, s->guest1, FP_PATH_MAX);
         size_t len = fp_strlen(s->guest1) + 1;
@@ -2012,28 +2132,59 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const char *upath = (const char *)a1;
         const struct fp_open_how *how = (const struct fp_open_how *)a2;
         if (!how || a3 < (long)sizeof(*how)) { res = -FP_EINVAL; break; }
-        /* ponytail: RESOLVE_BENEATH/IN_ROOT are refused even when openat2 is
-         * available; the translated path is absolute, so the scoping bits
-         * cannot be preserved. Add dirfd-relative translation to support them. */
-        if (how->resolve != 0) { res = -FP_ENOSYS; break; }
-        long fake = fake_proc_open(upath, (int)how->flags, s);
+        uint64_t resf = how->resolve;
+        if (resf & ~(uint64_t)FP_RESOLVE_VALID) { res = -FP_EINVAL; break; }
+        if ((resf & FP_RESOLVE_BENEATH) && (resf & FP_RESOLVE_IN_ROOT)) {
+            res = -FP_EINVAL;
+            break;
+        }
+        /* NO_XDEV and NO_SYMLINKS need per-component mount/symlink tracking
+         * that the path translator does not expose; let libc fall back. */
+        if (resf & (FP_RESOLVE_NO_XDEV | FP_RESOLVE_NO_SYMLINKS)) {
+            res = -FP_ENOSYS;
+            break;
+        }
+        if ((resf & FP_RESOLVE_NO_MAGICLINKS) && path_has_magiclink(upath)) {
+            res = -FP_ELOOP;
+            break;
+        }
+        int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
+        char base[FP_PATH_MAX], composed[FP_PATH_MAX];
+        const char *path = upath;
+        int target_dfd = (int)a0;
+        if (scope) {
+            int gr = guest_dirfd_guest((int)a0, base, sizeof(base), s);
+            if (gr < 0) { res = gr; break; }
+            int cr = open2_compose(base, upath, (resf & FP_RESOLVE_IN_ROOT) != 0,
+                                   composed, sizeof(composed));
+            if (cr < 0) { res = cr; break; }
+            path = composed;
+            target_dfd = FP_AT_FDCWD;
+        }
+        long fake = fake_proc_open(path, (int)how->flags, s);
         if (fake >= 0) { res = fake; break; }
-        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+        if (path && g_cfg->preload_path[0] && fp_strcmp(path, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
                          (long)how->flags, (long)how->mode);
             break;
         }
         int fl = (int)how->flags;
         int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        int rc = fp_translate_path((int)a0, upath, follow,
+        int rc = fp_translate_path(target_dfd, path, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
+        if (scope && !guest_path_within(base, s->guest1)) {
+            res = -FP_EXDEV;
+            break;
+        }
         long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
         if (fake2 >= 0) { res = fake2; break; }
         long ro = ro_deny_open(s->guest1, (int)how->flags);
         if (ro) { res = ro; break; }
+        struct fp_open_how host_how = *how;
+        host_how.resolve = 0;   /* paths are already scoped and translated */
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
-                            fp_have(FP_FEAT_OPENAT2) ? how : NULL);
+                            fp_have(FP_FEAT_OPENAT2) ? &host_how : NULL);
         break;
     }
 
@@ -2573,6 +2724,11 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
             if (fb) res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)fb, a2, a3);
         }
+        break;
+    }
+    case FP_NR_ftruncate: {
+        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        res = fp_sc2(FP_NR_ftruncate, a0, a1);
         break;
     }
     case FP_NR_truncate: {

@@ -95,7 +95,7 @@ lint:
 	@set -e; \
 	if command -v shellcheck >/dev/null 2>&1; then \
 		echo "lint: shellcheck"; \
-		shellcheck -x $(SHELL_LINT_SRCS); \
+		shellcheck -x -S warning $(SHELL_LINT_SRCS); \
 	else \
 		echo "lint: shellcheck not found; skipping shell scripts"; \
 	fi

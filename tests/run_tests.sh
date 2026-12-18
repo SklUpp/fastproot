@@ -503,6 +503,10 @@ clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/audit.c"
 out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/audit_sock)
 [ "$out" = "AUDIT_SOCK_EPROTONOSUPPORT" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
 
+echo "[8b/10] Compatibility: ftruncate RO, removed cwd, openat2 scope, memfd execveat"
+out=$(bash "$ROOT_DIR/tests/compat_matrix.sh" "$FP") || { echo "compat_matrix failed: $out" >&2; exit 1; }
+[ "$out" = "COMPAT_MATRIX_OK" ] || { echo "compat_matrix got '$out'" >&2; exit 1; }
+
 echo "[9/10] Runtime syscall feature table matches native probe"
 rc=0
 bash "$ROOT_DIR/tests/features_test.sh" || rc=$?

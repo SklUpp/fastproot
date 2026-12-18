@@ -110,6 +110,8 @@ typedef struct {
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_truncate, "truncate",                                            \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
+    X(FP_NR_ftruncate, "ftruncate",                                         \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_statfs, "statfs", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)  \
     X(FP_NR_getxattr, "getxattr",                                            \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \

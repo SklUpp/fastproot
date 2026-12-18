@@ -18,11 +18,13 @@
 #define FP_EXEC_DEPTH_MAX       4
 
 /* Stack-resident argv/envp block handed to the kernel by execve.  It must fit
- * the SIGSYS altstack frame budget below and the kernel's per-exec limits. */
+ * the SIGSYS altstack frame budget below and the kernel's per-exec limits.
+ * Larger blocks (up to FP_EXEC_BLOCK_HARD_MAX) are mmap'd instead. */
 #define FP_EXEC_BLOCK_MAX       16384
+#define FP_EXEC_BLOCK_HARD_MAX  (1024U * 1024U)
 
 /* Anonymous pool that holds resolved exec paths and shebang words. */
-#define FP_SHEBANG_POOL_MAX     16384
+#define FP_SHEBANG_POOL_MAX     32768
 
 /* Absolute minimum alternate stack needed to run the dispatcher in place.
  * Below it, vfork children are demoted to fork rather than overflowing. */
