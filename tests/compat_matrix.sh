@@ -140,7 +140,7 @@ $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
 $CC $CFLAGS "$TD/execat.c" -o "$TD/root/work/execat" || exit 2
 direct=$("$FP" -r "$TD/root" -w /work /work/payload 2>"$TD/direct.err"); drc=$?
-fdout=$("$FP" -r "$TD/root" -w /work /work/execat 2>"$TD/execat.err"); frc=$?
+fdout=$(FASTPROOT_DEBUG=1 "$FP" -r "$TD/root" -w /work /work/execat 2>"$TD/execat.err"); frc=$?
 echo "compat_matrix: direct rc=$drc out=${direct:-<empty>}; fd-exec rc=$frc out=${fdout:-<empty>}" >&2
 [ "$drc" -eq 0 ] && [ "$direct" = MEMFD_OK ] || { cat "$TD/direct.err" >&2; echo "compat_matrix: direct payload failed" >&2; exit 1; }
 [ "$frc" -eq 0 ] && [ "$fdout" = MEMFD_OK ] || { cat "$TD/execat.err" >&2; echo "compat_matrix: fd execveat failed" >&2; exit 1; }
