@@ -53,6 +53,7 @@ static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
 }
 struct how { unsigned long long flags, mode, resolve; };
 static void wr(const char *s, long n) { sc6(64, 1, (long)s, n, 0, 0, 0); }
+static void mark(char c) { char b[3] = {'#', c, '\n'}; sc6(64, 2, (long)b, 3, 0, 0, 0); }
 static void fail(long c) {
     char b[2] = {(char)('0' + c % 10), '\n'};
     wr("FAIL ", 5);
@@ -62,16 +63,19 @@ static void fail(long c) {
 }
 void _start(void) {
     char buf[4096];
+    mark('0');
     /* removed cwd */
     if (sc6(34, -100, (long)"/work/gone", 0755, 0, 0, 0) < 0) fail(1);
     if (sc6(49, (long)"/work/gone", 0, 0, 0, 0, 0) < 0) fail(2);
     if (sc6(35, -100, (long)"/work/gone", 0x200, 0, 0, 0) < 0) fail(3);
     if (sc6(17, (long)buf, sizeof(buf), 0, 0, 0, 0) != -2) fail(4);
+    mark('1');
     /* ftruncate through a read-only bind */
     long fd = sc6(56, -100, (long)"/work/ro/ro.txt", 0, 0, 0, 0);
     if (fd < 0) fail(5);
     if (sc6(46, fd, 1, 0, 0, 0, 0) != -30) fail(6);
     sc6(57, fd, 0, 0, 0, 0, 0);
+    mark('2');
     /* openat2 scoping */
     long d = sc6(56, -100, (long)"/work", 0x200000 | 0x10000, 0, 0, 0);
     if (d < 0) fail(7);
@@ -85,6 +89,7 @@ void _start(void) {
     long f2 = sc6(437, d, (long)"/sub/file", (long)&hi, sizeof(hi), 0, 0);
     if (f2 < 0) fail(10);
     sc6(57, f2, 0, 0, 0, 0, 0);
+    mark('3');
     /* memfd + execveat(AT_EMPTY_PATH) */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
@@ -105,9 +110,10 @@ CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
-        -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>&1)
+        -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
 if [ "$rc" -ne 0 ] || [ "$out" != "MEMFD_OK" ]; then
+    cat "$TD/probe.err" >&2
     echo "compat_matrix: failed (rc=$rc): $out" >&2
     exit 1
 fi
