@@ -88,14 +88,10 @@ user namespaces они недоступны. Поэтому fastproot продо
 
 ## Ближайший план
 
-1. `/proc/self/maps` и `/proc/self/status` — реализовано в trap-слое:
-   `status` отдаёт гостевое имя и fake-id0 `Uid`/`Gid`, `maps` переписывает
-   пути rootfs/bind в гостевые; остальные `/proc/<pid>` остаются host-view.
-2. `/dev` whitelist + `getdents64` splicing по образцу chroot-ng; сохранить
-   обратную совместимость с `-b /dev:/dev`.
-3. Опциональная изоляция abstract `AF_UNIX` с `--share-abstract-sockets` по
-   умолчанию совместимым поведением (opt-in), затем pathname-сокеты через
-   handle binder.
-4. Overlay/эфимерный rootfs (`--ephemeral`, `--upper`, `--diff`) с попыткой
-   `FICLONE` и fallback на `copy_file_range`.
-5. Инструментальный E2E на реальном Android 15+/16 KiB и APK-сборка в CI.
+- Реализовано: `/proc/self/status`/`maps`, `openat2 RESOLVE_NO_XDEV` (по
+  `st_dev`, bind на одной ФС остаётся границей), `NO_SYMLINKS`, общий RO-inode
+  реестр и `SCM_RIGHTS`-пин, `memfd_create`+`execveat`, clone-потоки получают
+  собственный altstack.
+- Остаётся: `/dev` whitelist + `getdents64`, опциональная изоляция abstract
+  `AF_UNIX` и pathname-сокеты >108 байт, overlay/ephemeral rootfs, JDK lazy
+  `libnio`, реальный Android 16 KiB/APK E2E.

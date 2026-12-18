@@ -931,7 +931,7 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
     if (ulen >= FP_PATH_MAX)
         return -FP_ENAMETOOLONG;
 
-    if (!(flags & FP_XLATE_NO_SYMLINKS) &&
+    if (!(flags & (FP_XLATE_NO_SYMLINKS | FP_XLATE_NO_XDEV)) &&
         (dirfd == FP_AT_FDCWD || user_path[0] == '/') && fp_vroot_is_root() &&
         try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
                        st_out, st_valid, st_rc, NULL, NULL, NULL, s))
@@ -999,6 +999,17 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
     }
 
     int trailing_slash = (ulen > 0 && user_path[ulen - 1] == '/');
+    int xdev_active = (flags & FP_XLATE_NO_XDEV) != 0;
+    uint64_t xdev_base = 0;
+    int xdev_have = 0;
+    if (xdev_active && fp_guest_to_host(cur_guest, s->scratch2) == 0) {
+        struct fp_stat xs;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch2,
+                   (long)&xs, 0) == 0) {
+            xdev_base = xs.st_dev;
+            xdev_have = 1;
+        }
+    }
     long my_pid = -1;   /* resolved lazily: only /proc/<pid> paths need it */
     int symlinks = 0;
 
@@ -1165,6 +1176,14 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
         int rc = fp_guest_to_host(cur_guest, cur_host);
         if (rc < 0)
             return rc;
+
+        if (xdev_active && xdev_have) {
+            struct fp_stat xs;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
+                       (long)&xs, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                xs.st_dev != xdev_base)
+                return -FP_EXDEV;
+        }
 
         if (is_final && !follow_final && !trailing_slash &&
             !(flags & FP_XLATE_NO_SYMLINKS))

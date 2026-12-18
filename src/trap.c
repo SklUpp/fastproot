@@ -23,6 +23,14 @@ struct fp_runtime_altstack {
 static unsigned char g_runtime_altstack[FP_RUNTIME_ALTSTACK_SIZE]
     __attribute__((aligned(16)));
 
+static void runtime_altstack_install(void *sp, size_t size) {
+    struct fp_runtime_altstack alt;
+    alt.ss_sp = sp;
+    alt.ss_flags = 0;
+    alt.ss_size = size;
+    fp_sc2(FP_NR_sigaltstack, (long)&alt, 0);
+}
+
 int fp_scratch_init(void) {
     size_t sz = (size_t)FP_SCRATCH_SLOTS * sizeof(FpScratch);
     long p = fp_sc6(FP_NR_mmap, 0, (long)sz,
@@ -2257,6 +2265,18 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         }
         long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
         if (r == 0) {
+            if (!is_vfork) {
+                if (is_clone_vm) {
+                    long asp = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
+                                      FP_PROT_READ | FP_PROT_WRITE,
+                                      FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+                    if (asp > 0)
+                        runtime_altstack_install((void *)asp, FP_RUNTIME_ALTSTACK_SIZE);
+                } else {
+                    runtime_altstack_install(g_runtime_altstack,
+                                             sizeof(g_runtime_altstack));
+                }
+            }
             if (!is_vfork && is_clone_vm && !(cflags & FP_CLONE_SIGHAND)) {
                 /* No vfork handshake carries uc_stack: keep this clone child
                  * off the parent's shared altstack. */
@@ -2402,18 +2422,14 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             res = -FP_EINVAL;
             break;
         }
-        /* NO_XDEV still needs per-component mount tracking that the path
-         * translator does not expose; let libc fall back. */
-        if (resf & FP_RESOLVE_NO_XDEV) {
-            res = -FP_ENOSYS;
-            break;
-        }
         if ((resf & (FP_RESOLVE_NO_MAGICLINKS | FP_RESOLVE_NO_SYMLINKS)) &&
             path_has_magiclink(upath)) {
             res = -FP_ELOOP;
             break;
         }
-        unsigned xflags = (resf & FP_RESOLVE_NO_SYMLINKS) ? FP_XLATE_NO_SYMLINKS : 0U;
+        unsigned xflags = 0;
+        if (resf & FP_RESOLVE_NO_SYMLINKS) xflags |= FP_XLATE_NO_SYMLINKS;
+        if (resf & FP_RESOLVE_NO_XDEV) xflags |= FP_XLATE_NO_XDEV;
         int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
         const char *path = upath;
         int target_dfd = (int)a0;
@@ -2425,6 +2441,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             if (cr < 0) { res = cr; break; }
             path = s->xguest1;
             target_dfd = FP_AT_FDCWD;
+        }
+        if (resf & FP_RESOLVE_NO_XDEV) {
+            int special_chk = FP_SPECIAL_NONE;
+            int chk = fp_translate_path_ex(target_dfd, path, 1,
+                                           s->host1, s->guest1, &special_chk,
+                                           xflags, s);
+            if (chk == -FP_EXDEV) { res = -FP_EXDEV; break; }
         }
         long fake = fake_proc_open(path, (int)how->flags, s);
         if (fake >= 0) { res = fake; break; }
@@ -3442,11 +3465,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
 void fp_trap_init(void) {
     g_proc_pid = (int)fp_sc0(FP_NR_getpid);
     ro_registry_init();
-    struct fp_runtime_altstack alt;
-    alt.ss_sp = g_runtime_altstack;
-    alt.ss_flags = 0;
-    alt.ss_size = sizeof(g_runtime_altstack);
-    fp_sc2(FP_NR_sigaltstack, (long)&alt, 0);
+    runtime_altstack_install(g_runtime_altstack, sizeof(g_runtime_altstack));
     struct fp_k_sigaction sa;
     fp_memset(&sa, 0, sizeof(sa));
     sa.sa_handler_fn = (void *)fp_sigsys_handler;

@@ -121,6 +121,17 @@ void _start(void) {
     if (mn <= 0) fail(22);
     buf[mn] = '\0';
     if (!has_sub(buf, mn, " /work/probe")) fail(23);
+    /* openat2 NO_XDEV: same fs succeeds, crossing into the /proc bind fails */
+    long nx = sc6(56, -100, (long)"/work/sub/file", 0, 0, 0, 0);
+    if (nx < 0) fail(24);
+    sc6(57, nx, 0, 0, 0, 0, 0);
+    struct how hx = {0, 0, 0x01};
+    long xok = sc6(437, -100, (long)"/work/sub/file", (long)&hx, sizeof(hx), 0, 0);
+    if (xok < 0) fail(25);
+    sc6(57, xok, 0, 0, 0, 0, 0);
+    long xcross = sc6(437, -100, (long)"/proc/self/status", (long)&hx, sizeof(hx), 0, 0);
+    if (xcross >= 0) { sc6(57, xcross, 0, 0, 0, 0, 0); fail(26); }
+    if (xcross != -18) fail(27);
     /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
