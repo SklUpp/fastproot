@@ -27,8 +27,10 @@ Commands:
   doctor NAME          fastproot --doctor
 
 Launch options: --ephemeral (copy-on-run snapshot, discarded), --diff (A/D/M
-summary with --ephemeral), --shared-tmp, --termux-home, --isolated (warning only;
-Android has no mount namespaces, so isolation is bind policy, not a jail).
+summary with --ephemeral), --shared-tmp, --termux-home/--shared-home,
+--isolated (baseline /dev,/proc,/sys only; no Android system binds),
+--minimal (isolated plus --no-android-compat --fake-proc-stat=off).  Sharing
+options take priority over isolated/minimal; none of these is a security jail.
 EOF
 }
 valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
@@ -115,19 +117,44 @@ cmd_install() {
 }
 
 launch_args() {
+    local profile=default shared_tmp=0 shared_home=0
     LAUNCH=(-0 -L --clean-env -b /dev -b /proc -b /sys)
     EPHEMERAL=0
-    for p in /system /apex /vendor; do [ -d "$p" ] && LAUNCH+=(-b "$p"); done
     while [ $# -gt 0 ]; do
         case $1 in
-            --shared-tmp) [ -d "${TMPDIR:-/tmp}" ] && LAUNCH+=(-b "${TMPDIR:-/tmp}:/tmp"); shift ;;
-            --termux-home) [ -n "${HOME:-}" ] && LAUNCH+=(-b "$HOME:/root"); shift ;;
+            --isolated)
+                [ "$profile" = minimal ] && die "--isolated and --minimal are mutually exclusive"
+                profile=isolated; shift ;;
+            --minimal)
+                [ "$profile" = isolated ] && die "--isolated and --minimal are mutually exclusive"
+                profile=minimal; shift ;;
+            --shared-tmp) shared_tmp=1; shift ;;
+            --termux-home|--shared-home) shared_home=1; shift ;;
             --ephemeral) EPHEMERAL=1; shift ;;
             --diff) LAUNCH+=(--diff); shift ;;
-            --isolated) printf 'fp-rootfs: --isolated is policy-only on Android\n' >&2; shift ;;
             *) break ;;
         esac
     done
+    # Default mode binds Android system libraries when present.  Isolated mode
+    # omits those host paths; minimal mode additionally disables fastproot's
+    # Android/proc compatibility stubs (only /dev, /proc and /sys remain).
+    if [ "$profile" = default ]; then
+        local p
+        for p in /system /apex /vendor; do
+            [ -d "$p" ] && LAUNCH+=(-b "$p")
+        done
+    fi
+    if [ "$profile" = minimal ]; then
+        LAUNCH+=(--no-android-compat --fake-proc-stat=off)
+    fi
+    # Explicit sharing options take priority over isolated/minimal profiles,
+    # matching proot-distro's --shared-* precedence.
+    if [ "$shared_tmp" = 1 ] && [ -d "${TMPDIR:-/tmp}" ]; then
+        LAUNCH+=(-b "${TMPDIR:-/tmp}:/tmp")
+    fi
+    if [ "$shared_home" = 1 ] && [ -n "${HOME:-}" ]; then
+        LAUNCH+=(-b "$HOME:/root")
+    fi
     ARGS_REST=("$@")
 }
 
@@ -175,7 +202,8 @@ cmd_remove() {
     [ "$yes" = --yes ] || die "refusing to remove without --yes"
     local dest; dest=$(path_for "$name")
     [ -d "$dest" ] || die "not installed: $name"
-    local trash="$ROOTDIR/.removed.$name.$(date +%s)"
+    local trash
+    trash="$ROOTDIR/.removed.$name.$(date +%s)"
     mv "$dest" "$trash"
     printf 'moved to %s\n' "$trash"
 }

@@ -18,8 +18,11 @@
 Что уже есть в fastproot: селективный bind-профиль, синтез
 `/proc/{stat,loadavg,uptime,cmdline,environ,auxv,mounts}`, совместимость с флагами
 `proot-distro login`, более полная трансляция `openat2` (включая `BENEATH`,
-`IN_ROOT`, `NO_MAGICLINKS`, `NO_SYMLINKS`, `CACHED`). Остаётся перенять идею
-profiles `--minimal`/`--isolated` как готовые наборы bind/флагов.
+`IN_ROOT`, `NO_MAGICLINKS`, `NO_SYMLINKS`, `CACHED`). В `scripts/fp-rootfs`
+реализованы готовые профили `--isolated` (только базовые `/dev`, `/proc`, `/sys`;
+без автоматических `/system`/`/apex`/`/vendor`) и `--minimal` (он же плюс
+`--no-android-compat --fake-proc-stat=off`), с приоритетом явных
+`--shared-tmp`/`--shared-home`; покрытие — `tests/fp_rootfs.sh`.
 
 ## sylirre/fake-chroot-ng
 

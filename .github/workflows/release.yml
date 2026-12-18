@@ -438,6 +438,10 @@ jobs:
       - name: Build
         run: make clean && make
 
+      - name: fp-rootfs profile tests
+        timeout-minutes: 5
+        run: bash tests/fp_rootfs.sh
+
       - name: Fetch Alpine minirootfs
         run: |
           curl -fsSL -o /tmp/alpine.tar.gz \

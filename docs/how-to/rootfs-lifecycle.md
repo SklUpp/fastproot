@@ -24,12 +24,23 @@ tree after moving the old one to `NAME.old.<epoch>`.
 Launch options for `login`/`run`:
 
 - `--shared-tmp` bind the host temp directory at `/tmp`;
-- `--termux-home` bind `$HOME` at `/root`;
+- `--termux-home` (alias `--shared-home`) bind `$HOME` at `/root`;
 - `--ephemeral` use fastproot's native temporary snapshot for this launch and
   discard it on exit (`FICLONE`/`copy_file_range` acceleration when available;
   not a kernel overlay); `--diff` prints a relative A/D/M summary;
-- `--isolated` is accepted but only changes bind policy: Android has no
-  unprivileged mount namespaces, so this is not a security jail.
+- `--isolated` keep only the baseline `/dev`, `/proc`, `/sys` binds; omit
+  automatic `/system`, `/apex`, `/vendor` binds and shared paths unless
+  explicitly requested; virtual Android compatibility stubs remain enabled;
+- `--minimal` enable the isolated bind profile and also pass
+  `--no-android-compat --fake-proc-stat=off` (no `/linkerconfig`, `/dev`, `/proc`
+  or `/etc/resolv.conf` stubs; `-L` stays enabled).
+
+`--isolated` and `--minimal` are mutually exclusive. Explicit `--shared-tmp`
+and `--shared-home`/`--termux-home` take priority over either profile in any
+argument order. Android has no unprivileged mount namespaces here, so profiles
+change bind/compat policy only and are not a security jail. `tests/fp_rootfs.sh`
+checks the default/isolated/minimal matrix, sharing precedence and native
+ephemeral/diff delegation.
 
 `backup` excludes `/dev`, `/proc` and `/sys`; `restore` extracts into a staging
 directory and keeps the previous tree as `NAME.old.<epoch>`. `doctor` runs the

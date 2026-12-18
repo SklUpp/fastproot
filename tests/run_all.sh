@@ -75,6 +75,7 @@ if [ "$SCRIPTS_ONLY" = 1 ]; then
     exit 0
 fi
 run_suite run_tests "$FPROOT_REPO/tests/run_tests.sh"
+run_suite fp_rootfs "$FPROOT_REPO/tests/fp_rootfs.sh"
 run_suite security_path "$FPROOT_REPO/tests/security_path.sh"
 run_suite parallel_cache "$FPROOT_REPO/tests/parallel_cache.sh"
 run_suite exit_contract "$FPROOT_REPO/tests/exit_contract.sh"
