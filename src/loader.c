@@ -484,9 +484,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
     /* The block must live on the stack for the common case: execve() reads
      * argv/envp after the scratch slot is released (a slot could be reused by
-     * another thread mid-exec).  The stack cap keeps the SIGSYS handler inside
-     * a 32 KiB gsignal altstack; larger environments use a private mapping,
-     * which the kernel still copies before replacing the address space. */
+     * another thread mid-exec).  The stack cap fits the runtime's 128 KiB
+     * altstack; larger environments use a private mapping, which the kernel
+     * still copies before replacing the address space. */
     if (blk_sz > FP_EXEC_BLOCK_HARD_MAX) {
         fp_scratch_release(s);
         return -FP_E2BIG;

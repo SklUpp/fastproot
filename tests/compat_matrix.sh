@@ -22,6 +22,7 @@ trap 'rm -rf "$TD"' EXIT INT TERM
 mkdir -p "$TD/root/work/sub" "$TD/root/dev" "$TD/root/proc" "$TD/rohost"
 printf 'data\n' > "$TD/rohost/ro.txt"
 printf 'data\n' > "$TD/root/work/sub/file"
+ln -s sub/file "$TD/root/work/link"
 
 cat > "$TD/payload.c" <<'EOF'
 static inline long sc(long n, long a, long b, long c) {
@@ -54,7 +55,7 @@ static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
 struct how { unsigned long long flags, mode, resolve; };
 static char buf[4096];
 static char fail_b[2];
-static struct how hb, he, hi;
+static struct how hb, he, hi, hs, ho;
 static char *argv[2];
 static char *envp[2];
 static void wr(const char *s, long n) { sc6(64, 1, (long)s, n, 0, 0, 0); }
@@ -90,6 +91,12 @@ void _start(void) {
     long f2 = sc6(437, d, (long)"/sub/file", (long)&hi, sizeof(hi), 0, 0);
     if (f2 < 0) fail(10);
     sc6(57, f2, 0, 0, 0, 0, 0);
+    hs.flags = 0; hs.mode = 0; hs.resolve = 0x04;
+    if (sc6(437, d, (long)"link", (long)&hs, sizeof(hs), 0, 0) != -40) fail(17);
+    ho.flags = 0; ho.mode = 0; ho.resolve = 0x04;
+    long f3 = sc6(437, d, (long)"sub/file", (long)&ho, sizeof(ho), 0, 0);
+    if (f3 < 0) fail(18);
+    sc6(57, f3, 0, 0, 0, 0, 0);
     /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);

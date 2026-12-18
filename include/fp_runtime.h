@@ -76,13 +76,21 @@ FpScratch *fp_scratch_acquire(void);
 void fp_scratch_release(FpScratch *s);
 
 /* Path translation (path.c) */
+#define FP_XLATE_NO_SYMLINKS 0x1U
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s);
+int fp_translate_path_ex(int dirfd, const char *user_path, int follow_final,
+                         char *host_out, char *guest_out, int *special_out,
+                         unsigned flags, FpScratch *s);
 int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                            char *host_out, char *guest_out, int *special_out,
                            struct fp_stat *st_out, int *st_valid, int *st_rc,
                            FpScratch *s);
+int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final,
+                              char *host_out, char *guest_out, int *special_out,
+                              struct fp_stat *st_out, int *st_valid, int *st_rc,
+                              unsigned flags, FpScratch *s);
 int fp_translate_clean_fd(int dirfd, const char *user_path,
                           char *host_out, char *guest_out,
                           int *pinned_dirfd, int *pinned_slot,

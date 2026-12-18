@@ -914,10 +914,10 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
                           NULL, NULL, NULL, pinned_dirfd, pinned_slot, base_out, s);
 }
 
-int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
-                           char *host_out, char *guest_out, int *special_out,
-                           struct fp_stat *st_out, int *st_valid, int *st_rc,
-                           FpScratch *s) {
+int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final,
+                              char *host_out, char *guest_out, int *special_out,
+                              struct fp_stat *st_out, int *st_valid, int *st_rc,
+                              unsigned flags, FpScratch *s) {
     if (special_out) *special_out = FP_SPECIAL_NONE;
     if (st_valid) *st_valid = 0;
     if (st_rc) *st_rc = 0;
@@ -931,7 +931,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
     if (ulen >= FP_PATH_MAX)
         return -FP_ENAMETOOLONG;
 
-    if ((dirfd == FP_AT_FDCWD || user_path[0] == '/') && fp_vroot_is_root() &&
+    if (!(flags & FP_XLATE_NO_SYMLINKS) &&
+        (dirfd == FP_AT_FDCWD || user_path[0] == '/') && fp_vroot_is_root() &&
         try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
                        st_out, st_valid, st_rc, NULL, NULL, NULL, s))
         return 0;
@@ -1061,6 +1062,7 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                     if (parse_proc_pid(pidbuf, my_pid)) {
                         const char *what = sl2 + 1;
                         if (fp_strcmp(what, "exe") == 0) {
+                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
                             if (is_final && !follow_final && !trailing_slash) {
                                 if (special_out) *special_out = FP_SPECIAL_PROC_EXE;
                                 break;
@@ -1084,6 +1086,7 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                                 continue;
                             }
                         } else if (fp_strcmp(what, "root") == 0) {
+                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
                             if (is_final && !follow_final && !trailing_slash) {
                                 if (special_out) *special_out = FP_SPECIAL_PROC_ROOT;
                                 break;
@@ -1093,6 +1096,7 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             cur_guest[1] = '\0';
                             continue;
                         } else if (fp_strcmp(what, "cwd") == 0) {
+                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
                             if (is_final && !follow_final && !trailing_slash) {
                                 if (special_out) *special_out = FP_SPECIAL_PROC_CWD;
                                 break;
@@ -1101,6 +1105,7 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
                             fp_cwd_get(cur_guest, FP_PATH_MAX);
                             continue;
                         } else if (fp_strncmp(what, "fd/", 3) == 0) {
+                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
                             if (is_final && !follow_final && !trailing_slash) {
                                 if (special_out) *special_out = FP_SPECIAL_PROC_FD;
                                 fp_strcpy(cur_host, cur_guest);
@@ -1161,7 +1166,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
         if (rc < 0)
             return rc;
 
-        if (is_final && !follow_final && !trailing_slash)
+        if (is_final && !follow_final && !trailing_slash &&
+            !(flags & FP_XLATE_NO_SYMLINKS))
             break;
 
         struct fp_stat st;
@@ -1199,6 +1205,8 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
             return (int)sr;
         }
         if (FP_S_ISLNK(st.st_mode)) {
+            if (flags & FP_XLATE_NO_SYMLINKS)
+                return -FP_ELOOP;
             if (++symlinks > 40)
                 return -FP_ELOOP;
             long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)cur_host,
@@ -1252,9 +1260,24 @@ int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
     return 0;
 }
 
+int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,
+                           char *host_out, char *guest_out, int *special_out,
+                           struct fp_stat *st_out, int *st_valid, int *st_rc,
+                           FpScratch *s) {
+    return fp_translate_path_stat_ex(dirfd, user_path, follow_final, host_out, guest_out,
+                                     special_out, st_out, st_valid, st_rc, 0U, s);
+}
+
+int fp_translate_path_ex(int dirfd, const char *user_path, int follow_final,
+                         char *host_out, char *guest_out, int *special_out,
+                         unsigned flags, FpScratch *s) {
+    return fp_translate_path_stat_ex(dirfd, user_path, follow_final, host_out, guest_out,
+                                     special_out, NULL, NULL, NULL, flags, s);
+}
+
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s) {
-    return fp_translate_path_stat(dirfd, user_path, follow_final, host_out, guest_out,
-                                  special_out, NULL, NULL, NULL, s);
+    return fp_translate_path_stat_ex(dirfd, user_path, follow_final, host_out, guest_out,
+                                     special_out, NULL, NULL, NULL, 0U, s);
 }

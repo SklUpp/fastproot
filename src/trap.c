@@ -544,7 +544,9 @@ static long handle_recvfrom(long sockfd, long buf, long len, long flags, long ua
 
 /* SCM_RIGHTS descriptors arrived from a socket: none of them may inherit a
  * guest identity, and a stale pin must not survive the number's reuse. */
-static void sock_rights_forget(const struct fp_msghdr *msg) {
+static void ro_ino_add(long fd);
+static int fd_guest_ro(long fd, FpScratch *s);
+static void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
     if (!msg->msg_control || msg->msg_controllen == 0) return;
     size_t off = 0;
     while (off + sizeof(struct fp_cmsghdr) <= msg->msg_controllen) {
@@ -555,8 +557,14 @@ static void sock_rights_forget(const struct fp_msghdr *msg) {
         if (c->cmsg_level == FP_SOL_SOCKET && c->cmsg_type == FP_SCM_RIGHTS) {
             size_t n = (c->cmsg_len - sizeof(struct fp_cmsghdr)) / sizeof(int);
             const int *fds = (const int *)((const char *)c + sizeof(struct fp_cmsghdr));
-            for (size_t i = 0; i < n; i++)
+            for (size_t i = 0; i < n; i++) {
                 guest_fd_forget(fds[i]);
+                /* A descriptor received from another process still names the
+                 * same inode; if its current guest path is under a read-only
+                 * bind, pin that identity for ftruncate/fchown checks. */
+                if (fds[i] >= 0 && fd_guest_ro(fds[i], s))
+                    ro_ino_add(fds[i]);
+            }
         }
         off += (c->cmsg_len + 7UL) & ~7UL;
     }
@@ -891,7 +899,6 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
  * vdir registration.  Kept in one place so openat's fast/slow paths and
  * openat2 cannot drift. */
 static long ro_deny(const char *guest);
-static void ro_ino_add(long fd);
 
 static long open_tail(long res, int fl, long mode, FpScratch *s) {
     int is_tmpfile = ((fl & FP_O_TMPFILE) == FP_O_TMPFILE);
@@ -2149,16 +2156,18 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             res = -FP_EINVAL;
             break;
         }
-        /* NO_XDEV and NO_SYMLINKS need per-component mount/symlink tracking
-         * that the path translator does not expose; let libc fall back. */
-        if (resf & (FP_RESOLVE_NO_XDEV | FP_RESOLVE_NO_SYMLINKS)) {
+        /* NO_XDEV still needs per-component mount tracking that the path
+         * translator does not expose; let libc fall back. */
+        if (resf & FP_RESOLVE_NO_XDEV) {
             res = -FP_ENOSYS;
             break;
         }
-        if ((resf & FP_RESOLVE_NO_MAGICLINKS) && path_has_magiclink(upath)) {
+        if ((resf & (FP_RESOLVE_NO_MAGICLINKS | FP_RESOLVE_NO_SYMLINKS)) &&
+            path_has_magiclink(upath)) {
             res = -FP_ELOOP;
             break;
         }
+        unsigned xflags = (resf & FP_RESOLVE_NO_SYMLINKS) ? FP_XLATE_NO_SYMLINKS : 0U;
         int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
         const char *path = upath;
         int target_dfd = (int)a0;
@@ -2180,8 +2189,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         }
         int fl = (int)how->flags;
         int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        int rc = fp_translate_path(target_dfd, path, follow,
-                                   s->host1, s->guest1, &special, s);
+        int rc = fp_translate_path_ex(target_dfd, path, follow,
+                                      s->host1, s->guest1, &special, xflags, s);
         if (rc < 0) { res = rc; break; }
         if (scope && !guest_path_within(s->xhost1, s->guest1)) {
             res = -FP_EXDEV;
@@ -2978,7 +2987,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         uint32_t ncap = (umsg && umsg->msg_name) ? umsg->msg_namelen : 0;
         long r = fp_sc3(FP_NR_recvmsg, a0, a1, a2);
         if (r >= 0 && umsg) {
-            sock_rights_forget(umsg);
+            sock_rights_forget(umsg, s);
             if (umsg->msg_name && umsg->msg_namelen > 2 && ncap > 2) {
                 uint32_t orig_klen = umsg->msg_namelen;
                 if (orig_klen <= ncap) {
