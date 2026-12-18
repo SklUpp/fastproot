@@ -112,9 +112,38 @@ void _start(void) {
 }
 EOF
 
+cat > "$TD/execat.c" <<'EOF'
+static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+void _start(void) {
+    long fd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
+    if (fd < 0) sc6(94, 20, 0, 0, 0, 0, 0);
+    char *argv[2] = {"payload", 0};
+    char *envp[2] = {"PATH=/bin", 0};
+    sc6(281, fd, 0, (long)argv, (long)envp, 0x1000, 0);
+    sc6(94, 21, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+EOF
+
 CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
+$CC $CFLAGS "$TD/execat.c" -o "$TD/root/work/execat" || exit 2
+direct=$("$FP" -r "$TD/root" -w /work /work/payload 2>"$TD/direct.err"); drc=$?
+fdout=$("$FP" -r "$TD/root" -w /work /work/execat 2>"$TD/execat.err"); frc=$?
+echo "compat_matrix: direct rc=$drc out=${direct:-<empty>}; fd-exec rc=$frc out=${fdout:-<empty>}" >&2
+[ "$drc" -eq 0 ] && [ "$direct" = MEMFD_OK ] || { cat "$TD/direct.err" >&2; echo "compat_matrix: direct payload failed" >&2; exit 1; }
+[ "$frc" -eq 0 ] && [ "$fdout" = MEMFD_OK ] || { cat "$TD/execat.err" >&2; echo "compat_matrix: fd execveat failed" >&2; exit 1; }
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
         -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
