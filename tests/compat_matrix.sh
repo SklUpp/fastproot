@@ -105,7 +105,7 @@ void _start(void) {
     if (sc6(64, mfd, (long)buf, n, 0, 0, 0) != n) fail(14);
     mark('8');
     char *argv[2] = {"payload", 0};
-    char *envp[2] = {"PATH=/bin", 0};
+    char *envp[3] = {"PATH=/bin", "FASTPROOT_DEBUG=1", 0};
     mark('9');
     sc6(281, mfd, (long)"", (long)argv, (long)envp, 0x1000, 0);
     fail(15);
@@ -128,7 +128,7 @@ void _start(void) {
     long fd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (fd < 0) sc6(94, 20, 0, 0, 0, 0, 0);
     char *argv[2] = {"payload", 0};
-    char *envp[2] = {"PATH=/bin", 0};
+    char *envp[3] = {"PATH=/bin", "FASTPROOT_DEBUG=1", 0};
     sc6(281, fd, 0, (long)argv, (long)envp, 0x1000, 0);
     sc6(94, 21, 0, 0, 0, 0, 0);
     for (;;) {}
