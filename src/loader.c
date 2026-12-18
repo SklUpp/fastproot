@@ -749,7 +749,11 @@ static int map_elf_fd(long fd, LoadedElf *out) {
     if (fd < 0) return -FP_EBADF;
 
     Elf64_Ehdr eh;
-    if (fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0) != sizeof(eh)) {
+    long r0 = fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0);
+    if (r0 != sizeof(eh)) {
+        char dbg[96];
+        int dn = fp_snprintf(dbg, sizeof(dbg), "MAPFD1 fd=%ld r0=%ld\n", fd, r0);
+        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
@@ -757,13 +761,23 @@ static int map_elf_fd(long fd, LoadedElf *out) {
         eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
         eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
         eh.e_phnum == 0 || eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+        char dbg[128];
+        int dn = fp_snprintf(dbg, sizeof(dbg), "MAPFD2 fd=%ld id=%02x%02x%02x%02x mach=%u ph=%u\n",
+                             fd, eh.e_ident[0], eh.e_ident[1], eh.e_ident[2], eh.e_ident[3],
+                             (unsigned)eh.e_machine, (unsigned)eh.e_phnum);
+        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
 
     Elf64_Phdr ph[64];
     size_t ph_sz = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
-    if (fp_sc4(FP_NR_pread64, fd, (long)ph, (long)ph_sz, (long)eh.e_phoff) != (long)ph_sz) {
+    long r1 = fp_sc4(FP_NR_pread64, fd, (long)ph, (long)ph_sz, (long)eh.e_phoff);
+    if (r1 != (long)ph_sz) {
+        char dbg[96];
+        int dn = fp_snprintf(dbg, sizeof(dbg), "MAPFD3 fd=%ld r1=%ld sz=%lu\n",
+                             fd, r1, (unsigned long)ph_sz);
+        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
