@@ -1361,6 +1361,9 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (fd_env && fd_env[0])
         exec_fd = (int)parse_dec(fd_env);
     if (exec_fd >= 0) {
+        char dbg[96];
+        int dn = fp_snprintf(dbg, sizeof(dbg), "LFD1 fd=%d target=%s\n", exec_fd, raw_target);
+        if (dn > 0) fp_sc3(FP_NR_write, 2, (long)dbg, (long)dn);
         fp_diag_debug("exec-fd", "found");
         fp_strcpy(canon_guest, raw_target);
         fp_strcpy(host_target, raw_target);
@@ -1404,6 +1407,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         fp_exec_fail("cannot load guest binary", host_target, -map_rc);
     }
     if (exec_fd >= 0) {
+        const char *m = "LFD2 mapped\n";
+        fp_sc3(FP_NR_write, 2, (long)m, 12);
         char dbg[192];
         fp_snprintf(dbg, sizeof(dbg), "entry=%lx bias=%lx end=%lx target=%s",
                     (unsigned long)main_elf.entry, (unsigned long)main_elf.load_bias,
@@ -1594,6 +1599,10 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_memcpy(comm, bname, fp_strnlen(bname, 15));
     fp_sc2(FP_NR_prctl, FP_PR_SET_NAME, (long)comm);
 
+    if (exec_fd >= 0) {
+        const char *m = "LFD3 jump\n";
+        fp_sc3(FP_NR_write, 2, (long)m, 10);
+    }
     fp_diag_debug("exec-fd", "jump");
     fp_jump_to_guest((uint64_t)entry_pc, (uint64_t)guest_sp);
 }
