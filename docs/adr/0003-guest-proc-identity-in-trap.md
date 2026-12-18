@@ -23,8 +23,10 @@ dereferenced directly in the signal handler.
 - Positive: identity files work for static, glibc, musl and Bionic guests.
 - Positive: guest `ps`, `gdb` and `df` see guest values, not the loader.
 - Negative: the loader must maintain an ABI for the recorded vectors.
-- Negative: `/proc/self/maps` and `/proc/self/status` remain host views; they
-  are documented as unsynthesized.
+- Negative: `/proc/self/maps` and `/proc/self/status` were initially host
+  views. Update: the trap layer now synthesizes `status` (guest name and
+  fake-id0 Uid/Gid) and rewrites `maps` rootfs/bind paths to guest paths;
+  `/proc/<pid>/{maps,status}` for other pids remain host-backed.
 - Negative: `argv`/`envp` traversal stops after 4096 entries, so longer
   vectors are truncated in the synthesized file. `auxv` is copied as bytes and
   capped at `FP_PATH_MAX` (4096 bytes); exceeding that aborts synthesis and

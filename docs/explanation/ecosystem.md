@@ -88,8 +88,9 @@ user namespaces они недоступны. Поэтому fastproot продо
 
 ## Ближайший план
 
-1. `/proc/self/maps` и `/proc/self/status`: писать guest-пути и fake-id0/имя
-   гостя вместо host-путей загрузчика.
+1. `/proc/self/maps` и `/proc/self/status` — реализовано в trap-слое:
+   `status` отдаёт гостевое имя и fake-id0 `Uid`/`Gid`, `maps` переписывает
+   пути rootfs/bind в гостевые; остальные `/proc/<pid>` остаются host-view.
 2. `/dev` whitelist + `getdents64` splicing по образцу chroot-ng; сохранить
    обратную совместимость с `-b /dev:/dev`.
 3. Опциональная изоляция abstract `AF_UNIX` с `--share-abstract-sockets` по

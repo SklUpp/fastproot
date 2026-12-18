@@ -1278,6 +1278,143 @@ static long write_guest_string(long fd, const char *guess, char *scratch) {
     return -1;
 }
 
+static long proc_write_status(long out, FpScratch *s) {
+    long hfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/status",
+                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (hfd < 0) return -1;
+    char *inbuf = s->scratch;
+    char *line = s->scratch2;
+    size_t llen = 0;
+    for (;;) {
+        long r = fp_sc3(FP_NR_read, hfd, (long)inbuf, FP_PATH_MAX);
+        if (r < 0) { fp_sc1(FP_NR_close, hfd); return -1; }
+        if (r == 0) break;
+        for (long i = 0; i < r; i++) {
+            char c = inbuf[i];
+            if (c != '\n' && llen + 1 < FP_PATH_MAX - 2) {
+                line[llen++] = c;
+                continue;
+            }
+            line[llen] = '\0';
+            if (fp_strncmp(line, "Name:", 5) == 0) {
+                const char *exe = g_state.guest_exe;
+                const char *base = exe;
+                for (const char *p = exe; *p; p++)
+                    if (*p == '/') base = p + 1;
+                if (!*base) base = "fastproot";
+                if (write_lit(out, "Name:\t") < 0 ||
+                    write_full(out, base, fp_strlen(base)) < 0 ||
+                    write_lit(out, "\n") < 0) {
+                    fp_sc1(FP_NR_close, hfd);
+                    return -1;
+                }
+            } else if (fp_strncmp(line, "Uid:", 4) == 0 && g_cfg->fake_id0) {
+                char nb[160];
+                int n = fp_snprintf(nb, sizeof(nb), "Uid:\t%u\t%u\t%u\t%u\n",
+                                    g_state.uid, g_state.euid, g_state.suid,
+                                    g_state.fsuid);
+                if (n <= 0 || write_full(out, nb, (size_t)n) < 0) {
+                    fp_sc1(FP_NR_close, hfd);
+                    return -1;
+                }
+            } else if (fp_strncmp(line, "Gid:", 4) == 0 && g_cfg->fake_id0) {
+                char nb[160];
+                int n = fp_snprintf(nb, sizeof(nb), "Gid:\t%u\t%u\t%u\t%u\n",
+                                    g_state.gid, g_state.egid, g_state.sgid,
+                                    g_state.fsgid);
+                if (n <= 0 || write_full(out, nb, (size_t)n) < 0) {
+                    fp_sc1(FP_NR_close, hfd);
+                    return -1;
+                }
+            } else if (llen > 0) {
+                if (write_full(out, line, llen) < 0 ||
+                    write_lit(out, "\n") < 0) {
+                    fp_sc1(FP_NR_close, hfd);
+                    return -1;
+                }
+            }
+            llen = 0;
+            if (c == '\n') continue;
+        }
+    }
+    if (llen > 0) {
+        line[llen] = '\0';
+        write_full(out, line, llen);
+        write_lit(out, "\n");
+    }
+    fp_sc1(FP_NR_close, hfd);
+    return 0;
+}
+
+static long proc_write_maps(long out, FpScratch *s) {
+    long hfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (hfd < 0) return -1;
+    char *inbuf = s->scratch;
+    char *line = s->scratch2;
+    size_t llen = 0;
+    for (;;) {
+        long r = fp_sc3(FP_NR_read, hfd, (long)inbuf, FP_PATH_MAX);
+        if (r < 0) { fp_sc1(FP_NR_close, hfd); return -1; }
+        if (r == 0) break;
+        for (long i = 0; i < r; i++) {
+            char c = inbuf[i];
+            if (c != '\n' && llen + 1 < FP_PATH_MAX - 2) {
+                line[llen++] = c;
+                continue;
+            }
+            line[llen] = '\0';
+            int slash = -1;
+            for (size_t k = 1; k < llen; k++)
+                if (line[k] == '/' && line[k - 1] == ' ') {
+                    slash = (int)k;
+                    break;
+                }
+            int wrote = 0;
+            if (slash > 0) {
+                size_t pend = llen;
+                int deleted = 0;
+                if (pend >= 10 && fp_strcmp(line + pend - 10, " (deleted)") == 0) {
+                    deleted = 1;
+                    pend -= 10;
+                }
+                size_t plen = pend - (size_t)slash;
+                if (plen > 0 && plen < FP_PATH_MAX) {
+                    fp_memcpy(s->host1, line + slash, plen);
+                    s->host1[plen] = '\0';
+                    if (fp_detranslate_path(s->host1, s->guest1) == 0) {
+                        if (write_full(out, line, (size_t)slash) < 0 ||
+                            write_lit(out, " ") < 0 ||
+                            write_full(out, s->guest1, fp_strlen(s->guest1)) < 0 ||
+                            (deleted && write_lit(out, " (deleted)") < 0) ||
+                            write_lit(out, "\n") < 0) {
+                            fp_sc1(FP_NR_close, hfd);
+                            return -1;
+                        }
+                        wrote = 1;
+                    }
+                }
+            }
+            if (!wrote) {
+                if (llen > 0 && (write_full(out, line, llen) < 0 ||
+                                 write_lit(out, "\n") < 0)) {
+                    fp_sc1(FP_NR_close, hfd);
+                    return -1;
+                }
+            }
+            llen = 0;
+            if (c == '\n') continue;
+        }
+    }
+    if (llen > 0) {
+        line[llen] = '\0';
+        write_full(out, line, llen);
+        write_lit(out, "\n");
+    }
+    fp_sc1(FP_NR_close, hfd);
+    return 0;
+}
+
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!upath || upath[0] != '/') return -1;
     int kind = 0;
@@ -1286,6 +1423,8 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     else if (fp_strcmp(upath, "/proc/self/auxv") == 0) kind = 6;
     else if (fp_strcmp(upath, "/proc/self/mounts") == 0 ||
              fp_strcmp(upath, "/proc/mounts") == 0) kind = 7;
+    else if (fp_strcmp(upath, "/proc/self/status") == 0) kind = 8;
+    else if (fp_strcmp(upath, "/proc/self/maps") == 0) kind = 9;
     int identity = kind >= 4;
     if (!identity) {
         if (!g_cfg->fake_proc_stat) return -1;
@@ -1306,7 +1445,7 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     uint32_t count = kind == 4 ? fp_guest_argc
                    : kind == 5 ? fp_guest_envc
                    : kind == 6 ? fp_guest_auxv_words : 0;
-    if (identity && kind != 7 && (!vec || !count)) return -1;
+    if (identity && kind >= 4 && kind <= 6 && (!vec || !count)) return -1;
     char *b = s->scratch;
     int n = 0;
     if (!identity) {
@@ -1344,7 +1483,11 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     long wrote = -1;
     if (identity) {
         wrote = 0;
-        if (kind == 6) {
+        if (kind == 8) {
+            if (proc_write_status(fd, s) < 0) wrote = -1;
+        } else if (kind == 9) {
+            if (proc_write_maps(fd, s) < 0) wrote = -1;
+        } else if (kind == 6) {
             size_t bytes = (size_t)count * 8;
             if (bytes > FP_PATH_MAX) { wrote = -1; }
             else {
@@ -1400,6 +1543,8 @@ static int fake_proc_meta(const char *upath) {
         fp_strcmp(upath, "/proc/self/environ") == 0 ||
         fp_strcmp(upath, "/proc/self/auxv") == 0 ||
         fp_strcmp(upath, "/proc/self/mounts") == 0 ||
+        fp_strcmp(upath, "/proc/self/status") == 0 ||
+        fp_strcmp(upath, "/proc/self/maps") == 0 ||
         fp_strcmp(upath, "/proc/mounts") == 0)
         return proc_resolves_to_host(upath);
     if (!g_cfg->fake_proc_stat) return 0;

@@ -59,6 +59,17 @@ static struct how hb, he, hi, hs, ho;
 static char *argv[2];
 static char *envp[2];
 static void wr(const char *s, long n) { sc6(64, 1, (long)s, n, 0, 0, 0); }
+static int has_sub(const char *b, long n, const char *needle) {
+    for (long i = 0; i < n; i++) {
+        long j = 0;
+        while (needle[j]) {
+            if (i + j >= n || b[i + j] != needle[j]) break;
+            j++;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
 static void fail(long c) {
     fail_b[0] = (char)('0' + c % 10);
     fail_b[1] = '\n';
@@ -97,6 +108,19 @@ void _start(void) {
     long f3 = sc6(437, d, (long)"sub/file", (long)&ho, sizeof(ho), 0, 0);
     if (f3 < 0) fail(18);
     sc6(57, f3, 0, 0, 0, 0, 0);
+    /* synthesized /proc/self/status and guest-path /proc/self/maps */
+    long sfd = sc6(56, -100, (long)"/proc/self/status", 0, 0, 0, 0);
+    if (sfd < 0) fail(19);
+    long sn = sc6(63, sfd, (long)buf, sizeof(buf), 0, 0, 0);
+    sc6(57, sfd, 0, 0, 0, 0, 0);
+    if (sn <= 0 || !has_sub(buf, sn, "Name:\tprobe")) fail(20);
+    long mfd2 = sc6(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+    if (mfd2 < 0) fail(21);
+    long mn = sc6(63, mfd2, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+    sc6(57, mfd2, 0, 0, 0, 0, 0);
+    if (mn <= 0) fail(22);
+    buf[mn] = '\0';
+    if (!has_sub(buf, mn, " /work/probe")) fail(23);
     /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
