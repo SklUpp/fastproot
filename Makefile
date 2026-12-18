@@ -104,7 +104,9 @@ lint:
 		echo "lint: clang not found; skipping static analyzer"; \
 		exit 0; \
 	fi; \
-	out=$$(mktemp -d "$${TMPDIR:-$${PREFIX:-/tmp}/tmp}/fp-lint.XXXXXX") || exit 1; \
+	out=$$(mktemp -d "$${TMPDIR:-$${PREFIX:-/tmp}/tmp}/fp-lint.XXXXXX" 2>/dev/null \
+	     || mktemp -d "$${TMPDIR:-/tmp}/fp-lint.XXXXXX" 2>/dev/null \
+	     || mktemp -d "$${PREFIX:-/tmp}/tmp/fp-lint.XXXXXX") || exit 1; \
 	trap 'rm -rf "$$out"' EXIT INT TERM; \
 	printf '%s\n' $(ANALYZE_BASELINE) > "$$out/baseline"; \
 	status=0; new=0; debt=0; \

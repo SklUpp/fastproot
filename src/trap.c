@@ -2149,16 +2149,15 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             break;
         }
         int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
-        char base[FP_PATH_MAX], composed[FP_PATH_MAX];
         const char *path = upath;
         int target_dfd = (int)a0;
         if (scope) {
-            int gr = guest_dirfd_guest((int)a0, base, sizeof(base), s);
+            int gr = guest_dirfd_guest((int)a0, s->xhost1, FP_PATH_MAX, s);
             if (gr < 0) { res = gr; break; }
-            int cr = open2_compose(base, upath, (resf & FP_RESOLVE_IN_ROOT) != 0,
-                                   composed, sizeof(composed));
+            int cr = open2_compose(s->xhost1, upath, (resf & FP_RESOLVE_IN_ROOT) != 0,
+                                   s->xguest1, FP_PATH_MAX);
             if (cr < 0) { res = cr; break; }
-            path = composed;
+            path = s->xguest1;
             target_dfd = FP_AT_FDCWD;
         }
         long fake = fake_proc_open(path, (int)how->flags, s);
@@ -2173,7 +2172,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int rc = fp_translate_path(target_dfd, path, follow,
                                    s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
-        if (scope && !guest_path_within(base, s->guest1)) {
+        if (scope && !guest_path_within(s->xhost1, s->guest1)) {
             res = -FP_EXDEV;
             break;
         }
