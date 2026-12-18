@@ -1317,6 +1317,15 @@ int main(int argc, char **argv) {
             return 2;
         }
         snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
+        {
+            char resolved_root[PATH_MAX];
+            if (!realpath(orig_rootfs, resolved_root)) {
+                fprintf(stderr, "fastproot: cannot resolve rootfs %s: %s\n",
+                        orig_rootfs, strerror(errno));
+                return 2;
+            }
+            snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", resolved_root);
+        }
         int fresh_snapshot = 1;
         int upper_existed = 0;
         if (ephemeral) {

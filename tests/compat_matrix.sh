@@ -470,4 +470,10 @@ if [ "$overlap_rc" -ne 2 ] || [ -e "$TD/root/new" ]; then
     echo "compat_matrix: overlapping --upper was not rejected (rc=$overlap_rc)" >&2
     exit 1
 fi
+rel_rc=0
+( cd "$TD" && "$FP" --upper=root/relnew -r root -w /work /work/snapprobe >/dev/null 2>&1 ) || rel_rc=$?
+if [ "$rel_rc" -ne 2 ] || [ -e "$TD/root/relnew" ]; then
+    echo "compat_matrix: relative-rootfs overlapping --upper was not rejected (rc=$rel_rc)" >&2
+    exit 1
+fi
 echo "COMPAT_MATRIX_OK"
