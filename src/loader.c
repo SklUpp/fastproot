@@ -1277,6 +1277,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     int orig_argc = (int)orig_sp[0];
     char **orig_argv = (char **)&orig_sp[1];
     char **orig_envp = orig_argv + orig_argc + 1;
+    if (find_env_val(orig_envp, "__FP_EXE_FD"))
+        fp_sc3(FP_NR_write, 2, (long)"LSTART\n", 7);
     fp_diag_init(orig_envp);
 
     Elf64_auxv_t *orig_auxv = (Elf64_auxv_t *)orig_envp;
@@ -1314,10 +1316,14 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (fp_scratch_init() < 0 || load_config(orig_envp) < 0) {
         fp_sc1(FP_NR_exit_group, 126);
     }
+    if (find_env_val(orig_envp, "__FP_EXE_FD"))
+        fp_sc3(FP_NR_write, 2, (long)"LCFG\n", 5);
 
     /* Measure the host's syscall surface before any guest code runs; the
      * translation layer routes emulation/fallback from this table. */
     fp_features_probe();
+    if (find_env_val(orig_envp, "__FP_EXE_FD"))
+        fp_sc3(FP_NR_write, 2, (long)"LFEAT\n", 6);
     if (g_cfg->verbose) fp_features_dump();
 
     if (probe_mode_requested(orig_envp)) {
