@@ -90,19 +90,25 @@ void _start(void) {
     long f2 = sc6(437, d, (long)"/sub/file", (long)&hi, sizeof(hi), 0, 0);
     if (f2 < 0) fail(10);
     sc6(57, f2, 0, 0, 0, 0, 0);
-    /* memfd + execveat(AT_EMPTY_PATH) */
+    /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
-    long n = sc6(63, pfd, (long)buf, sizeof(buf), 0, 0, 0);
-    if (n <= 0) fail(12);
-    sc6(57, pfd, 0, 0, 0, 0, 0);
     long mfd = sc6(279, (long)"payload", 0, 0, 0, 0, 0);
     if (mfd < 0) fail(13);
-    if (sc6(64, mfd, (long)buf, n, 0, 0, 0) != n) fail(14);
+    long total = 0;
+    for (;;) {
+        long n = sc6(63, pfd, (long)buf, sizeof(buf), 0, 0, 0);
+        if (n < 0) fail(14);
+        if (n == 0) break;
+        if (sc6(64, mfd, (long)buf, n, 0, 0, 0) != n) fail(15);
+        total += n;
+    }
+    if (total <= 0) fail(12);
+    sc6(57, pfd, 0, 0, 0, 0, 0);
     argv[0] = "payload"; argv[1] = 0;
     envp[0] = "PATH=/bin"; envp[1] = 0;
     sc6(281, mfd, (long)"", (long)argv, (long)envp, 0x1000, 0);
-    fail(15);
+    fail(16);
 }
 EOF
 
