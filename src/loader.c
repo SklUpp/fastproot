@@ -640,6 +640,10 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         }
         if (fp_detranslate_path(s->scratch, s->guest2) < 0)
             fp_strcpy(s->guest2, s->scratch);
+        char dbg[256];
+        fp_snprintf(dbg, sizeof(dbg), "dirfd=%d host=%s guest=%s dup=%d",
+                    dirfd, s->scratch, s->guest2, exec_fd);
+        fp_diag_debug("exec-request", dbg);
         size_t glen = fp_strlen(s->guest2) + 1;
         if (glen >= arg_pool_sz) {
             if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
@@ -1399,8 +1403,14 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (map_rc < 0) {
         fp_exec_fail("cannot load guest binary", host_target, -map_rc);
     }
-    if (exec_fd >= 0)
+    if (exec_fd >= 0) {
+        char dbg[192];
+        fp_snprintf(dbg, sizeof(dbg), "entry=%lx bias=%lx end=%lx target=%s",
+                    (unsigned long)main_elf.entry, (unsigned long)main_elf.load_bias,
+                    (unsigned long)main_elf.end_va, host_target);
+        fp_diag_debug("exec-fd", dbg);
         fp_diag_debug("exec-fd", "mapped");
+    }
 
     uintptr_t entry_pc = main_elf.entry;
     uintptr_t interp_base = 0;
