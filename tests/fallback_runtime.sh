@@ -74,7 +74,7 @@ static void fail(long code) {
 #define O_CREAT 0100
 #define O_CLOEXEC 02000000
 #define O_PATH 010000000
-#define O_DIRECTORY 0200000
+#define O_DIRECTORY 040000
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_EMPTY_PATH 0x1000
 #define F_GETFD 1
@@ -257,6 +257,12 @@ void _start(void) {
     one("linkat_fallback_stat", stat_path("/one_link", &lmode));
     one("linkat_fallback_regular",
         (lmode & 0170000) == 0100000 ? 1 : 0);
+    struct how hnl = { O_RDONLY | O_CLOEXEC | 0100000 /* O_NOFOLLOW */, 0, 0 };
+    long lf2 = sc6(437, AT_FDCWD, (long)"/one_link", (long)&hnl,
+                   sizeof(hnl), 0, 0);
+    one("openat2_l2s_nofollow", lf2 < 0 ? -1 : 0);
+    one("openat2_l2s_nofollow_read", lf2 < 0 ? -1 : read_byte(lf2));
+    if (lf2 >= 0) sc6(57, lf2, 0, 0, 0, 0, 0);
 
     one("close_range_reversed", sc6(436, 10, 9, 0, 0, 0, 0));
 
@@ -354,13 +360,27 @@ want "linkat_eperm_fallback=0"
 want "linkat_fallback_read=111"
 want "linkat_fallback_stat=0"
 want "linkat_fallback_regular=1"
+want "openat2_l2s_nofollow=0"
+want "openat2_l2s_nofollow_read=111"
 want "close_range_reversed=-22"
 want "close_range_many_prepare=0"
 want "close_range_many=0"
 want "close_range_many_left=0"
 
+out_no=$("$FP" --clean-env --no-svc-patch -0 --no-link2symlink \
+      -k 6.6.0-fastproot -r "$TD/root" /probe 2>"$TD/run-no-l2s.err") || {
+    cat "$TD/run-no-l2s.err" >&2
+    echo "fallback_runtime: no-link2symlink probe failed" >&2
+    exit 1
+}
+printf '%s\n' "$out_no" | grep -qx 'linkat_eperm_fallback=-1' || {
+    echo "fallback_runtime: expected EPERM without link2symlink fallback" >&2
+    fail=1
+}
+
 if [ "$fail" -ne 0 ]; then
     printf '%s\n' "$out" >&2
+    printf '%s\n' "$out_no" >&2
     exit 1
 fi
 echo "fallback_runtime: PASS (runtime ENOSYS fallbacks: openat2, renameat2, statx, access/chmod, close_range; EPERM: linkat/link2symlink)"
