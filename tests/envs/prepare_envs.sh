@@ -303,6 +303,13 @@ if [ "$DO_INSTALL" = 1 ]; then
         chmod -R u+rwX "$ENVROOT/$n" 2>/dev/null || true
         printf '== %s: installing tools\n' "$n"
         install_tools "$n" || { echo "package install failed for $n" >&2; status=1; }
+        # Package scriptlets can change the mode of guest "/" (for example an
+        # update of the filesystem package).  The host-side fixture builder
+        # still needs owner write access to create /work, so restore it.
+        chmod u+rwx "$ENVROOT/$n" 2>/dev/null || true
+        if [ ! -w "$ENVROOT/$n" ]; then
+            echo "warning: $n root is not writable after provisioning: $(ls -ld "$ENVROOT/$n" 2>&1)" >&2
+        fi
     done
 fi
 
