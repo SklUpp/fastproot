@@ -2638,7 +2638,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
         long r = fp_sc3(nr, a0, a1, a2);
         if (installing) {
-            if (r == 0)
+            /* A successful filter install returns 0, or a listener fd with
+             * SECCOMP_FILTER_FLAG_NEW_LISTENER; only negative is failure. */
+            if (r >= 0)
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
             __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
         }

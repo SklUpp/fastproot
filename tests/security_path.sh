@@ -491,7 +491,10 @@ void start_c(long argc, char **argv, char **envp) {
         { 0x06, 0, 0, 0x7fff0000U }, /* RET ALLOW */
     };
     struct s_fprog prog = { 4, ins };
-    sc(SYS_seccomp, 1, 0, (long)&prog, 0, 0);
+    /* Prefer NEW_LISTENER (success returns a listener fd, not 0) so the
+     * positive-return install state is exercised where the kernel supports it. */
+    if (sc(SYS_seccomp, 1, 8, (long)&prog, 0, 0) < 0)
+        sc(SYS_seccomp, 1, 0, (long)&prog, 0, 0);
     char *nargv[3] = { argv[0], (char *)"after", 0 };
     sc(SYS_execve, (long)argv[0], (long)nargv, (long)envp, 0, 0);
     sc(SYS_exit_group, 99, 0, 0, 0, 0);
