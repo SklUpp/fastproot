@@ -218,6 +218,8 @@ jobs:
           EOF
           dpkg-deb --root-owner-group --build "$DEB_TERMUX" \
               "dist/fastproot_${FP_VERSION}_aarch64.deb"
+          cp "dist/fastproot_${FP_VERSION}_arm64.deb" dist/fastproot_arm64.deb
+          cp "dist/fastproot_${FP_VERSION}_aarch64.deb" dist/fastproot_aarch64.deb
 
           mkdir -p dist/jnilibs/arm64-v8a dist/jnilibs/kotlin
           cp bin/jnilibs/arm64-v8a/*.so dist/jnilibs/arm64-v8a/
@@ -229,6 +231,8 @@ jobs:
           sha256sum fastproot-linux-arm64.tar.gz \
                       fastproot-termux-arm64.tar.gz \
                       fastproot-android-jnilibs-arm64-v8a.zip \
+                      fastproot_arm64.deb \
+                      fastproot_aarch64.deb \
                       "fastproot_${FP_VERSION}_arm64.deb" \
                       "fastproot_${FP_VERSION}_aarch64.deb" > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -275,8 +279,7 @@ jobs:
             dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
-            dist/fastproot_*_arm64.deb
-            dist/fastproot_*_aarch64.deb
+            dist/fastproot*.deb
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
 
@@ -320,13 +323,15 @@ jobs:
           test -f "$RUNNER_TEMP/jni/kotlin/Fastproot.kt"
 
           mkdir -p "$RUNNER_TEMP/deb-linux" "$RUNNER_TEMP/deb-termux"
-          for deb in "$RUNNER_TEMP"/artifact/fastproot_*_arm64.deb; do
+          test -f "$RUNNER_TEMP/artifact/fastproot_arm64.deb"
+          test -f "$RUNNER_TEMP/artifact/fastproot_aarch64.deb"
+          for deb in "$RUNNER_TEMP"/artifact/fastproot*_arm64.deb; do
             test -f "$deb"
             test "$(dpkg-deb -f "$deb" Package)" = fastproot
             test "$(dpkg-deb -f "$deb" Architecture)" = arm64
             dpkg-deb -x "$deb" "$RUNNER_TEMP/deb-linux"
           done
-          for deb in "$RUNNER_TEMP"/artifact/fastproot_*_aarch64.deb; do
+          for deb in "$RUNNER_TEMP"/artifact/fastproot*_aarch64.deb; do
             test -f "$deb"
             test "$(dpkg-deb -f "$deb" Package)" = fastproot
             test "$(dpkg-deb -f "$deb" Architecture)" = aarch64

@@ -10,38 +10,61 @@
 
 Готовые артефакты публикуются в [GitHub Releases](https://github.com/SklUpp/fastproot/releases/latest) после пуша тега `v*`; контрольные суммы — в `SHA256SUMS.txt`.
 
+`dpkg -i` и `apt install` устанавливают уже скачанный локальный файл и не
+загружают его с GitHub. Команды ниже скачивают последний релиз через
+`releases/latest/download/...`; для конкретной версии замените `latest` на тег
+(например, `v0.1.0`).
+
 | Артефакт | Назначение |
 |---|---|
-| `fastproot_<version>_arm64.deb` | Debian/Ubuntu/Linux `arm64`: `/usr/bin/fastproot`, `/usr/libexec/fastproot/`, man-страница, bash completion |
+| `fastproot_arm64.deb` / `fastproot_<version>_arm64.deb` | Debian/Ubuntu/Linux `arm64`: `/usr/bin/fastproot`, `/usr/libexec/fastproot/`, man-страница, bash completion |
 | `fastproot-linux-arm64.tar.gz` | Linux/glibc без пакетного менеджера |
-| `fastproot_<version>_aarch64.deb` | Termux: установка в `$PREFIX` через `dpkg -i` |
+| `fastproot_aarch64.deb` / `fastproot_<version>_aarch64.deb` | Termux: установка в `$PREFIX` через `dpkg -i` |
 | `fastproot-termux-arm64.tar.gz` | Termux без `dpkg` |
 | `fastproot-android-jnilibs-arm64-v8a.zip` | Интеграция в APK: `.so` для `jniLibs/arm64-v8a/` и `kotlin/Fastproot.kt` |
 
 ### Debian / Ubuntu `arm64`
 
+Нужны хост `aarch64` с glibc, `curl`, `apt` и `sudo`. Пакет не содержит rootfs:
+его нужно подготовить отдельно.
+
 ```sh
-sudo dpkg -i fastproot_<version>_arm64.deb
+BASE=https://github.com/SklUpp/fastproot/releases/latest/download
+curl -fLO "$BASE/fastproot_arm64.deb"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep " fastproot_arm64.deb\$" SHA256SUMS.txt | sha256sum -c -
+sudo apt install ./fastproot_arm64.deb
 fastproot --doctor -r /path/to/rootfs
 ```
 
 Без пакета:
 
 ```sh
+BASE=https://github.com/SklUpp/fastproot/releases/latest/download
+curl -fLO "$BASE/fastproot-linux-arm64.tar.gz"
 tar -xzf fastproot-linux-arm64.tar.gz
 ./fastproot-linux-arm64/bin/fastproot --probe
 ```
 
 ### Termux
 
+Нужны Android `aarch64` и Termux; root/sudo не требуются, rootfs в пакет не
+входит. Если `curl` не установлен: `pkg install curl`.
+
 ```sh
-dpkg -i fastproot_<version>_aarch64.deb
+BASE=https://github.com/SklUpp/fastproot/releases/latest/download
+curl -fLO "$BASE/fastproot_aarch64.deb"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep " fastproot_aarch64.deb\$" SHA256SUMS.txt | sha256sum -c -
+dpkg -i ./fastproot_aarch64.deb
 fastproot --probe
 ```
 
 Без пакета:
 
 ```sh
+BASE=https://github.com/SklUpp/fastproot/releases/latest/download
+curl -fLO "$BASE/fastproot-termux-arm64.tar.gz"
 mkdir -p "$PREFIX/opt"
 tar -C "$PREFIX/opt" -xzf fastproot-termux-arm64.tar.gz
 ln -sf "$PREFIX/opt/fastproot-termux-arm64/bin/fastproot" "$PREFIX/bin/fastproot"
@@ -52,7 +75,8 @@ ln -sf "$PREFIX/opt/fastproot-termux-arm64/bin/fastproot" "$PREFIX/bin/fastproot
 Распакуйте `fastproot-android-jnilibs-arm64-v8a.zip`: `.so` из `arm64-v8a/`
 положите в `jniLibs/arm64-v8a/`, `kotlin/Fastproot.kt` — в исходники приложения.
 Нужны `targetSdk = 28`, `extractNativeLibs = true` (или
-`jniLibs.useLegacyPackaging = true`); для сценариев без Termux проверьте
+`jniLibs.useLegacyPackaging = true`); zip не содержит APK и rootfs — rootfs
+приложение должно подготовить само. Для сценариев без Termux проверьте
 `--probe` и путь к `fastproot-loader` через `nativeLibraryDir`. Готовая обёртка
 `probe()`/`collectDns()`/`buildCommand()` и ограничения упаковки описаны в
 [`ARCHITECTURE.md`](./ARCHITECTURE.md).
@@ -101,17 +125,21 @@ fastproot --clean-env -r /path/to/rootfs -b "$PWD:/work" -w /work /bin/sh
 
 ### Rootfs lifecycle
 
-Нужен готовый rootfs? `scripts/fp-rootfs` устанавливает дистрибутивы и
-управляет ими:
+Нужен готовый rootfs? В клоне репозитория есть `scripts/fp-rootfs` — он
+устанавливает дистрибутивы и управляет ими (в релизные пакеты скрипт не
+входит):
 
 ```sh
+git clone https://github.com/SklUpp/fastproot.git
+cd fastproot
 scripts/fp-rootfs list
 scripts/fp-rootfs install debian
 scripts/fp-rootfs login debian
 scripts/fp-rootfs doctor debian
 ```
 
-Он хранит rootfs в `$FP_ROOTFS_DIR`; команды, профили и резервное копирование —
+Можно также указать любой свой распакованный rootfs через `-r PATH`. Скрипт
+хранит rootfs в `$FP_ROOTFS_DIR`; команды, профили и резервное копирование —
 в [docs/how-to/rootfs-lifecycle.md](./docs/how-to/rootfs-lifecycle.md).
 
 ## Что важно знать
