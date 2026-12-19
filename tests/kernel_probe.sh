@@ -72,7 +72,7 @@ else
 fi
 
 PROBES="uname auxv openat2 statx faccessat2 fchmodat2 clone3 futex_waitv rseq \
-memfd_create pidfd_open io_uring_setup landlock map_shadow_stack \
+memfd_create memfd_exec pidfd_open io_uring_setup landlock map_shadow_stack \
 netlink_audit_socket proc_uptime dev_shm hardlink otmpfile odirect"
 
 build_probe() { # $1 = 1 for --no-build

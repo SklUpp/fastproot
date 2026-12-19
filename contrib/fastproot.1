@@ -31,6 +31,10 @@ Override the guest \fBuname \-r\fR.
 .TP
 .BR \-L ", " \-\-link2symlink
 Emulate hard links with symlinks when the host returns EACCES/EPERM.
+This adaptive fallback is enabled by default.
+.TP
+.B \-\-no\-link2symlink
+Require real hard links; disable the symlink fallback.
 .TP
 .B \-\-umask=MODE
 Set the guest umask.

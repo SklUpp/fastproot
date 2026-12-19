@@ -122,6 +122,7 @@ has '"loader":"'
 has '"preload":"'
 has '"gate_ok":'
 has '"seccomp_ok":'
+has '"link2symlink":1'
 printf '%s\n' "$out" |
     grep -Eq '"tiers":\{"bpf":[01],"preload":[01],"svc":[01]\}' ||
     fail "malformed tiers object: $out"
@@ -131,6 +132,12 @@ printf '%s\n' "$out" |
 printf '%s\n' "$out" |
     grep -Eq '"cache":\{"hits":[0-9]+,"misses":[0-9]+,"evictions":[0-9]+,"files":[0-9]+,"limit":[1-9][0-9]*\}' ||
     fail "malformed svc cache metrics: $out"
+out_nol2s=$("$FP" --probe --no-link2symlink 2>"$TD/probe-nol2s.err") ||
+    fail "probe --no-link2symlink rc=$?: $(cat "$TD/probe-nol2s.err")"
+case $out_nol2s in
+*'"link2symlink":0'*) ;;
+*) fail "--no-link2symlink not reflected in probe JSON: $out_nol2s" ;;
+esac
 
 feats=${out#*\"features\":\"}
 feats=${feats%%\"*}

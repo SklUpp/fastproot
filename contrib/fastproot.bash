@@ -4,7 +4,7 @@ _fastproot() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     opts="-r --rootfs= -b --bind= -w --pwd= -0 --root-id -i --change-id=
-          -k --kernel-release= -L --link2symlink --umask= --clean-env
+          -k --kernel-release= -L --link2symlink --no-link2symlink --umask= --clean-env
           --fake-proc-stat= --diag= --distro= --loader= --preload=
           --no-svc-patch --no-preload --no-android-compat --probe --version
           -v --verbose -h --help"

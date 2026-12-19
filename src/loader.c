@@ -765,33 +765,52 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     if ((flags & FP_AT_EMPTY_PATH) && (!user_path || user_path[0] == '\0')) {
         char fdlink[48];
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
-        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
-                        (long)s->scratch, FP_PATH_MAX - 1);
-        if (n < 0) { fp_scratch_release(s); return n; }
-        s->scratch[n] = '\0';
         unsigned char magic[4];
         long mn = fp_sc4(FP_NR_pread64, dirfd, (long)magic, 4, 0);
-        if (mn == 4 && magic[0] == 0x7f && magic[1] == 'E' &&
-            magic[2] == 'L' && magic[3] == 'F') {
-            long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
-            if (dup >= 0) {
-                exec_fd = (int)dup;
-                fd_elf = 1;
+        int is_elf = (mn == 4 && magic[0] == 0x7f && magic[1] == 'E' &&
+                      magic[2] == 'L' && magic[3] == 'F');
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                        (long)s->scratch, FP_PATH_MAX - 1);
+        if (n >= 0) {
+            s->scratch[n] = '\0';
+            if (is_elf) {
+                long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
+                if (dup >= 0) {
+                    exec_fd = (int)dup;
+                    fd_elf = 1;
+                }
             }
-        }
-        if (fp_detranslate_path(s->scratch, s->guest2) < 0)
-            fp_strcpy(s->guest2, s->scratch);
-        size_t glen = fp_strlen(s->guest2) + 1;
-        if (glen >= arg_pool_sz) {
-            if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
+            if (fp_detranslate_path(s->scratch, s->guest2) < 0)
+                fp_strcpy(s->guest2, s->scratch);
+            if (!fd_elf) {
+                size_t glen = fp_strlen(s->guest2) + 1;
+                if (glen >= arg_pool_sz) {
+                    fp_scratch_release(s);
+                    return -FP_ENAMETOOLONG;
+                }
+                fp_memcpy(s->stack_pad, s->guest2, glen);
+                user_path = s->stack_pad;
+                arg_pool = s->stack_pad + glen;
+                arg_pool_sz -= glen;
+                dirfd = FP_AT_FDCWD;
+            }
+        } else if (is_elf) {
+            /* Some kernels/storages refuse /proc/self/fd readlink even for a
+             * valid anonymous memfd.  Executing the ELF straight from the fd
+             * keeps fexecve()/execveat(AT_EMPTY_PATH) working; the guest path
+             * spelling is only diagnostic here. */
+            long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
+            if (dup < 0) {
+                fp_scratch_release(s);
+                return dup;
+            }
+            exec_fd = (int)dup;
+            fd_elf = 1;
+            fp_snprintf(s->guest2, FP_PATH_MAX, "/proc/self/fd/%d", dirfd);
+        } else {
             fp_scratch_release(s);
-            return -FP_ENAMETOOLONG;
+            return n;
         }
-        fp_memcpy(s->stack_pad, s->guest2, glen);
-        user_path = s->stack_pad;
-        arg_pool = s->stack_pad + glen;
-        arg_pool_sz -= glen;
-        dirfd = FP_AT_FDCWD;
     }
 
     char *shebang_prefix[16];

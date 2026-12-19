@@ -8,7 +8,10 @@
  */
 typedef unsigned long u64;
 typedef long i64;
+typedef unsigned short u16;
+typedef unsigned int u32;
 
+#define SYS_fcntl         25
 #define SYS_openat        56
 #define SYS_close         57
 #define SYS_read          63
@@ -18,6 +21,9 @@ typedef long i64;
 #define SYS_linkat        37
 #define SYS_unlinkat      35
 #define SYS_mkdirat       34
+#define SYS_clone         220
+#define SYS_wait4         260
+#define SYS_execveat      281
 #define SYS_memfd_create  279
 #define SYS_statx         291
 #define SYS_rseq          293
@@ -225,6 +231,86 @@ static void probe_memfd(void) {
     if (r >= 0) { report("memfd_create", 0); sc1(SYS_close, r); }
     else report("memfd_create", r);
 }
+static void put16(unsigned char *p, u16 v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+}
+static void put32(unsigned char *p, u32 v) {
+    for (int i = 0; i < 4; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+static void put64(unsigned char *p, u64 v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+static void probe_memfd_exec(void) {
+    /* A minimal static AArch64 ELF: _start runs exit_group(0).  It lives in a
+     * sealed memfd and is executed via execveat(fd, "", ..., AT_EMPTY_PATH), so
+     * this measures the real fexecve()/memfd path rather than just memfd_create.
+     * errno is carried out through the child's exit code (100 + errno). */
+    unsigned char elf[0x140];
+    for (int i = 0; i < (int)sizeof(elf); i++) elf[i] = 0;
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; /* ELFCLASS64 */ elf[5] = 1; /* LSB */ elf[6] = 1;
+    put16(elf + 16, 2);       /* ET_EXEC */
+    put16(elf + 18, 183);     /* EM_AARCH64 */
+    put32(elf + 20, 1);
+    put64(elf + 24, 0x400100); /* e_entry */
+    put64(elf + 32, 64);       /* e_phoff */
+    put16(elf + 52, 64);       /* e_ehsize */
+    put16(elf + 54, 56);       /* e_phentsize */
+    put16(elf + 56, 1);        /* e_phnum */
+    put32(elf + 64, 1);        /* PT_LOAD */
+    put32(elf + 68, 5);        /* PF_R | PF_X */
+    put64(elf + 72, 0);        /* p_offset */
+    put64(elf + 80, 0x400000); /* p_vaddr */
+    put64(elf + 88, 0x400000); /* p_paddr */
+    put64(elf + 96, 0x110);    /* p_filesz */
+    put64(elf + 104, 0x110);   /* p_memsz */
+    put64(elf + 112, 0x1000);  /* p_align */
+    /* movz x8,#94; movz x0,#0; svc #0; b . */
+    put32(elf + 0x100, 0xD2800BC8U);
+    put32(elf + 0x104, 0xD2800000U);
+    put32(elf + 0x108, 0xD4000001U);
+    put32(elf + 0x10c, 0x14000000U);
+
+    long mfd = sc2(SYS_memfd_create, (long)"fp_exec", 0x0003 /* CLOEXEC|ALLOW_SEALING */);
+    if (mfd < 0) { report("memfd_exec", mfd); return; }
+    long wrote = sc3(SYS_write, mfd, (long)elf, (long)sizeof(elf));
+    if (wrote != (long)sizeof(elf)) {
+        report("memfd_exec", wrote < 0 ? wrote : -5);
+        sc1(SYS_close, mfd);
+        return;
+    }
+    (void)sc3(SYS_fcntl, mfd, 1033 /* F_ADD_SEALS */, 0x000f /* SEAL */);
+    long pid = sc2(SYS_clone, 17 /* SIGCHLD */, 0);
+    if (pid == 0) {
+        static char *av[2] = { (char *)"fp_exec", 0 };
+        static char *ev[1] = { 0 };
+        long r = sc5(SYS_execveat, mfd, (long)"", (long)av, (long)ev, AT_EMPTY_PATH);
+        long code = (r < 0 && -r < 100) ? 100 - r : 199;
+        sc1(94 /* exit_group */, code);
+        for (;;) {}
+    }
+    if (pid < 0) {
+        report("memfd_exec", pid);
+        sc1(SYS_close, mfd);
+        return;
+    }
+    int status = 0;
+    long wr = sc4(SYS_wait4, pid, (long)&status, 0, 0);
+    sc1(SYS_close, mfd);
+    if (wr < 0) { report("memfd_exec", wr); return; }
+    if ((status & 0x7f) == 0) {
+        int code = (status >> 8) & 0xff;
+        if (code == 0) report("memfd_exec", 0);
+        else if (code >= 100 && code < 200) {
+            ps("memfd_exec errno="); pn((u64)(code - 100)); pnl();
+        } else {
+            ps("memfd_exec status="); pn((u64)code); pnl();
+        }
+    } else {
+        ps("memfd_exec signal="); pn((u64)(status & 0x7f)); pnl();
+    }
+}
+
 static void probe_pidfd(void) {
     long r = sc2(SYS_pidfd_open, sc1(SYS_getpid, 0), 0);
     if (r >= 0) { report("pidfd_open", 0); sc1(SYS_close, r); }
@@ -333,6 +419,7 @@ __attribute__((noreturn)) void probe_start(u64 *sp) {
     if (all || !cmp(which, "futex_waitv")) probe_futex_waitv();
     if (all || !cmp(which, "rseq")) probe_rseq();
     if (all || !cmp(which, "memfd_create")) probe_memfd();
+    if (all || !cmp(which, "memfd_exec")) probe_memfd_exec();
     if (all || !cmp(which, "pidfd_open")) probe_pidfd();
     if (all || !cmp(which, "io_uring_setup")) probe_io_uring();
     if (all || !cmp(which, "landlock")) probe_landlock();

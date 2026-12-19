@@ -28,6 +28,7 @@ data class ProbeResult(
     val gateOk: Boolean,
     val seccompOk: Boolean,
     val rawJson: String,
+    val link2symlink: Boolean = true,
 )
 
 /** Runs `fastproot --probe` and parses its JSON preflight report. */
@@ -55,6 +56,7 @@ fun probe(context: Context): ProbeResult {
             gateOk = json.optBoolean("gate_ok"),
             seccompOk = json.optBoolean("seccomp_ok"),
             rawJson = raw,
+            link2symlink = json.optBoolean("link2symlink", true),
         )
     }.getOrElse {
         ProbeResult(false, "unknown", 0, "", "", false, false, raw)
@@ -78,14 +80,15 @@ fun collectDns(context: Context): List<String> {
 
 /**
  * Builds a fully configured [ProcessBuilder] for the guest command [argv].
- * Defaults: no fake root, no link2symlink, umask 022, `/` as cwd.
+ * Defaults: no fake root, adaptive link2symlink (fallback enabled, same as
+ * fastproot's default), umask 022, `/` as cwd.
  */
 fun buildCommand(
     context: Context,
     rootfsDir: File,
     argv: List<String> = listOf("/bin/sh"),
     fakeRoot: Boolean = false,
-    link2symlink: Boolean = false,
+    link2symlink: Boolean = true,
     kernelRelease: String? = null,
     umask: String? = "022",
     cleanEnv: Boolean = false,
@@ -95,7 +98,7 @@ fun buildCommand(
 ): ProcessBuilder {
     val cmd = mutableListOf(binaryPath(context).absolutePath)
     if (fakeRoot) cmd += "-0"
-    if (link2symlink) cmd += "-L"
+    if (link2symlink) cmd += "-L" else cmd += "--no-link2symlink"
     if (kernelRelease != null) cmd += listOf("-k", kernelRelease)
     if (umask != null) cmd += "--umask=$umask"
     if (cleanEnv) cmd += "--clean-env"

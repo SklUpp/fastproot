@@ -3506,7 +3506,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             if (!__atomic_exchange_n(&hinted, 1, __ATOMIC_RELAXED)) {
                 static const char hint[] =
                     "fastproot: warning: hardlink failed with EACCES/EPERM on this "
-                    "filesystem; use -L/--link2symlink to emulate hardlinks\n";
+                    "filesystem; hardlink emulation is disabled (--no-link2symlink); "
+                    "re-enable with -L/--link2symlink\n";
                 fp_sc3(FP_NR_write, 2, (long)hint, sizeof(hint) - 1);
             }
         }

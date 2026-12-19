@@ -611,6 +611,8 @@ static int doctor_report(FpConfig *cfg) {
                 cfg->android_compat ? "enabled" : "disabled", &fail);
     doctor_item("fake-proc-stat", 1,
                 cfg->fake_proc_stat ? "enabled" : "disabled", &fail);
+    doctor_item("link2symlink", 1,
+                cfg->link2symlink ? "auto (fallback enabled)" : "disabled", &fail);
     if (feat_ok) printf("features: %s\n", feats);
     printf("result: %s\n", fail ? "FAIL" : "ok");
     return fail ? 1 : 0;
@@ -1269,7 +1271,8 @@ static void usage(FILE *out) {
         "  -0, --root-id              Emulate uid/gid 0\n"
         "  -i, --change-id=UID[:GID]  Emulate uid/gid (gid defaults to uid)\n"
         "  -k, --kernel-release=REL   Emulate uname -r\n"
-        "  -L, --link2symlink         Emulate hardlinks via symlinks on EACCES/EPERM\n"
+        "  -L, --link2symlink         Emulate hardlinks via symlinks on EACCES/EPERM (default)\n"
+        "      --no-link2symlink      Require real hardlinks; disable symlink emulation\n"
         "      --umask=MODE           Set guest initial umask (octal, e.g. 022)\n"
         "\nEnvironment and compatibility:\n"
         "      --clean-env            Start guest with a sanitized environment\n"
@@ -1293,7 +1296,8 @@ static void usage(FILE *out) {
         "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"
         "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
-        "                             gate_ok, seccomp_ok, tiers {bpf,preload,svc},\n"
+        "                             gate_ok, seccomp_ok, link2symlink,\n"
+        "                             tiers {bpf,preload,svc},\n"
         "                             features (loader-measured name=0/1 list)\n"
         "      --doctor               Human-readable rootfs/runtime preflight and exit\n"
         "  -v, --verbose              Verbose logging\n"
@@ -1311,6 +1315,7 @@ int main(int argc, char **argv) {
     cfg.trap_tag = FP_TRAP_TAG;
     cfg.svc_patch = 1;
     cfg.use_preload = 1;
+    cfg.link2symlink = 1;
     cfg.android_compat = 1;
     cfg.fake_proc_stat = 1;
     cfg.real_uid = (uint32_t)getuid();
@@ -1387,6 +1392,8 @@ int main(int argc, char **argv) {
             have_id = 1;
         } else if (strcmp(arg, "-L") == 0 || strcmp(arg, "--link2symlink") == 0) {
             cfg.link2symlink = 1;
+        } else if (strcmp(arg, "--no-link2symlink") == 0) {
+            cfg.link2symlink = 0;
         } else if (strcmp(arg, "--no-svc-patch") == 0) {
             cfg.svc_patch = 0;
         } else if (strcmp(arg, "--no-preload") == 0) {
@@ -1566,7 +1573,6 @@ int main(int argc, char **argv) {
             cfg.set_umask = 1;
             cfg.guest_umask = 022;
         }
-        cfg.link2symlink = 1;
         clean_env = 1;
         if (!have_pwd)
             snprintf(init_cwd, sizeof(init_cwd), "%s", "/root");
@@ -1645,7 +1651,8 @@ int main(int argc, char **argv) {
         }
         printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
                "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
-               "\"seccomp_ok\":%s,\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
+               "\"seccomp_ok\":%s,\"link2symlink\":%d,"
+               "\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
                "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},"
                "\"cache\":{\"hits\":%u,\"misses\":%u,\"evictions\":%u,"
                "\"files\":%u,\"limit\":%u},\"features\":\"%s\"}\n",
@@ -1656,6 +1663,7 @@ int main(int argc, char **argv) {
                cfg.preload_path,
                gate_ok ? "true" : "false",
                seccomp_ok ? "true" : "false",
+               cfg.link2symlink ? 1 : 0,
                cfg.preload_path[0] != '\0' ? 1 : 0,
                cfg.svc_patch ? 1 : 0,
                svc_nrs, cache_gen,

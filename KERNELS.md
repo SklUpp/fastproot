@@ -224,8 +224,10 @@ than a release CI gate.
   `cfg.shm_dir` (`fastproot.c:744-746`); measured `dev_shm ok` in guests.
 - Hard links in app-private storage: `EACCES` natively (measured with both the
   probe and `ln(1)` in `$HOME`), yet `hardlink ok` in both guests only because
-  `-L`/`link2symlink` emulates the link as a symlink. **Any guest run without
-  `-L` will see hard-link failures on this filesystem.**
+  adaptive `link2symlink` (enabled by default; `-L` forces the same policy)
+  emulates the link as a symlink when the host returns `EACCES`/`EPERM`.
+  **Guests run with `--no-link2symlink` will see hard-link failures on this
+  filesystem.**
 - `O_TMPFILE` works on app-private storage (open OK) but
   `linkat(AT_EMPTY_PATH)` returns `ENOENT` without `CAP_DAC_READ_SEARCH`
   (measured). The `/proc/self/fd/N` + `linkat(..., AT_SYMLINK_FOLLOW)`
@@ -298,6 +300,7 @@ clone3                   native rc=159 (SIGSYS(seccomp))
 futex_waitv              native rc=159 (SIGSYS(seccomp))
 rseq                     native rc=159 (SIGSYS(seccomp))
 memfd_create             native rc=0 memfd_create ok
+memfd_exec               native rc=0 memfd_exec errno=13
 pidfd_open               native rc=0 pidfd_open ok
 io_uring_setup           native rc=159 (SIGSYS(seccomp))
 landlock                 native rc=159 (SIGSYS(seccomp))
@@ -324,6 +327,7 @@ clone3                   debian-trixie rc=0 clone3 errno=38
 futex_waitv              debian-trixie rc=0 futex_waitv errno=38
 rseq                     debian-trixie rc=0 rseq errno=38
 memfd_create             debian-trixie rc=0 memfd_create ok
+memfd_exec               debian-trixie rc=0 memfd_exec ok
 pidfd_open               debian-trixie rc=0 pidfd_open ok
 io_uring_setup           debian-trixie rc=0 io_uring_setup errno=38
 landlock                 debian-trixie rc=0 landlock_create_ruleset errno=38
@@ -350,6 +354,7 @@ clone3                   alpine rc=0 clone3 errno=38
 futex_waitv              alpine rc=0 futex_waitv errno=38
 rseq                     alpine rc=0 rseq errno=38
 memfd_create             alpine rc=0 memfd_create ok
+memfd_exec               alpine rc=0 memfd_exec ok
 pidfd_open               alpine rc=0 pidfd_open ok
 io_uring_setup           alpine rc=0 io_uring_setup errno=38
 landlock                 alpine rc=0 landlock_create_ruleset errno=38
@@ -364,8 +369,12 @@ odirect                  alpine rc=0 odirect ok
 ```
 
 Native `hardlink errno=13` reproduces with plain `ln` in `$HOME`, so it is a
-platform restriction, not a probe bug. Guest `hardlink ok` is the `-L`
-link2symlink fallback. `proc_uptime errno=13` is SELinux on this build.
+platform restriction, not a probe bug. Guest `hardlink ok` is the adaptive
+`link2symlink` fallback (default on). Native `memfd_exec errno=13` is the app
+storage/SELinux policy on this device; guest `memfd_exec ok` comes from the
+loader's fd-first `execveat(AT_EMPTY_PATH)` path, which does not depend on
+`/proc/self/fd` readlink for an ELF descriptor. `proc_uptime errno=13` is
+SELinux on this build.
 Guest `fchmodat2 errno=2` is the expected non-mutating wired result: the probe
 chmods a nonexistent name under the guest temp dir (ENOENT), never `/`.
 
@@ -410,16 +419,18 @@ Android: [16 KB page sizes (AOSP)](https://source.android.com/docs/core/architec
 
 ## 9. Prioritized adaptation checklist
 
-**Status (2026-12-09):** items 1–7 and 9 are implemented. The loader now has a
-copy-based map for segments that share a kernel page, `svc_patch` restores the
-per-page union protection, all binaries link with `max-page-size=16384`, CI
-checks every `PT_LOAD p_align`, `MAP_FIXED_NOREPLACE` is verified by address,
-and the introspection syscalls are explicitly fail-closed. Item 8 (altstack
-threshold) is intentionally **not** changed: scaling the bound to the page size
-would classify 32 KiB altstacks on a 16 KiB kernel as tight and change signal
-interruptibility and `CLONE_VM|CLONE_VFORK` semantics. Item 10 (auto `-L`) and
-item 12 (`memfd` + `execveat` probe) remain backlog. Item 11 is a runtime
-policy, documented in `KERNELS.md` §6.3.
+**Status (2026-12-19):** items 1–7 and 9–10 are implemented, and item 12 has a
+probe plus fd-first exec fallback. The loader now has a copy-based map for
+segments that share a kernel page, `svc_patch` restores the per-page union
+protection, all binaries link with `max-page-size=16384`, CI checks every
+`PT_LOAD p_align`, `MAP_FIXED_NOREPLACE` is verified by address, and the
+introspection syscalls are explicitly fail-closed. `link2symlink` is an
+adaptive default (real `linkat` first; fallback only on `EACCES`/`EPERM`;
+`--no-link2symlink` opts out). Item 8 (altstack threshold) is intentionally
+**not** changed: scaling the bound to the page size would classify 32 KiB
+altstacks on a 16 KiB kernel as tight and change signal interruptibility and
+`CLONE_VM|CLONE_VFORK` semantics. Item 11 is a runtime policy, documented in
+`KERNELS.md` §6.3.
 
 1. **16 KiB ELF overlap in the loader** (`src/loader.c:610-627`).
    Symptom: 16 KiB kernel, guest ELF with `p_align < 0x4000` whose `PT_LOAD`s
@@ -492,24 +503,33 @@ policy, documented in `KERNELS.md` §6.3.
     both guests, and confirm real `/proc` values pass through on devices that
     allow them.
 
-10. **Storage-policy defaults** (docs/CLI, not kernel code). Hard links fail on
-    app-private storage and on FUSE `/sdcard`; `O_TMPFILE` fails on FUSE. Keep
-    recommending `-L`; optionally auto-enable `link2symlink` when the bind
-    target resolves to a FUSE mount. `O_TMPFILE` callers must fall back to
-    named temp files. Risk: low. Test: guest `ln` and `mktemp --tmpdir` on a
-    `/sdcard` bind with and without `-L`.
+10. **Storage-policy defaults** — **implemented (2026-12-19).** Hard links fail
+    on app-private storage and on FUSE `/sdcard`; `O_TMPFILE` fails on FUSE.
+    `link2symlink` is now an adaptive default: `linkat` is attempted natively
+    first and only `EACCES`/`EPERM` falls back to the hidden symlink encoding;
+    `--no-link2symlink` restores strict native-only behavior. `O_TMPFILE`
+    callers must still fall back to named temp files. Risk: low. Test: guest
+    `ln` and `mktemp --tmpdir` on a `/sdcard` bind with and without
+    `--no-link2symlink`.
 
 11. **Phantom process killer** (runtime, outside the binary). Guest fan-out
     above 32 app children is killed with signal 9 on Android 12+. No code fix;
     document the `adb` opt-out and keep build parallelism modest. Test: spawn
     40 guest `sleep`s and observe signal 9.
 
-12. **memfd_create + execveat** (device-specific, already known). The probe
-    does not cover it; on this device `execveat(memfd)` returns `ENOENT`, so
-    `memfd`-based exec paths must fall back to a temp file. Add a probe case in
-    the next round and, if needed, an exec fallback. Risk: medium for tools that
-    use `memfd` + `fexecve`. Test: probe `memfd_create` + `F_ADD_SEALS` +
-    `execveat(AT_EMPTY_PATH)` and record the errno on each target device.
+12. **memfd_create + execveat** — **probe + fallback implemented (2026-12-19).**
+    `tests/envs/kernel_probe.c` now creates a sealed memfd containing a minimal
+    static AArch64 ELF, forks, and executes it with `execveat(AT_EMPTY_PATH)`;
+    the child exit code carries `100 + errno` on failure. Measured on the
+    reference device: native `memfd_exec errno=13`, guests `memfd_exec ok`.
+    `execveat(AT_EMPTY_PATH)` for an ELF descriptor no longer requires
+    `/proc/self/fd/<N>` `readlinkat` success: the loader duplicates the
+    descriptor and maps the ELF from the fd (falling back to path resolution
+    only for non-ELF descriptors or readable regular files). Risk: low for
+    existing `fexecve` users; non-ELF/script fd payloads still use the
+    pathname fallback. Test: probe `memfd_create` + `F_ADD_SEALS` +
+    `execveat(AT_EMPTY_PATH)` on each target device, plus
+    `tests/compat_matrix.sh`.
 
 ## Android seccomp policy matrix (API level)
 
