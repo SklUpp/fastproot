@@ -1,41 +1,41 @@
 # Документация fastproot
 
-Карта документации по [Diátaxis](https://diataxis.fr/): tutorial, how-to,
-reference, explanation. Один документ может закрывать два квадранта; в таблице
-указан основной.
+Короткая карта документов. Структура следует [Diátaxis](https://diataxis.fr/):
+tutorial, how-to, reference, explanation; формулировки — в духе
+[Google developer documentation style guide](https://developers.google.com/style/)
+(короткие предложения, активный залог, один канонический источник).
 
 ## Карта
 
-| Документ | Квадрант | О чём |
+| Документ | Тип | О чём |
 |---|---|---|
-| [`README.md`](../README.md) | Tutorial + index | зачем нужен fastproot, быстрый старт, границы, диагностика и навигация |
-| [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Explanation | arc42-описание: топология, три уровня перехвата, path engine, ограничения, производительность, указатель на ADR, глоссарий |
+| [`README.md`](../README.md) | Tutorial + индекс | установка релизов, быстрый старт, границы, диагностика, ссылки |
+| [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Explanation | назначение, топология, три уровня перехвата, путь, компоненты, интеграция, производительность |
 | [`LIMITATIONS.md`](../LIMITATIONS.md) | Explanation | осознанные границы и обходные пути |
-| [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость с ядрами Android 4.14–6.12, страницы 4/16 KiB, seccomp/SELinux |
+| [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость Android/Linux 4.14–6.12, 4/16 KiB страницы, seccomp/SELinux |
+| [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | Reference | сторонние лицензии, происхождение идей и границы заимствования |
 | [`docs/STATE-MODEL.md`](STATE-MODEL.md) | Reference | контракты владения разделяемым состоянием загрузчика и trap-слоя |
 | [`docs/how-to/rootfs-lifecycle.md`](how-to/rootfs-lifecycle.md) | How-to | `scripts/fp-rootfs`: install, login, backup, restore, copy, sync, rename, ps/kill |
-| [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md) | How-to + reference | rootfs-образы, профили вызова и запуск тестовых матриц |
-| [`docs/explanation/ecosystem.md`](explanation/ecosystem.md) | Explanation | сравнение с PRoot/chroot-ng/uProot/termux-exec, происхождение идей и лицензии |
-| [`docs/adr/`](adr/) | Explanation | решения с контекстом, альтернативами и последствиями (ADR) |
-| [`docs/CONTRIBUTING.md`](CONTRIBUTING.md) | How-to | правила docs-as-code: языки, триггеры обновления, проверка, ревью |
+| [`docs/explanation/ecosystem.md`](explanation/ecosystem.md) | Explanation | сравнение с PRoot/chroot-ng/uProot/termux-exec/DroidDeck |
+| [`docs/adr/`](adr/) | Explanation | решения с контекстом, альтернативами и последствиями; процесс — [`adr/README.md`](adr/README.md) |
+| [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md) | How-to + reference | rootfs-образы, профили вызова, тестовые наборы |
+| [`docs/CONTRIBUTING.md`](CONTRIBUTING.md) | How-to | правила обновления и проверки документации |
+| [`.github/release-body.md`](../.github/release-body.md) | Reference | описание артефактов и установки на странице GitHub Release |
 
-## По задачам
+## С чего начать
 
-- **Первый запуск** → `README.md`, раздел «Быстрый старт».
-- **Выбрать флаги и переменные** → `fastproot --help`, `man fastproot`, [`contrib/fastproot.1`](../contrib/fastproot.1).
+- **Первый запуск** → [`README.md`](../README.md), разделы «Установка» и «Быстрый старт».
+- **Выбрать флаги** → `fastproot --help`, `man fastproot`, [`contrib/fastproot.1`](../contrib/fastproot.1).
 - **Установить или обслуживать rootfs** → [`how-to/rootfs-lifecycle.md`](how-to/rootfs-lifecycle.md).
-- **Запустить из Android-приложения** → `README.md`, раздел «Android-приложение»; [`contrib/android/Fastproot.kt`](../contrib/android/Fastproot.kt).
-- **Разобраться с ошибкой** → `README.md`, раздел «Диагностика»; [`LIMITATIONS.md`](../LIMITATIONS.md), [`KERNELS.md`](../KERNELS.md).
-- **Понять, почему так устроено, и что заимствовано** → [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`docs/explanation/ecosystem.md`](explanation/ecosystem.md), [`docs/adr/`](adr/).
+- **Запустить из Android-приложения** → [`README.md`](../README.md), раздел «Android-приложение».
+- **Разобраться с ошибкой** → [`README.md`](../README.md), раздел «Диагностика»; [`LIMITATIONS.md`](../LIMITATIONS.md), [`KERNELS.md`](../KERNELS.md).
+- **Понять, почему так устроено** → [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`docs/explanation/ecosystem.md`](explanation/ecosystem.md), [`docs/adr/`](adr/).
 - **Запустить или добавить тесты** → [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).
 
 ## Языковая политика
 
-- У каждого документа один канонический язык; смешанных версий нет.
-- Пользовательские документы (`README.md`, `ARCHITECTURE.md`, этот файл) — русский.
-- Инженерные контракты и решения (`LIMITATIONS.md`, `KERNELS.md`,
-  `STATE-MODEL.md`, `tests/ENVIRONMENTS.md`, `docs/adr/`) — английский.
-- Перевод — отдельный файл, который ссылается на канонический; канонический текст не дублируется и не расходится с переводом.
+- У каждого документа один канонический язык; переводы ссылаются на оригинал.
+- Пользовательские документы (`README.md`, `ARCHITECTURE.md`, `docs/README.md`) — русский; инженерные контракты и ADR — английский.
+- Не дублируйте длинные фрагменты: таблица лицензий живёт в [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md), контракты состояния — в [`STATE-MODEL.md`](STATE-MODEL.md), список ADR — в `ARCHITECTURE.md`.
 
-Проверка ссылок, ADR и соответствия man-страницы `contrib/fastproot.1` выводу
-`fastproot --help`: `scripts/docs-check.sh`.
+Проверка ссылок, ADR и соответствия опций `fastproot --help` man-странице: `make docs-check`.

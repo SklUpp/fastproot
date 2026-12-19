@@ -1,9 +1,11 @@
 # Rootfs lifecycle
 
-`scripts/fp-rootfs` is a thin UX layer over `fastproot -r`: catalog, install,
-login/run, backup/restore, reset, remove and doctor. Rootfs live in
-`$FP_ROOTFS_DIR` (default: `$PREFIX/var/lib/proot-distro/installed-rootfs`), so
-`proot-distro` guests and fastproot share the same directory.
+`scripts/fp-rootfs` — тонкая обвязка над `fastproot -r`: каталог, установка,
+запуск, backup/restore, reset, remove и doctor. Rootfs лежат в `$FP_ROOTFS_DIR`
+(по умолчанию `$PREFIX/var/lib/proot-distro/installed-rootfs`), поэтому
+`proot-distro` и fastproot видят одни и те же гостей.
+
+## Команды
 
 ```sh
 scripts/fp-rootfs list
@@ -14,56 +16,51 @@ scripts/fp-rootfs doctor debian
 scripts/fp-rootfs backup debian debian.tar.gz
 scripts/fp-rootfs restore debian debian.tar.gz
 scripts/fp-rootfs rename debian debian-test # destination must not exist; locks both names
-scripts/fp-rootfs copy ./config debian:/etc/config   # recursive host<->rootfs copy
-scripts/fp-rootfs sync --checksum ./src debian:/src  # only differing files
-scripts/fp-rootfs ps [debian]               # active fastproot sessions
-scripts/fp-rootfs kill PID [SIGNAL]         # verified fastproot session only
+scripts/fp-rootfs copy ./config debian:/etc/config
+scripts/fp-rootfs sync --checksum ./src debian:/src
+scripts/fp-rootfs ps [debian]               # active sessions
+scripts/fp-rootfs kill PID [SIGNAL]         # only a verified fastproot session
 scripts/fp-rootfs remove debian --yes       # moves to .removed-*; no deletion
 ```
 
-`install NAME URL` accepts an explicit archive (gzip, xz, bzip2 or zstd
-compression, detected from the archive content; backup honors the requested
-`.tar.gz`/`.tar.xz`/`.tar.bz2`/`.tar.zst`, other names are uncompressed
-`.tar`); otherwise a proot-distro
-release asset is used (`FP_PD_VER`, default `v4.29.0`, with a `v4.29.0`
-fallback). Alpine uses the official minirootfs. `--force` replaces an existing
-tree after moving the old one to `NAME.old.<epoch>`.
+`install NAME URL` принимает архив (gzip, xz, bzip2, zstd — определяется по
+содержимому); без URL берётся релиз `proot-distro` (`FP_PD_VER`, по умолчанию
+`v4.29.0`, с fallback). Alpine использует официальный minirootfs. `--force`
+удаляет старую копию, перемещая её в `NAME.old.<epoch>`.
 
-Launch options for `login`/`run`:
+## Профили запуска
 
-- `--shared-tmp` bind the host temp directory at `/tmp` (implemented by
-  `scripts/fp-rootfs` as a `-b` bind; direct `fastproot --shared-tmp` is
-  accepted only as a compatibility no-op);
-- `--termux-home` (alias `--shared-home`) bind `$HOME` at `/root`;
-- `--ephemeral` use fastproot's native temporary snapshot for this launch and
-  discard it on exit (`FICLONE`/`copy_file_range` acceleration when available;
-  not a kernel overlay); `--diff` prints a relative A/D/M summary;
-- `--isolated` keep only the baseline `/dev`, `/proc`, `/sys` binds; omit
-  automatic `/system`, `/apex`, `/vendor` binds and shared paths unless
-  explicitly requested; virtual Android compatibility stubs remain enabled;
-- `--minimal` enable the isolated bind profile and also pass
-  `--no-android-compat --fake-proc-stat=off` (no `/linkerconfig`, `/dev`, `/proc`
-  or `/etc/resolv.conf` stubs; `-L` stays enabled).
+- `--shared-tmp` — bind временного каталога хоста в `/tmp`. Реализован в
+  `fp-rootfs` через `-b`; одноимённый флаг `fastproot --shared-tmp` — no-op
+  совместимости.
+- `--termux-home` (alias `--shared-home`) — bind `$HOME` в `/root`.
+- `--ephemeral` — временный snapshot на запуск, удаляется после выхода
+  (`FICLONE`/`copy_file_range` как ускорение, не kernel overlay); `--diff`
+  печатает `A`/`D`/`M` относительно исходного rootfs.
+- `--isolated` — только базовые `/dev`, `/proc`, `/sys`; без автоматических
+  `/system`, `/apex`, `/vendor` и shared paths, если не запрошены явно.
+- `--minimal` — `--isolated` + `--no-android-compat --fake-proc-stat=off`
+  (без `/linkerconfig`, `/dev`, `/proc`, `/etc/resolv.conf` stubs; `-L` включён).
 
-`--isolated` and `--minimal` are mutually exclusive. Explicit `--shared-tmp`
-and `--shared-home`/`--termux-home` take priority over either profile in any
-argument order. Android has no unprivileged mount namespaces here, so profiles
-change bind/compat policy only and are not a security jail. `tests/fp_rootfs.sh`
-checks the default/isolated/minimal matrix, sharing precedence and native
-ephemeral/diff delegation.
+`--isolated` и `--minimal` взаимоисключающи. Явные `--shared-tmp` и
+`--shared-home`/`--termux-home` приоритетнее любого профиля. Android не даёт
+unprivileged mount namespaces, поэтому профили меняют только bind/compat
+политику и не являются security jail. Матрица проверяется `tests/fp_rootfs.sh`.
 
-`backup` excludes `/dev`, `/proc` and `/sys`; `restore` extracts into a staging
-directory and keeps the previous tree as `NAME.old.<epoch>.<pid>.<n>` using an
-atomic `mv -T` reservation so concurrent or same-second restores cannot nest one
-rootfs inside another. `install` and `restore` validate archive member names
-before extraction: absolute paths and `..` are rejected, hardlink targets must
-stay inside the archive, escaping relative symlink targets are rejected, and no
-member may descend through a symlink created by the same archive (absolute
-symlinks remain supported because they resolve against the guest rootfs).
-Failed operations remove their `.install.*`, `.download.*` and `.restore.*`
-staging paths instead of leaving partial trees behind. `doctor` runs the same
-preflight as `fastproot --doctor`, including rootfs shell, loader,
-seccomp/gate probe and feature table.
+## Целостность и восстановление
 
-The lifecycle ideas (not code) are inspired by proot-distro (GPL-3.0-or-later) and
-uProot (MPL-2.0). Namespaces are intentionally not used.
+- `backup` исключает `/dev`, `/proc`, `/sys`.
+- `restore` распаковывает в staging и сохраняет старую версию как
+  `NAME.old.<epoch>.<pid>.<n>` через атомарный `mv -T`, чтобы параллельные или
+  одновременные restore не вложили один rootfs в другой.
+- `install`/`restore` до распаковки проверяют имена членов архива: абсолютные
+  пути и `..` отклоняются, hardlink-цели должны оставаться внутри, выход
+  symlink за пределы архива отклоняется, проход через symlink из того же архива
+  запрещён. Абсолютные symlink разрешены: они разрешаются относительно guest root.
+- Неудачные операции удаляют свои `.install.*`, `.download.*`, `.restore.*`.
+- `doctor` повторяет preflight `fastproot --doctor`: shell, loader, seccomp/gate
+  probe и таблица features.
+
+Идеи lifecycle (не код) вдохновлены proot-distro (GPL-3.0-or-later) и uProot
+(MPL-2.0); см. [`../../THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
+Namespaces намеренно не используются.

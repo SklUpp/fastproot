@@ -140,7 +140,7 @@ check_link() {
 
 md_list=$(
     {
-        printf '%s\n' README.md ARCHITECTURE.md LIMITATIONS.md KERNELS.md tests/ENVIRONMENTS.md
+        printf '%s\n' README.md ARCHITECTURE.md LIMITATIONS.md KERNELS.md THIRD_PARTY_NOTICES.md tests/ENVIRONMENTS.md .github/release-body.md
         find docs -type f -name '*.md' | sort
     } | sort -u)
 while IFS= read -r md; do

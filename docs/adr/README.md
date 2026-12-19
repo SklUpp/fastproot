@@ -1,8 +1,9 @@
 # Architecture Decision Records
 
-Decisions that shaped fastproot live here as ADRs. The current index is kept in
-[`ARCHITECTURE.md` §9](../../ARCHITECTURE.md); this file defines the process,
-not a second list.
+Decisions that shaped fastproot live here as ADRs. The map and links to the
+canonical summaries are in [`docs/README.md`](../README.md) and
+[`ARCHITECTURE.md` §8](../../ARCHITECTURE.md#8-решения-и-качество); this file
+defines the process, not a second list.
 
 ## When to write one
 

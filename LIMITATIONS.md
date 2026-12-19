@@ -1,41 +1,199 @@
 # Known limitations
 
-Everything below is a deliberate, documented boundary. Entries marked
-"Implemented" are compatibility features with regression coverage; the rest
-are open limitations.
+These are deliberate boundaries of fastproot, not undetected bugs. Each entry
+states the behaviour and the available mitigation. Regression coverage is named
+where it exists; `--` options are accepted only as documented.
 
-| Area | Behaviour | Workaround / status |
-|---|---|---|
-| Android seccomp | `rseq`, `set_robust_list`, `get_robust_list`, `futex_waitv`, `clone3`, `open_tree`, `*_mount`, `setuid`/`setgid`(real) return `ENOSYS`/`EPERM` on the host | Unsupported calls fail closed with `ENOSYS` (guests retry their legacy paths); fake-id0 owns `setuid`/`setgid`; Go/glibc work via Tier A/C |
-| Guest-installed seccomp | A guest `seccomp(SECCOMP_SET_MODE_FILTER)` filter is allowed, but may block runtime helper syscalls (`process_vm_*`) | The runtime distinguishes failed filter attempts from successful installations (including a positive listener-fd return) and carries active-filter state across `execve`. With an active guest filter, loader argv/envp validation and all fault-safe guest-memory copies use memfd kernel-mediated copies first (invalid pointers return `EFAULT`); only if the guest filter also denies the memfd facility (`ENOSYS`/`EPERM`/`EACCES`) do they fall back to direct host copies (an invalid pointer can then fault instead of returning `EFAULT`); `rt_sigprocmask` uses the kernel-mediated fallback, which applies the guest mask once and immediately clears SIGSYS. For such a guest, a pending signal can observe that short internal window where SIGSYS is blocked; the guest-visible mask never contains SIGSYS |
-| Android SELinux | `/proc/uptime`, `/proc/stat`, `/proc/loadavg`, `NETLINK_AUDIT` denied to app uids **natively** | `NETLINK_AUDIT` answers `EPROTONOSUPPORT` (shadow-utils/libaudit treat it as "no audit"); the three proc files are synthesized by the runtime open/stat/access hooks for every guest tier (static, bionic, glibc/musl) when `--fake-proc-stat=on` (default); `--fake-proc-stat=off` restores native `EACCES`. `-b SRC:GUEST:ro` enforces EROFS for path mutations; `fchmod`/`fchownat(AT_EMPTY_PATH)`/`utimensat(fd)` are checked fail-closed: an inode opened through a read-only bind (or whose fd path is reachable through *any* read-only bind) answers `EROFS` for metadata changes, even through a writable alias. The inode set holds 1024 distinct entries, never evicts a live one, and on overflow denies all fd metadata changes until exec. Inode-number reuse can therefore reject an unrelated file until the next exec. The inode set is per-process for fast checks and is backed by a shared append-only registry `$TMP_DIR/.fp-ro-<hash>` keyed by rootfs plus bind configuration: every read-only open records `{dev,ino}`, so a descriptor that crosses `SCM_RIGHTS` or is renamed/relinked through a writable alias still answers `EROFS` for metadata changes in every process of the same configuration. The shared registry is bounded at 64 KiB; on overflow it publishes an all-ones sentinel and denies metadata changes fail-closed. If `tmp_dir` is not writable or not shared between processes, receipt-time pinning and current-path checks still apply, but the cross-process rename boundary remains. Direct `fchown` is checked like `fchownat(fd)`; `ftruncate` is checked the same way |
-| Hardlinks | App storage rejects real `link()` with `EACCES` | Adaptive link2symlink is enabled by default: real `linkat` is tried first and only `EACCES`/`EPERM` falls back to hidden `.fp.l2s.*`; `--no-link2symlink` disables the fallback. `st_nlink` is reported as `2`, so `find -links N`, `tar` hardlink detection and `cp -a` pruning see a two-link file even after the peer is removed |
-| `memfd_create` + `execveat(AT_EMPTY_PATH)` | Supported for readable ELF descriptors: `execveat` duplicates an ELF fd and the loader maps it from the fd, including an offset-at-EOF memfd | Implemented; non-ELF/script payloads on an empty path still need a pathname fallback. Covered by `tests/compat_matrix.sh` |
-| Shebang `$0` through `execveat` | dirfd/`AT_EMPTY_PATH` scripts get the resolved guest path; under `-L` this can be a `/.fp.l2s.<pid>.<seq>` name | Direct `execve` keeps the native spelling; the descriptor-spelling variant destabilised `gcc`/`collect2` (7/20 vs 0/20) and needs a fixed implementation plus a gcc gate |
-| `getcwd()` after `rmdir(cwd)` | Returns `ENOENT` (via `/proc/self/cwd` `(deleted)` check), matching Linux | Covered by `tests/compat_matrix.sh`; cached cwd is still used after successful lookups |
-| cwd lock under nested signals | The cwd seqlock stores the writer tid in the high 32 bits; a signal handler that re-enters `chdir` on the same thread buffers its update in an 8-slot pending ring, and the interrupted owner drains it before publishing the even sequence; forked children repair a torn sequence from host `getcwd` and clear stale pending slots | Extremely deep nested signal re-entry (`chdir` more than 8 levels before the outer writer returns) can overwrite an older pending slot; the latest update still wins in normal use |
-| `sigaltstack` and signal frames | The runtime installs a private 128 KiB alternate stack before guest entry so `SIGSYS` frames do not land in a guest leaf function's red zone. A guest `sigaltstack()` query sees this stack; a guest install replaces it, and `clone` children receive their own altstack (an anonymous `mmap` for `CLONE_VM` children, the inherited runtime stack for forked children) | Runtime-owned altstack is not hidden from `sigaltstack(NULL, ...)`; guest programs that save/restore the previous stack (e.g. crash handlers) work, programs asserting `SS_DISABLE` may notice it; `vfork` children rely on the handshake-owned stack |
-| `recvfrom` on `AF_UNIX` | Long host pathnames are reached through a short per-parent symlink alias in a private runtime directory outside the rootfs and all bind sources (`<unix_dir>/.fp-ux-<hash>/<basename>`), shared by processes and removed on exit; `getsockname`/`getpeername`/`recvmsg` validate the alias target hash and map it back to the guest pathname. A fallback O_PATH pin (`/proc/self/fd/N/...`) is used when the private directory cannot be created or the alias cannot fit inside 108 bytes | Guest basename must still fit the short `sun_path` budget; if no private directory is writable, cross-process connections to an overlong pathname need the caller's inherited bind fd. Cross-process alias works without an inherited bind fd when the private directory is available |
-| `/dev` whitelist | With `android_compat`, `/dev` is a rootfs directory whose listing is spliced with the whitelist; whitelisted leaves without an explicit covering bind resolve to host devices (or `/proc/self/fd` and `shm_dir`), including `O_CREAT` redirections, so they cannot poison the rootfs, while host device nodes outside the whitelist are not exposed unless an explicit `-b SRC:/dev` is supplied | Explicit `-b SRC:/dev` remains authoritative over the whitelist |
-| Snapshot/overlay modes | `--ephemeral` and `--upper=DIR` copy the complete tree (reflink/`copy_file_range` acceleration when supported), preserving directory/file/FIFO/symlink modes, mtimes, symlink targets and hardlink identity when the host permits `link()` (falling back to separate copies otherwise); ownership and xattrs are best-effort for unprivileged ids. This is not a kernel overlay, and sockets/device nodes are still skipped. Execute-only regular files the host user cannot read (for example `0110` helpers in an unprivileged rootfs) are represented by a zero-filled placeholder with the same mode/size/timestamps and a warning-free best effort, because their bytes are inaccessible; the original bytes are not preserved | Use a normal bind or `-r` for multi-GiB trees requiring instant copy-on-write; `--upper` persists changes, `--ephemeral` removes its directory after a normal/forwarded-signal exit. Sparse files are copied as data, not sparse extents; content of host-unreadable rootfs files is not copied into snapshots |
-| `--overlay=DIR` | Lazy copy-up overlay: upper starts empty, reads fall back to lower without copying, the first write/open-for-write copies the object up; deletions create whiteouts under `DIR/.fp-wh`; directory listings merge both trees; runtime/`/dev`/binds keep normal filtering | Not a kernel overlay; files modified from lower are copied in full (including shared libraries, and renaming a lower directory copies its whole subtree up first; recursive copy-up depth is capped at 24 levels), modes/timestamps/xattrs/ownership are best-effort, sockets/devices are not materialized, and the upper tree is persistent but not garbage-collected |
-| Abstract `AF_UNIX` | By default names pass through untagged and share the host namespace. `--isolate-abstract-sockets` tags names with a 17-byte rootfs/bind-config prefix; `--share-abstract-sockets` restores sharing. Unbound datagram sockets are proactively bound to a tagged `auto-<pid>-<seq>` name before connect/send, and an explicit family-only `bind(addrlen=2)` performs the same tagged autobind | Isolation is opt-in because tagging breaks X11/Steam abstract endpoints; isolated names are limited to 90 bytes (`ENAMETOOLONG` above). Already-bound/autobound names from outside the runtime and host peers are not rewritable, and tagging is not a security boundary against same-UID code |
-| SysV IPC | fastproot neither translates nor emulates `shmget`/`semget`/`msgget`; on a Linux host that allows them they pass through natively to the host namespace, while on Android app-uid hosts the platform seccomp filter kills them (`SECCOMP_RET_KILL`), which a stacked filter cannot override | Unreachable on Android without a different interception model: Termux PRoot uses a ptrace tracer and exposes `--sysvipc` emulation, whereas fastproot accepts `--sysvipc` only as a compatibility no-op (ADR 0006). Use file-backed shared memory or pipes; `/dev/shm` is virtualized |
-| In-guest debuggers | The runtime uses `SECCOMP_RET_TRAP`; a debugger sees the resulting `SIGSYS` before the guest's in-process handler. `ptrace` itself is not intercepted | A guest `gdb`/`lldb` can debug trap-patched images after `handle SIGSYS nostop noprint pass` (and with `--no-svc-patch` when inspecting each syscall site); without that setting the debugger stops at every translated syscall |
-| POSIX spawn | All non-thread `clone()` children are gated, including glibc `posix_spawn`'s explicit-stack `CLONE_VM|CLONE_VFORK` fallback. With a usable ucontext/altstack and a single-threaded caller, explicit-stack vfork keeps shared-mm semantics via a NULL-stack raw clone (a multithreaded caller is detected through `/proc/self/task` and demoted to a private-mm fork-like clone) and restores `uc->sp = child_stack` in the child before `rt_sigreturn`; non-vfork explicit-stack clone is demoted to private-mm fork-like clone with the same child-SP restoration. The matrix exercises default glibc `posix_spawn`, error propagation, static musl/glibc behavior, and both default and `vfork` Java spawn paths | On the patched-svc path (`uc == NULL`) an explicit-stack non-thread clone is demoted to fork-like and the child SP is restored through the relay frame by staging the saved guest x16/x17 pair at `child_stack-16`; the caller must provide a writable child stack. Ordinary pthreads with `CLONE_THREAD` stay native |
-| `/proc/self/maps`, `/proc/self/status` | Synthesized in the trap layer: `status` reports the guest executable name and fake-id0 `Uid`/`Gid`, `maps` rewrites host mappings under rootfs/binds back to guest paths | Identity files (`cmdline`, `environ`, `auxv`, `mounts`) remain synthesized alongside them; other `/proc/<pid>` process views are still host-backed |
-| Coverage | `llvm-cov` gate covers the unit layer only | Launcher installs seccomp and the freestanding loader/preload cannot link `libclang_rt`; golden exercises them unsanitized |
-| `openat2` | `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_XDEV`, and `RESOLVE_CACHED` are translated; scoped paths are composed under the dirfd and the final translated path must stay inside a `BENEATH`/`IN_ROOT` base; `NO_SYMLINKS` rejects symlinks per component with `ELOOP` and also rejects `/proc` magic links; `NO_MAGICLINKS` rejects `/proc/self`/`thread-self` and numeric proc magic links on both the direct path and symlink targets; `NO_XDEV` checks per-component `st_dev` and also tracks the most-specific configured bind mount as a virtual mount domain, so crossing a configured bind boundary on the same host filesystem still returns `EXDEV` (including scoped `BENEATH`/`IN_ROOT` dirfd paths and `..`/symlink crossings) | `resolve=0` is forwarded as a non-resolving host open (`openat2` when available, otherwise `openat`); `CACHED` is forwarded only to a host `openat2` (runtime `ENOSYS` falls back to host `openat`) and cannot be enforced on the `openat` fallback; `how` size, pointer, flags high bits, mode-without-create and unknown resolve bits are validated before fallback; scoped resolution is lexical plus final containment; host mounts not represented by a fastproot bind remain visible only through `st_dev` |
-| Runtime fallback test | Test-only scope | `tests/fallback_runtime.sh` installs a guest seccomp filter after the feature probe and verifies each documented runtime fallback: `openat2` ENOSYS (plain/create/CACHED/BENEATH), `renameat2` ENOSYS (plain fallback; `RENAME_NOREPLACE` fail-closed), `statx`/`faccessat2`/`fchmodat2` ENOSYS (including `AT_EMPTY_PATH`/`O_PATH`), `close_range` ENOSYS (range close, CLOEXEC, invalid range, >90 fds, propagated `getdents64` error), `linkat` EPERM with adaptive `link2symlink` (plus `--no-link2symlink` opt-out returning `EPERM`), and guest `process_vm_*` denial with memfd safe-copy/`EFAULT` validation |
-| Runtime-dir cleanup | Private `.fp-rt-*` directories are removed on normal/signal/fork-error exit; if a daemon descendant outlives the launcher the tree is kept while referenced, and the next launch prunes unreferenced stale `.fp-rt-*` trees older than 5 s | If a daemon no longer carries `FP_CFG_FILE` in its environment, or `/proc` cannot be inspected, stale trees are retained conservatively |
-| `faccessat2` / `fchmodat2` | The per-exec feature probe treats `ENOSYS`/`EPERM` as absent; runtime fallback additionally retries `ENOSYS` | Mode/flags and null/empty paths are validated before fallback; `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH` (including `O_PATH` fds via `/proc/self/fd/N`), and `fchmod` work through the legacy fallback. `AT_EACCESS` cannot be distinguished from real-ID access in the legacy `faccessat` fallback (fastproot does not provide setuid credentials). `fchmodat2` flags beyond `AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH` are rejected with `EINVAL` |
-| svc patching | At most 8192 `svc #0` sites per exec image; one warning on overflow; cache header is self-describing (invariant 24 B + used offsets only, ~176 B for ld-linux vs 16 KiB before) | Trailing sites still work via `SIGSYS` (slower). Configurable only by rebuild |
-| execve arguments | argv/envp blocks up to 16 KiB stay on the guest stack; larger blocks up to 1 MiB use a private `mmap` that is unmapped after a failed exec | Beyond 1 MiB still fails with `E2BIG` |
-| `O_TMPFILE` + `linkat` | f2fs/app storage cannot relink an unnamed file | `dpkg`/`apk` paths were verified; some editors/tools may fail |
-| `/dev/shm` | Android has none | Virtual `rt_dir/.fp-shm-*` (private runtime dir under `tmp_dir`) for every unbound guest path (even when the Linux host has `/dev/shm`), so snapshot/ephemeral writes stay out of host shared memory and rootfs; an explicit covering `-b` remains authoritative |
-| Mount namespaces | `mount`, `umount2`, `pivot_root`, `unshare`, `setns`, `mount_setattr` → `ENOSYS` | Use `-b` bind mounts |
-| Architectures | `aarch64` only | No `armhf`/`x86_64` loader |
-| `vdir` (dirfd) slots | 64 concurrently tracked guest directories; inherited fds `< 4096` are re-probed on their first `getdents64` after exec and reconstruct bind-parent/`/dev` synthetic entries from `/proc/self/fd` | Fds `>= 4096` and synthetic tmp-dir-backed bind parents are not reconstructed after exec; 64 slots are plenty for normal tools |
-| `close(2)` bookkeeping | Tier 0 by default; `--track-close` traps close and invalidates guest fd/vdir/pin state | Default avoids a trap per close; a long-lived guest that closes and reuses a tracked fd without `--track-close` can hit stale cache hints until the next traced fd operation |
-| Android 12+ phantom processes | Many concurrent guest children can be killed by the OS | Limit parallelism; run daemons with `--clean-env` and explicit paths |
-| `uptime` | Blocked by Android before fastproot is involved | Report as environment limit, not a runtime bug |
+## Platform and seccomp
+
+- **Android app seccomp.** The platform filter blocks or kills `rseq`,
+  `set_robust_list`, `get_robust_list`, `futex_waitv`, `clone3`, `open_tree`,
+  `*_mount`, `io_uring_*` and real `setuid`/`setgid`. fastproot returns
+  `ENOSYS`/`EPERM` fail-closed so guests take legacy paths; fake-id0 owns
+  `setuid`/`setgid`. Go/glibc work through Tier A/C.
+- **Guest-installed seccomp.** A guest may install its own filter, which can
+  block runtime helpers such as `process_vm_*`. The runtime tracks
+  successful/failed installation (including a listener fd) and preserves the
+  active state across `execve`. With an active filter, pointer copies and
+  argv/envp validation use memfd-mediated kernel copies first (invalid pointers
+  return `EFAULT`); if the guest filter also denies memfd, they fall back to
+  direct host copies and an invalid pointer may fault instead of returning
+  `EFAULT`. `rt_sigprocmask` uses the kernel-mediated fallback; it applies the
+  guest mask once and clears SIGSYS. The guest mask never contains SIGSYS, but a
+  pending signal can observe the short internal window when it is blocked.
+- **Android SELinux / proc.** `/proc/uptime`, `/proc/stat`, `/proc/loadavg` and
+  `NETLINK_AUDIT` are denied to app uids natively. `NETLINK_AUDIT` answers
+  `EPROTONOSUPPORT` (shadow-utils treats this as “no audit”). With
+  `--fake-proc-stat=on` (default), the three proc files are synthesized by
+  open/stat/access hooks for every guest tier; `--fake-proc-stat=off` restores
+  native `EACCES`.
+- **SysV IPC.** fastproot does not translate or emulate `shmget`/`semget`/`msgget`.
+  A Linux host with permissive policy passes them natively; on Android app uids
+  the platform `SECCOMP_RET_KILL` cannot be overridden by a stacked filter.
+  `--sysvipc` is a compatibility no-op (ADR 0006). Use pipes or file-backed
+  shared memory; `/dev/shm` is virtualized.
+- **Mount namespaces.** `mount`, `umount2`, `pivot_root`, `unshare`, `setns` and
+  `mount_setattr` return `ENOSYS`. Use explicit `-b` binds; profiles and
+  `fp-rootfs` are not a security jail.
+- **Architectures.** Only `aarch64` guests are supported. There is no
+  `armhf`/`x86_64` loader, 32-bit emulation, QEMU or built-in distribution.
+- **Android 12+ phantom processes.** The OS may kill many concurrent guest
+  children. Limit fan-out; run daemons with `--clean-env` and explicit paths.
+- **`uptime`.** Android blocks it before fastproot is involved; report it as an
+  environment limit.
+- **Coverage.** `llvm-cov` gates only the unit layer; the launcher installs
+  seccomp and loader/preload cannot link `libclang_rt`. Golden, security,
+  fallback and workload suites cover the remaining paths unsanitized.
+
+## Filesystem and paths
+
+- **Hard links.** App storage rejects real `link()` with `EACCES`. Adaptive
+  link2symlink is enabled by default: `linkat` is tried first and only
+  `EACCES`/`EPERM` falls back to hidden `.fp.l2s.*`; `--no-link2symlink`
+  disables the fallback. `st_nlink` is reported as `2`, so `find -links N`,
+  `tar` hardlink detection and `cp -a` pruning see a two-link file after the
+  peer is removed.
+- **`O_TMPFILE` + `linkat`.** f2fs/app storage cannot relink an unnamed file.
+  `dpkg`/`apk` paths were verified; some editors and tools may fail.
+- **Read-only binds.** `-b SRC:GUEST:ro` enforces path mutations and metadata
+  changes fail-closed: `fchmod`, `fchownat(AT_EMPTY_PATH)` and `utimensat(fd)`
+  return `EROFS` for an inode opened through (or reachable through) any
+  read-only bind, even via a writable alias. The per-process set holds 1024
+  entries; overflow denies all fd metadata changes until exec. Inode-number
+  reuse can reject an unrelated file until the next exec. A shared append-only
+  registry (`$TMP_DIR/.fp-ro-<hash>`, bounded at 64 KiB) covers same-config
+  processes and `SCM_RIGHTS`; overflow publishes a fail-closed sentinel.
+  Without a writable shared `tmp_dir`, cross-process rename boundaries remain.
+- **`openat2` scope.** `RESOLVE_BENEATH`, `IN_ROOT`, `NO_MAGICLINKS`,
+  `NO_SYMLINKS`, `NO_XDEV` and `CACHED` are translated and validated before
+  fallback. `NO_SYMLINKS` rejects symlinks component-by-component with `ELOOP`
+  and rejects `/proc` magic links; `NO_MAGICLINKS` rejects `/proc/self`/
+  `thread-self` and numeric proc magic links on direct paths and symlink
+  targets. `NO_XDEV` checks per-component `st_dev` plus the configured bind as
+  a virtual mount domain, including same-filesystem bind boundaries and scoped
+  dirfd paths. `resolve=0` forwards to host `openat2` when available, otherwise
+  `openat`; `CACHED` is never enforced on the `openat` fallback. Host mounts not
+  represented by a bind are visible only through `st_dev`.
+- **`faccessat2` / `fchmodat2`.** Feature probe treats `ENOSYS`/`EPERM` as
+  absent; runtime fallback retries `ENOSYS` with `faccessat`/`fchmodat`/`fchmod`.
+  Mode, flags and null/empty paths are validated first; `AT_SYMLINK_NOFOLLOW`,
+  `AT_EMPTY_PATH` (including `O_PATH` via `/proc/self/fd/N`) work. Legacy
+  `faccessat` cannot distinguish `AT_EACCESS` from real-ID access (no setuid
+  credentials in fastproot). Extra `fchmodat2` flags return `EINVAL`.
+- **`/dev` whitelist.** With `android_compat`, `/dev` is a rootfs directory
+  whose `getdents64` includes the whitelist. Whitelisted leaves without a
+  covering bind resolve to host devices (`/proc/self/fd`, `shm_dir`), so they
+  cannot poison the rootfs; devices outside the whitelist require an explicit
+  `-b SRC:/dev`.
+- **`/dev/shm`.** Android has no `/dev/shm`; fastproot uses
+  `rt_dir/.fp-shm-*` for every unbound guest path (even when the Linux host has
+  one), keeping snapshot/ephemeral writes out of host shared memory and rootfs.
+  An explicit covering `-b` wins.
+- **Abstract `AF_UNIX`.** Names are shared with the host by default.
+  `--isolate-abstract-sockets` tags them with a 17-byte rootfs/bind-config
+  prefix; `--share-abstract-sockets` restores sharing. Unbound datagram sockets
+  get tagged `auto-<pid>-<seq>` names before connect/send. Isolation is opt-in
+  because tagging breaks X11/Steam abstract endpoints; names are limited to 90
+  bytes (`ENAMETOOLONG` above). Names already bound outside the runtime and host
+  peers are not rewritable; this is not a same-UID security boundary.
+- **Long `AF_UNIX` pathnames.** Long host names use a short per-parent symlink
+  alias in a private runtime directory outside rootfs and all bind sources
+  (`<unix_dir>/.fp-ux-<hash>/<basename>`), shared by processes and removed on
+  exit. `getsockname`/`getpeername`/`recvmsg` validate the alias hash and map it
+  back to the guest path. A fallback `O_PATH` pin (`/proc/self/fd/N/...`) is
+  used if the private directory cannot be created or the alias does not fit
+  108 bytes. The guest basename must still fit `sun_path`; without a private
+  directory, cross-process overlong connections need the caller's inherited bind
+  fd.
+- **Snapshots (`--ephemeral`, `--upper`).** These copy the complete tree
+  (reflink/`copy_file_range` acceleration when available), preserving
+  modes, mtimes, symlink targets, FIFOs and hardlink identity when `link()` is
+  permitted, with best-effort owner/xattrs. Sockets and device nodes are
+  skipped. Execute-only files unreadable by the host user become zero-filled
+  placeholders with the same mode/size/timestamps; their bytes cannot be
+  preserved. Sparse files are copied as data. For multi-GiB trees use `-r` or a
+  bind; `--upper` persists changes, `--ephemeral` removes them after exit.
+- **`--overlay=DIR`.** Lazy userspace copy-up: upper starts empty, reads fall
+  back to lower without copying, the first write/open-for-write copies the
+  object up; deletions create markers under `DIR/.fp-wh`; directory listings
+  merge both trees. This is not a kernel overlay: modified files are copied in
+  full (including shared libraries); renaming a lower directory copies its
+  subtree (recursive depth capped at 24). Modes/timestamps/xattrs/ownership are
+  best-effort; sockets/devices are not materialized; the upper tree persists
+  and is not garbage-collected.
+- **Runtime directory cleanup.** Private `.fp-rt-*` directories are removed on
+  normal/signal/fork-error exit. If a daemon descendant outlives the launcher,
+  the tree is kept while referenced and unreferenced trees older than 5 seconds
+  are pruned on the next launch. If a daemon no longer carries `FP_CFG_FILE` or
+  `/proc` cannot be inspected, stale trees are retained conservatively.
+- **`vdir` (dirfd) slots.** 64 guest directories are tracked concurrently.
+  Inherited fds `< 4096` are re-probed on their first `getdents64` after exec
+  and reconstruct bind-parent/`/dev` entries from `/proc/self/fd`. Fds `>= 4096`
+  and synthetic tmp-dir-backed bind parents are not reconstructed after exec.
+- **`close(2)` bookkeeping.** Tier 0 by default. `--track-close` traps close
+  and invalidates guest fd/vdir/pin state. Without it, a long-lived guest that
+  closes and reuses a tracked fd can see stale cache hints until the next
+  traced fd operation.
+
+## Process, signals and exec
+
+- **`memfd_create` + `execveat(AT_EMPTY_PATH)`.** Readable ELF descriptors are
+  supported: `execveat` duplicates an ELF fd and the loader maps it from the
+  fd, including an offset-at-EOF memfd. Non-ELF/script payloads on an empty path
+  still need a pathname fallback. Covered by `tests/compat_matrix.sh`.
+- **Shebang `$0` through `execveat`.** dirfd/`AT_EMPTY_PATH` scripts receive
+  the resolved guest path; under `-L` this can be a `/.fp.l2s.<pid>.<seq>`
+  name. Direct `execve` keeps the native spelling; the descriptor-spelling
+  variant destabilized `gcc`/`collect2` and remains disabled pending a fixed
+  implementation with a gcc gate.
+- **`getcwd()` after `rmdir(cwd)`.** Returns `ENOENT` via the
+  `/proc/self/cwd` `(deleted)` check, matching Linux. Cached cwd is still used
+  after successful lookups.
+- **cwd lock under nested signals.** The writer tid is stored in the high
+  32 bits; same-thread reentrant `chdir` buffers in an 8-slot pending ring and
+  the interrupted owner drains it before publishing. Forked children repair a
+  torn sequence from host `getcwd`. More than 8 nested reentrant `chdir` calls
+  can overwrite an older pending slot; normal updates still win.
+- **`sigaltstack` and signal frames.** The runtime installs a private 128 KiB
+  alternate stack so `SIGSYS` frames do not land in a guest red zone. A guest
+  query sees it; a guest install replaces it; `clone` children get their own
+  stack (anonymous `mmap` for `CLONE_VM`, inherited runtime stack for forked
+  children). Runtime altstack is not hidden from `sigaltstack(NULL, ...)`;
+  handlers that save/restore it work, while `SS_DISABLE` assertions may notice
+  it. vfork children rely on the handshake-owned stack.
+- **In-guest debuggers.** `SECCOMP_RET_TRAP` makes a debugger see `SIGSYS`
+  before the guest handler; `ptrace` itself is not intercepted. Use
+  `handle SIGSYS nostop noprint pass` in guest `gdb`/`lldb` (and
+  `--no-svc-patch` when inspecting each syscall site); otherwise the debugger
+  stops at every translated syscall.
+- **POSIX spawn.** All non-thread `clone` calls are gated, including glibc
+  `posix_spawn`'s explicit-stack `CLONE_VM|CLONE_VFORK` fallback. With a
+  usable ucontext/altstack and single-threaded caller, explicit-stack vfork
+  keeps shared-mm semantics via a NULL-stack raw clone and restores
+  `uc->sp = child_stack` before `rt_sigreturn`; a multithreaded caller
+  (`/proc/self/task`) or non-vfork explicit-stack clone is demoted to a
+  private-mm fork-like clone with the same child-SP restoration. On the
+  patched-svc path (`uc == NULL`) child SP is restored through the relay frame
+  (`saved x16/x17` at `child_stack-16`); the caller must provide a writable
+  child stack. Pthreads with `CLONE_THREAD` stay native.
+- **`svc` patching.** At most 8192 `svc #0` sites per exec image; one warning on
+  overflow. The cache header is self-describing (~176 B for ld-linux, not
+  16 KiB). Trailing sites still work through `SIGSYS` (slower); the limit is
+  configurable only by rebuild.
+- **Exec arguments.** `argv`/`envp` blocks up to 16 KiB stay on the guest stack;
+  larger blocks up to 1 MiB use a private `mmap` unmapped after failed exec.
+  Above 1 MiB returns `E2BIG`.
+- **`/proc/self/maps` and `/proc/self/status`.** Synthesized in the trap layer:
+  `status` reports the guest executable name and fake-id0 `Uid`/`Gid`; `maps`
+  rewrites host mappings under rootfs/binds back to guest paths. `cmdline`,
+  `environ`, `auxv` and `mounts` are synthesized alongside them; other
+  `/proc/<pid>` process views remain host-backed. `/proc/self/mountinfo` and
+  `--shared-proc` are not implemented.
+- **Runtime fallback coverage.** `tests/fallback_runtime.sh` installs a guest
+  seccomp filter after the feature probe and verifies each documented fallback:
+  `openat2` `ENOSYS` (plain/create/CACHED/BENEATH), `renameat2` `ENOSYS`
+  (plain fallback; `RENAME_NOREPLACE` fail-closed), `statx`/`faccessat2`/
+  `fchmodat2` `ENOSYS` (including `AT_EMPTY_PATH`/`O_PATH`), `close_range`
+  `ENOSYS` (range, CLOEXEC, invalid range, >90 fds, propagated `getdents64`
+  error), `linkat` `EPERM` with adaptive link2symlink and `--no-link2symlink`,
+  and guest `process_vm_*` denial with memfd safe-copy/`EFAULT` validation.

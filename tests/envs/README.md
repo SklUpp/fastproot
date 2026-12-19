@@ -1,24 +1,21 @@
 # Environment roots
 
-`roots/<name>` holds extracted rootfs images used by the test suites. They are
-gitignored; `prepare_envs.sh` recreates them.
+`roots/<name>/` — распакованные rootfs для тестов. Каталог в `.gitignore`;
+восстанавливается `prepare_envs.sh`.
 
-| name              | distro            | libc  | package manager |
-|-------------------|-------------------|-------|-----------------|
-| debian-trixie     | Debian 13 trixie  | glibc | apt             |
-| ubuntu-questing   | Ubuntu questing   | glibc | apt             |
-| alpine            | Alpine 3.21       | musl  | apk             |
-| archlinux         | Arch Linux        | glibc | pacman          |
-| fedora            | Fedora            | glibc | dnf             |
-| opensuse          | openSUSE          | glibc | zypper          |
-| void              | Void Linux        | musl  | xbps            |
+| имя | дистрибутив | libc | пакеты |
+|---|---|---|---|
+| `debian-trixie` | Debian 13 trixie | glibc | apt |
+| `ubuntu-questing` | Ubuntu questing | glibc | apt |
+| `alpine` | Alpine 3.21 | musl | apk |
+| `archlinux` | Arch Linux | glibc | pacman |
+| `fedora` | Fedora | glibc | dnf |
+| `opensuse` | openSUSE | glibc | zypper |
+| `void` | Void Linux | musl | xbps |
 
-`prepare_envs.sh --list` is the source of managed names. Distro identity,
-package manager and libc are detected from `etc/os-release`, the executable
-package manager, and the loader path; suites do not branch on root names.
-Provisioning installs a shared core plus optional language/runtime packages;
-optional package failures are non-fatal and produce `SKIP`, not `FAIL`.
+Источник имён — `prepare_envs.sh --list`. Тип libc, дистрибутив и пакетный
+менеджер определяются по rootfs; скрипты не ветвятся по имени. `--install`
+ставит общий набор; отсутствующие опциональные инструменты дают `SKIP`.
 
-Scripts: `tests/tools_matrix.sh` (tool matrix), `tests/chains.sh`
-(program pipelines/chains), `tests/perf_matrix.sh` (proot comparison),
-`tests/run_all.sh` (everything).
+Основные скрипты: `tools_matrix.sh`, `chains.sh`, `perf_matrix.sh`,
+`workloads_matrix.sh`, `run_all.sh`; подробнее — [`../ENVIRONMENTS.md`](../ENVIRONMENTS.md).
