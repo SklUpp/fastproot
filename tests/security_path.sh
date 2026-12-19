@@ -71,6 +71,7 @@ typedef unsigned char u8;
 #define SYS_read 63
 #define SYS_write 64
 #define SYS_getdents64 61
+#define SYS_rt_sigprocmask 135
 #define SYS_newfstatat 79
 #define SYS_readlinkat 78
 #define SYS_mkdirat 34
@@ -391,6 +392,23 @@ void start_c(long argc, char **argv) {
     if (rdfd >= 0) sc(SYS_close, rdfd, 0, 0, 0, 0);
     kv("getdents_badbuf", (rd1 > 0 && rdbad == -14) ? 1 : 0);
 
+    /* Both sigprocmask pointers must yield EFAULT instead of a handler fault,
+     * leave the mask unchanged on error, and never let the guest block SIGSYS. */
+    u64 sm_old = 0, sm_zero = 0, sm_after = 0;
+    long sm_get = sc(SYS_rt_sigprocmask, 0, 0, (long)&sm_old, 8, 0);
+    long sm_badset = sc(SYS_rt_sigprocmask, 0, 1, 0, 8, 0);
+    long sm_badold = sc(SYS_rt_sigprocmask, 0, (long)&sm_zero, 1, 8, 0);
+    long sm_get2 = sc(SYS_rt_sigprocmask, 0, 0, (long)&sm_after, 8, 0);
+    u64 sm_syss = (1ULL << 30);
+    long sm_setsys = sc(SYS_rt_sigprocmask, 2, (long)&sm_syss, 0, 8, 0);
+    u64 sm_verify = 0;
+    long sm_vget = sc(SYS_rt_sigprocmask, 0, 0, (long)&sm_verify, 8, 0);
+    long sm_restore = sc(SYS_rt_sigprocmask, 2, (long)&sm_old, 0, 8, 0);
+    kv("sigprocmask_badbuf",
+       (sm_get == 0 && sm_get2 == 0 && sm_setsys == 0 && sm_vget == 0 &&
+        sm_restore == 0 && sm_badset == -14 && sm_badold == -14 &&
+        sm_old == sm_after && (sm_verify & (1ULL << 30)) == 0) ? 1 : 0);
+
     sc(SYS_write, 1, (long)out, outn, 0, 0);
     sc(SYS_exit_group, 0, 0, 0, 0, 0);
     for (;;) {}
@@ -465,6 +483,7 @@ add_case cross-inside    "rename inside a bind still works"
 add_case bind-escape     ".. out of a bind mount clamps to the guest root"
 add_case bind-inside     "bind contents readable; /mnt/../work clamps"
 add_case fault-getdents  "getdents64 synthetic pass returns EFAULT on a bad buffer"
+add_case fault-sigmask   "rt_sigprocmask bad pointers return EFAULT without blocking SIGSYS"
 add_case host-canary     "host canaries untouched after every run"
 
 # --- run matrix ------------------------------------------------------------
@@ -636,6 +655,7 @@ for R in "${ROOTS[@]}"; do
     need bind-inside bind_inside_ok 1
     need bind-inside bind_clamp_ok 1
     need fault-getdents getdents_badbuf 1
+    need fault-sigmask sigprocmask_badbuf 1
 
     # host canaries: no escape ever touched them
     [ "$(cat "$OUTSIDE/canary" 2>/dev/null)" = CANARY ] ||

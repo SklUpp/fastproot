@@ -2431,6 +2431,8 @@ static int fd_guest_ro(long fd, FpScratch *s) {
     return fp_guest_is_ro_bind(s->guest1);
 }
 
+static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask);
+
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     const char *enosys_label = NULL;
@@ -2589,17 +2591,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         return r;
     }
 
-    case FP_NR_rt_sigprocmask: {
-        uint64_t clean = 0;
-        long set_ptr = a1;
-        if (set_ptr) {
-            if (a3 != 8) return -FP_EINVAL;
-            clean = *(const uint64_t *)set_ptr;
-            clean &= ~(1ULL << (FP_SIGSYS - 1));
-            set_ptr = (long)&clean;
-        }
-        return fp_sc4(FP_NR_rt_sigprocmask, a0, set_ptr, a2, a3);
-    }
+    case FP_NR_rt_sigprocmask:
+        if (a3 != 8) return fp_sc4(FP_NR_rt_sigprocmask, a0, a1, a2, a3);
+        return guest_rt_sigprocmask((int)a0, a1, a2, NULL);
 
     case FP_NR_rt_sigaction: {
         int sig = (int)a0;
@@ -3993,6 +3987,41 @@ static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
         ((void (*)(int, const struct fp_siginfo *, void *))fn)(FP_SIGSYS, info, uctx);
 }
 
+/* Guest rt_sigprocmask without process_vm_* (guest seccomp may block it):
+ * let the host kernel validate/copy the guest pointers, then strip the
+ * runtime-owned SIGSYS bit from the resulting mask.  The real mask is left at
+ * the guest-visible target on success, and restored on an oldp EFAULT. */
+static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
+    const uint64_t sigsys_bit = 1ULL << (FP_SIGSYS - 1);
+    if (how != FP_SIG_BLOCK && how != FP_SIG_UNBLOCK && how != FP_SIG_SETMASK)
+        return -FP_EINVAL;
+    if (!setp) {
+        if (oldp) {
+            long r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, oldp, 8);
+            if (r < 0) return r;
+        }
+        return 0;
+    }
+    uint64_t oldm = 0;
+    long r = fp_sc4(FP_NR_rt_sigprocmask, how, setp, (long)&oldm, 8);
+    if (r < 0) return r;
+    uint64_t newm = 0;
+    r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&newm, 8);
+    if (r < 0) return r;
+    oldm &= ~sigsys_bit;
+    if (oldp) {
+        r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK, (long)&oldm, 0L, 8);
+        if (r < 0) return r;
+        r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, oldp, 8);
+        if (r < 0) return r;
+    }
+    uint64_t target = newm & ~sigsys_bit;
+    r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK, (long)&target, 0L, 8);
+    if (r < 0) return r;
+    if (newmask) *newmask = target;
+    return 0;
+}
+
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;
     struct fp_ucontext *uc = (struct fp_ucontext *)uctx;
@@ -4033,21 +4062,11 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         }
     }
     if (nr == FP_NR_rt_sigprocmask && (long)uc->regs[3] == 8) {
-        int how = (int)uc->regs[0];
-        const uint64_t *setp = (const uint64_t *)(uintptr_t)uc->regs[1];
-        uint64_t *oldp = (uint64_t *)(uintptr_t)uc->regs[2];
-        uint64_t cur = uc->uc_sigmask[0];
-        /* Read and validate *setp before writing *oldp: sigprocmask(how, &m, &m) aliases them. */
-        if (setp) {
-            uint64_t nv = *setp;
-            uint64_t clean = nv & ~(1ULL << (FP_SIGSYS - 1));
-            if (how == FP_SIG_BLOCK) uc->uc_sigmask[0] = (cur | clean);
-            else if (how == FP_SIG_UNBLOCK) uc->uc_sigmask[0] = (cur & ~clean);
-            else if (how == FP_SIG_SETMASK) uc->uc_sigmask[0] = clean;
-            else { uc->regs[0] = (uint64_t)(-FP_EINVAL); return; }
-        }
-        if (oldp) *oldp = cur;
-        uc->regs[0] = 0;
+        uint64_t newmask = uc->uc_sigmask[0];
+        long r = guest_rt_sigprocmask((int)uc->regs[0], (long)uc->regs[1],
+                                       (long)uc->regs[2], &newmask);
+        if (r == 0 && uc->regs[1]) uc->uc_sigmask[0] = newmask;
+        uc->regs[0] = (uint64_t)r;
         return;
     }
     /* Normally dispatch stays on the guest alternate stack: while sp is inside
