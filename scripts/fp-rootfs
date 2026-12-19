@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rootfs lifecycle UX for fastproot: list/install/login/run/backup/restore/reset/remove.
-# Ideas only from proot-distro (GPL-3.0-only) and uProot (MPL-2.0); no code copied.
+# Ideas only from proot-distro (GPL-3.0-or-later) and uProot (MPL-2.0); no code copied.
 set -euo pipefail
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

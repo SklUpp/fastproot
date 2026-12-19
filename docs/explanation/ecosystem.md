@@ -3,26 +3,49 @@
 Сравнение с соседними rootless-реализациями для Android/Termux. Цель — не копировать
 код, а зафиксировать, какие архитектурные идеи стоит перенести в fastproot.
 
-## Что именно заимствовано
+## Проекты и границы заимствования
 
 Проверено по дереву репозитория и `Makefile`: внешние исходники, заголовки,
-библиотеки и `NOTICE` перечисленных проектов не вендорятся — собираются только
-локальные файлы `src/`, `include/` и `contrib/`. Заимствование ограничено
-интерфейсами, CLI-совместимостью и архитектурными идеями:
+библиотеки, бинарники и `NOTICE` перечисленных проектов не вендорятся —
+собираются только локальные файлы `src/`, `include/` и `contrib/`.
+Заимствование ограничено интерфейсами, CLI-совместимостью и архитектурными
+идеями; совпадение идеи у нескольких проектов не означает копирования кода.
 
 | Проект | Лицензия upstream | Что учитывается в fastproot | Код |
 |---|---|---|---|
-| termux/proot | GPL-2.0 | эталон `ptrace`-модели и бенчмарков `proot`; CLI-поведение, с которым сравнивается запуск | не заимствован |
-| termux/proot-distro | GPL-3.0-only | имена команд и раскладка `$PREFIX/var/lib/proot-distro/installed-rootfs`, флаги `--distro`/`--clean-env`/`--shared-tmp`/`--termux-home`, идеи профилей и lifecycle | независимая реализация `scripts/fp-rootfs`; код не копировался |
-| sylirre/fake-chroot-ng | Apache-2.0 | seccomp `RET_TRAP`→`SIGSYS` + freestanding loader + `svc`-патчинг, whitelist `/dev` с синтетическим `getdents`, изоляция abstract sockets, идеи `/proc` | независимая реализация; исходники и `NOTICE` upstream не включены |
+| proot-me/PRoot, termux/proot | GPL-2.0-or-later | модель трансляции путей и bind'ов, `ptrace`-эталон и бенчмарки, CLI (`-r/-b/-w/-0/-i/-k` и др.), идеи `fake_id0`, `link2symlink`, `mountinfo`, отсутствие SysV IPC | самостоятельная реализация; исходники, `COPYING`, патчи и `proot`-библиотеки не включены |
+| termux/proot-distro | GPL-3.0-or-later | имена команд и раскладка `$PREFIX/var/lib/proot-distro/installed-rootfs`, флаги `--distro`/`--clean-env`/`--shared-tmp`/`--termux-home`, идеи профилей и lifecycle | независимая реализация `scripts/fp-rootfs`; код не копировался |
+| sylirre/fake-chroot-ng | Apache-2.0 | seccomp `RET_TRAP`→`SIGSYS`, freestanding loader, `svc`-патчинг, `/dev` whitelist с синтетическим `getdents`, идеи `/proc` и abstract sockets, `termios2`/`TIOCGSID` и `NETLINK_AUDIT` | независимая реализация; исходники и `NOTICE` upstream не включены |
 | wahyuzero/uproot | MPL-2.0 | userspace layering (`--ephemeral`, `--upper`, `--diff`, overlay) и идея одного freestanding-бинарника | независимая реализация; файлы не включены |
-| termux/termux-exec | Apache-2.0 (сайт — MIT) | идея `LD_PRELOAD` для shebang/loader; fastproot добавляет собственные `svc`- и `SIGSYS`-tier'ы | собственный freestanding preload; код не включён |
+| termux/termux-exec | Apache-2.0 (документация — MIT) | идея `LD_PRELOAD` для shebang/loader; fastproot добавляет собственные `svc`- и `SIGSYS`-tier'ы | собственный freestanding preload; код не включён |
+| Droid-Deck/DroidDeck | GPL-3.0 | независимый ориентир для in-process preload/fast path, `svc`-patching, Android loader из `nativeLibraryDir` и seccomp-совместимости; код и патчи не включены | не заимствован; см. раздел ниже |
+| coderredlab/proroot | проприетарная (анализ через DroidDeck) | только идеи из вторичного разбора; бинарники и код не включены и не исследовались как источник | не заимствован |
 | bubblewrap / namespaces | — | только объяснение модели mount namespace | не заимствуется |
 
 В `scripts/fp-rootfs` эта граница зафиксирована комментарием `Ideas only ...
 no code copied`. Файл лицензии самого fastproot в репозитории отсутствует,
 поэтому условия переиспользования его кода пока не определены; на идеи и
 интерфейсы copyleft-лицензии upstream автоматически не распространяются.
+
+## Механизмы: что откуда
+
+| Механизм | Где встречается в upstream | Что сделано в fastproot |
+|---|---|---|
+| CLI, rootfs, bind и профили | PRoot (`-r`, `-b`, `-w`, `-0`, `-i`, `-k`, `-L`, `--kill-on-exit`), proot-distro (`--distro`, `--isolated`, `--minimal`, `--shared-tmp`) | `src/fastproot.c` и `scripts/fp-rootfs`: совместимый разбор и свои профили; `--kill-on-exit` реально управляет adopted-потомками, `--sysvipc`/`--ashmem-memfd` — только принятые no-op |
+| Трансляция путей и bind'ов | PRoot `path/` и `binding.c` | собственный `src/path.c`; `:ro`, `BENEATH`/`IN_ROOT`/`NO_XDEV`, magic links, overlay-хуки |
+| `fake_id0` | PRoot `extension/fake_id0` | `src/trap.c`: `fake_set*id`, виртуальные uid/gid и проверки владения; код свой |
+| `link2symlink` и скрытые backing-файлы | PRoot `link2symlink`, `hidden_files`, `fix_symlink_size` | собственные `.fp.l2s.*`, скрытие в `getdents64` и `st_nlink=2`; `readlink`/stat разворачиваются в `src/trap.c` |
+| `svc #0` relay и patching | fake-chroot-ng `--rewrite`, DroidDeck `ProotFastPath`/`proroot`-анализ | свой `src/svc_patch.c`: патч главного ELF и `PT_INTERP`, relay в ±128 MiB, Build-ID-кэш; `--no-svc-patch` |
+| Preload-слой | termux-exec, DroidDeck `NativeGuest`/fastpath | собственный freestanding `libfp_preload.so` (Tier A), подключение/снятие по типу libc; no-op-флагов и env-хуков DroidDeck нет |
+| Seccomp + `SIGSYS` и сохранение сигнала | fake-chroot-ng, DroidDeck/PRoot-патчи | собственный BPF + `SECCOMP_RET_TRAP`; виртуализация `rt_sigprocmask`/`rt_sigaction`, приватный altstack; `ADR 0002` |
+| `/proc`-синтез | fake-chroot-ng (расширенный), PRoot `mountinfo`, proot-distro `sysdata.py` | `/proc/self/{status,maps,cmdline,environ,auxv}`, `/proc/{mounts,stat,loadavg,uptime}` и `--fake-proc-stat`; `/proc/self/mountinfo` и общий реестр `--shared-proc` не реализованы |
+| `/dev` whitelist и синтетический `getdents` | fake-chroot-ng | whitelist устройств и дописывание имён в `src/trap.c`; широкий bind `/dev` не нужен |
+| `termios2`, `TIOCGSID`, `NETLINK_AUDIT` | fake-chroot-ng README | `src/trap.c`: `TCGETS2`/`TCSETS2*` → `TCGETS`/`TCSETS*`, `TIOCGSID` → `getsid`, audit-netlink → `EPROTONOSUPPORT` |
+| Abstract `AF_UNIX` и длинные pathname | fake-chroot-ng (изоляция), PRoot/DroidDeck (длинные имена) | opt-in `--isolate-abstract-sockets` с тегом по rootfs; длинные pathname через alias в приватном `rt_dir`; по умолчанию sharing |
+| Snapshot и userspace overlay | uProot (`--lower`, `--upper`, `--ephemeral`, `--diff`) | `--ephemeral`/`--upper`/`--diff` и ленивый `--overlay=DIR` с `.fp-wh`; это полные/послойные копии, не kernel overlay |
+| SysV IPC / `--ashmem-memfd` | PRoot (`--sysvipc`, `--ashmem-memfd`), fake-chroot-ng (broker) | не эмулируется; на Android `SECCOMP_RET_KILL`; флаги приняты как no-op ради `PD_PROOT_BIN`; ADR 0006 |
+| Android-blocked syscalls | PRoot-патчи DroidDeck, fake-chroot-ng | собственные `ENOSYS`/legacy fallback (`openat2`, `renameat2`, `faccessat2`, `fchmodat2`, `close_range`, `statx`) и safe-copy через memfd |
+| Android-упаковка и запуск из `nativeLibraryDir` | DroidDeck `NativeGuest`/`libddexec.so` | `fastproot-loader` можно запускать из `nativeLibraryDir`; в README/ARCHITECTURE пока зафиксирован проверенный путь `targetSdk = 28`, 29+ не заявляется |
 
 ## termux/proot и termux/proot-distro
 
@@ -90,7 +113,9 @@ freestanding ELF loader, AArch64, Apache-2.0. В README и `docs/DESIGN.md` оп
   адресное пространство с runtime.
 
 В fastproot уже реализованы `maps`/`status`, whitelist `/dev` с синтетическим
-getdents, opt-in abstract `AF_UNIX` и длинные pathname-сокеты. Host `ptrace` не
+getdents, `termios2`/`TIOCGSID`, `NETLINK_AUDIT` и opt-in abstract `AF_UNIX`,
+а также длинные pathname-сокеты. `/proc/self/mountinfo` и общий реестр
+процессов `--shared-proc` пока не реализованы. Host `ptrace` не
 перехватывается и остаётся доступен гостю (для `gdb` на trap-путях нужно
 `handle SIGSYS nostop noprint pass`); chroot-ng эмулирует вложенный `ptrace` для
 isolated-процессов, тогда как fastproot сознательно оставляет реальный.
@@ -98,6 +123,36 @@ isolated-процессов, тогда как fastproot сознательно 
 SysV IPC на Android упирается в платформенный `SECCOMP_RET_KILL` (ADR 0006),
 а mount/namespaces остаются fail-closed `ENOSYS`; для их появления нужна
 другая модель перехвата, а не расширение seccomp-слоя.
+
+## Droid-Deck/DroidDeck
+
+[DroidDeck](https://github.com/Droid-Deck/DroidDeck) — Android-приложение
+(GPL-3.0), запускающее Steam/Linux-окружение; это не библиотека и не runtime,
+но его `docs/development/proot-performance.md`, `proroot-analysis.md` и
+`NativeGuest.kt` полезны как независимая проверка дизайна:
+
+- `ProotFastPath`/`libddfastpath.so` и патчи `tools/proot/patches/0001–0029`
+  добавляют к `ptrace`-PRoot быстрый preload и in-process relay для path-
+  вызовов; замеры показывают стоимость `SIGSYS` ~0.83 µs против 6–60 µs у
+  `ptrace`/seccomp-user-notify и подтверждают, что проверку IP/аргументов
+  в BPF нужно ставить после диспетчеризации по номеру syscall.
+- `NativeGuest` (`libddnatv-hook.so`, `libddexec.so`) запускает glibc напрямую
+  на Android: hook делает трансляцию путей и exec, `ElfSeccompPatch` заранее
+  патчит `ld.so`/`libc` для `rseq`, `set_robust_list`, `clone3` и termios2.
+  Это полезный ориентир для `--no-svc-patch`/будущего снижения цены Tier C, но
+  в fastproot код и бинарные патчи DroidDeck не включены.
+- `libddexec.so` показывает, как Android-приложение с `targetSdk >= 29` может
+  запускать ELF из data-каталога через loader в `nativeLibraryDir`; в
+  fastproot `fastproot-loader` уже можно запускать из `nativeLibraryDir`, но
+  поддержка сценария 29+ пока не проверена E2E и не обещается в README.
+- `proroot-analysis.md` разбирает проприетарный `coderredlab/proroot`: его
+  бинарники и код в fastproot не используются и не поставляются; из анализа
+  взяты только общие идеи in-process `svc` relay/SIGSYS fallback, уже
+  реализованные собственным `svc_patch.c`/`trap.c`.
+
+Не берём из DroidDeck: Steam/FEX/Proton-обвязку, GPU/audio/HUD, env-ключи
+`PROOT_FP_*`/`DDNATV_*` как формат конфигурации (в fastproot есть приватный
+`FP_CFG_FD`/`FP_CFG_FILE`) и привязку к конкретным Android-пакетам.
 
 ## wahyuzero/uproot
 

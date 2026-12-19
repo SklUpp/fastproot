@@ -65,5 +65,5 @@ staging paths instead of leaving partial trees behind. `doctor` runs the same
 preflight as `fastproot --doctor`, including rootfs shell, loader,
 seccomp/gate probe and feature table.
 
-The lifecycle ideas (not code) are inspired by proot-distro (GPL-3.0-only) and
+The lifecycle ideas (not code) are inspired by proot-distro (GPL-3.0-or-later) and
 uProot (MPL-2.0). Namespaces are intentionally not used.
