@@ -648,6 +648,14 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
     if (in < 0) return -1;
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (out < 0) { int e = errno; close(in); errno = e; return -1; }
+    if (fchmod(out, 0600) != 0) {
+        int e = errno;
+        close(out);
+        close(in);
+        unlink(dst);
+        errno = e;
+        return -1;
+    }
     int ok = 0;
     int saved = 0;
     if (ioctl(out, FICLONE, in) == 0) {
@@ -778,7 +786,14 @@ static int copy_tree(const char *src, const char *dst) {
         return 0;
     }
     if (S_ISFIFO(st.st_mode)) {
-        if (mkfifo(dst, 0700) != 0) return -1;
+        if (mkfifo(dst, 0700) != 0)
+            return -1;
+        if (chmod(dst, 0700) != 0) {
+            int e = errno;
+            unlink(dst);
+            errno = e;
+            return -1;
+        }
         copy_snapshot_owner(dst, &st, 0);
         copy_snapshot_xattrs(src, dst);
         if (chmod(dst, (mode_t)(st.st_mode & 07777)) != 0) return -1;
