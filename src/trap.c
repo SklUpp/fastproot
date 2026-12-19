@@ -60,10 +60,24 @@ static struct fp_k_sigaction g_guest_sigsys_act;
 /* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
  * 32-bit owner tid.  The owner is published atomically with the held bit. */
 static volatile uint64_t g_sigact_word = 0;
-/* Set when the guest installs its own seccomp filter (seccomp() op 1).  Trap
- * helpers use process_vm_* only when this is clear, since guest filters may
- * block process_vm_* (or any other syscall we would otherwise consume). */
-static volatile uint32_t g_guest_seccomp = 0;
+/* Guest seccomp filter state.  `pending` counts in-flight
+ * seccomp(SECCOMP_SET_MODE_FILTER) calls so a concurrent handler treats the
+ * filter as installed until the call returns; `installed` latches only on
+ * success and is restored across guest exec from the loader's __FP_SECCOMP
+ * marker.  Trap helpers use process_vm_* only while both are clear, since a
+ * guest filter may block process_vm_* (or any other syscall we consume). */
+static volatile uint32_t g_guest_seccomp_installed = 0;
+static volatile uint32_t g_guest_seccomp_pending = 0;
+
+int fp_guest_seccomp_active(void) {
+    return __atomic_load_n(&g_guest_seccomp_installed, __ATOMIC_ACQUIRE) != 0 ||
+           __atomic_load_n(&g_guest_seccomp_pending, __ATOMIC_ACQUIRE) != 0;
+}
+
+void fp_guest_seccomp_restore(int active) {
+    __atomic_store_n(&g_guest_seccomp_installed, active ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_guest_seccomp_pending, 0U, __ATOMIC_RELEASE);
+}
 /* The handler runs asynchronously and only needs the guest function pointer.
  * Publish it separately with an atomic store so a concurrent guest
  * rt_sigaction() cannot tear or race the unlocked handler read. */
@@ -2615,12 +2629,21 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             return -FP_EINVAL;
         return fp_sc5(nr, a0, a1, a2, a3, a4);
 
-    case FP_NR_seccomp:
-        /* SECCOMP_SET_MODE_FILTER = 1; mark conservatively before native
-         * installation so concurrent trap handlers never race the filter. */
-        if (a0 == 1)
-            __atomic_store_n(&g_guest_seccomp, 1U, __ATOMIC_RELEASE);
-        return fp_sc3(nr, a0, a1, a2);
+    case FP_NR_seccomp: {
+        /* SECCOMP_SET_MODE_FILTER = 1.  Publish "pending" for the duration of
+         * the call so concurrent trap handlers use the safe fallback, but only
+         * latch `installed` when the kernel accepts the filter. */
+        int installing = (a0 == 1);
+        if (installing)
+            __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+        long r = fp_sc3(nr, a0, a1, a2);
+        if (installing) {
+            if (r == 0)
+                __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+        }
+        return r;
+    }
 
     case FP_NR_uname: {
         long r = fp_sc1(FP_NR_uname, a0);
@@ -4050,16 +4073,14 @@ static long guest_rt_sigprocmask_safe(int how, long setp, long oldp,
     if (how != FP_SIG_BLOCK && how != FP_SIG_UNBLOCK && how != FP_SIG_SETMASK)
         return -FP_EINVAL;
     uint64_t clean = nv & ~sigsys_bit;
-    uint64_t oldm = 0;
-    long r = fp_sc4(FP_NR_rt_sigprocmask, how, (long)&clean, (long)&oldm, 8);
-    if (r < 0) return r;
+    /* Let the kernel copy oldp directly after applying `clean`: it remains
+     * fault-safe, preserves the native mask-applied-then-EFAULT behavior, and
+     * avoids a second process_vm call that a guest filter could block. */
+    long r = fp_sc4(FP_NR_rt_sigprocmask, how, (long)&clean, oldp, 8);
     uint64_t cur = 0;
     long q = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&cur, 8);
-    if (q < 0) return q;
-    if (newmask) *newmask = cur & ~sigsys_bit;
-    if (oldp && copy_to_guest((void *)oldp, &oldm, 8) != 0)
-        return -FP_EFAULT;
-    return 0;
+    if (q == 0 && newmask) *newmask = cur & ~sigsys_bit;
+    return r < 0 ? r : q;
 }
 
 static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
@@ -4079,7 +4100,7 @@ static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
 
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
     if (!setp) return fp_sc4(FP_NR_rt_sigprocmask, how, 0L, oldp, 8);
-    if (__atomic_load_n(&g_guest_seccomp, __ATOMIC_ACQUIRE) == 0)
+    if (!fp_guest_seccomp_active())
         return guest_rt_sigprocmask_safe(how, setp, oldp, newmask);
     return guest_rt_sigprocmask_fallback(how, setp, oldp, newmask);
 }

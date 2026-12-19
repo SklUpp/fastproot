@@ -511,7 +511,9 @@ SIGSEGV/SIGCHLD facts (verified by grep over `src/` and `include/`):
   `process_vm_*` so the kernel never observes the guest SIGSYS bit; after a guest
   `seccomp(SECCOMP_SET_MODE_FILTER)` the fallback applies the mask once and
   immediately unblocks SIGSYS (the guest cannot observe the bit, but this avoids
-  assuming the guest filter permits `process_vm_*`).
+  assuming the guest filter permits `process_vm_*`). The loader carries the
+  active-filter marker across guest `execve` in its internal `__FP_SECCOMP`
+  environment entry and strips it before the guest runs.
 - The loader never reaps guest children; only the launcher reaps its direct child
   (`src/fastproot.c:814-816`). Guest forked/vforked children are ordinary kernel
   children, so guest SIGCHLD semantics are native.

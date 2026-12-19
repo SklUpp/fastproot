@@ -83,9 +83,11 @@ typedef unsigned char u8;
 #define SYS_kill 129
 #define SYS_rt_sigaction 134
 #define SYS_exit_group 94
+#define SYS_execve 221
 #define SIGUSR1 10
 #define SIGSYS 31
 #define SA_RESTORER 0x04000000UL
+#define SYS_seccomp 277
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_EMPTY_PATH 0x1000
@@ -117,6 +119,8 @@ struct k_sa {
     void *restorer;
     u64 mask;
 };
+struct s_filter { u16 code; u8 jt; u8 jf; unsigned int k; };
+struct s_fprog { u16 len; struct s_filter *filter; };
 static volatile long sig_hit;
 static void usr1_handler(int sig) {
     (void)sig;
@@ -213,9 +217,21 @@ static int count_shadow(const char *dir) {
 static long parse_num(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return v; }
 
 __attribute__((naked)) void _start(void) {
-    __asm__ volatile("ldr x0, [sp]\n\tadd x1, sp, #8\n\tb start_c\n");
+    __asm__ volatile("ldr x0, [sp]\n\tadd x1, sp, #8\n\t"
+                     "add x2, x1, x0, lsl #3\n\tadd x2, x2, #8\n\tb start_c\n");
 }
-void start_c(long argc, char **argv) {
+void start_c(long argc, char **argv, char **envp) {
+    if (argc > 1 && argv[1][0] == 'a' && argv[1][1] == 'f' &&
+        argv[1][2] == 't' && argv[1][3] == 'e' && argv[1][4] == 'r' &&
+        argv[1][5] == 0) {
+        u64 zero = 0;
+        long r = sc(SYS_rt_sigprocmask, 2, (long)&zero, 0, 8, 0);
+        outn = 0;
+        kv("exec_seccomp", r == 0 ? 1 : 0);
+        sc(SYS_write, 1, (long)out, outn, 0, 0);
+        sc(SYS_exit_group, r == 0 ? 0 : 1, 0, 0, 0, 0);
+        for (;;) {}
+    }
     long outfd = argc > 1 ? parse_num(argv[1]) : -1;
     const char *hostcan = argc > 2 ? argv[2] : "/nonexistent";
     long filefd = argc > 3 ? parse_num(argv[3]) : -1;
@@ -445,6 +461,10 @@ void start_c(long argc, char **argv) {
      * SETMASK asks for a mask containing SIGSYS.  If the runtime briefly
      * installs the guest SIGSYS bit before stripping it, the handler's gated
      * syscall dies with SIGSYS. */
+    /* A failing SECCOMP_SET_MODE_FILTER must not latch the runtime into the
+     * guest-filter fallback (which would reopen the SIGSYS window below). */
+    long bad_seccomp = sc(SYS_seccomp, 1, 0, 0, 0, 0);
+    kv("bad_seccomp", bad_seccomp != 0 ? 1 : 0);
     sig_hit = 0;
     struct k_sa sa = { (void *)usr1_handler, SA_RESTORER,
                        (void *)sig_restorer, 0 };
@@ -456,10 +476,25 @@ void start_c(long argc, char **argv) {
     long rs = sc(SYS_rt_sigprocmask, 2, (long)&set_sys, 0, 8, 0);
     long rr = sc(SYS_rt_sigprocmask, 2, (long)&saved_mask, 0, 8, 0);
     kv("sigwin", (ra == 0 && rb == 0 && rk == 0 && rs == 0 && rr == 0 &&
-                  sig_hit == 1) ? 1 : 0);
+                  bad_seccomp != 0 && sig_hit == 1) ? 1 : 0);
 
     sc(SYS_write, 1, (long)out, outn, 0, 0);
-    sc(SYS_exit_group, 0, 0, 0, 0, 0);
+
+    /* Install a guest seccomp filter that kills process_vm_readv, then execve
+     * this probe again.  The exec path must keep working (active-filter direct
+     * argv/envp reads), the new loader must restore seccomp state across exec,
+     * and the second image's rt_sigprocmask must avoid process_vm_*. */
+    static struct s_filter ins[4] = {
+        { 0x20, 0, 0, 0 },           /* BPF_LD|BPF_W|BPF_ABS: seccomp_data.nr */
+        { 0x15, 0, 1, 270 },         /* JEQ process_vm_readv */
+        { 0x06, 0, 0, 0x80000000U }, /* RET KILL_PROCESS */
+        { 0x06, 0, 0, 0x7fff0000U }, /* RET ALLOW */
+    };
+    struct s_fprog prog = { 4, ins };
+    sc(SYS_seccomp, 1, 0, (long)&prog, 0, 0);
+    char *nargv[3] = { argv[0], (char *)"after", 0 };
+    sc(SYS_execve, (long)argv[0], (long)nargv, (long)envp, 0, 0);
+    sc(SYS_exit_group, 99, 0, 0, 0, 0);
     for (;;) {}
 }
 CEOF
@@ -535,6 +570,7 @@ add_case fault-getdents  "getdents64 synthetic pass returns EFAULT on a bad buff
 add_case fault-sigmask   "rt_sigprocmask bad pointers return EFAULT without blocking SIGSYS"
 add_case fd-reopen       "external fd magic link cannot be promoted to write"
 add_case signal-window   "pending signal handler never observes SIGSYS blocked by SETMASK"
+add_case exec-seccomp    "guest seccomp survives execve and sigmask avoids blocked process_vm"
 add_case host-canary     "host canaries untouched after every run"
 
 # --- run matrix ------------------------------------------------------------
@@ -713,6 +749,7 @@ for R in "${ROOTS[@]}"; do
     needpos fd-reopen fd_reopen_read
     need fd-reopen fd_reopen_denied -13
     need signal-window sigwin 1
+    need exec-seccomp exec_seccomp 1
     [ "$(cat "$OUTSIDE/rofile" 2>/dev/null)" = "ROFILE" ] ||
         bad fd-reopen "$RUNLABEL outside/rofile was modified"
 

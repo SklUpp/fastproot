@@ -245,6 +245,15 @@ void fp_diag_debug(const char *key, const char *detail) {
 }
 
 static int guest_read_mem(void *dst, uintptr_t src, size_t len) {
+    /* With an active guest seccomp filter, process_vm_readv may be blocked
+     * (even with KILL), which would abort execve() before the kernel ever sees
+     * argv/envp.  Copy directly: an unmapped pointer can then fault instead of
+     * returning EFAULT, but valid exec arguments keep working under a guest
+     * filter that blocks or kills the helper syscall. */
+    if (fp_guest_seccomp_active()) {
+        fp_memcpy(dst, (const void *)src, len);
+        return 0;
+    }
     struct { void *base; size_t len; } local = { dst, len };
     struct { void *base; size_t len; } remote = { (void *)src, len };
     long pid = fp_sc0(FP_NR_getpid);
@@ -593,7 +602,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     size_t str_need = exec_guest_len + shebang_bytes + cwd_len + vroot_len
                       /* second exec path copy for __FP_EXE=, plus the
                        * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
-                      + exec_guest_len + fp_strlen(g_cfg_file) + 448;
+                      + exec_guest_len + fp_strlen(g_cfg_file) + 480;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
     /* The block must live on the stack for the common case: execve() reads
      * argv/envp after the scratch slot is released (a slot could be reused by
@@ -669,6 +678,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                 fp_strncmp(envp[i], "__FP_MASK=", 10) == 0 ||
                 fp_strncmp(envp[i], "__FP_ABI=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_PROBE=", 11) == 0 ||
+                fp_strncmp(envp[i], "__FP_SECCOMP=", 14) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FILE=", 12) == 0)
                 continue;
@@ -706,6 +716,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     if (!erc && exec_fd >= 0)
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_EXE_FD=%d", exec_fd);
+    if (!erc && fp_guest_seccomp_active())
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_SECCOMP=1");
     if (erc < 0) {
         if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
         fp_scratch_release(s);
@@ -1344,6 +1357,12 @@ static void init_proc_state(char *const envp[], const char *guest_target) {
     fp_memset(&g_state, 0, sizeof(g_state));
     g_state.dumpable = 1;
 
+    /* Guest seccomp filters survive execve; carry the marker the previous
+     * loader emitted so trap helpers stay on the guest-filter-safe path. */
+    const char *seccomp_env = find_env_val(envp, "__FP_SECCOMP");
+    fp_guest_seccomp_restore(seccomp_env && seccomp_env[0] == '1' &&
+                             seccomp_env[1] == '\0');
+
     const char *root_env = find_env_val(envp, "__FP_ROOT");
     if (root_env && root_env[0] == '/')
         fp_virtual_root_set(root_env);
@@ -1596,6 +1615,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_MASK=", 10) == 0 ||
                 fp_strncmp(ev, "__FP_ABI=", 9) == 0 ||
                 fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
+                fp_strncmp(ev, "__FP_SECCOMP=", 14) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FILE=", 12) == 0)
                 continue;

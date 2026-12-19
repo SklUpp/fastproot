@@ -174,6 +174,8 @@ uint32_t fp_sockaddr_copy_len(uint32_t klen, uint32_t guest_cap);
 
 /* Trap & dispatch (trap.c) */
 void fp_trap_init(void);
+int fp_guest_seccomp_active(void);
+void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc);
 long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr);
