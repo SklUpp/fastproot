@@ -26,6 +26,8 @@ mkdir -p "$TD/roots/demo/etc" "$TD/roots/demo/tmp" "$TD/roots/demo/root" \
          "$TD/roots/demo/bin" "$TD/home" "$TD/tmp" "$TD/fp-tmp"
 printf 'ID=demo\n' > "$TD/roots/demo/etc/os-release"
 printf 'marker\n' > "$TD/tmp/fp-profile-marker"
+printf 'unreadable\n' > "$TD/roots/demo/unreadable"
+chmod 0110 "$TD/roots/demo/unreadable"
 printf 'marker\n' > "$TD/home/fp-profile-marker"
 
 cat > "$TD/guest.c" <<'EOF'

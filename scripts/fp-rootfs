@@ -112,6 +112,12 @@ move_aside() { # <dest> <base-prefix>: atomically move a rootfs aside without ne
             MOVED_PATH=$candidate
             return 0
         fi
+        # A concurrent lifecycle worker (or an earlier forced move) may have
+        # already taken the destination; that is equivalent to moving it aside.
+        if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            MOVED_PATH=''
+            return 0
+        fi
         if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
             die "cannot move aside: $dest"
         fi

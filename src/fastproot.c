@@ -718,6 +718,49 @@ static void snap_hardlink_remember(const struct stat *st, const char *dst) {
     g_snap_hardlinks_n++;
 }
 
+/* Rootfs trees built as an unprivileged user can contain execute-only files
+ * (e.g. distro helpers left at 0110 with the setuid bit stripped).  The host
+ * cannot read their bytes, so an ephemeral/upper snapshot preserves the path,
+ * size, mode, owner and timestamps as an empty placeholder instead of making
+ * every snapshot of that rootfs fail with EACCES. */
+static int copy_unreadable_placeholder(const char *src, const char *dst,
+                                       const struct stat *st) {
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (out < 0) return -1;
+    int ok = 1;
+    int saved = 0;
+    if (fchmod(out, 0600) != 0) {
+        saved = errno;
+        ok = 0;
+    }
+    if (ok && ftruncate(out, st->st_size) != 0) {
+        saved = errno;
+        ok = 0;
+    }
+    if (ok) {
+        copy_snapshot_owner(dst, st, 0);
+        copy_snapshot_xattrs(src, dst);
+        if (fchmod(out, (mode_t)(st->st_mode & 07777)) != 0) {
+            saved = errno;
+            ok = 0;
+        }
+    }
+    close(out);
+    if (ok) {
+        struct timespec ts[2] = { st->st_atim, st->st_mtim };
+        if (utimensat(AT_FDCWD, dst, ts, 0) != 0) {
+            saved = errno;
+            ok = 0;
+        }
+    }
+    if (!ok) {
+        unlink(dst);
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    return 0;
+}
+
 static int copy_file_fast(const char *src, const char *dst, const struct stat *st) {
     if (g_snapshot_signal) { errno = EINTR; return -1; }
     int in = open(src, O_RDONLY | O_CLOEXEC);
@@ -857,7 +900,11 @@ static int copy_tree(const char *src, const char *dst) {
     }
     if (S_ISREG(st.st_mode)) {
         if (snap_hardlink_try(&st, dst)) return 0;
-        if (copy_file_fast(src, dst, &st) != 0) return -1;
+        if (copy_file_fast(src, dst, &st) != 0) {
+            int e = errno;
+            if (e != EACCES && e != EPERM) return -1;
+            if (copy_unreadable_placeholder(src, dst, &st) != 0) return -1;
+        }
         snap_hardlink_remember(&st, dst);
         return 0;
     }
