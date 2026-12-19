@@ -6,13 +6,16 @@ _fastproot() {
     opts="-r --rootfs= -b --bind= -w --pwd= --cwd= -0 --root-id -i --change-id=
           -k --kernel-release= -L --link2symlink --no-link2symlink --umask= --clean-env
           --fake-proc-stat= --diag= --distro= --loader= --preload=
-          --no-svc-patch --no-preload --no-android-compat --probe --version
-          -v --verbose -h --help"
+          --no-svc-patch --no-preload --no-android-compat
+          --isolate-abstract-sockets --share-abstract-sockets
+          --track-close --ephemeral --overlay= --upper= --diff --kill-on-exit --no-kill-on-exit
+          --sysvipc --no-sysvipc --ashmem-memfd --shared-tmp -p
+          --probe --doctor --version -v --verbose -h --help"
     case $prev in
         -r|--rootfs|-w|--pwd|--cwd|--distro)
             COMPREPLY=( $(compgen -d -- "$cur") )
             return 0 ;;
-        -b|--bind|--loader|--preload)
+        -b|--bind|--loader|--preload|--upper|--overlay)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0 ;;
         --fake-proc-stat)

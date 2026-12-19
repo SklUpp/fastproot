@@ -362,5 +362,48 @@ grep -q 'features .*faccessat2=0' "$access_err" ||
 grep -q 'features .*fchmodat2=0' "$access_err" ||
     fail "forced-fallback run did not measure fchmodat2=0"
 
+cat > "$TD/ovprobe.c" <<'EOF'
+typedef unsigned short u16; typedef unsigned char u8;
+static long sc6(long n,long a0,long a1,long a2,long a3,long a4,long a5){
+ register long r8 __asm__("x8")=n; register long x0 __asm__("x0")=a0; register long x1 __asm__("x1")=a1;
+ register long x2 __asm__("x2")=a2; register long x3 __asm__("x3")=a3; register long x4 __asm__("x4")=a4;
+ register long x5 __asm__("x5")=a5; __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5):"memory"); return x0; }
+struct de { unsigned long ino; long off; u16 reclen; u8 type; char name[]; };
+void _start(void){
+ long fd=sc6(56,-100,(long)"/etc/ovtest",1|0x40|0x200,0644,0,0); if(fd<0) sc6(94,10,0,0,0,0,0);
+ if(sc6(64,fd,(long)"hi",2,0,0,0)!=2) sc6(94,11,0,0,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ char b[4]; fd=sc6(56,-100,(long)"/etc/ovtest",0,0,0,0); if(fd<0 || sc6(63,fd,(long)b,2,0,0,0)!=2 || b[0]!='h' || b[1]!='i') sc6(94,12,0,0,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ fd=sc6(56,-100,(long)"/etc",0x4000,0,0,0); if(fd<0) sc6(94,13,0,0,0,0,0);
+ int sawlower=0, sawupper=0; char db[4096]; long n;
+ while((n=sc6(61,fd,(long)db,4096,0,0,0))>0){
+  long off=0; while(off+20<=n){ struct de *d=(struct de*)(db+off); if(d->reclen<20||off+d->reclen>n) break;
+   const char *p=d->name; if(p[0]=='a'&&p[1]=='l'&&p[2]=='p'&&p[3]=='i'&&p[4]=='n'&&p[5]=='e'&&p[6]=='-') sawlower=1;
+   if(p[0]=='o'&&p[1]=='v'&&p[2]=='t'&&p[3]=='e'&&p[4]=='s'&&p[5]=='t'&&p[6]==0) sawupper=1;
+   off+=d->reclen; } }
+ sc6(57,fd,0,0,0,0,0);
+ if(!sawlower || !sawupper) sc6(94,14,0,0,0,0,0);
+ sc6(35,-100,(long)"/etc/ovtest",0,0,0,0);
+ fd=sc6(56,-100,(long)"/etc/ovtest",0,0,0,0); if(fd!=-2) sc6(94,15,0,0,0,0,0);
+ sc6(94,0,0,0,0,0,0); for(;;){}
+}
+EOF
+if ! "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+    -fno-stack-protector -fno-builtin -mgeneral-regs-only -Wl,-e,_start \
+    "$TD/ovprobe.c" -o "$TD/ovprobe" 2>/dev/null; then
+    fail "cannot build overlay probe"
+fi
+mkdir -p "$TD/accessroot/etc" "$TD/ovupper"
+printf 'base\n' > "$TD/accessroot/etc/alpine-release"
+cp "$TD/ovprobe" "$TD/accessroot/ovprobe"
+"$FP" --clean-env --overlay="$TD/ovupper" -0 -k 6.6.0-fastproot \
+    -r "$TD/accessroot" /ovprobe 2>"$TD/ov.err" ||
+    fail "overlay copy-up/read/merge/unlink probe failed: $(cat "$TD/ov.err")"
+[ -f "$TD/accessroot/etc/ovtest" ] && fail "overlay changed the lower tree"
+grep -q '^base$' "$TD/accessroot/etc/alpine-release" ||
+    fail "overlay corrupted lower rootfs content"
+[ -f "$TD/ovupper/.fp-wh/etc/ovtest" ] ||
     fail "overlay deletion did not create a whiteout marker"
+
 echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"

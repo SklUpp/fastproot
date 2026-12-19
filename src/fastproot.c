@@ -1106,6 +1106,58 @@ static int path_guest_exposed(const char *dir, const FpConfig *cfg,
  * configured tmp_dir toward / until we find a non-exposed base and create a
  * fresh 0700 directory there.  For rootfs "/" there is no containment
  * boundary, so the ordinary tmp_dir is acceptable. */
+/* A guest daemon can outlive its launcher (subreaper handoff); the runtime
+ * directory is then intentionally kept alive.  On the next launch remove
+ * .fp-rt-* trees that no live process still references. */
+static int runtime_dir_referenced(const char *dir) {
+    DIR *p = opendir("/proc");
+    if (!p) return 1; /* cannot verify: keep */
+    struct dirent *de;
+    char needle[PATH_MAX];
+    snprintf(needle, sizeof(needle), "FP_CFG_FILE=%s/", dir);
+    size_t nl = strlen(needle);
+    int used = 0;
+    while (!used && (de = readdir(p)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char ep[64];
+        snprintf(ep, sizeof(ep), "/proc/%s/environ", de->d_name);
+        int fd = open(ep, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[8192];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        for (ssize_t i = 0; i + (ssize_t)nl + 1 < n; i++) {
+            if (buf[i] == '\0' && strncmp(buf + i + 1, needle, nl) == 0) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used && strncmp(buf, needle, nl) == 0) used = 1;
+    }
+    closedir(p);
+    return used;
+}
+
+static void prune_stale_runtime_dirs(const char *base) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    struct dirent *de;
+    time_t now = time(NULL);
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, ".fp-rt-", 7) != 0) continue;
+        char p[PATH_MAX];
+        if (snprintf(p, sizeof(p), "%s/%s", base, de->d_name) >= (int)sizeof(p)) continue;
+        struct stat st;
+        if (lstat(p, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) continue;
+        if (now - st.st_mtime < 5) continue;
+        if (runtime_dir_referenced(p)) continue;
+        (void)remove_tree(p);
+    }
+    closedir(d);
+}
+
 static int setup_private_runtime_dir(FpConfig *cfg) {
     if (cfg->rt_dir[0]) return 0;
     if (!cfg->tmp_dir[0]) return -1;
@@ -1115,6 +1167,7 @@ static int setup_private_runtime_dir(FpConfig *cfg) {
         char resolved[PATH_MAX];
         if (!realpath(base, resolved)) return -1;
         if (!path_guest_exposed(resolved, cfg, NULL)) {
+            prune_stale_runtime_dirs(resolved);
             char tmpl[PATH_MAX];
             int n = snprintf(tmpl, sizeof(tmpl), "%s/.fp-rt-XXXXXX", resolved);
             if (n > 0 && (size_t)n < sizeof(tmpl) && mkdtemp(tmpl)) {
@@ -1873,6 +1926,48 @@ int main(int argc, char **argv) {
             return 2;
         }
         snprintf(cfg.rootfs, sizeof(cfg.rootfs), "%s", snapshot_root);
+        cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
+        snapshot_active = 1;
+    }
+    if (overlay_dir) {
+        if (strcmp(cfg.rootfs, "/") == 0) {
+            fprintf(stderr, "fastproot: --overlay requires an explicit rootfs (-r PATH), not /\n");
+            return 2;
+        }
+        snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
+        char overlay_root[PATH_MAX], marker[PATH_MAX];
+        if (canonicalize_new_path(overlay_dir, overlay_root, sizeof(overlay_root)) != 0) {
+            fprintf(stderr, "fastproot: cannot resolve overlay %s: %s\n",
+                    overlay_dir, strerror(errno));
+            return 2;
+        }
+        if (path_within(overlay_root, orig_rootfs) || path_within(orig_rootfs, overlay_root)) {
+            fprintf(stderr, "fastproot: overlay directory must not overlap rootfs: %s\n",
+                    overlay_root);
+            return 2;
+        }
+        if (snprintf(marker, sizeof(marker), "%s.fp-ready", overlay_root) >= (int)sizeof(marker)) {
+            fprintf(stderr, "fastproot: overlay path too long\n");
+            return 2;
+        }
+        struct stat ost;
+        if (lstat(overlay_root, &ost) != 0) {
+            if (errno != ENOENT) {
+                fprintf(stderr, "fastproot: cannot inspect overlay %s: %s\n",
+                        overlay_root, strerror(errno));
+                return 2;
+            }
+            if (mkdir(overlay_root, 0700) != 0) {
+                fprintf(stderr, "fastproot: cannot create overlay %s: %s\n",
+                        overlay_root, strerror(errno));
+                return 2;
+            }
+        } else if (!S_ISDIR(ost.st_mode)) {
+            fprintf(stderr, "fastproot: overlay is not a directory: %s\n", overlay_root);
+            return 2;
+        }
+        snprintf(cfg.overlay_lower, sizeof(cfg.overlay_lower), "%s", orig_rootfs);
+        snprintf(cfg.rootfs, sizeof(cfg.rootfs), "%s", overlay_root);
         cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
         snapshot_active = 1;
     }

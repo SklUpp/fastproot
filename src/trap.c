@@ -1045,17 +1045,22 @@ static void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
 
 /* Hide internal .fp.l2s.* backing files from directory listings when -L is
  * active (prevents tools like git gc/fsck from tripping over backing files). */
-static long read_dents_filtered(int fd, void *buf, size_t sz) {
+static long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
-        if (r <= 0 || !g_cfg->link2symlink) return r;
+        if (r <= 0 || (!g_cfg->link2symlink && !g_cfg->overlay_lower[0])) return r;
         size_t off = 0, out = 0;
         int moved = 0;
         while (off + 20 <= (size_t)r) {
             struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + off);
             size_t rl = de->d_reclen;
             if (rl < 20 || off + rl > (size_t)r) break;
-            if (rl >= 28 && de->d_name[0] == '.' && fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) {
+            int hide = (g_cfg->link2symlink && rl >= 28 && de->d_name[0] == '.' &&
+                        fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) ||
+                       (dir_guest && fp_overlay_hidden(dir_guest, de->d_name)) ||
+                       (dir_guest && fp_strcmp(dir_guest, "/") == 0 &&
+                        fp_strcmp(de->d_name, ".fp-wh") == 0);
+            if (hide) {
                 moved = 1;
             } else {
                 if (moved) {
@@ -1158,6 +1163,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (ds) {
             if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
                 (has_bind_children(ds->guest1) ||
+                 g_cfg->overlay_lower[0] ||
                  (g_cfg->android_compat && fp_strcmp(ds->guest1, "/dev") == 0))) {
                 vdir_register(fd, ds->guest1, 0);
                 (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
@@ -1171,7 +1177,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
 
     if (!dir_guest[0]) {
-        long r = read_dents_filtered(fd, buf, sz);
+        long r = read_dents_filtered(fd, buf, sz, dir_guest);
         if (r < 0) { vdir_clear(fd); return r; }
         return r;
     }
@@ -1182,7 +1188,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         uint64_t dev = 0, ino = 0;
         if (vdir_fd_identity(fd, &dev, &ino) != 0 || dev != slot_dev || ino != slot_ino) {
             vdir_clear(fd);
-            return read_dents_filtered(fd, buf, sz);
+            return read_dents_filtered(fd, buf, sz, dir_guest);
         }
     }
     if (!is_syn && (kernel_eof || already_done)) {
@@ -1199,7 +1205,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     }
     if (already_done) return 0;
     if (!is_syn && !kernel_eof) {
-        long r = read_dents_filtered(fd, buf, sz);
+        long r = read_dents_filtered(fd, buf, sz, dir_guest);
         if (r < 0) { vdir_clear(fd); return r; }
         if (r > 0) return r;
         kernel_eof = 1;
@@ -1312,6 +1318,96 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         if (er < 0) return er;
         out_off += reclen;
         cursor++;
+    }
+
+    /* --overlay: merge the other tree into the directory listing.  The open
+     * fd may point at the upper or the lower directory; list the counterpart
+     * and add entries that are not already visible in the opened tree. */
+    if (!truncated && g_cfg->overlay_lower[0] && dir_guest[0] == '/') {
+        char up[FP_PATH_MAX], lo[FP_PATH_MAX], gdpath[FP_PATH_MAX];
+        struct fp_stat fst, ust, lst;
+        if (fp_snprintf(up, sizeof(up), "%s%s", g_cfg->rootfs, dir_guest) < (int)sizeof(up) &&
+            fp_snprintf(lo, sizeof(lo), "%s%s", g_cfg->overlay_lower, dir_guest) < (int)sizeof(lo) &&
+            fp_snprintf(gdpath, sizeof(gdpath), "%s", dir_guest) < (int)sizeof(gdpath) &&
+            fp_sc4(FP_NR_newfstatat, fd, (long)"", (long)&fst, FP_AT_EMPTY_PATH) == 0) {
+            int ustat = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&ust,
+                               FP_AT_SYMLINK_NOFOLLOW) == 0;
+            int lstat = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)lo, (long)&lst,
+                               FP_AT_SYMLINK_NOFOLLOW) == 0;
+            const char *other = NULL, *own = NULL;
+            if (ustat && fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino && lstat) {
+                other = lo; own = up;
+            } else if (lstat && fst.st_dev == lst.st_dev && fst.st_ino == lst.st_ino && ustat) {
+                other = up; own = lo;
+            }
+            if (other) {
+                long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)other,
+                                  FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                if (ofd >= 0) {
+                    char dbuf[4096];
+                    int done = 0;
+                    while (!done && !truncated) {
+                        long dn = fp_sc3(FP_NR_getdents64, ofd, (long)dbuf, sizeof(dbuf));
+                        if (dn <= 0) break;
+                        size_t doff = 0;
+                        while (doff + 20 <= (size_t)dn) {
+                            struct fp_linux_dirent64 *d2 = (struct fp_linux_dirent64 *)(dbuf + doff);
+                            size_t rl = d2->d_reclen;
+                            if (rl < 20 || doff + rl > (size_t)dn) break;
+                            doff += rl;
+                            const char *nm = d2->d_name;
+                            size_t nlen = fp_strlen(nm);
+                            if (nlen == 0 || nlen >= 256 || fp_strcmp(nm, ".") == 0 ||
+                                fp_strcmp(nm, "..") == 0 ||
+                                (fp_strcmp(dir_guest, "/") == 0 && fp_strcmp(nm, ".fp-wh") == 0) ||
+                                fp_overlay_hidden(dir_guest, nm))
+                                continue;
+                            int dup = 0;
+                            for (int si = 0; si < nseen; si++)
+                                if (seen[si].n == nlen && fp_memcmp(seen[si].p, nm, nlen) == 0) {
+                                    dup = 1; break;
+                                }
+                            if (dup) continue;
+                            /* skip names already present in the tree the fd points to */
+                            if (dlen + 1 + nlen < FP_PATH_MAX) {
+                                if (dlen == 1) {
+                                    fp_memcpy(cand_guest + 1, nm, nlen);
+                                    cand_guest[0] = '/';
+                                    cand_guest[1 + nlen] = '\0';
+                                } else {
+                                    fp_memcpy(cand_guest, dir_guest, dlen);
+                                    cand_guest[dlen] = '/';
+                                    fp_memcpy(cand_guest + dlen + 1, nm, nlen);
+                                    cand_guest[dlen + 1 + nlen] = '\0';
+                                }
+                                if (fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s%s", own,
+                                                cand_guest + (dlen == 1 ? 1 : dlen + 1)) <
+                                    FP_PATH_MAX) {
+                                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                               (long)cand_rootfs, (long)&st,
+                                               FP_AT_SYMLINK_NOFOLLOW) == 0)
+                                        continue;
+                                }
+                            }
+                            seen[nseen].p = nm;
+                            seen[nseen].n = nlen;
+                            nseen++;
+                            size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
+                            if (idx++ < emitted) continue;
+                            if (out_off + reclen > sz) { truncated = 1; break; }
+                            long er = emit_guest_dirent((char *)buf, out_off, d2->d_ino,
+                                                        (int64_t)(FP_SYNTH_BASE + 0x40000 + idx),
+                                                        (uint16_t)reclen,
+                                                        d2->d_type ? d2->d_type : 0, nm, nlen);
+                            if (er < 0) { fp_sc1(FP_NR_close, ofd); fp_scratch_release(s); return er; }
+                            out_off += reclen;
+                            cursor++;
+                        }
+                    }
+                    fp_sc1(FP_NR_close, ofd);
+                }
+            }
+        }
     }
 
     /* /dev is a whitelist zone unless an explicit -b SRC:/dev was supplied:
@@ -1586,7 +1682,7 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
                              __ATOMIC_RELAXED);
             __atomic_store_n(&g_vdir_probed[res], 1, __ATOMIC_RELAXED);
         }
-        if (has_bind_children(s->guest1) ||
+        if (has_bind_children(s->guest1) || g_cfg->overlay_lower[0] ||
             (g_cfg->android_compat && fp_strcmp(s->guest1, "/dev") == 0))
             vdir_register((int)res, s->guest1, syn);
         else vdir_clear((int)res);
@@ -2639,7 +2735,7 @@ static int fd_guest_ro(long fd, FpScratch *s) {
 
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask);
 
-static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     const char *enosys_label = NULL;
     if (fp_nr_fail_closed(nr, &enosys_label)) {
@@ -2786,7 +2882,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             (a0 >= 0 && a0 < FP_DIRFD_SAFE_SZ &&
              !__atomic_load_n(&g_vdir_probed[a0], __ATOMIC_RELAXED)))
             return handle_getdents64((int)a0, (void *)a1, (size_t)a2);
-        return read_dents_filtered((int)a0, (void *)a1, (size_t)a2);
+        return read_dents_filtered((int)a0, (void *)a1, (size_t)a2, NULL);
 
     case FP_NR_brk:
         return emulate_brk((uintptr_t)a0);
@@ -3632,7 +3728,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 fp_sc1(FP_NR_close, dfd);
             }
         }
-        if (res == 0) fp_dircache_invalidate();
+        if (res == 0) {
+            fp_dircache_invalidate();
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_whiteout(s->guest1);
+        }
         break;
     }
 
@@ -3671,7 +3770,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         } else {
             res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2);
         }
-        if (res == 0) fp_dircache_invalidate();
+        if (res == 0) {
+            fp_dircache_invalidate();
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_whiteout(s->guest1);
+        }
         break;
     }
 
@@ -4262,6 +4364,57 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
 
     fp_scratch_release(s);
     return res;
+}
+
+static int overlay_write_syscall(long nr, long a2)
+{
+    if (nr == FP_NR_openat) {
+        long fl = a2;
+        return (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) ? 1 : 2;
+    }
+    if (nr == FP_NR_openat2) {
+        uint64_t fl = 0;
+        if (copy_from_guest(&fl, (const void *)a2, sizeof(fl)) == (long)sizeof(fl) &&
+            (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)))
+            return 1;
+        return 2;
+    }
+    switch (nr) {
+    case FP_NR_mkdirat:
+    case FP_NR_unlinkat:
+    case FP_NR_renameat:
+    case FP_NR_renameat2:
+    case FP_NR_symlinkat:
+    case FP_NR_linkat:
+    case FP_NR_mknodat:
+    case FP_NR_fchmodat:
+    case FP_NR_fchmodat2:
+    case FP_NR_fchownat:
+    case FP_NR_utimensat:
+    case FP_NR_truncate:
+    case FP_NR_fchmod:
+    case FP_NR_fchown:
+    case FP_NR_ftruncate:
+    case FP_NR_setxattr:
+    case FP_NR_lsetxattr:
+    case FP_NR_fsetxattr:
+    case FP_NR_removexattr:
+    case FP_NR_lremovexattr:
+    case FP_NR_fremovexattr:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                             uint64_t *uc)
+{
+    int ow = overlay_write_syscall(nr, a2);
+    fp_overlay_set_write(ow);
+    long r = dispatch_syscall_inner(nr, a0, a1, a2, a3, a4, a5, uc);
+    fp_overlay_set_write(0);
+    return r;
 }
 
 long fp_dispatch_raw(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {

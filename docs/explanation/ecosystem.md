@@ -103,7 +103,7 @@ user namespaces они недоступны. Поэтому fastproot продо
   приватный runtime alias, snapshot-режимы `--ephemeral`/`--upper=DIR` с `--diff`,
   сохранением hardlink/FIFO/mtime/xattr и ускорением `FICLONE` →
   `copy_file_range` → `read/write`.
-- Остаётся: истинный layered overlay (copy-on-write без полной копии),
+- Реализовано: userspace `--overlay=DIR` (ленивый copy-up с whiteout-маркерами и слиянием каталогов); остаётся истинный kernel overlay/CoW без копирования открытых файлов,
   реальный Android 16 KiB E2E и APK instrumentation. Вне текущего объёма:
   resource controls, rtnetlink-эмуляция, SysV/POSIX-mq broker и guest
   `ptrace`/debugger.

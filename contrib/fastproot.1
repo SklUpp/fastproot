@@ -62,6 +62,12 @@ Disable the corresponding runtime tier.
 Tag abstract AF_UNIX names per runtime view, or share the host namespace
 (the default).
 .TP
+.B \-\-overlay =DIR
+Use DIR as a lazy copy-up upper layer over the \-r rootfs. Reads fall back to
+lower, first open/write copies the object into DIR, and deletions create
+whiteouts under DIR/.fp-wh. Directory listings merge both trees. This is a
+userspace overlay, not a kernel mount, and requires an explicit \-r.
+.TP
 .B \-\-track-close
 Trap close(2) so guest fd bookkeeping and caches are invalidated on close.
 This is slower and off by default.

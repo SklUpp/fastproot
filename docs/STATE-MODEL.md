@@ -508,6 +508,23 @@ case invalid guest pointers can still produce `SIGSEGV` instead of `EFAULT`.
 This applies to pointer copies, mask handling, and the exec argv/envp staging
 path (`LIMITATIONS.md`).
 
+### Overlay and runtime-dir lifecycle
+
+`--overlay=DIR` stores the upper tree in `FpConfig.rootfs` and the lower
+rootfs in `FpConfig.overlay_lower` (ABI 8). Reads resolve to upper when an
+upper object exists and to lower otherwise; `fp_overlay_set_write()` marks
+open-for-write/create as mode 1 (remove whiteouts, create upper parents) and
+read-open as mode 2 (copy-up existing lower objects without touching
+whiteouts). Deletions write a marker to `DIR/.fp-wh/<guest path>`; getdents
+merges upper and lower listings and filters whiteout names. The upper tree is
+persistent and is not removed by the launcher.
+
+Private `.fp-rt-*` directories are removed on normal, signal, and fork-error
+paths. If a daemon descendant outlives the launcher, runtime state is kept
+while referenced; `prune_stale_runtime_dirs()` removes unreferenced 0700
+`.fp-rt-*` trees older than 5 seconds on the next launch, scanning
+`/proc/*/environ` for `FP_CFG_FILE=<dir>/`.
+
 ## 6. Compile-time invariants currently enforced
 
 - `include/fp_limits.h`: `FP_EXEC_BLOCK_MAX < FP_ALTSTACK_FRAME_MIN`, interpreter
