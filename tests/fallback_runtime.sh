@@ -344,13 +344,6 @@ EOF
     exit 1
 }
 
-out=$("$FP" --clean-env --no-svc-patch -0 -L -k 6.6.0-fastproot \
-      -r "$TD/root" /probe 2>"$TD/run.err") || {
-    cat "$TD/run.err" >&2
-    echo "fallback_runtime: probe failed: $out" >&2
-    exit 1
-}
-
 fail=0
 want() { # <key=value>
     printf '%s\n' "$out" | grep -qx "$1" || {
@@ -358,6 +351,18 @@ want() { # <key=value>
         fail=1
     }
 }
+run_probe() { # <label> <extra fastproot args...>
+    local label=$1; shift
+    local root="$TD/root-$label"
+    rm -rf "$root" && cp -R -P "$TD/root" "$root" || exit 1
+    out=$("$FP" --clean-env "$@" -0 -L -k 6.6.0-fastproot \
+          -r "$root" /probe 2>"$TD/$label.err") || {
+        cat "$TD/$label.err" >&2
+        echo "fallback_runtime: $label probe failed: $out" >&2
+        exit 1
+    }
+}
+check_fallbacks() {
 want "pre_openat2=0"
 want "openat2_fallback=0"
 want "openat2_read=111"
@@ -404,17 +409,30 @@ want "openat2_safe_copy_valid=111"
 want "close_range_many_prepare=0"
 want "close_range_many=0"
 want "close_range_many_left=0"
+}
 
-out_no=$("$FP" --clean-env --no-svc-patch -0 --no-link2symlink \
-      -k 6.6.0-fastproot -r "$TD/root" /probe 2>"$TD/run-no-l2s.err") || {
-    cat "$TD/run-no-l2s.err" >&2
-    echo "fallback_runtime: no-link2symlink probe failed" >&2
-    exit 1
+# Exercise both dispatch tiers: the SVCSIG path and the svc_patch path used
+# by dynamic guests on hosts where preload patching is available.
+for mode in nosvc svc; do
+    if [ "$mode" = nosvc ]; then extra=(--no-svc-patch); else extra=(); fi
+    run_probe "run-$mode" "${extra[@]}"
+    check_fallbacks
+done
+
+run_probe_no_l2s() {
+    rm -rf "$TD/root-nol2s" && cp -R -P "$TD/root" "$TD/root-nol2s" || exit 1
+    out_no=$("$FP" --clean-env --no-svc-patch -0 --no-link2symlink \
+          -k 6.6.0-fastproot -r "$TD/root-nol2s" /probe 2>"$TD/run-no-l2s.err") || {
+        cat "$TD/run-no-l2s.err" >&2
+        echo "fallback_runtime: no-link2symlink probe failed" >&2
+        exit 1
+    }
+    printf '%s\n' "$out_no" | grep -qx 'linkat_eperm_fallback=-1' || {
+        echo "fallback_runtime: expected EPERM without link2symlink fallback" >&2
+        fail=1
+    }
 }
-printf '%s\n' "$out_no" | grep -qx 'linkat_eperm_fallback=-1' || {
-    echo "fallback_runtime: expected EPERM without link2symlink fallback" >&2
-    fail=1
-}
+run_probe_no_l2s
 
 if [ "$fail" -ne 0 ]; then
     printf '%s\n' "$out" >&2
