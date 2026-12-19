@@ -741,6 +741,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags, uint64_t exec_mask, int has_mask) {
+    (void)fp_sc3(FP_NR_write, 2, (long)"X1\n", 3);
     char path_copy[FP_PATH_MAX];
     if (user_path) {
         size_t plen = 0;
@@ -750,12 +751,15 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         fp_memcpy(path_copy, user_path, plen + 1);
         user_path = path_copy;
     }
+    (void)fp_sc3(FP_NR_write, 2, (long)"X2\n", 3);
     int avr = guest_vector_check((uintptr_t)argv);
     if (avr < 0) return avr;
     int evr = guest_vector_check((uintptr_t)envp);
     if (evr < 0) return evr;
+    (void)fp_sc3(FP_NR_write, 2, (long)"X3\n", 3);
     FpScratch *s = fp_scratch_acquire();
     if (!s) return -FP_ENOMEM;
+    (void)fp_sc3(FP_NR_write, 2, (long)"X4\n", 3);
 
     int argc_orig = 0;
     while (argv && argv[argc_orig]) argc_orig++;

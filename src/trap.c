@@ -3212,6 +3212,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * guest mask through the loader instead of unblocking here (which
          * would let a nested SA_ONSTACK signal overwrite this frame). */
         uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
+        (void)fp_sc3(FP_NR_write, 2, (long)"X0\n", 3);
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
                                      (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
         if (er == -FP_EFAULT) {
