@@ -646,8 +646,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
     if (g_snapshot_signal) { errno = EINTR; return -1; }
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return -1;
-    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                   (mode_t)(st->st_mode & 07777));
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (out < 0) { int e = errno; close(in); errno = e; return -1; }
     int ok = 0;
     int saved = 0;

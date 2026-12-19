@@ -3988,7 +3988,8 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
                              (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
                              (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5], uc);
     }
-    fp_diag_trap(nr, r);
+    if (__atomic_load_n(&g_vfork_active, __ATOMIC_ACQUIRE) == 0)
+        fp_diag_trap(nr, r);
     uc->regs[0] = (uint64_t)r;
 }
 
