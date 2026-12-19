@@ -13,7 +13,7 @@ tests/
   golden_suite.sh        legacy golden/edge-case suite
   android_corpus.sh      Android/bionic host cases (skips on non-Android)
   tools_matrix.sh        native tool matrix  [--all] [roots...]
-  workloads_matrix.sh    overlay git/make projects, self-build, large-dir pagination, snapshot+diff combos  [roots...]
+  workloads_matrix.sh    capability-gated universal workloads: POSIX shell, self-build, large-dir pagination, snapshot+diff combos, optional tool groups  [roots...]
   security_path.sh       consolidated path-escape matrix (svc + --no-svc-patch)
   parallel_cache.sh      svc-cache creation race (N concurrent first runs)
   exit_contract.sh       exit codes / signals / `--` contract

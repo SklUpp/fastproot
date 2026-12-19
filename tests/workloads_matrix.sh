@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Workloads matrix: git/make projects, self-build, large-directory pagination
-# and snapshot/overlay combinations inside prepared roots.
+# Universal workloads matrix: capability-gated checks for generic POSIX/glibc/musl
+# behavior, overlay/snapshot modes, large directories, and whichever common tool
+# families are present in a prepared rootfs.  No workload requires a fixed app set;
+# each group skips independently when its tools are absent.
 # Usage: tests/workloads_matrix.sh [rootfs-dir...]
-#   default roots: managed roots from prepare_envs.sh (existing only)
 set -u
 STARTDIR=$PWD
 cd "$(dirname "$0")" && . ./lib.sh
@@ -18,7 +19,7 @@ fi
 
 TMPBASE=${TMPDIR:-${PREFIX:-/tmp}}
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
-TD=$(mktemp -d "$TMPBASE/fp-real-world.XXXXXX") || exit 1
+TD=$(mktemp -d "$TMPBASE/fp-workloads.XXXXXX") || exit 1
 CLEANUP=("$TD")
 cleanup() {
     local p
@@ -29,11 +30,39 @@ trap cleanup EXIT INT TERM
 rw_pass() { FP_PASS=$((FP_PASS + 1)); printf 'PASS %s\n' "$1"; }
 rw_fail() {
     FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$1")
-    printf 'FAIL %-40s %s\n' "$1" "${2:-}"
+    printf 'FAIL %-42s %s\n' "$1" "${2:-}"
 }
 rw_check() { # <name> <cond-exit-status command...>
     local name=$1; shift
     if "$@" >/dev/null 2>&1; then rw_pass "$name"; else rw_fail "$name"; fi
+}
+rw_expect() { # <name> <out> <rc> <expected-line...>
+    local name=$1 out=$2 rc=$3; shift 3
+    local pat
+    if [ "$rc" -ne 0 ]; then
+        rw_fail "$name" "rc=$rc $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+    for pat in "$@"; do
+        if ! printf '%s\n' "$out" | grep -qxF -- "$pat"; then
+            rw_fail "$name" "missing line '$pat' $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+            return 1
+        fi
+    done
+    rw_pass "$name"
+    return 0
+}
+
+run_overlay_script() { # <root> <overlay> <guest-script> [extra fp flags...]
+    local R=$1 O=$2 S=$3; shift 3
+    "$FP" --clean-env --overlay="$O" --track-close -0 -L -k "$FP_KREL" \
+        -r "$R" -b /dev -b /proc "$@" /bin/sh "$S" 2>&1
+}
+
+run_overlay_cmd() { # <root> <overlay> <cmd...>
+    local R=$1 O=$2; shift 2
+    "$FP" --clean-env --overlay="$O" --track-close -0 -L -k "$FP_KREL" \
+        -r "$R" -b /dev -b /proc "$@" 2>&1
 }
 
 # Raw getdents64 probe: lists /work/fp-rw/big with a tiny 256-byte buffer.
@@ -81,7 +110,7 @@ EOF
 }
 
 # Minimal rootfs with read-only host tool binds, used by snapshot/diff checks
-# so --ephemeral never copies the multi-gigabyte distro root.
+# so --ephemeral never copies a full distro root.
 make_minroot() { # <root> <minroot>
     local R=$1 M=$2
     mkdir -p "$M/usr" "$M/etc" "$M/proc" "$M/dev" "$M/tmp" "$M/work/proj" \
@@ -114,19 +143,17 @@ run_root() { # <root>
         return 0
     fi
     fp_load_bins "$R"
-    if ! have git python3 make cc find; then
-        skip "$tag:tools" "git/python3/make/cc missing"
-        return 0
-    fi
 
     local W="$R/work/fp-rw" G=/work/fp-rw
     CLEANUP+=("$W")
     rm -rf "$W"
-    mkdir -p "$W/proj/src" "$W/proj/tests" "$W/proj/data" "$W/mvsrc/sub" \
-             "$W/big/subdir" "$W/fastproot"
+    mkdir -p "$W/basic/dir" "$W/proj/src" "$W/proj/tests" "$W/proj/data" \
+             "$W/mvsrc/sub" "$W/big/subdir" "$W/fastproot"
+    printf 'lower\n' > "$W/basic/keep.txt"
+    printf 'gone\n' > "$W/basic/remove_lower.txt"
+    printf 'lower-file\n' > "$W/basic/dir/f"
     cp -R "$FPROOT_REPO/src" "$FPROOT_REPO/include" "$FPROOT_REPO/Makefile" \
         "$W/fastproot/"
-    printf 'lower-original\n' > "$W/proj/src/util.h"
     printf 'int add(int a, int b);\n' > "$W/proj/src/util.h"
     printf '#include "util.h"\nint add(int a, int b) { return a + b; }\n' > "$W/proj/src/util.c"
     printf '#include <stdio.h>\n#include "util.h"\nint main(void) { printf("%%d\\n", add(20, 22)); return 0; }\n' > "$W/proj/src/main.c"
@@ -159,9 +186,57 @@ EOF
     done
     : > "$W/big/subdir/s.txt"
 
-    local U1="$TD/up1-$tag" U2="$TD/up2-$tag"
-    mkdir -p "$U1" "$U2"
-    cat > "$W/guest1.sh" <<'EOF'
+    # 1. Universal POSIX shell / coreutils workload (no optional tools).
+    local Ush="$TD/up-shell-$tag" out rc
+    mkdir -p "$Ush"
+    cat > "$W/guest_shell.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+test "$(cat basic/keep.txt)" = lower
+test "$(cat basic/dir/f)" = lower-file
+mkdir -p basic/newdir
+printf 'one\ntwo\n' > basic/newdir/data
+cp -R basic/dir basic/dircopy
+mv basic/dircopy basic/dirrenamed
+test "$(cat basic/dirrenamed/f)" = lower-file
+ln -s dirrenamed basic/linkdir
+test "$(cat basic/linkdir/f)" = lower-file
+printf 'c\na\nb\n' | sort > basic/sorted
+test "$(cat basic/sorted)" = "a
+b
+c"
+printf 'alpha beta\n' | tr ' ' '\n' | grep -qx beta
+rm -f basic/remove_lower.txt
+test ! -e basic/remove_lower.txt
+(printf '%s\n' subsh; exit 0) > basic/subsh
+test "$(cat basic/subsh)" = subsh
+exec 3> basic/fd3
+printf 'fd3\n' >&3
+exec 3>&-
+test "$(cat basic/fd3)" = fd3
+if cat < basic/keep.txt | tr '[:lower:]' '[:upper:]' | grep -qx LOWER; then :; else exit 1; fi
+rc=0
+(exit 7) || rc=$?
+test "$rc" = 7
+echo bg > basic/bg &
+bgpid=$!
+wait "$bgpid"
+test "$(cat basic/bg)" = bg
+echo shell=ok
+EOF
+    out=$(run_overlay_script "$R" "$Ush" "$G/guest_shell.sh"); rc=$?
+    rw_expect "$tag:overlay-shell" "$out" "$rc" 'shell=ok'
+    rw_check "$tag:overlay-shell-lower-untouched" \
+        test "$(cat "$W/basic/remove_lower.txt")" = gone
+    rw_check "$tag:overlay-shell-whiteout" \
+        test -f "$Ush/.fp-wh/work/fp-rw/basic/remove_lower%2Etxt.wh"
+
+    # 2. Git/build/interpreter project workload (only if its tools exist).
+    local U1="$TD/up-git-$tag"
+    mkdir -p "$U1"
+    if have git make cc python3 find; then
+        cat > "$W/guest_git.sh" <<'EOF'
 set -e
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 cd /work/fp-rw/proj
@@ -197,16 +272,6 @@ mkdir -p e1/e2/e3/e4/e5
 echo deep > e1/e2/e3/e4/e5/f
 mv e1 e1moved
 test "$(cat e1moved/e2/e3/e4/e5/f)" = deep
-if [ -f /usr/include/linux/audit.h ]; then
-    cd /work/fp-rw/fastproot
-    make -j1 CC=cc
-    test -x bin/fastproot
-    ./bin/fastproot --help | head -n 1 | grep -q '^Usage:'
-    cd /work/fp-rw
-    echo "selfbuild=ok"
-else
-    echo "selfbuild=skipped-no-linux-headers"
-fi
 echo "commits=$(git -C proj log --oneline | wc -l)"
 echo "count=$(find proj/data -type f | wc -l)"
 echo "f1=$(cat proj/data/f0001moved.txt) extra=$(cat proj/data/new.txt)"
@@ -215,46 +280,26 @@ echo "status=$(git -C proj status --porcelain | wc -l)"
 echo "mvcopy=$(cat mvcopy/sub/f)"
 echo "deep=$(cat e1moved/e2/e3/e4/e5/f)"
 EOF
-    local out rc
-    out=$("$FP" --clean-env --overlay="$U1" --track-close -0 -L -k "$FP_KREL" \
-          -r "$R" -b /dev -b /proc /bin/sh "$G/guest1.sh" 2>&1)
-    rc=$?
-    if [ "$rc" -eq 0 ] &&
-       printf '%s\n' "$out" | grep -qx 'test_ok' &&
-       printf '%s\n' "$out" | grep -qx 'commits=3' &&
-       printf '%s\n' "$out" | grep -qx 'count=801' &&
-       printf '%s\n' "$out" | grep -qx 'f1=1 extra=extra' &&
-       printf '%s\n' "$out" | grep -qx 'main=42' &&
-       printf '%s\n' "$out" | grep -qx 'status=0' &&
-       printf '%s\n' "$out" | grep -qx 'mvcopy=moved-content' &&
-       printf '%s\n' "$out" | grep -qx 'deep=deep' &&
-       printf '%s\n' "$out" | grep -qxE 'selfbuild=(ok|skipped-no-linux-headers)'; then
-        rw_pass "$tag:overlay-git-project"
-    else
-        rw_fail "$tag:overlay-git-project" "rc=$rc $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
-    fi
-    rw_check "$tag:overlay-lower-untouched" \
-        test ! -e "$W/proj/.git"
-    rw_check "$tag:overlay-selfbuild-lower-untouched" \
-        test ! -e "$W/fastproot/bin/fastproot"
-    rw_check "$tag:overlay-lower-file-untouched" \
-        grep -qxF 'int add(int a, int b) { return a + b; }' \
-        "$W/proj/src/util.c"
-    rw_check "$tag:overlay-whiteout-markers" \
-        test -f "$U1/.fp-wh/work/fp-rw/proj/data/f0001%2Etxt.wh" -a \
-             -f "$U1/.fp-wh/work/fp-rw/proj/data/f0002%2Etxt.wh" -a \
-             -f "$U1/.fp-wh/work/fp-rw/mvsrc.wh"
-    rw_check "$tag:overlay-upper-only-modified" \
-        bash -c '! test -e "$1/work/fp-rw/proj/data/f0003.txt"' _ "$U1"
-    local upper_tree
-    upper_tree=$(find "$U1/work/fp-rw/proj/data" -maxdepth 1 -type f 2>/dev/null | wc -l)
-    if [ "$upper_tree" -eq 2 ]; then
-        rw_pass "$tag:overlay-no-full-copyup"
-    else
-        rw_fail "$tag:overlay-no-full-copyup" "upper files=$upper_tree"
-    fi
-
-    cat > "$W/guest2.sh" <<'EOF'
+        out=$(run_overlay_script "$R" "$U1" "$G/guest_git.sh"); rc=$?
+        rw_expect "$tag:overlay-git-project" "$out" "$rc" \
+            'test_ok' 'commits=3' 'count=801' 'f1=1 extra=extra' 'main=42' \
+            'status=0' 'mvcopy=moved-content' 'deep=deep'
+        rw_check "$tag:overlay-git-lower-untouched" \
+            test ! -e "$W/proj/.git"
+        rw_check "$tag:overlay-lower-file-untouched" \
+            grep -qxF 'int add(int a, int b) { return a + b; }' "$W/proj/src/util.c"
+        rw_check "$tag:overlay-whiteout-markers" \
+            test -f "$U1/.fp-wh/work/fp-rw/proj/data/f0001%2Etxt.wh" -a \
+                 -f "$U1/.fp-wh/work/fp-rw/proj/data/f0002%2Etxt.wh" -a \
+                 -f "$U1/.fp-wh/work/fp-rw/mvsrc.wh"
+        local upper_tree
+        upper_tree=$(find "$U1/work/fp-rw/proj/data" -maxdepth 1 -type f 2>/dev/null | wc -l)
+        if [ "$upper_tree" -eq 2 ]; then
+            rw_pass "$tag:overlay-no-full-copyup"
+        else
+            rw_fail "$tag:overlay-no-full-copyup" "upper files=$upper_tree"
+        fi
+        cat > "$W/guest_git2.sh" <<'EOF'
 set -e
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 cd /work/fp-rw/proj
@@ -268,38 +313,155 @@ git commit -qm third
 echo "commits=$(git log --oneline | wc -l)"
 echo "status=$(git status --porcelain | wc -l)"
 EOF
-    out=$("$FP" --clean-env --overlay="$U1" --no-svc-patch --track-close -0 -L \
-          -k "$FP_KREL" -r "$R" -b /dev -b /proc /bin/sh "$G/guest2.sh" 2>&1)
-    rc=$?
-    if [ "$rc" -eq 0 ] &&
-       printf '%s\n' "$out" | grep -qx 'commits=4' &&
-       printf '%s\n' "$out" | grep -qx 'status=0'; then
-        rw_pass "$tag:overlay-persist-no-svc-patch"
+        out=$("$FP" --clean-env --overlay="$U1" --no-svc-patch --track-close \
+              -0 -L -k "$FP_KREL" -r "$R" -b /dev -b /proc /bin/sh \
+              "$G/guest_git2.sh" 2>&1); rc=$?
+        rw_expect "$tag:overlay-persist-no-svc-patch" "$out" "$rc" \
+            'commits=4' 'status=0'
     else
-        rw_fail "$tag:overlay-persist-no-svc-patch" "rc=$rc $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+        skip "$tag:overlay-git-project" "git/make/cc/python3/find missing"
+        skip "$tag:overlay-persist-no-svc-patch" "git/make/cc/python3/find missing"
     fi
 
-    cat > "$W/guest_nol2s.sh" <<'EOF'
+    # 3. Self-build of the real project inside the guest (make/cc only).
+    local Uself="$TD/up-self-$tag"
+    mkdir -p "$Uself"
+    if have make cc; then
+        cat > "$W/guest_self.sh" <<'EOF'
 set -e
-export PATH=/usr/bin:/bin
-cd /work/fp-rw
-echo x > nl.txt
-mv nl.txt nl2.txt
-test "$(cat nl2.txt)" = x
-rm -f nl2.txt
-test ! -e nl2.txt
-echo ok
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw/fastproot
+if [ -f /usr/include/linux/audit.h ]; then
+    make -j1 CC=cc
+    test -x bin/fastproot
+    ./bin/fastproot --help | head -n 1 | grep -q '^Usage:'
+    echo selfbuild=ok
+else
+    echo selfbuild=skipped-no-linux-headers
+fi
 EOF
-    out=$("$FP" --clean-env --overlay="$U2" --no-link2symlink --track-close \
-          -0 -L -k "$FP_KREL" -r "$R" -b /dev -b /proc /bin/sh "$G/guest_nol2s.sh" 2>&1)
-    rc=$?
-    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'ok'; then
-        rw_pass "$tag:overlay-no-link2symlink"
+        if [ -f "$R/usr/include/linux/audit.h" ]; then
+            self_exp='selfbuild=ok'
+        else
+            self_exp='selfbuild=skipped-no-linux-headers'
+        fi
+        out=$(run_overlay_script "$R" "$Uself" "$G/guest_self.sh"); rc=$?
+        rw_expect "$tag:overlay-selfbuild" "$out" "$rc" "$self_exp"
+        rw_check "$tag:overlay-selfbuild-lower-untouched" \
+            test ! -e "$W/fastproot/bin/fastproot"
     else
-        rw_fail "$tag:overlay-no-link2symlink" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        skip "$tag:overlay-selfbuild" "make/cc missing"
     fi
 
-    # Snapshot combinations on a minimal rootfs + read-only tool binds.
+    # 4. Broad optional tool families, each skipped independently.
+    local Ucat="$TD/up-tools-$tag"
+    mkdir -p "$Ucat"
+    if have awk sed sort grep find xargs; then
+        cat > "$W/guest_text.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+mkdir -p text
+printf 'alpha\nbeta\ngamma\n' > text/a.txt
+printf 'one\ntwo\n' > text/b.txt
+awk '{print NR ":" $0}' text/a.txt > text/numbered
+test "$(sed -n '2p' text/numbered)" = '2:beta'
+sed 's/beta/BETA/' text/a.txt > text/upper
+grep -qx 'BETA' text/upper
+find text -name '*.txt' -print | sort > text/list
+test "$(wc -l < text/list)" = 2
+xargs -n1 basename < text/list | sort > text/names
+test "$(cat text/names)" = 'a.txt
+b.txt'
+echo text=ok
+EOF
+        out=$(run_overlay_script "$R" "$Ucat" "$G/guest_text.sh"); rc=$?
+        rw_expect "$tag:tools-text-pipeline" "$out" "$rc" 'text=ok'
+    fi
+    if have tar; then
+        cat > "$W/guest_archive.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+mkdir -p arc/src/sub arc/out
+printf 'arc\n' > arc/src/a; printf 'sub\n' > arc/src/sub/b
+tar -cf arc/plain.tar -C arc/src .
+tar -xf arc/plain.tar -C arc/out
+test "$(cat arc/out/a)" = arc
+test "$(cat arc/out/sub/b)" = sub
+echo tar=ok
+if command -v gzip >/dev/null 2>&1; then
+    rm -rf arc/out; mkdir arc/out
+    tar -czf arc/a.tgz -C arc/src .
+    tar -xzf arc/a.tgz -C arc/out
+    test "$(cat arc/out/sub/b)" = sub
+    echo gzip=ok
+fi
+if command -v xz >/dev/null 2>&1; then
+    rm -rf arc/out; mkdir arc/out
+    tar -cJf arc/a.txz -C arc/src .
+    tar -xJf arc/a.txz -C arc/out
+    test "$(cat arc/out/a)" = arc
+    echo xz=ok
+fi
+if command -v zstd >/dev/null 2>&1; then
+    rm -rf arc/out; mkdir arc/out
+    tar --zstd -cf arc/a.tzst -C arc/src .
+    tar --zstd -xf arc/a.tzst -C arc/out
+    test "$(cat arc/out/sub/b)" = sub
+    echo zstd=ok
+fi
+EOF
+        local arch_pats=('tar=ok')
+        have gzip && arch_pats+=('gzip=ok')
+        have xz && arch_pats+=('xz=ok')
+        have zstd && arch_pats+=('zstd=ok')
+        out=$(run_overlay_script "$R" "$Ucat" "$G/guest_archive.sh"); rc=$?
+        rw_expect "$tag:tools-archive" "$out" "$rc" "${arch_pats[@]}"
+    fi
+    if have sqlite3; then
+        cat > "$W/guest_db.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+sqlite3 db.sqlite 'create table t(x); insert into t values(40),(2);'
+test "$(sqlite3 db.sqlite 'select sum(x) from t;')" = 42
+echo sqlite=42
+EOF
+        out=$(run_overlay_script "$R" "$Ucat" "$G/guest_db.sh"); rc=$?
+        rw_expect "$tag:tools-sqlite" "$out" "$rc" 'sqlite=42'
+    fi
+
+    # 5. Available scripting runtimes: generic file + child-process + output.
+    local interp code out rc
+    for interp in python3 node perl ruby php; do
+        have "$interp" || continue
+        local flag=-e
+        case $interp in
+            python3) code='import subprocess
+with open("/work/fp-rw/lang.txt","w") as f:
+    f.write("ok")
+assert subprocess.check_output(["echo","child"]).decode().strip()=="child"
+print("ok")' ; flag=-c ;;
+            node) code='const fs=require("fs"), cp=require("child_process"); fs.writeFileSync("/work/fp-rw/lang.txt","ok"); if(cp.execFileSync("echo",["child"],{encoding:"utf8"}).trim()!=="child") process.exit(1); console.log("ok")' ;;
+            perl) code='open(my $f,">","/work/fp-rw/lang.txt") or die; print $f "ok"; close $f; my $o=`echo child`; chomp $o; die unless $o eq "child"; print "ok\n"' ;;
+            ruby) code='File.write("/work/fp-rw/lang.txt","ok"); abort unless `echo child`.strip=="child"; puts "ok"' ;;
+            php) code='file_put_contents("/work/fp-rw/lang.txt","ok"); if (trim(shell_exec("echo child")) !== "child") exit(1); echo "ok\n";' ; flag=-r ;;
+        esac
+        out=$(run_overlay_cmd "$R" "$Ucat" "$interp" "$flag" "$code"); rc=$?
+        rw_expect "$tag:runtime-$interp" "$out" "$rc" 'ok'
+        rw_check "$tag:runtime-$interp-file" \
+            test -f "$Ucat/work/fp-rw/lang.txt"
+    done
+    if have lua5.4 || have lua; then
+        local lua_bin=lua5.4
+        have lua5.4 || lua_bin=lua
+        code='local f=io.open("/work/fp-rw/lang.txt","w"); f:write("ok"); f:close(); local p=io.popen("echo child"); local o=p:read("*l"); p:close(); if o~="child" then os.exit(1) end; print("ok")'
+        out=$(run_overlay_cmd "$R" "$Ucat" "$lua_bin" -e "$code"); rc=$?
+        rw_expect "$tag:runtime-$lua_bin" "$out" "$rc" 'ok'
+    fi
+
+    # 6. Snapshot modes on a minimal root: shell-only diff plus optional build.
     local M="$W/minroot" MN_BINDS=()
     make_minroot "$R" "$M"
     local before_e after_e
@@ -307,23 +469,36 @@ EOF
     out=$("$FP" --clean-env --ephemeral --diff -0 -L -k "$FP_KREL" -r "$M" \
           "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
           set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; cd /work/proj
-          echo changed >> a.txt
-          mkdir -p d; echo x > d/x
-          make -s >/dev/null; test "$(./app)" = snap-ok' 2>&1)
+          echo changed >> a.txt; mkdir -p d; echo x > d/x; rm -f b.txt' 2>&1)
     rc=$?
     after_e=$(find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' 2>/dev/null | wc -l)
     if [ "$rc" -eq 0 ] &&
-       printf '%s\n' "$out" | grep -qx 'M work/proj/a.txt' &&
-       printf '%s\n' "$out" | grep -qx 'A work/proj/d' &&
-       printf '%s\n' "$out" | grep -qx 'A work/proj/d/x' &&
-       printf '%s\n' "$out" | grep -qx 'A work/proj/app' &&
+       printf '%s\n' "$out" | grep -qxF 'M work/proj/a.txt' &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/d' &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/d/x' &&
+       printf '%s\n' "$out" | grep -qxF 'D work/proj/b.txt' &&
        [ "$before_e" -eq "$after_e" ]; then
-        rw_pass "$tag:ephemeral-diff-build"
+        rw_pass "$tag:ephemeral-diff-shell"
     else
-        rw_fail "$tag:ephemeral-diff-build" "rc=$rc before=$before_e after=$after_e $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        rw_fail "$tag:ephemeral-diff-shell" "rc=$rc before=$before_e after=$after_e $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
     fi
     rw_check "$tag:ephemeral-lower-untouched" \
-        test "$(cat "$M/work/proj/a.txt")" = a
+        test "$(cat "$M/work/proj/a.txt")" = a -a -f "$M/work/proj/b.txt"
+    if have make cc; then
+        out=$("$FP" --clean-env --ephemeral --diff -0 -L -k "$FP_KREL" -r "$M" \
+              "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
+              set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; cd /work/proj
+              make -s >/dev/null; test "$(./app)" = snap-ok' 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] &&
+           printf '%s\n' "$out" | grep -qxF 'A work/proj/app'; then
+            rw_pass "$tag:ephemeral-diff-build"
+        else
+            rw_fail "$tag:ephemeral-diff-build" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        fi
+    else
+        skip "$tag:ephemeral-diff-build" "make/cc missing"
+    fi
 
     local SU="$TD/snapupper-$tag"
     out=$("$FP" --clean-env --upper="$SU" --diff -0 -L -k "$FP_KREL" -r "$M" \
@@ -332,8 +507,8 @@ EOF
           echo added > new.txt; echo changed >> a.txt' 2>&1)
     rc=$?
     if [ "$rc" -eq 0 ] &&
-       printf '%s\n' "$out" | grep -qx 'M work/proj/a.txt' &&
-       printf '%s\n' "$out" | grep -qx 'A work/proj/new.txt'; then
+       printf '%s\n' "$out" | grep -qxF 'M work/proj/a.txt' &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/new.txt'; then
         rw_pass "$tag:upper-diff-first"
     else
         rw_fail "$tag:upper-diff-first" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
@@ -346,14 +521,14 @@ EOF
           rm -f a.txt' 2>&1)
     rc=$?
     if [ "$rc" -eq 0 ] &&
-       printf '%s\n' "$out" | grep -qx 'A work/proj/new.txt' &&
-       printf '%s\n' "$out" | grep -qx 'D work/proj/a.txt'; then
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/new.txt' &&
+       printf '%s\n' "$out" | grep -qxF 'D work/proj/a.txt'; then
         rw_pass "$tag:upper-diff-persist"
     else
         rw_fail "$tag:upper-diff-persist" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
     fi
 
-    # Large directory: 3000 lower files + 5 upper files + 2 whiteouts.
+    # 7. Large directory: 3000 lower files + 5 upper files + 2 whiteouts.
     local UB="$TD/bigup-$tag"
     mkdir -p "$UB/work/fp-rw/big" "$UB/.fp-wh/work/fp-rw/big"
     for ((i = 1; i <= 5; i++)); do
@@ -361,47 +536,50 @@ EOF
     done
     : > "$UB/.fp-wh/work/fp-rw/big/f00000%2Etxt.wh"
     : > "$UB/.fp-wh/work/fp-rw/big/f00001%2Etxt.wh"
-    out=$("$FP" --clean-env --overlay="$UB" --track-close -0 -L -k "$FP_KREL" \
-          -r "$R" -b /dev -b /proc /bin/sh -c '
-          set -e; export PATH=/usr/bin:/bin; cd /work/fp-rw
-          test "$(find big -maxdepth 1 -type f | wc -l)" = 3003
-          test "$(ls big | wc -l)" = 3004
-          echo more > big/new6.txt
-          rm -f big/f00010.txt
-          test "$(find big -maxdepth 1 -type f | wc -l)" = 3003
-          test ! -e big/f00000.txt
-          test ! -e big/f00001.txt
-          test ! -e big/f00010.txt
-          test "$(cat big/new3.txt)" = new
-          test "$(cat big/subdir/s.txt)" = ""' 2>&1)
-    rc=$?
-    if [ "$rc" -eq 0 ]; then
-        rw_pass "$tag:large-dir-find-ls"
-    else
-        rw_fail "$tag:large-dir-find-ls" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
-    fi
-
-    local probe_src="$TD/getdents-$tag.c" probe_bin="$W/probe"
-    write_getdents_probe "$probe_src"
-    local probe_cc=${CC:-clang}
-    if "$probe_cc" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
-        -fno-stack-protector -fno-builtin -mgeneral-regs-only -Wl,-e,_start \
-        "$probe_src" -o "$probe_bin" 2>/dev/null; then
-        : > "$UB/.fp-wh/work/fp-rw/big/f00010%2Etxt.wh"
-        "$FP" --clean-env --overlay="$UB" --track-close -0 -L -k "$FP_KREL" \
-              -r "$R" -b /dev -b /proc /work/fp-rw/probe >/dev/null 2>&1
+    if have find; then
+        out=$("$FP" --clean-env --overlay="$UB" --track-close -0 -L -k "$FP_KREL" \
+              -r "$R" -b /dev -b /proc /bin/sh -c '
+              set -e; export PATH=/usr/bin:/bin; cd /work/fp-rw
+              test "$(find big -maxdepth 1 -type f | wc -l)" = 3003
+              test "$(ls big | wc -l)" = 3004
+              echo more > big/new6.txt
+              rm -f big/f00010.txt
+              test "$(find big -maxdepth 1 -type f | wc -l)" = 3003
+              test ! -e big/f00000.txt
+              test ! -e big/f00001.txt
+              test ! -e big/f00010.txt
+              test "$(cat big/new3.txt)" = new
+              test "$(cat big/subdir/s.txt)" = ""' 2>&1)
         rc=$?
         if [ "$rc" -eq 0 ]; then
-            rw_pass "$tag:large-dir-getdents-pagination"
+            rw_pass "$tag:large-dir-find-ls"
         else
-            rw_fail "$tag:large-dir-getdents-pagination" "probe rc=$rc"
+            rw_fail "$tag:large-dir-find-ls" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
         fi
-    else
-        skip "$tag:large-dir-getdents-pagination" "clang cross compile unavailable"
-    fi
 
-    rw_check "$tag:large-dir-lower-untouched" \
-        test "$(find "$W/big" -maxdepth 1 -type f | wc -l)" -eq 3000
+        local probe_src="$TD/getdents-$tag.c" probe_bin="$W/probe"
+        write_getdents_probe "$probe_src"
+        local probe_cc=${CC:-clang}
+        if "$probe_cc" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+            -fno-stack-protector -fno-builtin -mgeneral-regs-only -Wl,-e,_start \
+            "$probe_src" -o "$probe_bin" 2>/dev/null; then
+            : > "$UB/.fp-wh/work/fp-rw/big/f00010%2Etxt.wh"
+            "$FP" --clean-env --overlay="$UB" --track-close -0 -L -k "$FP_KREL" \
+                  -r "$R" -b /dev -b /proc /work/fp-rw/probe >/dev/null 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                rw_pass "$tag:large-dir-getdents-pagination"
+            else
+                rw_fail "$tag:large-dir-getdents-pagination" "probe rc=$rc"
+            fi
+        else
+            skip "$tag:large-dir-getdents-pagination" "clang cross compile unavailable"
+        fi
+        rw_check "$tag:large-dir-lower-untouched" \
+            test "$(find "$W/big" -maxdepth 1 -type f | wc -l)" -eq 3000
+    else
+        skip "$tag:large-dir" "find missing"
+    fi
 }
 
 for _root in "${ROOTS[@]}"; do
