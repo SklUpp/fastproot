@@ -387,11 +387,14 @@ EOF
     fi
     if have javac java; then
         check java_runtime fp_sh "$R" \
-            'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java >/tmp/javac.log 2>&1 &&
+            'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java >/tmp/javac.log 2>&1 ||
+               { echo "javac: $(head -3 /tmp/javac.log)"; exit 1; }
              java -cp /tmp/jc Hello >/tmp/jout 2>/tmp/jerr;
-             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jout)" = 42jv ] &&
+             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jout)" = 42jv ] ||
+               { echo "java rc=$rc out=$(tr -d "[:space:]" </tmp/jout) err=$(head -3 /tmp/jerr | tr "\n" " ")"; exit 1; }
              java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello >/tmp/jv 2>/tmp/jverr;
-             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jv)" = 42jv ]'
+             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jv)" = 42jv ] ||
+               { echo "vfork rc=$rc out=$(tr -d "[:space:]" </tmp/jv) err=$(head -3 /tmp/jverr | tr "\n" " ")"; exit 1; }'
     else
         skip java_runtime "javac/java missing"
     fi
