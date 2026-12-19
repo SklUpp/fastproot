@@ -655,7 +655,10 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
                     fp_memcpy(host_out, g_cfg->rootfs, g_cfg->rootfs_len);
                     fp_strcpy(host_out + g_cfg->rootfs_len, guest_path);
                 }
-                (void)fp_overlay_map_guest(guest_path, host_out);
+                if (g_cfg->overlay_lower[0]) {
+                    int ov = fp_overlay_map_guest(guest_path, host_out);
+                    if (ov < 0) return ov;
+                }
             }
         }
     }

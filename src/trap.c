@@ -654,7 +654,6 @@ int fp_in_vfork_child(void) {
  * whenever the thread group has more than one task.  /proc/self/task is the
  * authoritative view; if it is unavailable, a non-leader caller is still
  * detected with gettid != getpid. */
-static int g_child_dbg;
 static int process_has_other_threads(void) {
     char buf[512];
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/task",
@@ -3092,12 +3091,6 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         FpScratch *vs = is_vfork ? fp_scratch_acquire() : NULL;
         int alt_ok = is_vfork && vs && uc &&
                      uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
-        if (is_vfork) {
-            char dbg[96];
-            fp_snprintf(dbg, sizeof(dbg), "FPDBG clone mt=%d cs=%d alt=%d fl=%d\n",
-                        mt, a1 != 0, alt_ok, (int)cflags);
-            (void)fp_sc3(FP_NR_write, 2, (long)dbg, fp_strlen(dbg));
-        }
         /* A vfork child resumes on the caller's stack, below the frozen
          * parent's frame. That is only safe when the parent's kernel frame
          * sits on an alternate stack big enough for our handler; without one
@@ -3143,10 +3136,6 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                 ? orig_child_stack : 0;
         long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
         if (r == 0) {
-            if (!is_vfork) {
-                g_child_dbg = 1;
-                (void)fp_sc3(FP_NR_write, 2, (long)"CHILD\n", 6);
-            }
             /* The kernel normally switches an explicit-stack clone child to
              * child_stack before returning from the syscall.  In the demoted
              * and shared-vfork-with-NULL-stack paths, restore the requested
@@ -3212,7 +3201,6 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * guest mask through the loader instead of unblocking here (which
          * would let a nested SA_ONSTACK signal overwrite this frame). */
         uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
-        (void)fp_sc3(FP_NR_write, 2, (long)"X0\n", 3);
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
                                      (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
         if (er == -FP_EFAULT) {
@@ -4422,15 +4410,6 @@ static int overlay_write_syscall(long nr, long a2)
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              struct fp_ucontext *uc)
 {
-    if (!g_child_dbg && fp_strstr(g_state.guest_exe, "jspawnhelper")) {
-        g_child_dbg = 1;
-        (void)fp_sc3(FP_NR_write, 2, (long)"JD\n", 3);
-    }
-    if (g_child_dbg) {
-        char b[32];
-        fp_snprintf(b, sizeof(b), "S %ld\n", nr);
-        (void)fp_sc3(FP_NR_write, 2, (long)b, fp_strlen(b));
-    }
     int ow = overlay_write_syscall(nr, a2);
     fp_overlay_set_write(ow);
     long r = dispatch_syscall_inner(nr, a0, a1, a2, a3, a4, a5, uc);
