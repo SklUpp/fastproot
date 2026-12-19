@@ -55,8 +55,8 @@ static int eq(const char *a, const char *b) {
  return *a == *b;
 }
 void _start(void) {
- long fd = sc6(56, -100, (long)"/work/fp-rw/big", 0x10000 | 0x80000, 0, 0, 0);
- if (fd < 0) sc6(94, 10, 0, 0, 0, 0, 0);
+ long fd = sc6(56, -100, (long)"/work/fp-rw/big", 0x80000, 0, 0, 0);
+ if (fd < 0) sc6(94, -fd, 0, 0, 0, 0, 0);
  char b[256]; long n; int count = 0, bad = 0, saw_new = 0, saw_sub = 0, saw_last = 0;
  while ((n = sc6(61, fd, (long)b, 256, 0, 0, 0)) > 0) {
   long off = 0;
