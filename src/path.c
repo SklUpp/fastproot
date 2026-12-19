@@ -347,6 +347,24 @@ int fp_is_mountpoint(const char *guest_path) {
     return 0;
 }
 
+/* Virtual mount identity for RESOLVE_NO_XDEV.  The host st_dev check cannot
+ * see a bind mount whose source lives on the same filesystem as the rootfs or
+ * another bind; the most-specific configured bind is the guest mount domain,
+ * and crossing from it to the rootfs or a different bind is a mount crossing. */
+static int guest_mount_domain(const char *guest_path) {
+    size_t glen = fp_strlen(guest_path);
+    int best = -1;
+    uint32_t best_len = 0;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (b->glen > best_len && path_is_prefix(b->guest, b->glen, guest_path, glen)) {
+            best = (int)i;
+            best_len = b->glen;
+        }
+    }
+    return best;
+}
+
 /* Conservative check for descriptor paths: an fd opened through a read-only
  * bind must stay read-only even when the same host path is also reachable via
  * the writable rootfs and detranslation picks that spelling. */
@@ -1053,10 +1071,11 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
                           NULL, NULL, NULL, pinned_dirfd, pinned_slot, base_out, s);
 }
 
-int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final,
-                              char *host_out, char *guest_out, int *special_out,
-                              struct fp_stat *st_out, int *st_valid, int *st_rc,
-                              unsigned flags, FpScratch *s) {
+static int translate_path_stat_impl(int dirfd, const char *user_path, int follow_final,
+                                    char *host_out, char *guest_out, int *special_out,
+                                    struct fp_stat *st_out, int *st_valid, int *st_rc,
+                                    unsigned flags, FpScratch *s,
+                                    const char *scope_base_guest) {
     if (special_out) *special_out = FP_SPECIAL_NONE;
     if (st_valid) *st_valid = 0;
     if (st_rc) *st_rc = 0;
@@ -1083,9 +1102,26 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
     fp_virtual_root_get(vroot, FP_PATH_MAX);
     size_t vroot_len = (vroot[1] == '\0') ? 0 : fp_strlen(vroot);
 
-    if (user_path[0] == '/') {
+    int scope_used = 0;
+    if (scope_base_guest && scope_base_guest[0] == '/' && user_path[0] == '/') {
+        size_t bl = fp_strlen(scope_base_guest);
+        if (bl == 1) {
+            fp_strcpy(cur_guest, "/");
+            fp_strcpy(rem, user_path + 1);
+            scope_used = 1;
+        } else if (fp_strncmp(user_path, scope_base_guest, bl) == 0 &&
+                   (user_path[bl] == '\0' || user_path[bl] == '/')) {
+            fp_strcpy(cur_guest, scope_base_guest);
+            fp_strcpy(rem, user_path[bl] ? user_path + bl + 1 : "");
+            scope_used = 1;
+        }
+    }
+    if (!scope_used && user_path[0] == '/') {
         fp_strcpy(cur_guest, vroot);
         fp_strcpy(rem, user_path + 1);
+    } else if (scope_used) {
+        /* Composed scoped path is already reduced to base + suffix; the walk
+         * starts in the dirfd's mount domain rather than at '/'. */
     } else if (dirfd == FP_AT_FDCWD) {
         fp_cwd_get(cur_guest, FP_PATH_MAX);
         fp_strcpy(rem, user_path);
@@ -1140,8 +1176,10 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
     int trailing_slash = (ulen > 0 && user_path[ulen - 1] == '/');
     int xdev_active = (flags & FP_XLATE_NO_XDEV) != 0;
     uint64_t xdev_base = 0;
+    const char *xdev_start = scope_used ? scope_base_guest : cur_guest;
+    int xdev_base_mount = xdev_active ? guest_mount_domain(xdev_start) : -1;
     int xdev_have = 0;
-    if (xdev_active && fp_guest_to_host(cur_guest, s->scratch2) == 0) {
+    if (xdev_active && fp_guest_to_host(xdev_start, s->scratch2) == 0) {
         struct fp_stat xs;
         if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch2,
                    (long)&xs, 0) == 0) {
@@ -1186,6 +1224,16 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
             pop_component(cur_guest);
             if (vroot_len > 0 && fp_strlen(cur_guest) < vroot_len)
                 fp_strcpy(cur_guest, vroot);
+            if (xdev_active && guest_mount_domain(cur_guest) != xdev_base_mount)
+                return -FP_EXDEV;
+            if (xdev_active && xdev_have &&
+                fp_guest_to_host(cur_guest, cur_host) == 0) {
+                struct fp_stat xs;
+                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
+                           (long)&xs, 0) == 0 &&
+                    xs.st_dev != xdev_base)
+                    return -FP_EXDEV;
+            }
             continue;
         }
 
@@ -1316,6 +1364,10 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
         if (rc < 0)
             return rc;
 
+        if (xdev_active &&
+            guest_mount_domain(cur_guest) != xdev_base_mount)
+            return -FP_EXDEV;
+
         if (xdev_active && xdev_have) {
             struct fp_stat xs;
             if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
@@ -1380,6 +1432,9 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
             } else {
                 pop_component(cur_guest);
             }
+            if (xdev_active &&
+                guest_mount_domain(cur_guest) != xdev_base_mount)
+                return -FP_EXDEV;
 
             const char *tgt = s->scratch2;
             while (*tgt == '/') tgt++;
@@ -1406,6 +1461,15 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
     int rc = fp_guest_to_host(cur_guest, host_out);
     if (rc < 0)
         return rc;
+    if (xdev_active && guest_mount_domain(cur_guest) != xdev_base_mount)
+        return -FP_EXDEV;
+    if (xdev_active && xdev_have) {
+        struct fp_stat xs;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host_out,
+                   (long)&xs, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+            xs.st_dev != xdev_base)
+            return -FP_EXDEV;
+    }
     if (trailing_slash && fp_strcmp(host_out, "/") != 0) {
         size_t hl = fp_strlen(host_out);
         if (hl + 1 < FP_PATH_MAX && host_out[hl - 1] != '/') {
@@ -1416,6 +1480,23 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
     if (guest_out)
         fp_strcpy(guest_out, cur_guest);
     return 0;
+}
+
+int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final,
+                              char *host_out, char *guest_out, int *special_out,
+                              struct fp_stat *st_out, int *st_valid, int *st_rc,
+                              unsigned flags, FpScratch *s) {
+    return translate_path_stat_impl(dirfd, user_path, follow_final, host_out, guest_out,
+                                    special_out, st_out, st_valid, st_rc, flags, s, NULL);
+}
+
+int fp_translate_path_scoped_ex(int dirfd, const char *user_path, int follow_final,
+                                char *host_out, char *guest_out, int *special_out,
+                                unsigned flags, FpScratch *s,
+                                const char *scope_base_guest) {
+    return translate_path_stat_impl(dirfd, user_path, follow_final, host_out, guest_out,
+                                    special_out, NULL, NULL, NULL, flags, s,
+                                    scope_base_guest);
 }
 
 int fp_translate_path_stat(int dirfd, const char *user_path, int follow_final,

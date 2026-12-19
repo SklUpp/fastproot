@@ -93,15 +93,17 @@ user namespaces они недоступны. Поэтому fastproot продо
 ## Ближайший план
 
 - Реализовано: `/proc/self/status`/`maps`, `openat2 RESOLVE_NO_XDEV` (по
-  `st_dev`, bind на одной ФС остаётся границей), `NO_SYMLINKS`, общий RO-inode
-  реестр и `SCM_RIGHTS`-пин, `memfd_create`+`execveat`, clone-потоки получают
-  собственный altstack, `/dev` whitelist + синтетический `getdents64`,
-  opt-in изоляция abstract `AF_UNIX` (`--isolate-abstract-sockets` /
+  `st_dev` и virtual mount domain настроенных bind-ов, включая bind на одной
+  ФС), `NO_SYMLINKS`, общий RO-inode реестр и `SCM_RIGHTS`-пин,
+  `memfd_create`+`execveat`, gate всех non-thread `clone` с изоляцией
+  fork-детей (включая glibc `posix_spawn` и default JDK `ProcessBuilder`),
+  clone-потоки получают собственный altstack, `/dev` whitelist + синтетический
+  `getdents64`, opt-in изоляция abstract `AF_UNIX` (`--isolate-abstract-sockets` /
   `--share-abstract-sockets`), pathname `AF_UNIX` >108 байт через стабильный
-  приватный runtime alias, snapshot-режимы `--ephemeral`/`--upper=DIR` с `--diff` и
-  ускорением `FICLONE` → `copy_file_range` → `read/write`.
-- Остаётся: истинный layered overlay (copy-on-write
-  без полной копии), исправление default JDK `posix_spawn` (libnio/JNI) на glibc JDK 21 (`vfork`/`fork` работают и используются матрицей),
+  приватный runtime alias, snapshot-режимы `--ephemeral`/`--upper=DIR` с `--diff`,
+  сохранением hardlink/FIFO/mtime/xattr и ускорением `FICLONE` →
+  `copy_file_range` → `read/write`.
+- Остаётся: истинный layered overlay (copy-on-write без полной копии),
   реальный Android 16 KiB E2E и APK instrumentation. Вне текущего объёма:
   resource controls, rtnetlink-эмуляция, SysV/POSIX-mq broker и guest
   `ptrace`/debugger.

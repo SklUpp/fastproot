@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
+#include <sys/xattr.h>
 #include <sys/wait.h>
 #include <utime.h>
 #include <unistd.h>
@@ -203,7 +204,7 @@ static int install_seccomp(const FpConfig *cfg) {
     bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, nr));
 
     int early_sendto_insns = 6;
-    int early_clone_insns = 8;
+    int early_clone_insns = 4;
     int early_fcntl_insns = 5;
     int early_ioctl_insns = 8;
     int prctl_insns = 6;
@@ -231,22 +232,19 @@ static int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
     }
-    /* Early clone check (8 insns): trap fork/vfork (!(flags & CLONE_THREAD) &&
-     * child_stack == 0, both words) so post-fork/vfork state is isolated.
-     * clone() with CLONE_THREAD or any explicit stack stays native. */
+    /* Early clone check (4 insns): every non-thread clone is gated so
+     * fork/vfork and glibc posix_spawn's explicit-stack CLONE_VM|CLONE_VFORK
+     * child get post-clone state isolation.  CLONE_THREAD pthreads stay
+     * native.  Previously explicit-stack clones bypassed the gate, leaving
+     * posix_spawn children sharing the parent's fd cache and vroot state. */
     {
-        int to_allow_from_js = 5 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
-        int to_allow_from_hi = 3 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
-        int to_allow_from_lo = 1 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
+        int to_allow_from_js = 1 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
         int to_gate = early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns + 1;
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_clone);                    /* 0 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));     /* 1 */
-        bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, (uint8_t)to_allow_from_js, 0, FP_CLONE_THREAD); /* 2 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]) + 4); /* 3 */
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, (uint8_t)to_allow_from_hi, 0);       /* 4 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));     /* 5 */
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, (uint8_t)to_allow_from_lo, 0);       /* 6 */
-        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);                       /* 7 */
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 3, FP_NR_clone);                      /* 0 */
+        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0])); /* 1 */
+        bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, (uint8_t)to_allow_from_js, 0,
+                 FP_CLONE_THREAD);                                                       /* 2 */
+        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);                        /* 3 */
     }
 
     /* Early fcntl check (5 insns): only trap F_DUPFD / F_DUPFD_CLOEXEC to clear g_dirfd_safe/vdir */
@@ -554,6 +552,96 @@ static int doctor_report(FpConfig *cfg) {
  * copy_file_range before a portable read/write fallback.  This gives cheap
  * copy-on-run isolation on filesystems that support reflinks without adding a
  * second path engine to the trap layer. */
+static void copy_snapshot_owner(const char *dst, const struct stat *st, int symlink) {
+    /* Ownership is identity metadata but often unprivileged: rootfs trees may
+     * contain ids the launcher cannot set.  Preserve it when permitted. */
+    int r = symlink ? lchown(dst, st->st_uid, st->st_gid)
+                    : chown(dst, st->st_uid, st->st_gid);
+    (void)r;
+}
+
+static void copy_snapshot_xattrs(const char *src, const char *dst) {
+    ssize_t n = llistxattr(src, NULL, 0);
+    if (n <= 0 || n > 64 * 1024) return;
+    char *list = malloc((size_t)n);
+    if (!list) return;
+    ssize_t got = llistxattr(src, list, (size_t)n);
+    if (got <= 0) { free(list); return; }
+    ssize_t off = 0;
+    while (off < got) {
+        const char *name = list + off;
+        const char *end = memchr(name, '\0', (size_t)(got - off));
+        if (!end) break;
+        off += (end - name) + 1;
+        if (!name[0]) continue;
+        ssize_t vs = lgetxattr(src, name, NULL, 0);
+        if (vs < 0 || vs > 1024 * 1024) continue;
+        void *val = NULL;
+        if (vs > 0) {
+            val = malloc((size_t)vs);
+            if (!val) continue;
+            if (lgetxattr(src, name, val, (size_t)vs) != vs) { free(val); continue; }
+        }
+        /* ACLs/security labels are best-effort; unsupported filesystems or
+         * unprivileged ids must not make a snapshot unusable. */
+        (void)lsetxattr(dst, name, val, (size_t)vs, 0);
+        free(val);
+    }
+    free(list);
+}
+
+struct snap_hardlink {
+    dev_t dev;
+    ino_t ino;
+    char *dst;
+};
+static struct snap_hardlink *g_snap_hardlinks;
+static size_t g_snap_hardlinks_n;
+static size_t g_snap_hardlinks_cap;
+
+static void snap_hardlinks_free(void) {
+    for (size_t i = 0; i < g_snap_hardlinks_n; i++)
+        free(g_snap_hardlinks[i].dst);
+    free(g_snap_hardlinks);
+    g_snap_hardlinks = NULL;
+    g_snap_hardlinks_n = 0;
+    g_snap_hardlinks_cap = 0;
+}
+
+static int snap_hardlink_try(const struct stat *st, const char *dst) {
+    if (st->st_nlink <= 1) return 0;
+    for (size_t i = 0; i < g_snap_hardlinks_n; i++) {
+        if (g_snap_hardlinks[i].dev == st->st_dev &&
+            g_snap_hardlinks[i].ino == st->st_ino) {
+            if (link(g_snap_hardlinks[i].dst, dst) == 0) return 1;
+            return 0;   /* unsupported/failed hardlink: copy the file */
+        }
+    }
+    return 0;
+}
+
+static void snap_hardlink_remember(const struct stat *st, const char *dst) {
+    if (st->st_nlink <= 1) return;
+    for (size_t i = 0; i < g_snap_hardlinks_n; i++) {
+        if (g_snap_hardlinks[i].dev == st->st_dev &&
+            g_snap_hardlinks[i].ino == st->st_ino)
+            return;
+    }
+    if (g_snap_hardlinks_n == g_snap_hardlinks_cap) {
+        size_t cap = g_snap_hardlinks_cap ? g_snap_hardlinks_cap * 2 : 64;
+        struct snap_hardlink *p = realloc(g_snap_hardlinks, cap * sizeof(*p));
+        if (!p) return;
+        g_snap_hardlinks = p;
+        g_snap_hardlinks_cap = cap;
+    }
+    char *copy = strdup(dst);
+    if (!copy) return;
+    g_snap_hardlinks[g_snap_hardlinks_n].dev = st->st_dev;
+    g_snap_hardlinks[g_snap_hardlinks_n].ino = st->st_ino;
+    g_snap_hardlinks[g_snap_hardlinks_n].dst = copy;
+    g_snap_hardlinks_n++;
+}
+
 static int copy_file_fast(const char *src, const char *dst, const struct stat *st) {
     if (g_snapshot_signal) { errno = EINTR; return -1; }
     int in = open(src, O_RDONLY | O_CLOEXEC);
@@ -609,9 +697,15 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
             }
         }
     }
-    if (ok && fchmod(out, (mode_t)(st->st_mode & 07777)) != 0) {
-        saved = errno;
-        ok = 0;
+    if (ok) {
+        /* chown can clear setuid/setgid, so restore mode after it. */
+        if (fchown(out, st->st_uid, st->st_gid) != 0) {
+            /* Unprivileged owners cannot always be restored; keep copy. */
+        }
+        if (fchmod(out, (mode_t)(st->st_mode & 07777)) != 0) {
+            saved = errno;
+            ok = 0;
+        }
     }
     if (ok) {
         struct timespec ts[2] = { st->st_atim, st->st_mtim };
@@ -627,6 +721,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
         errno = saved ? saved : EIO;
         return -1;
     }
+    copy_snapshot_xattrs(src, dst);
     return 0;
 }
 
@@ -658,6 +753,8 @@ static int copy_tree(const char *src, const char *dst) {
         }
         closedir(d);
         if (rc != 0) return -1;
+        copy_snapshot_owner(dst, &st, 0);
+        copy_snapshot_xattrs(src, dst);
         if (chmod(dst, (mode_t)(st.st_mode & 07777)) != 0) return -1;
         struct timespec ts[2] = { st.st_atim, st.st_mtim };
         (void)utimensat(AT_FDCWD, dst, ts, 0);
@@ -668,10 +765,29 @@ static int copy_tree(const char *src, const char *dst) {
         ssize_t n = readlink(src, target, sizeof(target) - 1);
         if (n < 0) return -1;
         target[n] = '\0';
-        return symlink(target, dst) == 0 ? 0 : -1;
+        if (symlink(target, dst) != 0) return -1;
+        copy_snapshot_owner(dst, &st, 1);
+        struct timespec ts[2] = { st.st_atim, st.st_mtim };
+        (void)utimensat(AT_FDCWD, dst, ts, AT_SYMLINK_NOFOLLOW);
+        copy_snapshot_xattrs(src, dst);
+        return 0;
     }
-    if (S_ISREG(st.st_mode)) return copy_file_fast(src, dst, &st);
-    return 0; /* sockets/fifos/devices are runtime-only nodes */
+    if (S_ISREG(st.st_mode)) {
+        if (snap_hardlink_try(&st, dst)) return 0;
+        if (copy_file_fast(src, dst, &st) != 0) return -1;
+        snap_hardlink_remember(&st, dst);
+        return 0;
+    }
+    if (S_ISFIFO(st.st_mode)) {
+        if (mkfifo(dst, 0700) != 0) return -1;
+        copy_snapshot_owner(dst, &st, 0);
+        copy_snapshot_xattrs(src, dst);
+        if (chmod(dst, (mode_t)(st.st_mode & 07777)) != 0) return -1;
+        struct timespec ts[2] = { st.st_atim, st.st_mtim };
+        (void)utimensat(AT_FDCWD, dst, ts, 0);
+        return 0;
+    }
+    return 0; /* sockets/devices are runtime-only nodes */
 }
 
 static int remove_tree(const char *path) {
@@ -1508,7 +1624,13 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        if (fresh_snapshot && copy_tree(orig_rootfs, snapshot_root) != 0) {
+        int snapshot_copy_rc = 0;
+        if (fresh_snapshot) {
+            snap_hardlinks_free();
+            snapshot_copy_rc = copy_tree(orig_rootfs, snapshot_root);
+            snap_hardlinks_free();
+        }
+        if (fresh_snapshot && snapshot_copy_rc != 0) {
             int e = errno;
             if (snapshot_ephemeral || !upper_existed) (void)remove_tree(snapshot_root);
             else {

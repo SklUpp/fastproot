@@ -92,6 +92,10 @@ int fp_translate_path_stat_ex(int dirfd, const char *user_path, int follow_final
                               char *host_out, char *guest_out, int *special_out,
                               struct fp_stat *st_out, int *st_valid, int *st_rc,
                               unsigned flags, FpScratch *s);
+int fp_translate_path_scoped_ex(int dirfd, const char *user_path, int follow_final,
+                                char *host_out, char *guest_out, int *special_out,
+                                unsigned flags, FpScratch *s,
+                                const char *scope_base_guest);
 int fp_translate_clean_fd(int dirfd, const char *user_path,
                           char *host_out, char *guest_out,
                           int *pinned_dirfd, int *pinned_slot,

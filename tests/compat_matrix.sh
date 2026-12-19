@@ -23,11 +23,13 @@ mkdir -p "$TD/tmp"
 export FP_TMP_DIR="$TD/tmp"
 mkdir -p "$TD/root/work/sub" "$TD/root/dev/shm" "$TD/root/proc" "$TD/rohost" "$TD/root/locked"
 LONGDIR=$(printf '%*s' 95 '' | tr ' ' a)
-mkdir -p "$TD/root/work/$LONGDIR"
+mkdir -p "$TD/root/work/$LONGDIR" "$TD/bindhost/sub"
 printf 'locked\n' > "$TD/root/locked/file"
 chmod 0555 "$TD/root/locked"
 printf 'data\n' > "$TD/rohost/ro.txt"
 printf 'data\n' > "$TD/root/work/sub/file"
+printf 'bound\n' > "$TD/bindhost/file"
+printf 'bound-sub\n' > "$TD/bindhost/sub/file"
 ln -s sub/file "$TD/root/work/link"
 
 cat > "$TD/payload.c" <<'EOF'
@@ -61,7 +63,7 @@ static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
 struct how { unsigned long long flags, mode, resolve; };
 static char buf[4096];
 static char fail_b[2];
-static struct how hb, he, hi, hs, ho;
+static struct how hb, he, hi, hs, ho, hbs, hir;
 static char *argv[2];
 static char *envp[2];
 static void wr(const char *s, long n) { sc6(64, 1, (long)s, n, 0, 0, 0); }
@@ -138,6 +140,28 @@ void _start(void) {
     long xcross = sc6(437, -100, (long)"/proc/self/status", (long)&hx, sizeof(hx), 0, 0);
     if (xcross >= 0) { sc6(57, xcross, 0, 0, 0, 0, 0); fail(26); }
     if (xcross != -18) fail(27);
+    /* Same host FS bind: /work/bind shares st_dev with the rootfs, but is
+     * still a bind mount boundary for RESOLVE_NO_XDEV. */
+    long xbind = sc6(437, -100, (long)"/work/bind/file", (long)&hx, sizeof(hx), 0, 0);
+    if (xbind >= 0) { sc6(57, xbind, 0, 0, 0, 0, 0); fail(28); }
+    if (xbind != -18) fail(29);
+    long bfd = sc6(56, -100, (long)"/work/bind", 0x200000 | 0x10000, 0, 0, 0);
+    if (bfd < 0) fail(30);
+    long xok_bind = sc6(437, bfd, (long)"file", (long)&hx, sizeof(hx), 0, 0);
+    if (xok_bind < 0) fail(31);
+    sc6(57, xok_bind, 0, 0, 0, 0, 0);
+    hbs.flags = 0; hbs.mode = 0; hbs.resolve = 0x09; /* BENEATH|NO_XDEV */
+    hir.flags = 0; hir.mode = 0; hir.resolve = 0x11; /* IN_ROOT|NO_XDEV */
+    long xbeneath = sc6(437, bfd, (long)"file", (long)&hbs, sizeof(hbs), 0, 0);
+    if (xbeneath < 0) fail(34);
+    sc6(57, xbeneath, 0, 0, 0, 0, 0);
+    long xinroot = sc6(437, bfd, (long)"file", (long)&hir, sizeof(hir), 0, 0);
+    if (xinroot < 0) fail(35);
+    sc6(57, xinroot, 0, 0, 0, 0, 0);
+    long xup = sc6(437, bfd, (long)"..", (long)&hx, sizeof(hx), 0, 0);
+    if (xup >= 0) { sc6(57, xup, 0, 0, 0, 0, 0); fail(32); }
+    if (xup != -18) fail(33);
+    sc6(57, bfd, 0, 0, 0, 0, 0);
     /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
@@ -508,6 +532,32 @@ void _start(void) {
 EOF
 sed -i "s|@LONGDIR@|$LONGDIR|g" "$TD/longsock.c"
 
+cat > "$TD/rawclone.c" <<'EOF'
+static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+static void out(const char *s, long n) { sc6(64, 1, (long)s, n, 0, 0, 0); }
+void _start(void) {
+    long stack = sc6(222, 0, 65536, 3, 0x22, -1, 0);
+    if (stack < 0) sc6(94, 1, 0, 0, 0, 0, 0);
+    long r = sc6(220, 0x100 | 0x4000 | 17, (stack + 65536) & ~15L, 0, 0, 0, 0);
+    if (r < 0) sc6(94, 2, 0, 0, 0, 0, 0);
+    if (r == 0) { out("CHILD_OK\n", 9); sc6(94, 0, 0, 0, 0, 0, 0); }
+    long st = 0;
+    if (sc6(260, r, (long)&st, 0, 0, 0, 0) != r || st != 0) sc6(94, 3, 0, 0, 0, 0, 0);
+    out("PARENT_OK\n", 10);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+
 CFLAGS="-O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker"
 $CC $CFLAGS "$TD/payload.c" -o "$TD/root/work/payload" || exit 2
 $CC $CFLAGS "$TD/probe.c" -o "$TD/root/work/probe" || exit 2
@@ -517,8 +567,10 @@ $CC $CFLAGS "$TD/absprobe.c" -o "$TD/root/work/absprobe" || exit 2
 $CC $CFLAGS "$TD/snapprobe.c" -o "$TD/root/work/snapprobe" || exit 2
 $CC $CFLAGS "$TD/shmprobe.c" -o "$TD/root/work/shmprobe" || exit 2
 $CC $CFLAGS "$TD/longsock.c" -o "$TD/root/work/longsock" || exit 2
+$CC $CFLAGS "$TD/rawclone.c" -o "$TD/root/work/rawclone" || exit 2
 out=$("$FP" -r "$TD/root" -b /dev -b /proc \
-        -b "$TD/rohost:/work/ro:ro" -w /work /work/probe 2>"$TD/probe.err")
+        -b "$TD/rohost:/work/ro:ro" -b "$TD/bindhost:/work/bind" \
+        -w /work /work/probe 2>"$TD/probe.err")
 rc=$?
 if [ "$rc" -ne 0 ] || [ "$out" != "MEMFD_OK" ]; then
     cat "$TD/probe.err" >&2
@@ -609,6 +661,14 @@ long_rc=0
 if [ "$long_rc" -ne 0 ]; then
     cat "$TD/longsock.err" >&2
     echo "compat_matrix: long pathname AF_UNIX probe failed (rc=$long_rc)" >&2
+    exit 1
+fi
+clone_out=$("$FP" -r "$TD/root" -b /dev -b /proc -w /work /work/rawclone 2>"$TD/rawclone.err")
+clone_rc=$?
+if [ "$clone_rc" -ne 0 ] || ! printf '%s\n' "$clone_out" | grep -qx CHILD_OK ||
+   ! printf '%s\n' "$clone_out" | grep -qx PARENT_OK; then
+    cat "$TD/rawclone.err" >&2
+    echo "compat_matrix: explicit-stack clone probe failed (rc=$clone_rc): $clone_out" >&2
     exit 1
 fi
 if ls "$TD/tmp"/.fp-ux-* >/dev/null 2>&1; then

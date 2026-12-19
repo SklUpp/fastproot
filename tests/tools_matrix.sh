@@ -27,6 +27,24 @@ fixtures() { # <root>
 #include <stdio.h>
 int main(void) { printf("hello\n"); return 0; }
 EOF
+    cat > "$R/work/tm/pspawn.c" <<'EOF'
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+int main(void) {
+    for (int i = 0; i < 8; i++) {
+        pid_t p;
+        char *av[] = {"/bin/echo", "SPAWN_OK", NULL};
+        if (posix_spawn(&p, "/bin/echo", NULL, NULL, av, environ) != 0) return 1;
+        int st = 0;
+        if (waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 2;
+    }
+    puts("SPAWN_PARENT_OK");
+    return 0;
+}
+EOF
     cat > "$R/work/tm/hi.cpp" <<'EOF'
 #include <algorithm>
 #include <vector>
@@ -140,6 +158,8 @@ run_matrix() {
     if have gcc; then
         check_eq gcc_dynamic hello fp_sh "$R" 'gcc -O2 -o /work/tm/h /work/tm/hello.c && /work/tm/h'
         check_eq gcc_static hello fp_sh "$R" 'gcc -static -O2 -o /work/tm/hs /work/tm/hello.c && /work/tm/hs'
+        check posix_spawn fp_sh "$R" \
+            'gcc -O2 -o /work/tm/pspawn /work/tm/pspawn.c && /work/tm/pspawn > /tmp/ps.out && grep -qx SPAWN_PARENT_OK /tmp/ps.out && [ "$(grep -c SPAWN_OK /tmp/ps.out)" -ge 8 ]'
         check_eq gcc_shared_build foo=42 fp_sh "$R" \
             'cd /work/tm && gcc -shared -fPIC -o libfoo.so shlib.c && gcc -O2 -o uselib uselib.c -L. -lfoo -Wl,-rpath,/work/tm && ./uselib'
         if have ar; then
@@ -368,8 +388,10 @@ EOF
     if have javac java; then
         check java_runtime fp_sh "$R" \
             'rm -rf /tmp/jc && mkdir -p /tmp/jc && javac -d /tmp/jc /work/tm/Hello.java >/tmp/javac.log 2>&1 &&
-             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello >/tmp/jout 2>/dev/null;
-             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jout)" = 42jv ]'
+             java -cp /tmp/jc Hello >/tmp/jout 2>/tmp/jerr;
+             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jout)" = 42jv ] &&
+             java -Djdk.lang.Process.launchMechanism=vfork -cp /tmp/jc Hello >/tmp/jv 2>/tmp/jverr;
+             rc=$?; [ "$rc" -eq 0 ] && [ "$(tr -d "[:space:]" </tmp/jv)" = 42jv ]'
     else
         skip java_runtime "javac/java missing"
     fi

@@ -86,6 +86,11 @@ check_profile() {
     printf 'PASS %s\n' "$label"
 }
 
+lifecycle_fail() {
+    echo "fp_rootfs: $*" >&2
+    exit 1
+}
+
 default_system=no
 [ -d /system ] && default_system=yes
 check_profile default no no yes "$default_system"
@@ -124,15 +129,50 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS ephemeral_diff\n'
 
+# Snapshot fidelity: regular copy path must preserve hardlink identity, mode,
+# symlink target, and FIFO type; --diff must not report preserved nodes as
+# deleted.
+mkdir -p "$TD/roots/demo/snapdir"
+printf 'hard\n' > "$TD/roots/demo/snapdir/hard_a"
+hardlink_fixture=1
+if ! ln "$TD/roots/demo/snapdir/hard_a" "$TD/roots/demo/snapdir/hard_b" 2>/dev/null; then
+    hardlink_fixture=0
+    rm -f "$TD/roots/demo/snapdir/hard_b"
+fi
+printf 'mode\n' > "$TD/roots/demo/snapdir/mode"
+chmod 0444 "$TD/roots/demo/snapdir/mode"
+ln -s hard_a "$TD/roots/demo/snapdir/link" || exit 2
+mkfifo "$TD/roots/demo/snapdir/fifo" || exit 2
+if ! run_fp_rootfs run demo --upper="$TD/upper-fidelity" /guest >"$TD/upper-fid.out" 2>"$TD/upper-fid.err"; then
+    cat "$TD/upper-fid.err" >&2
+    lifecycle_fail "snapshot fidelity launch failed"
+fi
+upper="$TD/upper-fidelity"
+[ -f "$upper/snapdir/hard_a" ] || lifecycle_fail "snapshot file missing"
+if [ "$hardlink_fixture" = 1 ]; then
+    [ -f "$upper/snapdir/hard_b" ] || lifecycle_fail "hardlink files missing from snapshot"
+    [ "$(stat -c %i "$upper/snapdir/hard_a")" = "$(stat -c %i "$upper/snapdir/hard_b")" ] ||
+        lifecycle_fail "hardlink identity was not preserved in snapshot"
+fi
+[ "$(stat -c %a "$upper/snapdir/mode")" = 444 ] || lifecycle_fail "read-only mode was not preserved"
+[ "$(readlink "$upper/snapdir/link")" = hard_a ] || lifecycle_fail "relative symlink was not preserved"
+[ -p "$upper/snapdir/fifo" ] || lifecycle_fail "FIFO was not preserved in snapshot"
+if ! diff_out=$(run_fp_rootfs run demo --ephemeral --diff /guest 2>"$TD/ephemeral-fid.err"); then
+    cat "$TD/ephemeral-fid.err" >&2
+    lifecycle_fail "ephemeral snapshot fidelity launch failed"
+fi
+if printf '%s\n' "$diff_out" | grep -Eq '^[AMD] '; then
+    printf 'fp_rootfs: --diff reported untouched snapshot nodes:\n%s\n' "$diff_out" >&2
+    lifecycle_fail "spurious snapshot diff entry"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS snapshot_fidelity\n'
+
 # --- lifecycle: deterministic local install, backup/restore, cleanup ---------
 
 run_lifecycle() {
     env FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/life-tmp" \
         HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
-}
-lifecycle_fail() {
-    echo "fp_rootfs: $*" >&2
-    exit 1
 }
 
 stage="$TD/life-stage"
