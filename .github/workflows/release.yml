@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    needs: coverage
+    needs: [lint, sanitizers, coverage, guest-tests, debian-tests, distro-matrix]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -359,6 +361,7 @@ jobs:
         run: |
           make CC=clang
           make lint
+          make docs-check
 
   sanitizers:
     runs-on: ubuntu-24.04-arm
@@ -450,6 +453,18 @@ jobs:
           sudo tar -xzf /tmp/alpine.tar.gz -C "$RUNNER_TEMP/envs/roots/alpine"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/envs/roots"
 
+      - name: Path security and concurrency suites
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          TMPDIR: ${{ runner.temp }}
+          CC: clang
+        run: |
+          set -euo pipefail
+          bash tests/security_path.sh
+          bash tests/parallel_cache.sh
+          bash tests/exit_contract.sh
+          bash tests/fuzz_args.sh --cases 100
+
       # These need only the fresh minirootfs; keep them ahead of the apk
       # tool-set install so they stay fast and root-minimal.
       - name: Legacy syscall and golden suites
@@ -483,7 +498,7 @@ jobs:
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
           TMPDIR: ${{ runner.temp }}
-        run: tests/perf_matrix.sh --runs 1
+        run: tests/perf_matrix.sh --runs 3
 
       - name: Native unit tests
         env:

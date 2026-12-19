@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+if [ -z "${PREFIX:-}" ]; then
+  if [ -d /data/data/com.termux/files/usr ]; then
+    PREFIX=/data/data/com.termux/files/usr
+  else
+    PREFIX=/usr
+  fi
+fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FP="${FP:-$ROOT_DIR/bin/fastproot}"
 # Shared environment roots (tests/envs/prepare_envs.sh, tests/ENVIRONMENTS.md).

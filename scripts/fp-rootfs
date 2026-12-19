@@ -17,25 +17,91 @@ die() { printf 'fp-rootfs: %s\n' "$*" >&2; exit 1; }
 INSTALL_TMP=''
 INSTALL_DL=''
 RESTORE_TMP=''
+make_tree_removable() { # <dir>: make private staging dirs traversable/writable for cleanup
+    local dir=$1 entry
+    chmod u+rwx -- "$dir" 2>/dev/null || :
+    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+            make_tree_removable "$entry"
+        fi
+    done
+}
+remove_tree() { # <path>: remove trees containing read-only archive directories
+    local path=$1
+    [ -n "$path" ] || return 0
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        return 0
+    fi
+    if [ -L "$path" ] || [ ! -d "$path" ]; then
+        rm -f -- "$path"
+        return 0
+    fi
+    make_tree_removable "$path"
+    rm -rf -- "$path"
+}
+ensure_runtime_dirs() { # <root>: add missing dev/proc/sys/tmp without disturbing archive modes
+    local root=$1 mode saved=0 d rc=0
+    mode=$(stat -c '%a' -- "$root") || return 1
+    if [ ! -w "$root" ] || [ ! -x "$root" ]; then
+        chmod u+rwx -- "$root" || return 1
+        saved=1
+    fi
+    for d in dev proc sys tmp; do
+        if [ -d "$root/$d" ]; then
+            continue
+        fi
+        if [ -e "$root/$d" ] || [ -L "$root/$d" ]; then
+            rc=1
+            break
+        fi
+        mkdir -- "$root/$d" || { rc=1; break; }
+        chmod 0755 -- "$root/$d" || { rc=1; break; }
+    done
+    if [ "$saved" = 1 ] && ! chmod "$mode" -- "$root"; then
+        rc=1
+    fi
+    return "$rc"
+}
 cleanup_install() {
-    [ -n "$INSTALL_TMP" ] && rm -rf -- "$INSTALL_TMP"
-    [ -n "$INSTALL_DL" ] && rm -f -- "$INSTALL_DL"
+    if [ -n "$INSTALL_TMP" ]; then
+        remove_tree "$INSTALL_TMP" || :
+    fi
+    if [ -n "$INSTALL_DL" ]; then
+        rm -f -- "$INSTALL_DL" || :
+    fi
     INSTALL_TMP=''
     INSTALL_DL=''
 }
 cleanup_restore() {
-    [ -n "$RESTORE_TMP" ] && rm -rf -- "$RESTORE_TMP"
+    if [ -n "$RESTORE_TMP" ]; then
+        remove_tree "$RESTORE_TMP" || :
+    fi
     RESTORE_TMP=''
 }
 MOVED_PATH=''
+# GNU mv (and compatible implementations) -T makes the destination exact,
+# never "move this directory inside that existing directory".  Fall back to a
+# checked rename on implementations without -T, still refusing to nest.
+MV_NO_TARGET=0
+case "$(mv --help 2>/dev/null || :)" in
+    *--no-target-directory*) MV_NO_TARGET=1 ;;
+esac
+move_noreplace() { # <src> <dest>: fail rather than move src inside an existing dest
+    local src=$1 dest=$2
+    if [ "$MV_NO_TARGET" = 1 ]; then
+        mv -T -- "$src" "$dest"
+    else
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            return 1
+        fi
+        mv -- "$src" "$dest"
+    fi
+}
 move_aside() { # <dest> <base-prefix>: atomically move a rootfs aside without nesting
     local dest=$1 base=$2 i=0 candidate
     while :; do
         candidate="$base.$(date +%s).$$.$i"
-        # mv -T makes the destination exact (never "move into existing dir"):
-        # concurrent restores with the same timestamp cannot nest one rootfs
-        # inside another, and a racing EEXIST is retried with a new suffix.
-        if mv -T -- "$dest" "$candidate" 2>/dev/null; then
+        if move_noreplace "$dest" "$candidate" 2>/dev/null; then
             MOVED_PATH=$candidate
             return 0
         fi
@@ -46,6 +112,90 @@ move_aside() { # <dest> <base-prefix>: atomically move a rootfs aside without ne
         [ "$i" -lt 1000 ] || die "cannot find unique side path for $dest"
     done
 }
+move_into_place() { # <staged-dir> <dest>: fail rather than nest inside existing dest
+    local src=$1 dest=$2
+    if ! move_noreplace "$src" "$dest"; then
+        die "cannot move rootfs into place: $dest"
+    fi
+}
+
+# Per-name lifecycle mutations (install/restore/reset/remove) hold an exclusive
+# mkdir lock so staging trees are never committed concurrently.  The lock owner
+# PID allows a lock left by a dead process to be reclaimed.  A live owner is
+# waited for; the bounded wait avoids hanging forever on an unrelated lock.
+LOCK_NAME=''
+LOCK_DIR=''
+LOCK_HELD=0
+LOCK_TIMEOUT=30
+release_mutation_lock() {
+    [ "$LOCK_HELD" = 1 ] || return 0
+    local dir=$LOCK_DIR owner=''
+    LOCK_HELD=0
+    LOCK_DIR=''
+    LOCK_NAME=''
+    [ -n "$dir" ] || return 0
+    [ -f "$dir/pid" ] && owner=$(cat "$dir/pid" 2>/dev/null || :)
+    if [ -n "$owner" ] && [ "$owner" != "$$" ]; then
+        return 0
+    fi
+    rm -rf -- "$dir"
+}
+acquire_mutation_lock() { # <name>: reentrant for reset's nested remove/install
+    local name=$1
+    if [ "$LOCK_HELD" = 1 ]; then
+        [ "$LOCK_NAME" = "$name" ] ||
+            die "internal error: mutation lock $LOCK_NAME held for $name"
+        return 0
+    fi
+    local lock="$ROOTDIR/.lock.$name"
+    local start deadline now owner check
+    start=$(date +%s)
+    deadline=$((start + LOCK_TIMEOUT))
+    while ! mkdir -- "$lock" 2>/dev/null; do
+        now=$(date +%s)
+        # Reclaim locks whose owner is gone, or a directory left behind by a
+        # process killed between mkdir and writing its PID.  Re-read the PID
+        # just before removal so a live owner's lock is not mistaken for stale.
+        if [ -d "$lock" ]; then
+            if [ -f "$lock/pid" ]; then
+                owner=$(cat "$lock/pid" 2>/dev/null || :)
+                case $owner in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if ! kill -0 "$owner" 2>/dev/null; then
+                            check=$(cat "$lock/pid" 2>/dev/null || :)
+                            if [ "$check" = "$owner" ]; then
+                                rm -rf -- "$lock"
+                                continue
+                            fi
+                        fi
+                        ;;
+                esac
+            elif [ $((now - start)) -ge 2 ]; then
+                rm -rf -- "$lock"
+                continue
+            fi
+        fi
+        [ "$now" -lt "$deadline" ] ||
+            die "rootfs '$name' is locked by another operation: $lock"
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    LOCK_NAME=$name
+    LOCK_DIR=$lock
+    if ! printf '%s\n' "$$" > "$lock/pid" 2>/dev/null; then
+        rm -rf -- "$lock"
+        LOCK_NAME=''
+        LOCK_DIR=''
+        die "cannot initialize mutation lock: $lock"
+    fi
+    LOCK_HELD=1
+}
+cleanup_all() {
+    cleanup_install || :
+    cleanup_restore || :
+    release_mutation_lock || :
+}
+trap cleanup_all EXIT
 validate_archive_paths() { # <archive> <strip-components>: validate names and links before extraction
     local file=$1 strip=${2:-0} listing
     if listing=$(tar -tvzf "$file" --numeric-owner 2>/dev/null); then
@@ -240,16 +390,16 @@ cmd_install() {
     done
     valid_name "$name" || die "invalid name: $name"
     local dest; dest=$(path_for "$name")
+    mkdir -p "$ROOTDIR" || die "cannot create rootfs directory: $ROOTDIR"
+    acquire_mutation_lock "$name"
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ "$force" != 1 ]; then die "$dest exists (use --force)"; fi
     local archive; archive=$(archive_name "$name")
     [ -n "$url" ] || url=$(url_for "$archive")
-    mkdir -p "$ROOTDIR"
     local tmp dl
     tmp=$(mktemp -d "$ROOTDIR/.install.XXXXXX") || die "cannot create install temp directory"
     INSTALL_TMP=$tmp
     dl=$(mktemp "$ROOTDIR/.download.XXXXXX") || { cleanup_install; die "cannot create download temp file"; }
     INSTALL_DL=$dl
-    trap cleanup_install EXIT
     local file="$dl"
     if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$url"; then
         local alt; alt=$(fallback_url "$archive")
@@ -260,21 +410,21 @@ cmd_install() {
     local strip=1
     [ "$archive" = alpine ] && strip=0
     validate_archive_paths "$file" "$strip"
+    # GNU tar masks stored modes by the caller's umask; extract under umask
+    # 000 so archive permissions are preserved exactly.
     if tar -tzf "$file" >/dev/null 2>&1; then
-        tar -xzf "$file" --strip-components="$strip" -C "$tmp" || die "extract failed"
+        (umask 000; tar -xzf "$file" --strip-components="$strip" -C "$tmp") || die "extract failed"
     else
-        tar -xJf "$file" --strip-components="$strip" -C "$tmp" || die "extract failed"
+        (umask 000; tar -xJf "$file" --strip-components="$strip" -C "$tmp") || die "extract failed"
     fi
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] ||
         die "archive is not a rootfs"
-    chmod -R u+rwX "$tmp"
-    mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
+    ensure_runtime_dirs "$tmp" || die "cannot prepare rootfs directories"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         move_aside "$dest" "$dest.old"
     fi
-    mv "$tmp" "$dest"
+    move_into_place "$tmp" "$dest"
     cleanup_install
-    trap - EXIT
     printf 'installed %s at %s\n' "$name" "$dest"
 }
 
@@ -347,26 +497,28 @@ cmd_restore() {
     valid_name "$name" || die "invalid name"
     [ -f "$file" ] || die "no such backup: $file"
     local dest; dest=$(path_for "$name")
-    mkdir -p "$ROOTDIR"
+    mkdir -p "$ROOTDIR" || die "cannot create rootfs directory: $ROOTDIR"
+    acquire_mutation_lock "$name"
     validate_archive_paths "$file" 0
-    trap cleanup_restore EXIT
     local tmp
     tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX") || die "cannot create restore temp directory"
     RESTORE_TMP=$tmp
-    tar -xzf "$file" -C "$tmp" || die "restore extract failed"
+    (umask 000; tar -xzf "$file" -C "$tmp") || die "restore extract failed"
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] || die "backup is not a rootfs"
-    mkdir -p "$tmp/dev" "$tmp/proc" "$tmp/sys" "$tmp/tmp"
+    ensure_runtime_dirs "$tmp" || die "cannot prepare rootfs directories"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         move_aside "$dest" "$dest.old"
     fi
-    mv "$tmp" "$dest"
+    move_into_place "$tmp" "$dest"
     RESTORE_TMP=''
-    trap - EXIT
     printf 'restored %s\n' "$name"
 }
 cmd_remove() {
     local name=$1 yes=${2:-}
     [ "$yes" = --yes ] || die "refusing to remove without --yes"
+    valid_name "$name" || die "invalid rootfs name"
+    [ -d "$ROOTDIR" ] || die "not installed: $name"
+    acquire_mutation_lock "$name"
     local dest; dest=$(path_for "$name")
     [ -d "$dest" ] || die "not installed: $name"
     move_aside "$dest" "$ROOTDIR/.removed.$name"
@@ -382,7 +534,15 @@ case $cmd in
     run) [ $# -ge 2 ] || die "run NAME CMD..."; name=$1; shift; exec_guest "$name" "$@" ;;
     backup) [ $# -ge 1 ] || die "backup NAME [FILE]"; cmd_backup "$@" ;;
     restore) [ $# -ge 2 ] || die "restore NAME FILE"; cmd_restore "$@" ;;
-    reset) [ $# -ge 1 ] || die "reset NAME"; name=$1; cmd_backup "$name" >/dev/null; cmd_remove "$name" --yes >/dev/null; cmd_install "$name" ;;
+    reset)
+        [ $# -ge 1 ] || die "reset NAME"; name=$1
+        valid_name "$name" || die "invalid rootfs name"
+        [ -d "$ROOTDIR" ] || die "not installed: $name"
+        mkdir -p "$ROOTDIR" || die "cannot create rootfs directory: $ROOTDIR"
+        acquire_mutation_lock "$name"
+        cmd_backup "$name" >/dev/null
+        cmd_remove "$name" --yes >/dev/null
+        cmd_install "$name" ;;
     remove) [ $# -ge 1 ] || die "remove NAME --yes"; cmd_remove "$@" ;;
     doctor) [ $# -ge 1 ] || die "doctor NAME"; exec "$FP" --doctor -r "$(path_for "$1")" ;;
     -h|--help|help) usage ;;

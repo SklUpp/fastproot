@@ -244,6 +244,115 @@ void fp_diag_debug(const char *key, const char *detail) {
     if (fp_diag_enabled()) diag_write(key, detail);
 }
 
+static int guest_read_mem(void *dst, uintptr_t src, size_t len) {
+    struct { void *base; size_t len; } local = { dst, len };
+    struct { void *base; size_t len; } remote = { (void *)src, len };
+    long pid = fp_sc0(FP_NR_getpid);
+    long r = fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
+                    (long)&remote, 1, 0);
+    return r == (long)len ? 0 : -FP_EFAULT;
+}
+
+static int guest_string_check(uintptr_t ptr, size_t *len_out) {
+    size_t total = 0;
+    size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
+    while (total < (1U << 20)) {
+        char chunk[256];
+        size_t off = (ptr + total) & (pagesz - 1);
+        size_t page_rem = pagesz - off;
+        size_t want = sizeof(chunk) < page_rem ? sizeof(chunk) : page_rem;
+        if (want == 0) want = pagesz < sizeof(chunk) ? pagesz : sizeof(chunk);
+        if (guest_read_mem(chunk, ptr + total, want) != 0)
+            return -FP_EFAULT;
+        for (size_t i = 0; i < want; i++)
+            if (chunk[i] == '\0') {
+                *len_out = total + i;
+                return 0;
+            }
+        total += want;
+    }
+    return -FP_E2BIG;
+}
+
+static int guest_vector_check(uintptr_t vec) {
+    if (!vec) return 0;
+    for (size_t i = 0; i < 131072; i++) {
+        uintptr_t slot = vec + i * sizeof(uintptr_t);
+        if (slot < vec) return -FP_EFAULT;
+        char *s = NULL;
+        if (guest_read_mem(&s, slot, sizeof(s)) != 0)
+            return -FP_EFAULT;
+        if (!s) return 0;
+        size_t slen = 0;
+        int rc = guest_string_check((uintptr_t)s, &slen);
+        if (rc < 0) return rc;
+    }
+    return -FP_E2BIG;
+}
+
+/* Validate the ELF header, program headers and a present PT_INTERP before we
+ * exec the loader.  A malformed executable or a missing interpreter must make
+ * execve() return ENOEXEC/ENOENT rather than killing a loader child with 127. */
+static int validate_elf_fd(long fd, FpScratch *s) {
+    Elf64_Ehdr eh;
+    if (fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0) != (long)sizeof(eh))
+        return -FP_ENOEXEC;
+    if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+        (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
+        eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
+        eh.e_phnum > 4096)
+        return -FP_ENOEXEC;
+    struct fp_stat fst;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&fst) != 0)
+        return -FP_ENOEXEC;
+    uint64_t phoff = eh.e_phoff;
+    uint64_t phbytes = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    if (phoff > (uint64_t)fst.st_size || phbytes > (uint64_t)fst.st_size - phoff)
+        return -FP_ENOEXEC;
+    Elf64_Phdr ph;
+    int have_load = 0;
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        uint64_t off = phoff + (uint64_t)i * sizeof(ph);
+        if (fp_sc4(FP_NR_pread64, fd, (long)&ph, sizeof(ph), (long)off) != (long)sizeof(ph))
+            return -FP_ENOEXEC;
+        if (ph.p_type == PT_LOAD) {
+            if (ph.p_filesz > ph.p_memsz || ph.p_offset > (uint64_t)fst.st_size ||
+                ph.p_filesz > (uint64_t)fst.st_size - ph.p_offset ||
+                ph.p_vaddr + ph.p_memsz < ph.p_vaddr)
+                return -FP_ENOEXEC;
+            have_load = 1;
+        } else if (ph.p_type == PT_INTERP) {
+            if (ph.p_filesz == 0 || ph.p_filesz >= FP_PATH_MAX ||
+                ph.p_offset > (uint64_t)fst.st_size ||
+                ph.p_filesz > (uint64_t)fst.st_size - ph.p_offset)
+                return -FP_ENOEXEC;
+            char interp[FP_PATH_MAX];
+            if (fp_sc4(FP_NR_pread64, fd, (long)interp, (long)ph.p_filesz,
+                       (long)ph.p_offset) != (long)ph.p_filesz)
+                return -FP_ENOEXEC;
+            interp[ph.p_filesz] = '\0';
+            if (interp[0] == '\0' || fp_strchr(interp, '\0') != interp + ph.p_filesz - 1)
+                return -FP_ENOEXEC;
+            char ih[FP_PATH_MAX], ig[FP_PATH_MAX];
+            int tr = fp_translate_path(FP_AT_FDCWD, interp, 1, ih, ig, NULL, s);
+            if (tr < 0) return tr;
+            if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)ih, 1 /* X_OK */) != 0)
+                return -FP_ENOENT;
+        }
+    }
+    return have_load ? 0 : -FP_ENOEXEC;
+}
+
+static int validate_elf_host(const char *host_path, const char *guest_path, FpScratch *s) {
+    (void)guest_path;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host_path,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return (int)fd;
+    int rc = validate_elf_fd(fd, s);
+    fp_sc1(FP_NR_close, fd);
+    return rc;
+}
+
 /* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
 __attribute__((noinline))
 static int search_path_exec(const char *user_path, char *const envp[], int follow,
@@ -336,6 +445,8 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
             const Elf64_Ehdr *eh = (const Elf64_Ehdr *)hdr;
             if (eh->e_ident[EI_CLASS] != ELFCLASS64 || eh->e_machine != EM_AARCH64)
                 return -FP_ENOEXEC;
+            int vr = validate_elf_host(cur_host, cur_guest, s);
+            if (vr < 0) return vr;
             fp_strcpy(guest_out, cur_guest);
             fp_strcpy(host_out, cur_host);
             if (nchain > 0) {
@@ -508,6 +619,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     char **new_argv = (char **)(((uintptr_t)blk + 15) & ~(uintptr_t)15);
     size_t align_adj = (size_t)((char *)new_argv - blk);
     if (align_adj + ptrs_bytes + str_need > blk_sz) {
+        if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
         fp_scratch_release(s);
         return -FP_E2BIG;
     }
@@ -593,6 +705,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_EXE_FD=%d", exec_fd);
     if (erc < 0) {
+        if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
         fp_scratch_release(s);
         return erc;
     }
@@ -609,6 +722,19 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags, uint64_t exec_mask, int has_mask) {
+    char path_copy[FP_PATH_MAX];
+    if (user_path) {
+        size_t plen = 0;
+        int pr = guest_string_check((uintptr_t)user_path, &plen);
+        if (pr < 0) return pr;
+        if (plen + 1 > sizeof(path_copy)) return -FP_ENAMETOOLONG;
+        fp_memcpy(path_copy, user_path, plen + 1);
+        user_path = path_copy;
+    }
+    int avr = guest_vector_check((uintptr_t)argv);
+    if (avr < 0) return avr;
+    int evr = guest_vector_check((uintptr_t)envp);
+    if (evr < 0) return evr;
     FpScratch *s = fp_scratch_acquire();
     if (!s) return -FP_ENOMEM;
 
@@ -664,6 +790,8 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
                                  !(flags & FP_AT_SYMLINK_NOFOLLOW),
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
                                  arg_pool, arg_pool_sz, s);
+    } else if (exec_fd >= 0) {
+        rc = validate_elf_fd(exec_fd, s);
     }
     if (rc < 0) {
         if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);

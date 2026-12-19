@@ -153,9 +153,9 @@ static void t_proc_escape(void)
     EXPECT(fp_proc_escape_subpath("/proc/self/task/7/root") == 1);
     EXPECT(fp_proc_escape_subpath("/proc/thread-self/root") == 1);
     EXPECT(fp_proc_escape_subpath("/proc/123/root") == 1);
-    EXPECT(fp_proc_escape_subpath("/proc/self/cwd") == 0);
-    EXPECT(fp_proc_escape_subpath("/proc/self/fd/3") == 0);
-    EXPECT(fp_proc_escape_subpath("/proc/self/exe") == 0);
+    EXPECT(fp_proc_escape_subpath("/proc/self/cwd") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/self/fd/3") == 1);
+    EXPECT(fp_proc_escape_subpath("/proc/self/exe") == 1);
     EXPECT(fp_proc_escape_subpath("/proc/self/fdinfo/3") == 0);
     EXPECT(fp_proc_escape_subpath("/proc/x/root") == 0);
     EXPECT(fp_proc_escape_subpath("/proc/self/rooted") == 0);

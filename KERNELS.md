@@ -90,7 +90,7 @@ allows and this device blocks.
 | statx | allowed | forwarded (`trap.c:1593`) |
 | memfd_create | allowed | forwarded |
 | pidfd_open / pidfd_getfd | allowed | forwarded (no path translation needed) |
-| openat2 | **blocked (SIGSYS)** | emulated as `openat` after translation (`trap.c:1499-1521`); `resolve != 0` → `ENOSYS` |
+| openat2 | **blocked (SIGSYS)** | emulated after translation with `BENEATH`/`IN_ROOT`/`NO_MAGICLINKS`/`NO_SYMLINKS`/`NO_XDEV`/`CACHED` scope checks; `resolve=0` re-issued as `openat` |
 | faccessat2 | **blocked** | downgraded to `faccessat` (`trap.c:1674-1701`) |
 | fchmodat2 | **blocked** | downgraded to `fchmodat` (`trap.c:1940-1956`) |
 | clone3 | **blocked ≤ Android 14; allowed Android 15+** (COMMON allowlist) | `-ENOSYS` (`trap.c:1059-1063`; fail-closed on every kernel, so A15+ loses the fast path but not correctness) |
@@ -156,35 +156,17 @@ Measured alignments in this tree:
 
 ## 5. Repo audit: page-size and kernel assumptions
 
-### 5.1 ELF loader ignores `p_align` — primary 16 KiB risk
+### 5.1 ELF loader `p_align` handling — resolved, still requires 16 KiB E2E
 
-`src/loader.c:610-614` rounds segment addresses/offsets with `g_page_size` but
-never consults `p_align`. On a 16 KiB page size, two `PT_LOAD`s that share a
-16 KiB page (possible for `p_align = 0x1000`) are mapped with two separate
-`MAP_FIXED` calls: the second replaces the shared page with its own protection
-and file window, silently discarding the first segment's mapping. Typical
-result: `.text` remapped RW/NX, or `.data` mapped R-X → `SIGSEGV`/`SIGILL` at
-guest startup.
+The loader now detects page-sharing `PT_LOAD` segments (including `p_align <
+page size`), copies exact segment bytes and applies the union page protection
+instead of overlapping `MAP_FIXED` mappings; BSS zeroing is limited to the
+segment's memsz range. `svc_patch` restores per-page protection using the union
+of all overlapping `PT_LOAD` flags, not a hard-coded `R|X`.
 
-Related, same precondition:
-- `src/loader.c:625-627` zeroes `[p_filesz, page_end)` of the last file page
-  in the private mapping. With a shared page this range can cover the next
-  segment's file bytes; the file itself is untouched, but whichever mapping is
-  applied last wins on the shared page, so BSS/data can be wrong. Zero only
-  `[p_vaddr+p_filesz, p_vaddr+p_memsz)` after all segments are mapped.
-- `src/svc_patch.c:350-355` (callers `src/svc_patch.c:474,528`, reached from
-  `src/loader.c:895,904`) restores every patched page to `PROT_READ|PROT_EXEC`.
-  If `.text` and `.data` share a page, the data half becomes read-only after svc
-  patching → `SIGSEGV` on the first store.
-- `src/svc_patch.c:341-348` groups sites by page and rewrites all of them; the
-  grouping itself is correct, only the hard-coded restore protection is wrong.
-
-Verdict on current roots: Debian/Alpine use `0x10000` (64 KiB) and fastproot's
-own images use `0x4000` (16 KiB). Both are multiples of the 16 KiB page, so the
-page floors coincide and no two segments share a page: these images load
-correctly on 16 KiB [I: reasoned from the mapping code, not run on a 16 KiB
-kernel]. The break needs a 4 KiB-aligned
-guest binary, which is exactly what the Play/NDK warning is about.
+CI verifies that all shipped ELFs have `p_align >= 0x4000`. A real 16 KiB
+kernel smoke test (`tests/kernel_probe.sh`) remains a manual/device step rather
+than a release CI gate.
 
 ### 5.2 What is already page-size-clean
 

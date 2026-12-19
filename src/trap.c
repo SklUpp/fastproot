@@ -584,6 +584,15 @@ typedef struct {
 
 static FpVdirSlot g_vdirs[FP_MAX_VDIRS];
 static volatile uint64_t g_vdir_mask = 0;
+static volatile uint64_t g_vdir_word = 0;
+
+static int vdir_lock_acquire(void) {
+    return tid_lock_acquire(&g_vdir_word, (uint32_t)fp_sc0(FP_NR_gettid));
+}
+
+static void vdir_lock_release(void) {
+    tid_lock_release(&g_vdir_word);
+}
 
 static int has_bind_children(const char *guest_dir) {
     size_t glen = fp_strlen(guest_dir);
@@ -688,7 +697,7 @@ static int vdir_fd_identity(int fd, uint64_t *dev, uint64_t *ino) {
     return 0;
 }
 
-static void vdir_clear(int fd) {
+static void vdir_clear_unlocked(int fd) {
     if (fd < 0) return;
     if (fd < 64) {
         if (!(__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << fd))) return;
@@ -697,23 +706,45 @@ static void vdir_clear(int fd) {
     }
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
-        while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-        if (g_vdirs[i].used && g_vdirs[i].fd == fd) {
-            g_vdirs[i].fd = -1;
-            g_vdirs[i].done = 0;
-            g_vdirs[i].synthetic = 0;
-            g_vdirs[i].kernel_eof = 0;
-            g_vdirs[i].emitted = 0;
-            g_vdirs[i].eof_pos = 0;
-            g_vdirs[i].dev = 0;
-            g_vdirs[i].ino = 0;
-            g_vdirs[i].guest[0] = '\0';
-            __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
-            if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
-        }
-        __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
+        g_vdirs[i].fd = -1;
+        g_vdirs[i].done = 0;
+        g_vdirs[i].synthetic = 0;
+        g_vdirs[i].kernel_eof = 0;
+        g_vdirs[i].emitted = 0;
+        g_vdirs[i].eof_pos = 0;
+        g_vdirs[i].dev = 0;
+        g_vdirs[i].ino = 0;
+        g_vdirs[i].guest[0] = '\0';
+        __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
+        if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
     }
     if (fd < 64) __atomic_and_fetch(&g_vdir_mask, ~(1ULL << fd), __ATOMIC_RELEASE);
+}
+
+static void vdir_clear(int fd) {
+    if (!vdir_lock_acquire()) return;
+    vdir_clear_unlocked(fd);
+    vdir_lock_release();
+}
+
+static void vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
+                                   uint64_t dev, uint64_t ino) {
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (g_vdirs[i].used) continue;
+        g_vdirs[i].fd = fd;
+        g_vdirs[i].done = 0;
+        g_vdirs[i].synthetic = (uint8_t)(synthetic != 0);
+        g_vdirs[i].kernel_eof = 0;
+        g_vdirs[i].emitted = 0;
+        g_vdirs[i].eof_pos = 0;
+        g_vdirs[i].dev = dev;
+        g_vdirs[i].ino = ino;
+        fp_strcpy(g_vdirs[i].guest, guest_dir);
+        __atomic_store_n(&g_vdirs[i].used, 1, __ATOMIC_RELEASE);
+        if (fd < 64) __atomic_or_fetch(&g_vdir_mask, (1ULL << fd), __ATOMIC_RELEASE);
+        else __atomic_add_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
+        return;
+    }
 }
 
 static void vdir_register(int fd, const char *guest_dir, int synthetic) {
@@ -722,24 +753,10 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
     if (glen >= 256) return;
     uint64_t dev = 0, ino = 0;
     if (vdir_fd_identity(fd, &dev, &ino) != 0) return;
-    vdir_clear(fd);
-    for (int i = 0; i < FP_MAX_VDIRS; i++) {
-        if (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) continue;
-        if (!g_vdirs[i].used) {
-            g_vdirs[i].fd = fd;
-            g_vdirs[i].done = 0;
-            g_vdirs[i].synthetic = (uint8_t)(synthetic != 0);
-            g_vdirs[i].dev = dev;
-            g_vdirs[i].ino = ino;
-            fp_strcpy(g_vdirs[i].guest, guest_dir);
-            __atomic_store_n(&g_vdirs[i].used, 1, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-            if (fd < 64) __atomic_or_fetch(&g_vdir_mask, (1ULL << fd), __ATOMIC_RELEASE);
-            else __atomic_add_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
-            return;
-        }
-        __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-    }
+    if (!vdir_lock_acquire()) return;
+    vdir_clear_unlocked(fd);
+    vdir_register_unlocked(fd, guest_dir, synthetic, dev, ino);
+    vdir_lock_release();
 }
 /* Synthetic entries are handed out with d_off in [FP_SYNTH_BASE, +items); once
  * the kernel part reported EOF it is never consulted again (some Android
@@ -749,20 +766,40 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
 #define FP_SYNTH_BASE 0x7fff0000ULL
 
 static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint64_t eof_pos) {
+    if (!vdir_lock_acquire()) return;
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
-        {
-            while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-            if (g_vdirs[i].used && g_vdirs[i].fd == fd) {
-                g_vdirs[i].emitted = emitted;
-                g_vdirs[i].kernel_eof = (uint8_t)kernel_eof;
-                g_vdirs[i].done = (uint8_t)done;
-                g_vdirs[i].eof_pos = eof_pos;
-            }
-            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-            break;
-        }
+        g_vdirs[i].emitted = emitted;
+        g_vdirs[i].kernel_eof = (uint8_t)kernel_eof;
+        g_vdirs[i].done = (uint8_t)done;
+        g_vdirs[i].eof_pos = eof_pos;
+        break;
     }
+    vdir_lock_release();
+}
+
+static int vdir_snapshot(int fd, char *dir_guest, size_t dir_guest_sz,
+                         int *is_syn, int *already_done, int *kernel_eof,
+                         uint32_t *emitted, uint64_t *eof_pos,
+                         uint64_t *slot_dev, uint64_t *slot_ino) {
+    int found = 0;
+    if (dir_guest_sz == 0 || !vdir_lock_acquire()) return 0;
+    dir_guest[0] = '\0';
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
+        fp_snprintf(dir_guest, dir_guest_sz, "%s", g_vdirs[i].guest);
+        *is_syn = g_vdirs[i].synthetic;
+        *already_done = g_vdirs[i].done;
+        *kernel_eof = g_vdirs[i].kernel_eof;
+        *emitted = g_vdirs[i].emitted;
+        *eof_pos = g_vdirs[i].eof_pos;
+        *slot_dev = g_vdirs[i].dev;
+        *slot_ino = g_vdirs[i].ino;
+        found = 1;
+        break;
+    }
+    vdir_lock_release();
+    return found;
 }
 
 /* A duplicated descriptor shares the file description, so it must keep the
@@ -777,19 +814,18 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz) {
         __atomic_load_n(&g_vdir_high_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
     uint64_t dev = 0, ino = 0;
-    if (vdir_fd_identity(fd, &dev, &ino) != 0) return 0;   /* no syscall under lock */
+    if (vdir_fd_identity(fd, &dev, &ino) != 0) return 0;
+    if (!vdir_lock_acquire()) return 0;
     int rc = 0;
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
-        while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-        if (g_vdirs[i].used && g_vdirs[i].fd == fd && g_vdirs[i].guest[0] &&
-            g_vdirs[i].dev == dev && g_vdirs[i].ino == ino) {
+        if (g_vdirs[i].guest[0] && g_vdirs[i].dev == dev && g_vdirs[i].ino == ino) {
             fp_snprintf(out, out_sz, "%s", g_vdirs[i].guest);
             rc = 1;
         }
-        __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-        if (rc) break;
+        break;
     }
+    vdir_lock_release();
     return rc;
 }
 
@@ -797,31 +833,30 @@ static void vdir_alias(int oldfd, int newfd) {
     char guest[256];
     int syn = 0, found = 0;
     guest[0] = '\0';
+    uint64_t old_dev = 0, old_ino = 0, new_dev = 0, new_ino = 0;
+    int old_ok = 0, new_ok = 0;
     if (oldfd >= 0 &&
         ((oldfd < 64 && (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << oldfd))) ||
          (oldfd >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))) {
-        /* close() is native: the number may now be a pipe or socket that the
-         * slot still remembers.  Only a live identical object may inherit the
-         * guest identity.  Identity is resolved before the lock so no fstat
-         * runs under a spinlock. */
-        uint64_t dev = 0, ino = 0;
-        if (vdir_fd_identity(oldfd, &dev, &ino) == 0) {
-            for (int i = 0; i < FP_MAX_VDIRS; i++) {
-                if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
-                while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-                if (g_vdirs[i].used && g_vdirs[i].fd == oldfd &&
-                    dev == g_vdirs[i].dev && ino == g_vdirs[i].ino) {
-                    fp_strcpy(guest, g_vdirs[i].guest);
-                    syn = g_vdirs[i].synthetic;
-                    found = 1;
-                }
-                __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-                break;
+        old_ok = (vdir_fd_identity(oldfd, &old_dev, &old_ino) == 0);
+    }
+    new_ok = (vdir_fd_identity(newfd, &new_dev, &new_ino) == 0);
+    if (!vdir_lock_acquire()) return;
+    if (old_ok) {
+        for (int i = 0; i < FP_MAX_VDIRS; i++) {
+            if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
+            if (old_dev == g_vdirs[i].dev && old_ino == g_vdirs[i].ino) {
+                fp_strcpy(guest, g_vdirs[i].guest);
+                syn = g_vdirs[i].synthetic;
+                found = 1;
             }
+            break;
         }
     }
-    if (found) vdir_register(newfd, guest, syn);
-    else vdir_clear(newfd);
+    vdir_clear_unlocked(newfd);
+    if (found && new_ok)
+        vdir_register_unlocked(newfd, guest, syn, new_dev, new_ino);
+    vdir_lock_release();
 }
 
 /* Forget all guest bookkeeping for an fd number that now names a different
@@ -969,12 +1004,31 @@ static const char *dev_whitelist_host(const char *name, char *buf, size_t bufsz)
     return buf;
 }
 
+static long copy_to_guest(void *dst, const void *src, size_t len);
+
 static int dev_has_explicit_bind(void) {
     for (uint32_t i = 0; i < g_cfg->nbinds; i++)
         if (g_cfg->binds[i].glen == 4 &&
             fp_strcmp(g_cfg->binds[i].guest, "/dev") == 0)
             return 1;
     return 0;
+}
+
+static long emit_guest_dirent(char *buf, size_t off, uint64_t ino, int64_t doff,
+                              uint16_t reclen, uint8_t dtype, const char *name,
+                              size_t nlen) {
+    char tmp[512];
+    struct fp_linux_dirent64 *de;
+    if (reclen > sizeof(tmp) || 19 + nlen + 1 > reclen) return -FP_EINVAL;
+    fp_memset(tmp, 0, reclen);
+    de = (struct fp_linux_dirent64 *)tmp;
+    de->d_ino = ino;
+    de->d_off = doff;
+    de->d_reclen = reclen;
+    de->d_type = dtype;
+    fp_memcpy(de->d_name, name, nlen);
+    de->d_name[nlen] = '\0';
+    return copy_to_guest(buf + off, tmp, reclen);
 }
 
 static long handle_getdents64(int fd, void *buf, size_t sz) {
@@ -987,24 +1041,9 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     uint64_t slot_dev = 0, slot_ino = 0;
     dir_guest[0] = 0;
 
-    for (int i = 0; i < FP_MAX_VDIRS; i++) {
-        if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
-        while (__atomic_exchange_n(&g_vdirs[i].lock, 1U, __ATOMIC_ACQUIRE) != 0) {}
-        {
-            if (g_vdirs[i].used && g_vdirs[i].fd == fd) {
-                fp_strcpy(dir_guest, g_vdirs[i].guest);
-                is_syn = g_vdirs[i].synthetic;
-                already_done = g_vdirs[i].done;
-                kernel_eof = g_vdirs[i].kernel_eof;
-                emitted = g_vdirs[i].emitted;
-                eof_pos = g_vdirs[i].eof_pos;
-                slot_dev = g_vdirs[i].dev;
-                slot_ino = g_vdirs[i].ino;
-            }
-            __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
-            break;
-        }
-    }
+    (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
+                        &already_done, &kernel_eof, &emitted, &eof_pos,
+                        &slot_dev, &slot_ino);
 
     if (!dir_guest[0]) {
         long r = read_dents_filtered(fd, buf, sz);
@@ -1044,6 +1083,11 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         vdir_store(fd, emitted, 1, 0, eof_pos);
     }
 
+    if (sz > 0) {
+        size_t probe = sz < 65536 ? sz : 65536;
+        long cv = copy_to_guest(buf, buf, probe);
+        if (cv < 0) return cv;
+    }
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
     struct { const char *p; size_t n; } seen[FP_MAX_BINDS + FP_DEV_WHITELIST_N + 1];
@@ -1060,12 +1104,10 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if (idx++ < emitted) continue;
             if (out_off + reclen > sz) { truncated = 1; break; }
-            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + out_off);
-            de->d_ino = (uint64_t)(d + 1);
-            de->d_off = (int64_t)(d + 1);
-            de->d_reclen = (uint16_t)reclen;
-            de->d_type = 4;
-            fp_memcpy(de->d_name, dots[d], nlen + 1);
+            long er = emit_guest_dirent((char *)buf, out_off, (uint64_t)(d + 1),
+                                        (int64_t)(d + 1), (uint16_t)reclen, 4,
+                                        dots[d], nlen);
+            if (er < 0) return er;
             out_off += reclen;
             cursor++;
         }
@@ -1131,13 +1173,10 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
         if (idx++ < emitted) continue;
         if (out_off + reclen > sz) { truncated = 1; break; }
-        struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + out_off);
-        de->d_ino = 0x46500000ULL + i;
-        de->d_off = (int64_t)(FP_SYNTH_BASE + i + 1);
-        de->d_reclen = (uint16_t)reclen;
-        de->d_type = 4; /* DT_DIR */
-        fp_memcpy(de->d_name, sub, nlen);
-        de->d_name[nlen] = '\0';
+        long er = emit_guest_dirent((char *)buf, out_off, 0x46500000ULL + i,
+                                    (int64_t)(FP_SYNTH_BASE + i + 1),
+                                    (uint16_t)reclen, 4, sub, nlen);
+        if (er < 0) return er;
         out_off += reclen;
         cursor++;
     }
@@ -1192,14 +1231,12 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if (idx++ < emitted) continue;
             if (out_off + reclen > sz) { truncated = 1; break; }
-            struct fp_linux_dirent64 *de =
-                (struct fp_linux_dirent64 *)((char *)buf + out_off);
-            de->d_ino = 0x46510000ULL + (uint64_t)di;
-            de->d_off = (int64_t)(FP_SYNTH_BASE + total_items + di + 1);
-            de->d_reclen = (uint16_t)reclen;
-            de->d_type = dirent_type_from_mode((unsigned)st.st_mode);
-            fp_memcpy(de->d_name, name, nlen);
-            de->d_name[nlen] = '\0';
+            long er = emit_guest_dirent((char *)buf, out_off, 0x46510000ULL + (uint64_t)di,
+                                        (int64_t)(FP_SYNTH_BASE + total_items + di + 1),
+                                        (uint16_t)reclen,
+                                        dirent_type_from_mode((unsigned)st.st_mode),
+                                        name, nlen);
+            if (er < 0) return er;
             out_off += reclen;
             cursor++;
         }
@@ -1893,7 +1930,7 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
      * synthesize only when this path really resolves to the host /proc. */
     if (!proc_resolves_to_host(upath)) return -1;
     if ((fl & 3) != 0 ||
-        (fl & (FP_O_CREAT | FP_O_TRUNC | FP_O_TMPFILE | FP_O_PATH)))
+        (fl & (FP_O_CREAT | FP_O_TRUNC | FP_O_TMPFILE | FP_O_PATH | FP_O_DIRECTORY)))
         return -1;
     uintptr_t vec = kind == 4 ? fp_guest_argv_addr
                   : kind == 5 ? fp_guest_envp_addr
@@ -1932,7 +1969,11 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     long pid = fp_sc0(FP_NR_getpid);
     struct fp_timespec m = {0, 0};
     fp_sc3(FP_NR_clock_gettime, 1, (long)&m, 0);
-    fp_snprintf(tmp, sizeof(tmp), "%s/.fp-proc-%ld-%ld", g_cfg->tmp_dir, pid, m.tv_nsec);
+    static volatile uint32_t g_proc_tmp_seq;
+    uint32_t seq = __atomic_add_fetch(&g_proc_tmp_seq, 1U, __ATOMIC_RELAXED);
+    const char *rt = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
+    fp_snprintf(tmp, sizeof(tmp), "%s/.fp-proc-%ld-%ld-%ld-%u",
+                rt, pid, m.tv_sec, m.tv_nsec, seq);
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
@@ -2165,24 +2206,32 @@ static int path_has_magiclink(const char *path) {
         const char *q = p + 6;
         const char *seg = q;
         while (*q && *q != '/') q++;
-        if (q - seg == 4 && fp_strncmp(seg, "self", 4) == 0) {
-            if (fp_strncmp(q, "/fd", 3) == 0 &&
-                (q[3] == '\0' || q[3] == '/'))
-                return 1;
-            if (fp_strncmp(q, "/root", 5) == 0 &&
-                (q[5] == '\0' || q[5] == '/'))
-                return 1;
-        } else if (*seg >= '0' && *seg <= '9') {
-            const char *d = seg;
-            while (*d >= '0' && *d <= '9') d++;
-            if (*d == '\0' || *d == '/') {
-                if (fp_strncmp(d, "/fd", 3) == 0 &&
-                    (d[3] == '\0' || d[3] == '/'))
-                    return 1;
-                if (fp_strncmp(d, "/root", 5) == 0 &&
-                    (d[5] == '\0' || d[5] == '/'))
-                    return 1;
+        size_t idlen = (size_t)(q - seg);
+        int id_ok = (idlen == 4 && fp_strncmp(seg, "self", 4) == 0) ||
+                    (idlen == 11 && fp_strncmp(seg, "thread-self", 11) == 0);
+        if (!id_ok && idlen > 0 && idlen <= 18) {
+            id_ok = 1;
+            for (size_t i = 0; i < idlen; i++)
+                if (seg[i] < '0' || seg[i] > '9') { id_ok = 0; break; }
+        }
+        if (id_ok && *q == '/') {
+            const char *r = q + 1;
+            if (fp_strncmp(r, "task/", 5) == 0) {
+                const char *d = r + 5;
+                if (*d >= '0' && *d <= '9') {
+                    while (*d >= '0' && *d <= '9') d++;
+                    if (*d == '/') r = d + 1;
+                }
             }
+            const char *end = fp_strchr(r, '/');
+            size_t nlen = end ? (size_t)(end - r) : fp_strlen(r);
+            if ((nlen == 2 && fp_strncmp(r, "fd", 2) == 0) ||
+                (nlen == 4 && fp_strncmp(r, "root", 4) == 0) ||
+                (nlen == 3 && fp_strncmp(r, "cwd", 3) == 0) ||
+                (nlen == 3 && fp_strncmp(r, "exe", 3) == 0) ||
+                (nlen == 3 && fp_strncmp(r, "mem", 3) == 0) ||
+                (nlen == 9 && fp_strncmp(r, "map_files", 9) == 0))
+                return 1;
         }
         p += 6;
     }
@@ -2203,7 +2252,7 @@ static long ro_deny_open(const char *guest, int flags) {
 static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
 static uint32_t g_ro_ino_n;
 static int g_ro_ino_full;
-static volatile uint32_t g_ro_lock;
+static volatile uint64_t g_ro_lock;
 
 /* Cross-process read-only inode registry.  A descriptor can cross process
  * boundaries (SCM_RIGHTS) or change its pathname after a read-only open; the
@@ -2235,8 +2284,9 @@ static void ro_registry_init(void) {
         FP_RO_MIX_BYTE(b->ro ? 2 : 3);
     }
 #undef FP_RO_MIX_BYTE
+    const char *ro_rt = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
     fp_snprintf(g_ro_file, sizeof(g_ro_file), "%s/.fp-ro-%016lx",
-                g_cfg->tmp_dir, (unsigned long)h);
+                ro_rt, (unsigned long)h);
     g_ro_file_on = 1;
 }
 
@@ -2296,14 +2346,15 @@ static int ro_ino_has(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return 0;
-    while (__atomic_exchange_n(&g_ro_lock, 1U, __ATOMIC_ACQUIRE)) { }
+    if (!tid_lock_acquire(&g_ro_lock, (uint32_t)fp_sc0(FP_NR_gettid)))
+        return 1; /* fail closed on self re-entry/contention */
     int found = g_ro_ino_full;
     for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
         if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
             found = 1;
             break;
         }
-    __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
+    tid_lock_release(&g_ro_lock);
     return found;
 }
 
@@ -2312,11 +2363,14 @@ static void ro_ino_add(long fd) {
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return;
     int added = 0;
-    while (__atomic_exchange_n(&g_ro_lock, 1U, __ATOMIC_ACQUIRE)) { }
+    if (!tid_lock_acquire(&g_ro_lock, (uint32_t)fp_sc0(FP_NR_gettid))) {
+        __atomic_store_n(&g_ro_ino_full, 1, __ATOMIC_RELEASE);
+        return;
+    }
     for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
         if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
             /* repeated opens of one inode must not evict others */
-            __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
+            tid_lock_release(&g_ro_lock);
             return;
         }
     if (g_ro_ino_n < FP_RO_INO_MAX) {
@@ -2328,7 +2382,7 @@ static void ro_ino_add(long fd) {
         /* Out of slots: stop trusting pathnames for fd metadata entirely. */
         g_ro_ino_full = 1;
     }
-    __atomic_store_n(&g_ro_lock, 0U, __ATOMIC_RELEASE);
+    tid_lock_release(&g_ro_lock);
     if (added)
         ro_global_add_stat(st.st_dev, st.st_ino);
     else
@@ -2336,8 +2390,10 @@ static void ro_ino_add(long fd) {
 }
 
 static int fd_guest_ro(long fd, FpScratch *s) {
-    if (fd < 0 || !s)
+    if (fd < 0)
         return 0;
+    if (!s)
+        return 1; /* fail closed: never mutate when scratch is exhausted */
     if (ro_ino_has(fd))
         return 1;
     if (g_ro_file_on) {
@@ -2523,8 +2579,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_rt_sigprocmask: {
         uint64_t clean = 0;
         long set_ptr = a1;
-        if (set_ptr && a3 == 8 && (a0 == FP_SIG_BLOCK || a0 == FP_SIG_SETMASK)) {
-            fp_memcpy(&clean, (const void *)set_ptr, 8);
+        if (set_ptr) {
+            if (a3 != 8) return -FP_EINVAL;
+            if (copy_from_guest(&clean, (const void *)set_ptr, 8) != 0)
+                return -FP_EFAULT;
             clean &= ~(1ULL << (FP_SIGSYS - 1));
             set_ptr = (long)&clean;
         }
@@ -2769,9 +2827,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 __atomic_store_n(&g_vfork_active, 0U, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_brk_word, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_sigact_word, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_vdir_word, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_ro_lock, 0ULL, __ATOMIC_RELEASE);
                 fp_locks_reset_after_fork();
-                for (int i = 0; i < FP_MAX_VDIRS; i++)
-                    __atomic_store_n(&g_vdirs[i].lock, 0U, __ATOMIC_RELEASE);
                 if (g_scratch_pool) {
                     for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
                         __atomic_store_n(&g_scratch_pool[i].in_use, 0U, __ATOMIC_RELEASE);
@@ -2851,6 +2909,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long fake = fake_proc_open(upath, fl, s);
         if (fake >= 0) { res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+            if (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
+                res = -FP_EROFS;
+                break;
+            }
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
             break;
         }
@@ -2933,6 +2995,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long fake = fake_proc_open(path, (int)how->flags, s);
         if (fake >= 0) { res = fake; break; }
         if (path && g_cfg->preload_path[0] && fp_strcmp(path, FP_PRELOAD_GUEST_PATH) == 0) {
+            if (how->flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
+                res = -FP_EROFS;
+                break;
+            }
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
                          (long)how->flags, (long)how->mode);
             break;
@@ -3336,6 +3402,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
          * fd: the old path is a bare fd, so translate only the new path. */
         if ((a4 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
             if (rc < 0) { res = rc; break; }
             long ro = ro_deny(s->guest2);
@@ -3347,6 +3414,8 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
+        long ro_src = ro_deny(s->guest1);
+        if (ro_src) { res = ro_src; break; }
         fp_strcpy(s->xhost1, s->host1);
         fp_strcpy(s->xguest1, s->guest1);
         rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
@@ -3572,6 +3641,17 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
             if (fb) res = fp_sc2(nr, (long)fb, a1);
         }
+        break;
+    }
+
+    case FP_NR_fsetxattr: {
+        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        res = fp_sc5(FP_NR_fsetxattr, a0, a1, a2, a3, a4);
+        break;
+    }
+    case FP_NR_fremovexattr: {
+        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        res = fp_sc2(FP_NR_fremovexattr, a0, a1);
         break;
     }
 
@@ -3947,14 +4027,21 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         uint64_t cur = uc->uc_sigmask[0];
         /* Read and validate *setp before writing *oldp: sigprocmask(how, &m, &m) aliases them. */
         if (setp) {
-            uint64_t nv = *setp;
+            uint64_t nv = 0;
+            if (copy_from_guest(&nv, setp, 8) != 0) {
+                uc->regs[0] = (uint64_t)(-FP_EFAULT);
+                return;
+            }
             uint64_t clean = nv & ~(1ULL << (FP_SIGSYS - 1));
             if (how == FP_SIG_BLOCK) uc->uc_sigmask[0] = (cur | clean);
-            else if (how == FP_SIG_UNBLOCK) uc->uc_sigmask[0] = (cur & ~nv);
+            else if (how == FP_SIG_UNBLOCK) uc->uc_sigmask[0] = (cur & ~clean);
             else if (how == FP_SIG_SETMASK) uc->uc_sigmask[0] = clean;
             else { uc->regs[0] = (uint64_t)(-FP_EINVAL); return; }
         }
-        if (oldp) *oldp = cur;
+        if (oldp && copy_to_guest(oldp, &cur, 8) != 0) {
+            uc->regs[0] = (uint64_t)(-FP_EFAULT);
+            return;
+        }
         uc->regs[0] = 0;
         return;
     }

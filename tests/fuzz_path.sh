@@ -79,12 +79,12 @@ done
 [ -x "$FP" ] || { echo "missing fastproot: $FP" >&2; exit 2; }
 
 FUZZDIR="$FPROOT_REPO/tests/fuzz"
-REPRODIR="$FUZZDIR/repro"
-mkdir -p "$REPRODIR"
 TMPBASE=${PROOT_TMP_DIR:-${TMPDIR:-/tmp}}
 mkdir -p "$TMPBASE" || { echo "no writable temp dir ($TMPBASE)" >&2; exit 2; }
 BASE=$(mktemp -d "$TMPBASE/fp-fuzz.${SEED}.XXXXXX") || {
     echo "cannot create run directory under $TMPBASE" >&2; exit 2; }
+REPRODIR="$BASE/repro"
+mkdir -p "$REPRODIR" || { echo "cannot create repro dir under $BASE" >&2; exit 2; }
 # Unique per run: concurrent runs with the same seed never share or delete
 # each other's probes/fixtures; failure artifacts stay in this run's dir.
 HOSTOUT="$BASE/hostout"

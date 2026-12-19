@@ -17,7 +17,11 @@ FP_PASS=0
 TMPBASE=${TMPDIR:-${PREFIX:-/tmp}/tmp}
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
 TD=$(mktemp -d "$TMPBASE/fp-rootfs.XXXXXX") || exit 2
-trap 'rm -rf "$TD"' EXIT INT TERM
+cleanup_test_dir() {
+    chmod -R u+rwX "$TD" 2>/dev/null || :
+    rm -rf "$TD"
+}
+trap cleanup_test_dir EXIT INT TERM
 mkdir -p "$TD/roots/demo/etc" "$TD/roots/demo/tmp" "$TD/roots/demo/root" \
          "$TD/roots/demo/bin" "$TD/home" "$TD/tmp" "$TD/fp-tmp"
 printf 'ID=demo\n' > "$TD/roots/demo/etc/os-release"
@@ -318,5 +322,193 @@ if ! find "$TD/life-roots" -maxdepth 1 -name '.removed.life.*' -type d -print -q
 fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_remove\n'
+
+# Same-name mutations must serialize: concurrent commits must not nest one
+# staging tree inside another, and no lock/staging artifact may survive.
+race_roots="$TD/race-roots"
+run_race() {
+    env FP="$FP" FP_ROOTFS_DIR="$race_roots" FP_TMP_DIR="$TD/fp-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+}
+race_pids=()
+for i in 1 2 3; do
+    run_race install race "file://$TD/life.tar.gz" --force \
+        >"$TD/race-install-$i.out" 2>"$TD/race-install-$i.err" &
+    race_pids+=("$!")
+done
+race_rc=0
+for p in "${race_pids[@]}"; do wait "$p" || race_rc=1; done
+if [ "$race_rc" -ne 0 ]; then
+    for i in 1 2 3; do cat "$TD/race-install-$i.err" >&2; done
+    lifecycle_fail "concurrent forced installs failed"
+fi
+[ -f "$race_roots/race/etc/os-release" ] ||
+    lifecycle_fail "concurrent install left no rootfs"
+if find "$race_roots" -maxdepth 2 \
+    \( -name '.install.*' -o -name '.download.*' -o -name '.lock.race' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "concurrent install left staging, nesting, or lock artifacts"
+fi
+
+if ! run_race backup race "$TD/race-backup.tar.gz" >/dev/null 2>"$TD/race-backup.err"; then
+    cat "$TD/race-backup.err" >&2
+    lifecycle_fail "race backup failed"
+fi
+race_pids=()
+for i in 1 2 3; do
+    run_race restore race "$TD/race-backup.tar.gz" \
+        >"$TD/race-restore-$i.out" 2>"$TD/race-restore-$i.err" &
+    race_pids+=("$!")
+done
+race_rc=0
+for p in "${race_pids[@]}"; do wait "$p" || race_rc=1; done
+if [ "$race_rc" -ne 0 ]; then
+    for i in 1 2 3; do cat "$TD/race-restore-$i.err" >&2; done
+    lifecycle_fail "concurrent restores failed"
+fi
+[ -f "$race_roots/race/etc/os-release" ] ||
+    lifecycle_fail "concurrent restore left no rootfs"
+if find "$race_roots" -maxdepth 2 \
+    \( -name '.restore.*' -o -name '.lock.race' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "concurrent restore left staging, nesting, or lock artifacts"
+fi
+
+printf 'keep\n' > "$race_roots/race/keep-marker"
+if run_race install race "file://$TD/life.tar.gz" \
+    >"$TD/race-noforce.out" 2>"$TD/race-noforce.err"; then
+    lifecycle_fail "install without --force replaced an existing rootfs"
+fi
+[ -f "$race_roots/race/keep-marker" ] ||
+    lifecycle_fail "failed non-forced install modified the existing rootfs"
+if find "$race_roots" -maxdepth 2 \
+    \( -name '.install.*' -o -name '.download.*' -o -name '.lock.race' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "rejected non-forced install left staging or lock artifacts"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_concurrency\n'
+
+# Restrictive umask must not mask archive permissions; install and restore must
+# preserve read-only files/dirs and fail without leaking read-only staging.
+run_perm() { # <umask> <command...>
+    local mask=$1
+    shift
+    (
+        umask "$mask"
+        env FP="$FP" FP_ROOTFS_DIR="$TD/perm-roots" FP_TMP_DIR="$TD/fp-tmp" \
+            HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+    )
+}
+tree_modes() {
+    (cd "$1" && find . -mindepth 1 -printf '%m %p\n' | LC_ALL=C sort)
+}
+check_mode() {
+    local path=$1 want=$2 got
+    got=$(stat -c '%a' -- "$path" 2>/dev/null) ||
+        lifecycle_fail "missing permission fixture: $path"
+    [ "$got" = "$want" ] ||
+        lifecycle_fail "mode $got != $want for $path"
+}
+
+perm_stage="$TD/perm-stage"
+mkdir -p "$perm_stage/etc" "$perm_stage/ro-dir" "$perm_stage/writable-dir" || exit 2
+printf 'ID=perm\n' > "$perm_stage/etc/os-release"
+printf 'read-only\n' > "$perm_stage/ro-file"
+printf 'inside\n' > "$perm_stage/ro-dir/inside"
+printf 'private\n' > "$perm_stage/private"
+printf 'run\n' > "$perm_stage/writable-dir/run"
+chmod 0755 "$perm_stage" "$perm_stage/etc" "$perm_stage/writable-dir" \
+    "$perm_stage/writable-dir/run" || exit 2
+chmod 0644 "$perm_stage/etc/os-release" || exit 2
+chmod 0400 "$perm_stage/ro-file" || exit 2
+chmod 0444 "$perm_stage/ro-dir/inside" || exit 2
+chmod 0600 "$perm_stage/private" || exit 2
+chmod 0555 "$perm_stage/ro-dir" || exit 2
+tar -czf "$TD/perm.tar.gz" -C "$perm_stage" . || exit 2
+chmod -R u+rwX "$perm_stage"
+rm -rf "$perm_stage"
+
+if ! run_perm 077 install perm "file://$TD/perm.tar.gz" \
+    >"$TD/perm-install.out" 2>"$TD/perm-install.err"; then
+    cat "$TD/perm-install.err" >&2
+    lifecycle_fail "restrictive-umask install failed"
+fi
+check_mode "$TD/perm-roots/perm/etc" 755
+check_mode "$TD/perm-roots/perm/etc/os-release" 644
+check_mode "$TD/perm-roots/perm/ro-file" 400
+check_mode "$TD/perm-roots/perm/private" 600
+check_mode "$TD/perm-roots/perm/ro-dir" 555
+check_mode "$TD/perm-roots/perm/ro-dir/inside" 444
+check_mode "$TD/perm-roots/perm/writable-dir" 755
+check_mode "$TD/perm-roots/perm/writable-dir/run" 755
+install_modes=$(tree_modes "$TD/perm-roots/perm") ||
+    lifecycle_fail "cannot snapshot installed modes"
+
+if ! run_perm 077 backup perm "$TD/perm-backup.tar.gz" \
+    >"$TD/perm-backup.out" 2>"$TD/perm-backup.err"; then
+    cat "$TD/perm-backup.err" >&2
+    lifecycle_fail "restrictive-umask backup failed"
+fi
+printf 'changed\n' > "$TD/perm-roots/perm/changed"
+if ! run_perm 077 restore perm "$TD/perm-backup.tar.gz" \
+    >"$TD/perm-restore.out" 2>"$TD/perm-restore.err"; then
+    cat "$TD/perm-restore.err" >&2
+    lifecycle_fail "restrictive-umask restore failed"
+fi
+[ ! -e "$TD/perm-roots/perm/changed" ] ||
+    lifecycle_fail "restore left changed file in permission fixture"
+restore_modes=$(tree_modes "$TD/perm-roots/perm") ||
+    lifecycle_fail "cannot snapshot restored modes"
+if [ "$install_modes" != "$restore_modes" ]; then
+    printf 'install modes:\n%s\nrestore modes:\n%s\n' \
+        "$install_modes" "$restore_modes" >&2
+    lifecycle_fail "restore under umask 077 changed permissions"
+fi
+
+printf 'changed2\n' > "$TD/perm-roots/perm/changed2"
+if ! run_perm 022 restore perm "$TD/perm-backup.tar.gz" \
+    >"$TD/perm-restore22.out" 2>"$TD/perm-restore22.err"; then
+    cat "$TD/perm-restore22.err" >&2
+    lifecycle_fail "restore under umask 022 failed"
+fi
+restore_modes=$(tree_modes "$TD/perm-roots/perm") ||
+    lifecycle_fail "cannot snapshot restored modes under umask 022"
+if [ "$install_modes" != "$restore_modes" ]; then
+    printf 'install modes:\n%s\nrestore 022 modes:\n%s\n' \
+        "$install_modes" "$restore_modes" >&2
+    lifecycle_fail "restore under umask 022 changed permissions"
+fi
+
+badperm_stage="$TD/badperm-stage"
+mkdir -p "$badperm_stage/ro-dir" || exit 2
+printf 'x\n' > "$badperm_stage/ro-dir/inside"
+chmod 0444 "$badperm_stage/ro-dir/inside" || exit 2
+chmod 0555 "$badperm_stage/ro-dir" "$badperm_stage" || exit 2
+tar -czf "$TD/badperm.tar.gz" -C "$badperm_stage" . || exit 2
+chmod -R u+rwX "$badperm_stage"
+rm -rf "$badperm_stage"
+if run_perm 077 install badperm "file://$TD/badperm.tar.gz" \
+    >"$TD/badperm-install.out" 2>"$TD/badperm-install.err"; then
+    lifecycle_fail "restrictive-umask install accepted archive without a rootfs"
+fi
+if find "$TD/perm-roots" -maxdepth 1 \
+    \( -name '.install.*' -o -name '.download.*' -o -name '.lock.badperm' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "failed restrictive-umask install leaked staging or lock"
+fi
+if run_perm 077 restore perm "$TD/badperm.tar.gz" \
+    >"$TD/badperm-restore.out" 2>"$TD/badperm-restore.err"; then
+    lifecycle_fail "restrictive-umask restore accepted archive without a rootfs"
+fi
+if find "$TD/perm-roots" -maxdepth 1 \
+    \( -name '.restore.*' -o -name '.lock.perm' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "failed restrictive-umask restore leaked staging or lock"
+fi
+[ -f "$TD/perm-roots/perm/etc/os-release" ] ||
+    lifecycle_fail "failed restrictive-umask restore removed existing rootfs"
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_umask_modes\n'
 
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"

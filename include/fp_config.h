@@ -22,7 +22,7 @@
  * Bump FP_LAUNCH_ABI whenever the payload layout or launch semantics change:
  * the loader refuses to consume any config field unless its own constant, the
  * environment value and the header all agree. */
-#define FP_LAUNCH_ABI    5U
+#define FP_LAUNCH_ABI    6U
 #define FP_ABI_ENV       "__FP_ABI"
 #define FP_PROBE_ENV     "__FP_PROBE"
 #define FP_CFG_HDR_MAGIC 0x46504348U /* "FPCH" */
@@ -71,6 +71,7 @@ typedef struct {
     char preload_path[FP_PATH_MAX];
     char cfg_file[FP_PATH_MAX];
     char tmp_dir[FP_PATH_MAX];
+    char rt_dir[FP_PATH_MAX];   /* private runtime files, hidden from guest paths */
     char unix_dir[FP_PATH_MAX]; /* private runtime dir for long AF_UNIX aliases */
     char rootfs[FP_PATH_MAX];
     char linkerconfig_file[FP_PATH_MAX];

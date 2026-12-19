@@ -138,8 +138,11 @@ check_link() {
     fi
 }
 
-md_list=$(printf '%s\n' README.md ARCHITECTURE.md docs/*.md docs/*/README.md docs/adr/*.md |
-    sort -u)
+md_list=$(
+    {
+        printf '%s\n' README.md ARCHITECTURE.md LIMITATIONS.md KERNELS.md tests/ENVIRONMENTS.md
+        find docs -type f -name '*.md' | sort
+    } | sort -u)
 while IFS= read -r md; do
     [ -f "$md" ] || continue
     content=$(strip_code "$md")

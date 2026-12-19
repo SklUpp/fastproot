@@ -12,12 +12,14 @@
 /* ARM64 Linux syscall numbers */
 #define FP_NR_setxattr          5
 #define FP_NR_lsetxattr         6
+#define FP_NR_fsetxattr         7
 #define FP_NR_getxattr          8
 #define FP_NR_lgetxattr         9
 #define FP_NR_listxattr         11
 #define FP_NR_llistxattr        12
-#define FP_NR_removexattr       14
-#define FP_NR_lremovexattr      15
+#define FP_NR_removexattr      14
+#define FP_NR_lremovexattr     15
+#define FP_NR_fremovexattr     16
 #define FP_NR_getcwd            17
 #define FP_NR_fcntl             25
 #define FP_NR_inotify_add_watch 27

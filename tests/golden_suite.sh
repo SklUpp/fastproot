@@ -1938,8 +1938,9 @@ EOF
     FP_TMP_DIR="$TD/fptmp" \
     "$FP" -0 -L -k 6.6.0-fp -r "$DEB_ROOTFS" -b /dev -b /proc "${GBIND[@]}" -w /tmp /bin/bash -c '
     set -e
-    echo "deb [trusted=yes] file:/tmp/fp-golden/repo ./" > /etc/apt/sources.list
+    echo "deb [trusted=yes] file:/tmp/fp-golden/repo ./" > /tmp/fp-golden/sources.list
     apt-get -o Dir::State::lists=/tmp/fp-golden/lists -o Dir::Cache=/tmp/fp-golden/cache \
+      -o Dir::Etc::sourcelist=/tmp/fp-golden/sources.list -o Dir::Etc::sourceparts=- \
       update -qq >/dev/null 2>&1
     echo APT_UPDATE_OK
   ')

@@ -304,26 +304,21 @@ void fp_virtual_root_set(const char *root) {
             continue;
         }
         if (__atomic_load_n(&g_vroot_wowner, __ATOMIC_ACQUIRE) == my_tid)
-            break;   /* provable self re-entry: publish below, release nothing */
-        /* The holder only does a strcpy, so a live holder always releases.
-         * Past this bound the holder is either preempted mid-CAS (owner not
-         * yet stored) or gone (thread cancelled inside the window): prefer a
-         * rare torn publish over a permanent hang, as 41a96d6 did. */
+            return;   /* self re-entry: outer chroot completes and wins */
         if (spins > FP_VROOT_LOCK_MAX)
-            break;
+            return;   /* fail closed rather than publish a torn slot */
         fp_cpu_relax();
     }
-    if (locked)
-        __atomic_store_n(&g_vroot_wowner, my_tid, __ATOMIC_RELEASE);
+    if (!locked)
+        return;
+    __atomic_store_n(&g_vroot_wowner, my_tid, __ATOMIC_RELEASE);
     fp_dircache_invalidate();
     uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
     fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
-    if (locked) {
-        __atomic_store_n(&g_vroot_wowner, -1, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
-    }
+    __atomic_store_n(&g_vroot_wowner, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
     fp_dircache_invalidate();
 }
 static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
@@ -419,30 +414,65 @@ const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz) {
     return NULL;
 }
 
-/* /proc/<self|thread-self|tid>[/task/<tid>]/root reaches the host root unless
- * the guest view intercepts it; /proc/self/cwd and /proc/self/fd/N are the
- * process's own and stay pass-through. */
-int fp_proc_escape_subpath(const char *p) {
-    const char *base = NULL;
-    if (fp_strncmp(p, "/proc/self/", 11) == 0) {
-        base = p + 11;
-    } else if (fp_strncmp(p, "/proc/thread-self/", 18) == 0) {
-        base = p + 18;
-    } else if (fp_strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
-        const char *q = p + 6;
-        while (*q >= '0' && *q <= '9') q++;
-        if (*q == '/') base = q + 1;
-    }
-    if (!base) return 0;
-    for (;;) {
-        if (fp_strncmp(base, "task/", 5) != 0) break;
-        const char *q = base + 5;
+/* Parse /proc/<id>[/task/<tid>]/<what> into its parts.  Returns 1 only when
+ * the path has at least an id and a following component. */
+static int proc_path_parts(const char *path, const char **id, size_t *id_len,
+                           const char **what) {
+    if (!path || fp_strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *p = path + 6;
+    const char *sl = fp_strchr(p, '/');
+    if (!sl) return 0;
+    *id = p;
+    *id_len = (size_t)(sl - p);
+    if (*id_len == 0) return 0;
+    p = sl + 1;
+    if (fp_strncmp(p, "task/", 5) == 0) {
+        const char *q = p + 5;
         if (*q < '0' || *q > '9') return 0;
         while (*q >= '0' && *q <= '9') q++;
         if (*q != '/') return 0;
-        base = q + 1;
+        p = q + 1;
     }
-    return fp_strncmp(base, "root", 4) == 0 && (base[4] == '\0' || base[4] == '/');
+    *what = p;
+    return 1;
+}
+
+static int proc_id_is_self(const char *id, size_t len, long my_pid) {
+    if ((len == 4 && fp_strncmp(id, "self", 4) == 0) ||
+        (len == 11 && fp_strncmp(id, "thread-self", 11) == 0))
+        return 1;
+    if (len == 0 || len > 18) return 0;
+    long v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (id[i] < '0' || id[i] > '9') return 0;
+        v = v * 10 + (id[i] - '0');
+    }
+    return v == my_pid;
+}
+
+/* /proc/<self|thread-self|tid>[/task/<tid>]/{root,cwd,exe,fd/N,mem,map_files}
+ * are magic links to host kernel objects; none may fall back to the host
+ * /proc via android_compat. */
+int fp_proc_escape_subpath(const char *p) {
+    const char *id, *what;
+    size_t id_len;
+    if (!proc_path_parts(p, &id, &id_len, &what)) return 0;
+    int valid_id = (id_len == 4 && fp_strncmp(id, "self", 4) == 0) ||
+                   (id_len == 11 && fp_strncmp(id, "thread-self", 11) == 0);
+    if (!valid_id && id_len > 0 && id_len <= 18) {
+        valid_id = 1;
+        for (size_t i = 0; i < id_len; i++)
+            if (id[i] < '0' || id[i] > '9') { valid_id = 0; break; }
+    }
+    if (!valid_id) return 0;
+    if (fp_strcmp(what, "root") == 0 || fp_strncmp(what, "root/", 5) == 0 ||
+        fp_strcmp(what, "cwd") == 0 || fp_strncmp(what, "cwd/", 4) == 0 ||
+        fp_strcmp(what, "exe") == 0 || fp_strncmp(what, "exe/", 4) == 0 ||
+        fp_strcmp(what, "fd") == 0 || fp_strncmp(what, "fd/", 3) == 0 ||
+        fp_strcmp(what, "mem") == 0 || fp_strncmp(what, "mem/", 4) == 0 ||
+        fp_strcmp(what, "map_files") == 0 || fp_strncmp(what, "map_files/", 10) == 0)
+        return 1;
+    return 0;
 }
 
 int fp_is_virtual_bind_parent(const char *guest_path) {
@@ -858,6 +888,7 @@ static int first_component_is_dot(const char *p) {
     return p[1] == '.' && (p[2] == '\0' || p[2] == '/');
 }
 
+__attribute__((unused))
 static int parse_proc_pid(const char *seg, long my_pid) {
     if (fp_strcmp(seg, "self") == 0 || fp_strcmp(seg, "thread-self") == 0)
         return 1;
@@ -868,6 +899,22 @@ static int parse_proc_pid(const char *seg, long my_pid) {
         v = v * 10 + (seg[i] - '0');
     }
     return v == my_pid;
+}
+
+/* Keep a scoped walk inside scope_base_guest after a '..' or relative symlink
+ * pop.  BENEATH reports EXDEV on escape; IN_ROOT clamps at the scope root. */
+static int scope_after_pop(char *cur_guest, const char *scope_base_guest,
+                           unsigned flags, int scope_used) {
+    if (!scope_used || !scope_base_guest) return 0;
+    size_t bl = fp_strlen(scope_base_guest);
+    if (bl <= 1) return 0;
+    if (path_is_prefix(scope_base_guest, bl, cur_guest, fp_strlen(cur_guest)))
+        return 0;
+    if (flags & FP_XLATE_IN_ROOT) {
+        fp_strcpy(cur_guest, scope_base_guest);
+        return 0;
+    }
+    return -FP_EXDEV;
 }
 
 /* Compact a clean-path candidate into `out`, appended to `prefix` (the guest
@@ -1224,6 +1271,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             pop_component(cur_guest);
             if (vroot_len > 0 && fp_strlen(cur_guest) < vroot_len)
                 fp_strcpy(cur_guest, vroot);
+            int scrc = scope_after_pop(cur_guest, scope_base_guest, flags, scope_used);
+            if (scrc < 0) return scrc;
             if (xdev_active && guest_mount_domain(cur_guest) != xdev_base_mount)
                 return -FP_EXDEV;
             if (xdev_active && xdev_have &&
@@ -1246,116 +1295,114 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
         }
         fp_memcpy(cur_guest + cgl, comp, clen + 1);
 
-        /* Special /proc/<self|pid>/{exe,root,cwd,fd} handling */
+        /* Special /proc/<self|thread-self|pid>[/task/<tid>]/{exe,root,cwd,fd}
+         * handling.  Foreign pids in the same UID cannot expose host magic
+         * links; only our own process/threads are translated. */
         if (fp_strncmp(cur_guest, "/proc/", 6) == 0) {
             if (my_pid < 0) my_pid = fp_sc0(FP_NR_getpid);
-            const char *after = cur_guest + 6;
-            const char *sl2 = fp_strchr(after, '/');
-            if (sl2) {
-                size_t pidlen = (size_t)(sl2 - after);
-                char pidbuf[32];
-                if (pidlen < sizeof(pidbuf)) {
-                    fp_memcpy(pidbuf, after, pidlen);
-                    pidbuf[pidlen] = '\0';
-                    if (parse_proc_pid(pidbuf, my_pid)) {
-                        const char *what = sl2 + 1;
-                        if (fp_strcmp(what, "exe") == 0) {
-                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
-                            if (is_final && !follow_final && !trailing_slash) {
-                                if (special_out) *special_out = FP_SPECIAL_PROC_EXE;
-                                break;
-                            }
-                            /* Follow /proc/self/exe to g_state.guest_exe */
-                            if (g_state.guest_exe[0]) {
-                                if (++symlinks > 40) return -FP_ELOOP;
-                                cur_guest[0] = '/';
-                                cur_guest[1] = '\0';
-                                size_t elen = fp_strlen(g_state.guest_exe + 1);
-                                size_t rlen = fp_strlen(rem);
-                                if (elen + 1 + rlen >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
-                                if (rlen > 0) {
-                                    for (long i = (long)rlen; i >= 0; i--)
-                                        rem[i + elen + 1] = rem[i];
-                                    fp_memcpy(rem, g_state.guest_exe + 1, elen);
-                                    rem[elen] = '/';
-                                } else {
-                                    fp_strcpy(rem, g_state.guest_exe + 1);
-                                }
-                                continue;
-                            }
-                        } else if (fp_strcmp(what, "root") == 0) {
-                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
-                            if (is_final && !follow_final && !trailing_slash) {
-                                if (special_out) *special_out = FP_SPECIAL_PROC_ROOT;
-                                break;
-                            }
-                            if (++symlinks > 40) return -FP_ELOOP;
-                            cur_guest[0] = '/';
-                            cur_guest[1] = '\0';
-                            continue;
-                        } else if (fp_strcmp(what, "cwd") == 0) {
-                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
-                            if (is_final && !follow_final && !trailing_slash) {
-                                if (special_out) *special_out = FP_SPECIAL_PROC_CWD;
-                                break;
-                            }
-                            if (++symlinks > 40) return -FP_ELOOP;
-                            fp_cwd_get(cur_guest, FP_PATH_MAX);
-                            continue;
-                        } else if (fp_strncmp(what, "fd/", 3) == 0) {
-                            if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
-                            if (is_final && !follow_final && !trailing_slash) {
-                                if (special_out) *special_out = FP_SPECIAL_PROC_FD;
-                                fp_strcpy(cur_host, cur_guest);
-                                fp_strcpy(host_out, cur_host);
-                                if (guest_out) fp_strcpy(guest_out, cur_guest);
-                                return 0;
-                            }
-                            if (is_final) {
-                                /* plain /proc/self/fd/<N> (readlink, stat) keeps
-                                 * the kernel's own proc answer */
-                                break;
-                            }
-                            /* /proc/self/fd/<N>/<rest>: resolve the descriptor
-                             * in guest space, so this spelling cannot reach a
-                             * host directory that openat(<N>, ...) refuses. */
-                            const char *q = what + 3;
-                            long fdnum = 0;
-                            int ndig = 0;
-                            if (*q < '0' || *q > '9') return -FP_ENOENT;
-                            while (*q >= '0' && *q <= '9' && ndig < 9) {
-                                fdnum = fdnum * 10 + (*q - '0');
-                                q++; ndig++;
-                            }
-                            if (*q != '\0') return -FP_ENOENT;
-                            if (++symlinks > 40) return -FP_ELOOP;
-                            /* A tracked directory keeps its guest identity even
-                             * when its host target is a scratch dir. */
-                            if (fp_vdir_guest((int)fdnum, s->guest1, FP_PATH_MAX)) {
-                                fp_strcpy(cur_guest, s->guest1);
-                                continue;
-                            }
-                            if (fp_guest_to_host(cur_guest, cur_host) < 0)
-                                return -FP_ENOENT;
-                            long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
-                                             (long)cur_host, (long)s->scratch2,
-                                             FP_PATH_MAX - 1);
-                            if (ln < 0 && g_cfg->android_compat)
-                                ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
-                                            (long)cur_guest, (long)s->scratch2,
-                                            FP_PATH_MAX - 1);
-                            if (ln <= 0) return ln < 0 ? (int)ln : -FP_ENOENT;
-                            s->scratch2[ln] = '\0';
-                            if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-                                /* Same compat mapping the dirfd argument uses,
-                                 * so both spellings of one descriptor agree. */
-                                if (!fp_compat_guest_for_host(s->scratch2, cur_guest,
-                                                              FP_PATH_MAX))
-                                return -FP_EACCES;
-                            }
-                            continue;
-                        }
+            const char *pid_tok, *what;
+            size_t pid_len;
+            if (proc_path_parts(cur_guest, &pid_tok, &pid_len, &what)) {
+                int same = proc_id_is_self(pid_tok, pid_len, my_pid);
+                int is_magic = (fp_strcmp(what, "exe") == 0 ||
+                                fp_strcmp(what, "root") == 0 ||
+                                fp_strcmp(what, "cwd") == 0 ||
+                                fp_strncmp(what, "fd/", 3) == 0);
+                if (is_magic && !same)
+                    return -FP_EACCES;
+                if (same && fp_strcmp(what, "exe") == 0) {
+                    if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
+                    if (is_final && !follow_final && !trailing_slash) {
+                        if (special_out) *special_out = FP_SPECIAL_PROC_EXE;
+                        break;
                     }
+                    /* Follow /proc/self/exe to g_state.guest_exe */
+                    if (g_state.guest_exe[0]) {
+                        if (++symlinks > 40) return -FP_ELOOP;
+                        cur_guest[0] = '/';
+                        cur_guest[1] = '\0';
+                        size_t elen = fp_strlen(g_state.guest_exe + 1);
+                        size_t rlen = fp_strlen(rem);
+                        if (elen + 1 + rlen >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+                        if (rlen > 0) {
+                            for (long i = (long)rlen; i >= 0; i--)
+                                rem[i + elen + 1] = rem[i];
+                            fp_memcpy(rem, g_state.guest_exe + 1, elen);
+                            rem[elen] = '/';
+                        } else {
+                            fp_strcpy(rem, g_state.guest_exe + 1);
+                        }
+                        continue;
+                    }
+                } else if (same && fp_strcmp(what, "root") == 0) {
+                    if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
+                    if (is_final && !follow_final && !trailing_slash) {
+                        if (special_out) *special_out = FP_SPECIAL_PROC_ROOT;
+                        break;
+                    }
+                    if (++symlinks > 40) return -FP_ELOOP;
+                    fp_strcpy(cur_guest, vroot);
+                    continue;
+                } else if (same && fp_strcmp(what, "cwd") == 0) {
+                    if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
+                    if (is_final && !follow_final && !trailing_slash) {
+                        if (special_out) *special_out = FP_SPECIAL_PROC_CWD;
+                        break;
+                    }
+                    if (++symlinks > 40) return -FP_ELOOP;
+                    fp_cwd_get(cur_guest, FP_PATH_MAX);
+                    if (vroot_len > 0 && fp_strlen(cur_guest) < vroot_len)
+                        fp_strcpy(cur_guest, vroot);
+                    continue;
+                } else if (same && fp_strncmp(what, "fd/", 3) == 0) {
+                    if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
+                    if (is_final && !follow_final && !trailing_slash) {
+                        if (special_out) *special_out = FP_SPECIAL_PROC_FD;
+                        fp_strcpy(cur_host, cur_guest);
+                        fp_strcpy(host_out, cur_host);
+                        if (guest_out) fp_strcpy(guest_out, cur_guest);
+                        return 0;
+                    }
+                    /* Resolve all followed /proc/self/fd/<N> spellings
+                     * (including a final one) to the descriptor's guest
+                     * path.  Breaking out would let the compat fallback
+                     * open the host magic link and bypass ro_deny(path),
+                     * write checks and RESOLVE_* scoping. */
+                    const char *q = what + 3;
+                    long fdnum = 0;
+                    int ndig = 0;
+                    if (*q < '0' || *q > '9') return -FP_ENOENT;
+                    while (*q >= '0' && *q <= '9' && ndig < 9) {
+                        fdnum = fdnum * 10 + (*q - '0');
+                        q++; ndig++;
+                    }
+                    if (*q != '\0') return -FP_ENOENT;
+                    if (++symlinks > 40) return -FP_ELOOP;
+                    /* A tracked directory keeps its guest identity even
+                     * when its host target is a scratch dir. */
+                    if (fp_vdir_guest((int)fdnum, s->guest1, FP_PATH_MAX)) {
+                        fp_strcpy(cur_guest, s->guest1);
+                        continue;
+                    }
+                    if (fp_guest_to_host(cur_guest, cur_host) < 0)
+                        return -FP_ENOENT;
+                    long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                     (long)cur_host, (long)s->scratch2,
+                                     FP_PATH_MAX - 1);
+                    if (ln < 0 && g_cfg->android_compat)
+                        ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                    (long)cur_guest, (long)s->scratch2,
+                                    FP_PATH_MAX - 1);
+                    if (ln <= 0) return ln < 0 ? (int)ln : -FP_ENOENT;
+                    s->scratch2[ln] = '\0';
+                    if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
+                        /* Same compat mapping the dirfd argument uses,
+                         * so both spellings of one descriptor agree. */
+                        if (!fp_compat_guest_for_host(s->scratch2, cur_guest,
+                                                      FP_PATH_MAX))
+                            return -FP_EACCES;
+                    }
+                    continue;
                 }
             }
         }
@@ -1439,6 +1486,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             } else {
                 pop_component(cur_guest);
             }
+            int scrc = scope_after_pop(cur_guest, scope_base_guest, flags, scope_used);
+            if (scrc < 0) return scrc;
             if (xdev_active &&
                 guest_mount_domain(cur_guest) != xdev_base_mount)
                 return -FP_EXDEV;
@@ -1446,6 +1495,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             const char *tgt = s->scratch2;
             while (*tgt == '/') tgt++;
             size_t tlen = fp_strlen(tgt);
+            if (tlen > 0 && tgt[tlen - 1] == '/')
+                trailing_slash = 1;
             size_t rlen = fp_strlen(rem);
             if (tlen + 1 + rlen >= FP_PATH_MAX)
                 return -FP_ENAMETOOLONG;

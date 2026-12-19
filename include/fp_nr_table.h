@@ -121,6 +121,8 @@ typedef struct {
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_lsetxattr, "lsetxattr",                                          \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
+    X(FP_NR_fsetxattr, "fsetxattr",                                          \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_listxattr, "listxattr",                                          \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_llistxattr, "llistxattr",                                        \
@@ -128,6 +130,8 @@ typedef struct {
     X(FP_NR_removexattr, "removexattr",                                      \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_lremovexattr, "lremovexattr",                                    \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
+    X(FP_NR_fremovexattr, "fremovexattr",                                    \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \
     X(FP_NR_inotify_add_watch, "inotify_add_watch",                          \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                          \

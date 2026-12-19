@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <utime.h>
 #include <unistd.h>
 #include "fp_config.h"
@@ -34,6 +35,7 @@
 static volatile sig_atomic_t g_child_pid = -1;
 static volatile sig_atomic_t g_snapshot_signal = 0;
 static char g_unix_cleanup[PATH_MAX];
+static char g_rt_cleanup[PATH_MAX];
 static void forward_signal(int sig) {
     pid_t p = (pid_t)g_child_pid;
     if (p > 0) kill(p, sig);
@@ -42,6 +44,78 @@ static void forward_signal(int sig) {
 static void die(const char *msg) {
     fprintf(stderr, "fastproot: %s: %s\n", msg, strerror(errno));
     exit(127);
+}
+
+static int adopted_descendants_alive(void) {
+    pid_t me = getpid();
+    int alive = 0;
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char sp[64], buf[4096];
+        snprintf(sp, sizeof(sp), "/proc/%s/status", de->d_name);
+        int fd = open(sp, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        const char *pp = strstr(buf, "PPid:\t");
+        if (!pp) continue;
+        long ppid = strtol(pp + 6, NULL, 10);
+        if (ppid == (long)me) {
+            alive++;
+            break;
+        }
+    }
+    closedir(d);
+    return alive;
+}
+
+static void kill_adopted_descendants(void) {
+    pid_t me = getpid();
+    int status;
+    for (int round = 0; round < 200; round++) {
+        int found = 0;
+        DIR *d = opendir("/proc");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+                pid_t p = 0;
+                int ok = 1;
+                for (const char *q = de->d_name; *q; q++) {
+                    if (*q < '0' || *q > '9') { ok = 0; break; }
+                    if (p > 100000000) { ok = 0; break; }
+                    p = p * 10 + (*q - '0');
+                }
+                if (!ok || p <= 1 || p == me) continue;
+                char sp[64], buf[4096];
+                snprintf(sp, sizeof(sp), "/proc/%s/status", de->d_name);
+                int fd = open(sp, O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue;
+                ssize_t n = read(fd, buf, sizeof(buf) - 1);
+                close(fd);
+                if (n <= 0) continue;
+                buf[n] = '\0';
+                const char *pp = strstr(buf, "PPid:\t");
+                if (!pp) continue;
+                long ppid = strtol(pp + 6, NULL, 10);
+                if (ppid == (long)me) {
+                    kill(p, SIGKILL);
+                    found = 1;
+                }
+            }
+            closedir(d);
+        }
+        while (waitpid(-1, &status, WNOHANG) > 0) {}
+        if (!found) break;
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    while (waitpid(-1, &status, WNOHANG) > 0) {}
 }
 
 static void trim_trailing_slashes(char *s) {
@@ -358,7 +432,7 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/.fp-probe-cfg-%d.bin",
              cfg->tmp_dir, (int)getpid());
-    int cfd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    int cfd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (cfd < 0) return -1;
     int wr = write_cfg_payload(cfd, cfg);
     unlink(path); /* keep the fd; --probe must not leave files behind */
@@ -866,25 +940,35 @@ static void cleanup_unix_atexit(void) {
     }
 }
 
+static void cleanup_rt_atexit(void) {
+    if (g_rt_cleanup[0]) {
+        (void)remove_tree(g_rt_cleanup);
+        g_rt_cleanup[0] = '\0';
+    }
+}
+
 static void cleanup_launcher_temp(FpConfig *cfg) {
     if (cfg->cfg_file[0]) unlink(cfg->cfg_file);
     if (cfg->linkerconfig_file[0]) unlink(cfg->linkerconfig_file);
     if (cfg->resolv_file[0]) unlink(cfg->resolv_file);
     if (cfg->shm_dir[0]) {
-        DIR *sd = opendir(cfg->shm_dir);
-        if (sd) {
-            struct dirent *de;
-            while ((de = readdir(sd)) != NULL) {
-                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-                char sp[PATH_MAX];
-                snprintf(sp, sizeof(sp), "%s/%s", cfg->shm_dir, de->d_name);
-                unlink(sp);
-            }
-            closedir(sd);
+        /* Never follow a guest-planted symlink: remove_tree() walks with lstat
+         * and only unlinks a final symlink.  The directory itself lives in the
+         * private runtime tree, so a guest cannot replace it by host path. */
+        struct stat sst;
+        if (lstat(cfg->shm_dir, &sst) == 0) {
+            if (S_ISLNK(sst.st_mode)) (void)unlink(cfg->shm_dir);
+            else (void)remove_tree(cfg->shm_dir);
         }
-        rmdir(cfg->shm_dir);
     }
     cleanup_unix_atexit();
+}
+
+static void cleanup_runtime_dir(void) {
+    if (g_rt_cleanup[0]) {
+        (void)remove_tree(g_rt_cleanup);
+        g_rt_cleanup[0] = '\0';
+    }
 }
 
 static int dir_is_empty(const char *path) {
@@ -964,6 +1048,49 @@ static int path_guest_exposed(const char *dir, const FpConfig *cfg,
         if (h[0] && (strcmp(h, "/") == 0 || path_within(dir, h))) return 1;
     }
     return 0;
+}
+
+/* Launcher-internal files (config, LinkerConfig, resolv.conf, /dev/shm,
+ * synthetic /proc scratch, RO-inode registry, snapshots) must not live in a
+ * directory a guest can address through its rootfs or a bind.  Walk from the
+ * configured tmp_dir toward / until we find a non-exposed base and create a
+ * fresh 0700 directory there.  For rootfs "/" there is no containment
+ * boundary, so the ordinary tmp_dir is acceptable. */
+static int setup_private_runtime_dir(FpConfig *cfg) {
+    if (cfg->rt_dir[0]) return 0;
+    if (!cfg->tmp_dir[0]) return -1;
+    char base[PATH_MAX];
+    if (snprintf(base, sizeof(base), "%s", cfg->tmp_dir) >= (int)sizeof(base)) return -1;
+    for (;;) {
+        char resolved[PATH_MAX];
+        if (!realpath(base, resolved)) return -1;
+        if (!path_guest_exposed(resolved, cfg, NULL)) {
+            char tmpl[PATH_MAX];
+            int n = snprintf(tmpl, sizeof(tmpl), "%s/.fp-rt-XXXXXX", resolved);
+            if (n > 0 && (size_t)n < sizeof(tmpl) && mkdtemp(tmpl)) {
+                (void)chmod(tmpl, 0700);
+                snprintf(cfg->rt_dir, sizeof(cfg->rt_dir), "%s", tmpl);
+                snprintf(g_rt_cleanup, sizeof(g_rt_cleanup), "%s", tmpl);
+                atexit(cleanup_rt_atexit);
+                return 0;
+            }
+            return -1;
+        }
+        if (strcmp(resolved, "/") == 0) {
+            /* rootfs "/" has no boundary; reuse tmp_dir only for that mode. */
+            if (strcmp(cfg->rootfs, "/") == 0) {
+                snprintf(cfg->rt_dir, sizeof(cfg->rt_dir), "%s", cfg->tmp_dir);
+                return 0;
+            }
+            return -1;
+        }
+        char *sl = strrchr(resolved, '/');
+        if (sl == resolved) snprintf(base, sizeof(base), "/");
+        else {
+            *sl = '\0';
+            snprintf(base, sizeof(base), "%s", resolved);
+        }
+    }
 }
 
 static void setup_unix_alias_dir(FpConfig *cfg, const char *orig_rootfs) {
@@ -1205,6 +1332,7 @@ int main(int argc, char **argv) {
     int do_doctor = 0;
     int ephemeral = 0;
     int do_diff = 0;
+    int kill_on_exit = 0;
     const char *upper_dir = NULL;
     int cmd_idx = argc;
 
@@ -1325,15 +1453,16 @@ int main(int argc, char **argv) {
                 snprintf(cfg.uts_release, sizeof(cfg.uts_release), "%s", val);
             }
             have_uname = 1;
-        } else if (strcmp(arg, "--kill-on-exit") == 0 ||
-                   strcmp(arg, "--no-kill-on-exit") == 0 ||
-                   strcmp(arg, "--sysvipc") == 0 ||
+        } else if (strcmp(arg, "--kill-on-exit") == 0) {
+            kill_on_exit = 1;
+        } else if (strcmp(arg, "--no-kill-on-exit") == 0) {
+            kill_on_exit = 0;
+        } else if (strcmp(arg, "--sysvipc") == 0 ||
                    strcmp(arg, "--no-sysvipc") == 0 ||
                    strcmp(arg, "--ashmem-memfd") == 0 ||
                    strcmp(arg, "--shared-tmp") == 0 ||
                    strcmp(arg, "-p") == 0) {
-            /* Accepted for proot-distro's PD_PROOT_BIN drop-in; the launcher
-             * already reaps its session and does not need these switches. */
+            /* Accepted for proot-distro's PD_PROOT_BIN drop-in. */
         } else if (strcmp(arg, "-q") == 0) {
             fprintf(stderr, "fastproot: -q/--qemu is not supported\n");
             return 2;
@@ -1564,6 +1693,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fastproot: --diff requires --ephemeral or --upper=DIR\n");
         return 2;
     }
+    if (setup_private_runtime_dir(&cfg) != 0) {
+        fprintf(stderr, "fastproot: cannot create private runtime directory under %s: %s\n",
+                cfg.tmp_dir, strerror(errno));
+        return 2;
+    }
     if (ephemeral || upper_dir) {
         if (strcmp(cfg.rootfs, "/") == 0) {
             fprintf(stderr, "fastproot: snapshot mode requires an explicit rootfs (-r PATH), not /\n");
@@ -1585,10 +1719,10 @@ int main(int argc, char **argv) {
         memset(&upper_orig, 0, sizeof(upper_orig));
         if (ephemeral) {
             if (snprintf(snapshot_root, sizeof(snapshot_root), "%s/.fp-ephemeral-XXXXXX",
-                         cfg.tmp_dir) >= (int)sizeof(snapshot_root) ||
+                         cfg.rt_dir) >= (int)sizeof(snapshot_root) ||
                 !mkdtemp(snapshot_root)) {
                 fprintf(stderr, "fastproot: cannot create ephemeral snapshot in %s: %s\n",
-                        cfg.tmp_dir, strerror(errno));
+                        cfg.rt_dir, strerror(errno));
                 return 2;
             }
             char resolved[PATH_MAX];
@@ -1679,19 +1813,23 @@ int main(int argc, char **argv) {
             (void)remove_tree(snapshot_root);
             g_ephemeral_cleanup[0] = '\0';
         }
+        cleanup_runtime_dir();
         signal(sig, SIG_DFL);
         raise(sig);
         return 128 + sig;
     }
     if (cfg.android_compat) {
         snprintf(cfg.linkerconfig_file, sizeof(cfg.linkerconfig_file),
-                 "%s/.fp-ldcfg-%d.txt", cfg.tmp_dir, (int)getpid());
-        int lfd = open(cfg.linkerconfig_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                 "%s/.fp-ldcfg-%d.txt", cfg.rt_dir, (int)getpid());
+        int lfd = open(cfg.linkerconfig_file,
+                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (lfd >= 0) close(lfd);
+        else cfg.linkerconfig_file[0] = '\0';
 
         snprintf(cfg.resolv_file, sizeof(cfg.resolv_file),
-                 "%s/.fp-resolv-%d.conf", cfg.tmp_dir, (int)getpid());
-        int rfd = open(cfg.resolv_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                 "%s/.fp-resolv-%d.conf", cfg.rt_dir, (int)getpid());
+        int rfd = open(cfg.resolv_file,
+                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (rfd >= 0) {
             int copied = 0;
             const char *fp_dns = getenv("FP_DNS");
@@ -1754,11 +1892,12 @@ int main(int argc, char **argv) {
         }
 
         snprintf(cfg.shm_dir, sizeof(cfg.shm_dir),
-                 "%s/.fp-shm-%d", cfg.tmp_dir, (int)getpid());
-        (void)mkdir(cfg.shm_dir, 0777);
+                 "%s/.fp-shm-%d", cfg.rt_dir, (int)getpid());
+        if (mkdir(cfg.shm_dir, 0777) != 0 && errno != EEXIST)
+            cfg.shm_dir[0] = '\0';
     }
-    snprintf(cfg.cfg_file, sizeof(cfg.cfg_file), "%s/.fp-cfg-%d.bin", cfg.tmp_dir, (int)getpid());
-    int cfd = open(cfg.cfg_file, O_RDWR | O_CREAT | O_EXCL, 0600);
+    snprintf(cfg.cfg_file, sizeof(cfg.cfg_file), "%s/.fp-cfg-%d.bin", cfg.rt_dir, (int)getpid());
+    int cfd = open(cfg.cfg_file, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (cfd < 0) die("create cfg_file");
     if (write_cfg_payload(cfd, &cfg) != 0) die("write cfg_file");
     if (g_snapshot_signal) {
@@ -1769,6 +1908,7 @@ int main(int argc, char **argv) {
             (void)remove_tree(snapshot_root);
             g_ephemeral_cleanup[0] = '\0';
         }
+        cleanup_runtime_dir();
         signal(sig, SIG_DFL);
         raise(sig);
         return 128 + sig;
@@ -1788,11 +1928,13 @@ int main(int argc, char **argv) {
             (void)remove_tree(snapshot_root);
             g_ephemeral_cleanup[0] = '\0';
         }
+        cleanup_runtime_dir();
         signal(sig, SIG_DFL);
         raise(sig);
         return 128 + sig;
     }
 
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     pid_t pid = fork();
     if (pid < 0) {
         (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
@@ -1947,14 +2089,26 @@ int main(int argc, char **argv) {
         if (errno != EINTR) break;
     }
     g_child_pid = -1;
-    cleanup_launcher_temp(&cfg);
-    if (snapshot_active && do_diff) {
-        diff_tree("", orig_rootfs, snapshot_root);
-    }
-    if (snapshot_active && snapshot_ephemeral) {
-        if (remove_tree(snapshot_root) == 0) g_ephemeral_cleanup[0] = '\0';
-        else fprintf(stderr, "fastproot: warning: failed to remove ephemeral snapshot %s: %s\n",
-                     snapshot_root, strerror(errno));
+    if (kill_on_exit) kill_adopted_descendants();
+    if (!kill_on_exit && adopted_descendants_alive()) {
+        /* A background guest descendant still owns runtime state (cwd/fds,
+         * possibly an ephemeral snapshot).  Removing it now would corrupt the
+         * live process; leave the private runtime tree for reclamation rather
+         * than deleting files out from under it. */
+        g_rt_cleanup[0] = '\0';
+        g_unix_cleanup[0] = '\0';
+        g_ephemeral_cleanup[0] = '\0';
+    } else {
+        cleanup_launcher_temp(&cfg);
+        if (snapshot_active && do_diff) {
+            diff_tree("", orig_rootfs, snapshot_root);
+        }
+        if (snapshot_active && snapshot_ephemeral) {
+            if (remove_tree(snapshot_root) == 0) g_ephemeral_cleanup[0] = '\0';
+            else fprintf(stderr, "fastproot: warning: failed to remove ephemeral snapshot %s: %s\n",
+                         snapshot_root, strerror(errno));
+        }
+        cleanup_runtime_dir();
     }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);

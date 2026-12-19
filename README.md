@@ -118,7 +118,8 @@ make -C fastproot                 # бинарники в fastproot/bin/
 make -C fastproot install         # установка в $PREFIX/bin и $PREFIX/libexec/fastproot
 make -C fastproot android-jnilibs # раскладка bin/jnilibs/arm64-v8a/lib*.so для APK
 make -C fastproot test            # быстрый набор (static, sockets, Alpine, Debian, node, cargo)
-make -C fastproot lint            # docs-check + статический анализ (shellcheck, если установлен)
+make -C fastproot lint            # статический анализ (shellcheck, если установлен)
+make -C fastproot docs-check      # проверка ссылок и документации (отдельная цель)
 make -C fastproot golden          # полный golden-прогон + бенчмарки vs proot
 tests/compat_matrix.sh             # ftruncate RO, removed cwd, openat2 scope, memfd execveat
 ```
@@ -153,7 +154,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
-- `PD_PROOT_BIN=/path/to/fastproot proot-distro login NAME` — drop-in для `proot-distro`: принимаются его флаги (`--kill-on-exit`, `--link2symlink`, `--sysvipc`, `--kernel-release=\Linux\host\rel\...\`, `-L`, `-p`, `--ashmem-memfd`, `--shared-tmp`, `--change-id`, `--rootfs=`, `--cwd=`, `--bind=`); `-q` (чужой ELF) отклоняется явно
+- `PD_PROOT_BIN=/path/to/fastproot proot-distro login NAME` — drop-in для `proot-distro`: принимаются его флаги (`--kill-on-exit` (реально завершает adopted фоновых потомков через subreaper; без него runtime-каталог фонового гостя сохраняется), `--link2symlink`, `--sysvipc`, `--kernel-release=\Linux\host\rel\...\`, `-L`, `-p`, `--ashmem-memfd`, `--shared-tmp`, `--change-id`, `--rootfs=`, `--cwd=`, `--bind=`); `-q` (чужой ELF) отклоняется явно
 - `--loader=PATH`, `--preload=PATH` — явные пути к загрузчику и preload-библиотеке (плюс `FASTPROOT_LOADER`/`FASTPROOT_PRELOAD`)
 - `FASTPROOT_DEBUG=1` — печатать keyed-диагностику загрузчика в stderr (`fastproot: <key>: ...`); фатальные ключи печатаются всегда
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)
@@ -163,7 +164,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `--no-android-compat` — отключить виртуальные `/linkerconfig/ld.config.txt`, `/dev/*`, `/proc/*`, авто-оверрайд `/etc/resolv.conf`
 - `--isolate-abstract-sockets` / `--share-abstract-sockets` — opt-in тегирование abstract `AF_UNIX` имён по конфигурации rootfs (17-байтный префикс; имя гостя до 90 байт), по умолчанию имена общие с хостом (`share`). Изоляция полезна для сервисов, но ломает ожидания X11/Steam, которые намеренно используют общие abstract endpoints
 - pathname `AF_UNIX` с гостевым путём, который в host-пространстве длиннее 108 байт, получает короткий alias в приватном runtime-каталоге (вне rootfs и bind-источников): `<unix_dir>/.fp-ux-<hash>/<basename>`, общий для процессов этого runtime и удаляемый после выхода; `getsockname`/`getpeername`/`recvmsg` возвращают исходный гостевой путь. Если приватный каталог недоступен или alias не помещается, используется прежний одноразовый `/proc/self/fd/N/...` fallback
-- `--ephemeral` — запустить гостя в временной полной копии rootfs (`tmp_dir/.fp-ephemeral-*`), удаляемой после выхода; файлы, каталоги и symlink'и копируются с сохранением режимов (каталоги временно открываются на запись, поэтому деревья с 0555/0500 без файловых ошибок), с попыткой `FICLONE`, затем `copy_file_range`, затем `read/write`
+- `--ephemeral` — запустить гостя в временной полной копии rootfs (приватный runtime-каталог внутри `tmp_dir`), удаляемой после выхода; файлы, каталоги и symlink'и копируются с сохранением режимов (каталоги временно открываются на запись, поэтому деревья с 0555/0500 без файловых ошибок), с попыткой `FICLONE`, затем `copy_file_range`, затем `read/write`
 - `--upper=DIR` — запустить в постоянной snapshot-директории (если она пуста, инициализируется из `-r`; иначе используется как есть). Это полный снимок дерева, а не kernel overlay; сохраняются режимы, symlink'и, FIFO, mtime и hardlink-идентичность (при поддержке `link()`), sockets/device nodes пропускаются
 - `--diff` — после `--ephemeral`/`--upper` напечатать `A`/`D`/`M` для добавленных/удалённых/изменённых путей относительно исходного rootfs (сравнение по типу/режиму/размеру/mtime)
 - `FASTPROOT_DEBUG=1 FASTPROOT_DIAG_FILE=PATH` — журнал каждого перехваченного syscall в JSON-строках (`{"fastproot":"trap","nr":…,"ret":…}`); `--diag=json` переключает прочие сообщения на JSON

@@ -7,10 +7,14 @@ FPROOT_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FP="${FP:-$FPROOT_REPO/bin/fastproot}"
 ENVROOT="${ENVROOT:-$FPROOT_REPO/tests/envs/roots}"
 PROOT="${PROOT:-$(command -v proot || true)}"
-if [ -z "${PREFIX:-}" ]; then
-    PROOT_TMP_DIR="${PROOT_TMP_DIR:-${TMPDIR:-/tmp}}"
-else
-    PROOT_TMP_DIR="${PROOT_TMP_DIR:-$PREFIX/tmp}"
+if [ -z "${PROOT_TMP_DIR:-}" ]; then
+    if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ]; then
+        PROOT_TMP_DIR="$TMPDIR"
+    elif [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ] && [ -w "$PREFIX/tmp" ]; then
+        PROOT_TMP_DIR="$PREFIX/tmp"
+    else
+        PROOT_TMP_DIR=/tmp
+    fi
 fi
 
 FP_KREL="${FP_KREL:-6.6.0-fastproot}"
