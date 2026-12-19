@@ -70,7 +70,16 @@ jobs:
       - name: Package release artifacts
         run: |
           set -euo pipefail
+          umask 022
           EPOCH=${SOURCE_DATE_EPOCH:-0}
+          VERSION=$(./stage/usr/bin/fastproot --version | awk '{print $2}')
+          test -n "$VERSION"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$VERSION" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match binary version v$VERSION" >&2
+            exit 1
+          fi
+          echo "FP_VERSION=$VERSION" >> "$GITHUB_ENV"
+
           mkdir -p dist/fastproot-linux-arm64/bin dist/fastproot-linux-arm64/libexec/fastproot
           cp bin/fastproot dist/fastproot-linux-arm64/bin/
           cp bin/fastproot-loader bin/libfp_preload.so dist/fastproot-linux-arm64/libexec/fastproot/
@@ -78,6 +87,36 @@ jobs:
                           dist/fastproot-linux-arm64/libexec/fastproot/*
           tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
               -C dist -cf - fastproot-linux-arm64 | gzip -n > dist/fastproot-linux-arm64.tar.gz
+
+          DEB_LINUX=dist/deb-linux
+          rm -rf "$DEB_LINUX"
+          mkdir -p "$DEB_LINUX/DEBIAN" \
+              "$DEB_LINUX/usr/bin" \
+              "$DEB_LINUX/usr/libexec/fastproot" \
+              "$DEB_LINUX/usr/share/man/man1" \
+              "$DEB_LINUX/usr/share/bash-completion/completions"
+          cp dist/fastproot-linux-arm64/bin/fastproot "$DEB_LINUX/usr/bin/"
+          cp dist/fastproot-linux-arm64/libexec/fastproot/fastproot-loader \
+             dist/fastproot-linux-arm64/libexec/fastproot/libfp_preload.so \
+             "$DEB_LINUX/usr/libexec/fastproot/"
+          install -m 644 contrib/fastproot.1 "$DEB_LINUX/usr/share/man/man1/fastproot.1"
+          install -m 644 contrib/fastproot.bash \
+              "$DEB_LINUX/usr/share/bash-completion/completions/fastproot"
+          cat > "$DEB_LINUX/DEBIAN/control" <<EOF
+          Package: fastproot
+          Version: $VERSION
+          Architecture: arm64
+          Maintainer: SklUpp <SklUpp@users.noreply.github.com>
+          Section: utils
+          Priority: optional
+          Depends: libc6
+          Homepage: https://github.com/SklUpp/fastproot
+          Description: ptrace-free aarch64 rootfs runtime
+           fastproot launches aarch64 Linux programs from an existing rootfs by
+           translating paths and syscalls with seccomp and an in-process loader.
+          EOF
+          dpkg-deb --root-owner-group --build "$DEB_LINUX" \
+              "dist/fastproot_${VERSION}_arm64.deb"
 
       - name: Cache Termux ndk-sysroot
         uses: actions/cache@v4
@@ -139,9 +178,12 @@ jobs:
       - name: Package Android/Termux artifacts
         run: |
           set -euo pipefail
+          umask 022
+          : "${FP_VERSION:?FP_VERSION missing from previous package step}"
+          EPOCH=${SOURCE_DATE_EPOCH:-0}
+          TERMUX_ROOT=dist/termux/fastproot-termux-arm64
           mkdir -p dist/termux/fastproot-termux-arm64/bin
           mkdir -p dist/termux/fastproot-termux-arm64/libexec/fastproot
-          EPOCH=${SOURCE_DATE_EPOCH:-0}
           cp bin/fastproot dist/termux/fastproot-termux-arm64/bin/
           cp bin/fastproot-loader bin/libfp_preload.so dist/termux/fastproot-termux-arm64/libexec/fastproot/
           strip --strip-all dist/termux/fastproot-termux-arm64/bin/fastproot \
@@ -149,15 +191,46 @@ jobs:
           tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
               -C dist/termux -cf - fastproot-termux-arm64 | gzip -n > dist/fastproot-termux-arm64.tar.gz
 
-          mkdir -p dist/jnilibs/arm64-v8a
+          DEB_TERMUX=dist/deb-termux
+          TERMUX_PREFIX="$DEB_TERMUX/data/data/com.termux/files/usr"
+          rm -rf "$DEB_TERMUX"
+          mkdir -p "$DEB_TERMUX/DEBIAN" \
+              "$TERMUX_PREFIX/bin" \
+              "$TERMUX_PREFIX/libexec/fastproot" \
+              "$TERMUX_PREFIX/share/man/man1" \
+              "$TERMUX_PREFIX/share/bash-completion/completions"
+          cp "$TERMUX_ROOT/bin/fastproot" "$TERMUX_PREFIX/bin/"
+          cp "$TERMUX_ROOT/libexec/fastproot/"* "$TERMUX_PREFIX/libexec/fastproot/"
+          install -m 644 contrib/fastproot.1 "$TERMUX_PREFIX/share/man/man1/fastproot.1"
+          install -m 644 contrib/fastproot.bash \
+              "$TERMUX_PREFIX/share/bash-completion/completions/fastproot"
+          cat > "$DEB_TERMUX/DEBIAN/control" <<EOF
+          Package: fastproot
+          Version: ${FP_VERSION}
+          Architecture: aarch64
+          Maintainer: SklUpp <SklUpp@users.noreply.github.com>
+          Section: utils
+          Priority: optional
+          Homepage: https://github.com/SklUpp/fastproot
+          Description: ptrace-free aarch64 rootfs runtime for Android/Termux
+           fastproot launches aarch64 Linux programs from an existing rootfs by
+           translating paths and syscalls with seccomp and an in-process loader.
+          EOF
+          dpkg-deb --root-owner-group --build "$DEB_TERMUX" \
+              "dist/fastproot_${FP_VERSION}_aarch64.deb"
+
+          mkdir -p dist/jnilibs/arm64-v8a dist/jnilibs/kotlin
           cp bin/jnilibs/arm64-v8a/*.so dist/jnilibs/arm64-v8a/
-          touch -d "@$EPOCH" dist/jnilibs/arm64-v8a/*.so
-          (cd dist/jnilibs && find arm64-v8a -type f | sort | TZ=UTC zip -X -q -@ ../fastproot-android-jnilibs-arm64-v8a.zip)
+          cp contrib/android/Fastproot.kt dist/jnilibs/kotlin/
+          touch -d "@$EPOCH" dist/jnilibs/arm64-v8a/*.so dist/jnilibs/kotlin/Fastproot.kt
+          (cd dist/jnilibs && find arm64-v8a kotlin -type f | sort | TZ=UTC zip -X -q -@ ../fastproot-android-jnilibs-arm64-v8a.zip)
 
           cd dist
           sha256sum fastproot-linux-arm64.tar.gz \
                       fastproot-termux-arm64.tar.gz \
-                      fastproot-android-jnilibs-arm64-v8a.zip > SHA256SUMS.txt
+                      fastproot-android-jnilibs-arm64-v8a.zip \
+                      "fastproot_${FP_VERSION}_arm64.deb" \
+                      "fastproot_${FP_VERSION}_aarch64.deb" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Sign checksums (optional)
@@ -188,6 +261,7 @@ jobs:
             dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
+            dist/fastproot_*.deb
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -195,10 +269,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: fastproot ${{ github.ref_name }}
+          body_path: .github/release-body.md
           files: |
             dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
+            dist/fastproot_*_arm64.deb
+            dist/fastproot_*_aarch64.deb
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
 
@@ -229,7 +307,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang jq unzip file
 
-      - name: Install the tarball like a user
+      - name: Install the tarball and packages like a user
         run: |
           set -euo pipefail
           BASE="$RUNNER_TEMP/user"
@@ -239,6 +317,27 @@ jobs:
           unzip -q "$RUNNER_TEMP/artifact/fastproot-android-jnilibs-arm64-v8a.zip" \
               -d "$RUNNER_TEMP/jni"
           test "$(find "$RUNNER_TEMP/jni/arm64-v8a" -name '*.so' | wc -l)" -eq 3
+          test -f "$RUNNER_TEMP/jni/kotlin/Fastproot.kt"
+
+          mkdir -p "$RUNNER_TEMP/deb-linux" "$RUNNER_TEMP/deb-termux"
+          for deb in "$RUNNER_TEMP"/artifact/fastproot_*_arm64.deb; do
+            test -f "$deb"
+            test "$(dpkg-deb -f "$deb" Package)" = fastproot
+            test "$(dpkg-deb -f "$deb" Architecture)" = arm64
+            dpkg-deb -x "$deb" "$RUNNER_TEMP/deb-linux"
+          done
+          for deb in "$RUNNER_TEMP"/artifact/fastproot_*_aarch64.deb; do
+            test -f "$deb"
+            test "$(dpkg-deb -f "$deb" Package)" = fastproot
+            test "$(dpkg-deb -f "$deb" Architecture)" = aarch64
+            dpkg-deb -x "$deb" "$RUNNER_TEMP/deb-termux"
+          done
+          test -x "$RUNNER_TEMP/deb-linux/usr/bin/fastproot"
+          test -x "$RUNNER_TEMP/deb-linux/usr/libexec/fastproot/fastproot-loader"
+          test -f "$RUNNER_TEMP/deb-linux/usr/share/man/man1/fastproot.1"
+          test -x "$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr/bin/fastproot"
+          test -x "$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr/libexec/fastproot/fastproot-loader"
+          test -f "$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr/share/man/man1/fastproot.1"
 
 
       - name: Probe from a clean shell outside the checkout
@@ -256,6 +355,10 @@ jobs:
                  and (.svc.nrs > 0) and (.svc.cache_gen > 0)
                  and (.features | length > 0)' probe.json >/dev/null
           "${CLEAN[@]}" "$FP" --help | grep -q -- '--clean-env'
+          DEBFP="$RUNNER_TEMP/deb-linux/usr/bin/fastproot"
+          "${CLEAN[@]}" "$DEBFP" --version | grep -q '^fastproot '
+          "${CLEAN[@]}" "$DEBFP" --probe > probe-deb.json
+          jq -e '.ok and .abi == "aarch64" and .gate_ok and .seccomp_ok' probe-deb.json >/dev/null
 
       - name: Run guests like a user
         working-directory: ${{ runner.temp }}/elsewhere
@@ -337,6 +440,10 @@ jobs:
           # The published Termux launcher must not carry a glibc NEEDED entry.
           ! readelf -d "$T/bin/fastproot" | grep -q 'ld-linux-aarch64'
           sha256sum "$T/bin/fastproot" "$T/libexec/fastproot/fastproot-loader"
+          TDEB="$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr"
+          cmp "$T/bin/fastproot" "$TDEB/bin/fastproot"
+          cmp "$T/libexec/fastproot/fastproot-loader" "$TDEB/libexec/fastproot/fastproot-loader"
+          cmp "$T/libexec/fastproot/libfp_preload.so" "$TDEB/libexec/fastproot/libfp_preload.so"
 
       - name: Linux launcher relocation sanity
         run: |
