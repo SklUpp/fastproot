@@ -3,6 +3,27 @@
 Сравнение с соседними rootless-реализациями для Android/Termux. Цель — не копировать
 код, а зафиксировать, какие архитектурные идеи стоит перенести в fastproot.
 
+## Что именно заимствовано
+
+Проверено по дереву репозитория и `Makefile`: внешние исходники, заголовки,
+библиотеки и `NOTICE` перечисленных проектов не вендорятся — собираются только
+локальные файлы `src/`, `include/` и `contrib/`. Заимствование ограничено
+интерфейсами, CLI-совместимостью и архитектурными идеями:
+
+| Проект | Лицензия upstream | Что учитывается в fastproot | Код |
+|---|---|---|---|
+| termux/proot | GPL-2.0 | эталон `ptrace`-модели и бенчмарков `proot`; CLI-поведение, с которым сравнивается запуск | не заимствован |
+| termux/proot-distro | GPL-3.0-only | имена команд и раскладка `$PREFIX/var/lib/proot-distro/installed-rootfs`, флаги `--distro`/`--clean-env`/`--shared-tmp`/`--termux-home`, идеи профилей и lifecycle | независимая реализация `scripts/fp-rootfs`; код не копировался |
+| sylirre/fake-chroot-ng | Apache-2.0 | seccomp `RET_TRAP`→`SIGSYS` + freestanding loader + `svc`-патчинг, whitelist `/dev` с синтетическим `getdents`, изоляция abstract sockets, идеи `/proc` | независимая реализация; исходники и `NOTICE` upstream не включены |
+| wahyuzero/uproot | MPL-2.0 | userspace layering (`--ephemeral`, `--upper`, `--diff`, overlay) и идея одного freestanding-бинарника | независимая реализация; файлы не включены |
+| termux/termux-exec | Apache-2.0 (сайт — MIT) | идея `LD_PRELOAD` для shebang/loader; fastproot добавляет собственные `svc`- и `SIGSYS`-tier'ы | собственный freestanding preload; код не включён |
+| bubblewrap / namespaces | — | только объяснение модели mount namespace | не заимствуется |
+
+В `scripts/fp-rootfs` эта граница зафиксирована комментарием `Ideas only ...
+no code copied`. Файл лицензии самого fastproot в репозитории отсутствует,
+поэтому условия переиспользования его кода пока не определены; на идеи и
+интерфейсы copyleft-лицензии upstream автоматически не распространяются.
+
 ## termux/proot и termux/proot-distro
 
 - [termux/proot](https://github.com/termux/proot) — классический `ptrace`-транслятор;

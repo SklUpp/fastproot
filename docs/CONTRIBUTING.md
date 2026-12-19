@@ -15,7 +15,7 @@
 
 | Изменение | Обязательные документы |
 |---|---|
-| Видимое пользователю поведение, флаги, сообщения | [`../README.md`](../README.md) (быстрый старт), [`reference/cli.md`](reference/cli.md) (флаги), [`reference/README.md`](reference/README.md) |
+| Видимое пользователю поведение, флаги, сообщения | [`../README.md`](../README.md), [`../contrib/fastproot.1`](../contrib/fastproot.1) |
 | Архитектура, ABI, перехват, политика безопасности | [`../ARCHITECTURE.md`](../ARCHITECTURE.md) и новый/обновлённый ADR в [`adr/`](adr/) |
 | Поведение на ядрах/Android, seccomp, SELinux, страницы | [`../KERNELS.md`](../KERNELS.md) и [`../LIMITATIONS.md`](../LIMITATIONS.md) |
 | Тестовые среды и матрицы | [`../tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md) |
@@ -24,14 +24,14 @@
 
 - Не копируйте длинные фрагменты между документами; ссылайтесь на канонический.
 - Список ADR ведётся в `ARCHITECTURE.md` §9, процесс — в [`adr/README.md`](adr/README.md).
-- Новый документ кладётся в квадрант Diátaxis и индексируется в
-  [`README.md`](README.md) и соответствующем разделе.
+- Новый документ кладётся в тематический каталог (`how-to/`, `explanation/` и
+  т.п.) и индексируется в [`README.md`](README.md).
 
 ## Проверка и ревью
 
 - Локально и в CI: `bash scripts/docs-check.sh` (или `make docs-check`).
-  Проверяются ADR, локальные ссылки и якоря, соответствие `--help` опциям из
-  `reference/cli.md`; скрипт не требует сети.
+  Проверяются ADR, локальные ссылки и якоря, соответствие `--help` опциям
+  man-страницы `contrib/fastproot.1`; скрипт не требует сети.
 - Изменение документации ревьюится владельцем затронутой области; ADR требует
   одобрения мейнтейнера до перевода в `Accepted`.
 - Падающий `docs-check` блокирует слияние.

@@ -4,7 +4,7 @@
 
 `fastproot` — лаунчер и runtime-слой для Android/Termux и Linux: транслирует гостю пути, `/proc`, `/dev` и системные вызовы. Rootfs остаётся каталогом на хосте, запуск идёт от имени пользователя хоста; это не песочница и не дистрибутив.
 
-[Быстрый старт](#быстрый-старт) · [Что важно знать](#что-важно-знать) · [Документация](#документация) · [Сборка и проверка](#сборка-и-проверка) · [Участие](#участие)
+[Быстрый старт](#быстрый-старт) · [Что важно знать](#что-важно-знать) · [Диагностика](#диагностика) · [Документация](#документация) · [Сборка и проверка](#сборка-и-проверка) · [Участие](#участие)
 
 ## Быстрый старт
 
@@ -62,7 +62,7 @@ make android-jnilibs
 cp -r bin/jnilibs/arm64-v8a app/src/main/jniLibs/
 ```
 
-Минимальный пример на Kotlin, переменные окружения и готовая обёртка `contrib/android/Fastproot.kt` — в [интеграции с Android-приложением](./docs/how-to/android-app.md).
+Готовая обёртка `probe()`/`collectDns()`/`buildCommand()` — [`contrib/android/Fastproot.kt`](./contrib/android/Fastproot.kt); требования к упаковке — [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 ## Что важно знать
 
@@ -73,15 +73,23 @@ cp -r bin/jnilibs/arm64-v8a app/src/main/jniLibs/
 
 Подробнее — [LIMITATIONS.md](./LIMITATIONS.md), [KERNELS.md](./KERNELS.md), [ADR 0006](./docs/adr/0006-no-sysv-ipc.md).
 
+## Диагностика
+
+Проверьте окружение: `fastproot --doctor -r PATH` и `fastproot --probe`.
+
+- `CANNOT LINK EXECUTABLE` — добавьте `--clean-env`: в гостя протекли `LD_*`.
+- `exit 127` / `cannot execute` — проверьте гостевой путь внутри `-r` и вывод `--doctor`.
+- `EACCES` на Android 10+ — `targetSdk = 28`, `useLegacyPackaging = true`, `extractNativeLibs = true`, библиотеки в `jniLibs/arm64-v8a`.
+- `ENOEXEC` — нужен `aarch64` ELF и его интерпретатор внутри rootfs.
+- `.fp-rt-*` остались в temp — это каталоги живых фоновых потомков; неиспользуемые старше 5 секунд удаляются при следующем запуске.
+
 ## Документация
 
 | Задача | Документ |
 |---|---|
-| Выбрать флаги и переменные | [CLI reference](./docs/reference/cli.md), `fastproot --help` |
+| Выбрать флаги и переменные | `fastproot --help`, [`contrib/fastproot.1`](./contrib/fastproot.1) |
 | Установить или обслуживать rootfs | [Rootfs lifecycle](./docs/how-to/rootfs-lifecycle.md) |
-| Запустить из Android-приложения | [Android-приложение](./docs/how-to/android-app.md) |
-| Разобраться с ошибкой | [Troubleshooting](./docs/how-to/troubleshooting.md) |
-| Понять архитектуру и компромиссы | [ARCHITECTURE.md](./ARCHITECTURE.md), [docs/explanation/ecosystem.md](./docs/explanation/ecosystem.md), [ADR](./docs/adr/) |
+| Понять архитектуру, границы и заимствования | [ARCHITECTURE.md](./ARCHITECTURE.md), [LIMITATIONS.md](./LIMITATIONS.md), [KERNELS.md](./KERNELS.md), [ecosystem.md](./docs/explanation/ecosystem.md), [ADR](./docs/adr/) |
 | Запустить тесты и матрицы | [tests/ENVIRONMENTS.md](./tests/ENVIRONMENTS.md) |
 | Правила документации | [docs/README.md](./docs/README.md), [docs/CONTRIBUTING.md](./docs/CONTRIBUTING.md) |
 

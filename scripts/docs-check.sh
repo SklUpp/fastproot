@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # docs-check.sh — self-contained documentation gate: ADR shape, local links,
-# CLI reference options vs `fastproot --help`. No network, no package installs.
+# CLI man-page options vs `fastproot --help`. No network, no package installs.
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
@@ -185,7 +185,7 @@ done <<EOF
 $md_list
 EOF
 
-# --- (c) CLI reference options are accepted by bin/fastproot ----------------
+# --- (c) CLI man-page options match bin/fastproot --help --------------------
 
 if [ ! -f bin/fastproot ]; then
     err "bin/fastproot not found; build it first (make) before running docs-check"
@@ -197,26 +197,33 @@ else
         err "bin/fastproot --help produced no output"
     fi
 
-    if [ ! -f docs/reference/cli.md ]; then
-        err "docs/reference/cli.md not found"
+    if [ ! -f contrib/fastproot.1 ]; then
+        err "contrib/fastproot.1 not found"
     else
-        # Every `--option` listed as a bullet in the reference must be accepted
-        # by this CLI.
-        awk '/^- /' docs/reference/cli.md >"$tmp"
+        # Unescape roff `\-\-` and compare documented long options with --help.
+        sed 's/\\-/-/g' contrib/fastproot.1 |
+            grep -oE -- '--[a-z0-9][a-z0-9-]*' | sort -u >"$tmp"
         if [ ! -s "$tmp" ]; then
-            err "no CLI option lines found in docs/reference/cli.md"
+            err "no CLI options found in contrib/fastproot.1"
         fi
 
-        while IFS= read -r line; do
-            opts=$(printf '%s\n' "$line" |
-                grep -oE -- '--[a-z0-9][a-z0-9-]*' | sort -u)
-            [ -n "$opts" ] || continue
-            for opt in $opts; do
-                if ! printf '%s\n' "$help" | grep -qE -- "(^|[^a-z0-9-])${opt}([^a-z0-9-]|$)"; then
-                    err "CLI reference option '$opt' is not accepted by bin/fastproot --help"
-                fi
-            done
+        while IFS= read -r opt; do
+            [ -n "$opt" ] || continue
+            if ! printf '%s\n' "$help" | grep -qE -- "(^|[^a-z0-9-])${opt}([^a-z0-9-]|$)"; then
+                err "man page option '$opt' is not accepted by bin/fastproot --help"
+            fi
         done <"$tmp"
+
+        helpopts=$(printf '%s\n' "$help" |
+            grep -oE -- '--[a-z0-9][a-z0-9-]*' | sort -u)
+        while IFS= read -r opt; do
+            [ -n "$opt" ] || continue
+            if ! grep -qxF -- "$opt" "$tmp"; then
+                err "--help option '$opt' is not documented in contrib/fastproot.1"
+            fi
+        done <<EOF
+$helpopts
+EOF
     fi
 fi
 

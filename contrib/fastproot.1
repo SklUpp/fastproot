@@ -18,8 +18,8 @@ Use \fB\-\-doctor \-r PATH\fR to check rootfs readiness.
 .BR \-r ", " \-\-rootfs =PATH
 Guest root directory (default \fB/\fR).
 .TP
-.BR \-b ", " \-\-bind =HOST[:GUEST]
-Bind a host path into the guest.
+.BR \-b ", " \-\-bind =HOST[:GUEST[:ro]]
+Bind a host path into the guest; \fI:ro\fR makes it read-only (\fBEROFS\fR).
 .TP
 .BR \-w ", " \-\-pwd =PATH ", " \-\-cwd =PATH
 Initial guest working directory.
@@ -106,14 +106,25 @@ Enable verbose logging.
 Print version or help.
 .SH ENVIRONMENT
 .TP
+.B FASTPROOT_LOADER, FASTPROOT_PRELOAD
+Override the loader or preload library path.
+.TP
 .B FASTPROOT_DEBUG=1
 Print keyed debug diagnostics (debug keys only).
 .TP
-.B FASTPROOT_DIAG=json
-JSON diagnostic format (normally set by \fB\-\-diag=json\fR).
+.B FASTPROOT_DIAG=json, FASTPROOT_DIAG_FILE=PATH
+JSON diagnostic format (normally set by \fB\-\-diag=json\fR) and optional
+output file.
 .TP
 .B FP_TMP_DIR, PROOT_TMP_DIR, TMPDIR
-Writable directory for runtime caches.
+Writable directory for the private runtime directory and runtime caches.
+.TP
+.B FP_DNS, FP_RESOLV_CONF
+Space-separated DNS servers, or a source resolv.conf file, for the guest
+\fI/etc/resolv.conf\fR.
+.TP
+.B FP_ROOTFS_DIR, FP_PD_VER
+Rootfs directory and proot-distro release used by \fBfp-rootfs\fR.
 .SH EXIT STATUS
 The guest's exit status; 126/127 for launch and exec failures.
 .SH SEE ALSO
