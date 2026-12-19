@@ -170,7 +170,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `FASTPROOT_DEBUG=1 FASTPROOT_DIAG_FILE=PATH` — журнал каждого перехваченного syscall в JSON-строках (`{"fastproot":"trap","nr":…,"ret":…}`); `--diag=json` переключает прочие сообщения на JSON
 - `/proc/self/{cmdline,environ,auxv,mounts}` и `/proc/mounts` синтезируются из argv/envp/auxv гостя и таблицы binds, поэтому гостевые `ps` и `df` видят гостевые значения, а не загрузчик; in-guest `gdb` не может отлаживать trap-образы (SIGSYS забирает ptrace-отладчик), см. `LIMITATIONS.md`
 - `/dev` при `android_compat` — whitelist-зона: корень `/dev` берётся из rootfs (или синтезируется, если его нет), а отсутствующие `null/zero/full/random/urandom/tty/ptmx/console/pts/shm/fd/stdin/stdout/stderr` дописываются в `getdents64` с соответствующим `d_type`. Если путь не покрыт явным bind, эти имена транслируются на host-устройства (или `/proc/self/fd`, `shm_dir` для `/dev/shm`) и при `O_CREAT` не создают файлы внутри rootfs; явный `-b SRC:/dev` остаётся совместимым и имеет приоритет
-- `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
+- `--probe` — быстрая preflight-проверка (JSON: `ok`, `abi`, `cfg_abi`, `page_size`, `loader`, `preload`, `gate_ok`, `seccomp_ok`, `link2symlink`, `tiers{bpf,preload,svc}`, `svc{nrs,cache_gen}`, `features`) для старта Android-агента
 - `--doctor` — человекочитаемая preflight-диагностика rootfs (`bin/sh`, `os-release`), loader/preload, tmp, gate/seccomp, фич и Android-compat; код возврата `1` при ошибке
 - `--version`, `-v, --verbose`, `-h, --help`
 

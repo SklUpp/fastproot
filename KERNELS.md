@@ -90,10 +90,10 @@ allows and this device blocks.
 | statx | allowed | forwarded (`trap.c:1593`) |
 | memfd_create | allowed | forwarded |
 | pidfd_open / pidfd_getfd | allowed | forwarded (no path translation needed) |
-| openat2 | **blocked (SIGSYS)** | emulated after translation with `BENEATH`/`IN_ROOT`/`NO_MAGICLINKS`/`NO_SYMLINKS`/`NO_XDEV`/`CACHED` scope checks; `resolve=0` re-issued as `openat` |
-| faccessat2 | **blocked** | downgraded to `faccessat` (`trap.c:1674-1701`) |
-| fchmodat2 | **blocked** | downgraded to `fchmodat` (`trap.c:1940-1956`) |
-| clone3 | **blocked ≤ Android 14; allowed Android 15+** (COMMON allowlist) | `-ENOSYS` (`trap.c:1059-1063`; fail-closed on every kernel, so A15+ loses the fast path but not correctness) |
+| openat2 | **blocked (SIGSYS)** | emulated after translation with `BENEATH`/`IN_ROOT`/`NO_MAGICLINKS`/`NO_SYMLINKS`/`NO_XDEV`/`CACHED` scope checks; `NO_MAGICLINKS`/`NO_SYMLINKS` reject `/proc` magic links; `how` size/pointer, high flag bits, mode-without-create and unknown resolve bits validated; `resolve=0` forwarded to host `openat2` when available, else `openat`; runtime `ENOSYS` also retries `openat`; `CACHED` only forwarded to host `openat2` |
+| faccessat2 | **blocked** | downgraded to `faccessat` (`trap.c` `faccessat2`/`access_fd_fallback`) after validating mode/flags/null/empty and supporting `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`/`O_PATH` |
+| fchmodat2 | **blocked** | downgraded to `fchmodat`/`fchmod` (`trap.c` `fchmodat2`/`fchmod_fd_fallback`) after validating flags/null/empty and supporting `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`/`O_PATH` |
+| clone3 | **blocked ≤ Android 14; allowed Android 15+** (COMMON allowlist) | `-ENOSYS` (`src/trap.c`; fail-closed on every kernel, so A15+ loses the fast path but not correctness); guests retry `clone` |
 | futex_waitv | **blocked** | `-ENOSYS` |
 | rseq | **blocked** | `-ENOSYS` |
 | io_uring_setup/enter/register | **blocked** | `-ENOSYS` |
@@ -192,16 +192,16 @@ than a release CI gate.
 | site | issue | verdict |
 |---|---|---|
 | `src/loader.c:909` `sp_top = orig_sp - 65536` | 64 KiB = 4 pages at 16 KiB, 16 pages at 4 KiB | works with default 8 MiB stack; scale with `RLIMIT_STACK` if a small stack is ever supported |
-| `src/trap.c:781,793,1635` fake `st_blksize = 4096` | synthesized `/proc`/virtual-dir stats report 4 KiB block size on 16 KiB kernels | cosmetic (buffer sizing); switch to `g_page_size` for consistency |
+| `src/trap.c` fake `st_blksize`/`stx_blksize` | synthesized `/proc` and virtual-dir stats used a fixed 4096 | **fixed (2026-12-19):** synthesized `stat`/`statx` report `g_page_size`; covered by the 16 KiB/stat fallback audit |
 | `src/trap.c:2377` altstack "tight" test `4096 ≤ size < 24576` | a single 16 KiB altstack is classified tight | still correct (dispatch runs on guest stack with signals blocked), only a behavior/perf change |
 | `src/svc_patch.c:268-275` relay search stride `0x10000` | fixed 64 KiB stride, not `page`-derived | works for 4 KiB and 16 KiB (64 KiB is a multiple of both) |
 | `src/svc_patch.c:226` `mbuf[4096]` maps reader | no page dependency, handles partial lines | OK |
-| `src/loader.c:593` `MAP_FIXED_NOREPLACE` for ET_EXEC | flag is 4.17+; on 4.14 it is ignored, and `bias` is set to 0 without checking the returned address (`loader.c:594-599`) | works when the low range is free; add a `base_res == min_va` check |
+| `src/loader.c` `MAP_FIXED_NOREPLACE` for ET_EXEC | flag is 4.17+; on 4.14 it is ignored | **fixed (2026-12-19):** `base_res != min_va` (or a PIE base below `min_va`) unmaps and returns `ENOEXEC`; the gate mapping also checks the returned address |
 | `src/svc_patch.c:206` `try_map_relay` | already verifies `p == addr` | OK on 4.14 |
 
 ### 5.4 Kernel-version gaps not covered by emulation
 
-- `close_range` (5.9) has an explicit ENOSYS fallback in `trap.c:1085-1135`.
+- `close_range` (5.9) has an explicit ENOSYS fallback in `src/trap.c` (flags `0` and `CLOSE_RANGE_CLOEXEC`; other flags stay `ENOSYS`).
 - `pidfd_open` (5.3) / `pidfd_getfd` (5.6) are forwarded; older kernels return
   `ENOSYS` naturally and callers handle it.
 - `clone3`/`rseq`/`futex_waitv` fail closed with `ENOSYS`, which is the
@@ -463,12 +463,11 @@ altstacks on a 16 KiB kernel as tight and change signal interruptibility and
    0x4000` in CI. Risk: low. Test: `llvm-readelf -l bin/* | grep LOAD` plus a
    16 KiB emulator smoke run.
 
-4. **MAP_FIXED_NOREPLACE on 4.14/4.19** (`src/loader.c:593-599`).
-   Symptom: flag unknown before 4.17 is ignored; for `ET_EXEC` the code assumes
-   `bias = 0` without checking `base_res == min_va`, so an occupied low range
-   yields a mismatched image. Fix: if `base_res != (long)min_va`, unmap and
-   fail `ENOEXEC` (or fall back to `MAP_FIXED` only when the range is verified
-   free). Risk: low. Test: 4.14 emulator, run a static ET_EXEC guest.
+4. **MAP_FIXED_NOREPLACE on 4.14/4.19** — **implemented (2026-12-19).**
+   Before 4.17 the flag is ignored; the loader now verifies the returned base
+   (`base_res == min_va` for ET_EXEC, `base_res >= min_va` for PIE, and the
+   fixed gate mapping address), unmapping and failing `ENOEXEC`/exit 126 on a
+   mismatch. Test: 4.14 emulator, run a static ET_EXEC guest.
 
 5. **Fail-closed for 6.8+ mount introspection** (implemented 2026-12-09).
    `statmount`/`listmount` (6.8), `memfd_secret` (5.14), `map_shadow_stack` and
@@ -540,12 +539,13 @@ listed call; the loader probes each one and only uses the fallback path.
 
 | Syscall | API 28 | API 31 | API 34 | fastproot handling |
 |---|---|---|---|---|
-| `clone3` | ENOSYS | blocked (kernel/app) | blocked | retried as `clone` |
-| `rseq` | ENOSYS | ENOSYS | allowed (kernel 5.10+) | ignored, plain `|=` |
-| `openat2` | ENOSYS | ENOSYS | ENOSYS | re-issued as `openat` |
-| `faccessat2` | ENOSYS | ENOSYS | ENOSYS | re-issued as `faccessat` |
-| `fchmodat2` | ENOSYS | ENOSYS | ENOSYS | re-issued as `fchmodat` |
-| `futex_waitv` | ENOSYS | ENOSYS | ENOSYS | fallback `futex` |
+| `clone3` | ENOSYS | blocked (kernel/app) | blocked | fail-closed `ENOSYS`; guest/libc retries `clone` |
+| `rseq` | ENOSYS | ENOSYS | allowed (kernel 5.10+) | fail-closed `ENOSYS`; guest falls back to plain `|=` |
+| `openat2` | ENOSYS | ENOSYS | ENOSYS | emulated; `resolve=0` → host `openat2` if present, else `openat`; runtime `ENOSYS` also retries `openat` (`CACHED` cannot be enforced on the fallback) |
+| `faccessat2` | ENOSYS | ENOSYS | ENOSYS | validated legacy `faccessat` fallback incl. `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`/`O_PATH`; runtime `ENOSYS` retries it |
+| `fchmodat2` | ENOSYS | ENOSYS | ENOSYS | validated legacy `fchmodat`/`fchmod` fallback incl. `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`/`O_PATH`; runtime `ENOSYS` retries it |
+| `renameat2` | ENOSYS | ENOSYS | ENOSYS | plain `flags=0` retries `renameat` on runtime `ENOSYS`; `NOREPLACE`/`EXCHANGE`/`WHITEOUT` fail closed with `ENOSYS` |
+| `futex_waitv` | ENOSYS | ENOSYS | ENOSYS | fail-closed `ENOSYS` |
 | `memfd_create` | allowed | allowed | allowed | used by the proc bridge |
 | `fanotify_mark` / `open_tree` / `*_mount` | ENOSYS/EPERM | ENOSYS/EPERM | ENOSYS/EPERM | fail-closed `ENOSYS` |
 | `/proc/{stat,loadavg,uptime}` | SELinux EACCES | EACCES | EACCES | synthesized (`--fake-proc-stat=on`) |

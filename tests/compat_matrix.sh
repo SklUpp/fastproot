@@ -32,6 +32,7 @@ printf 'bound\n' > "$TD/bindhost/file"
 printf 'bound-sub\n' > "$TD/bindhost/sub/file"
 ln -s sub/file "$TD/root/work/link"
 ln -s /sub/file "$TD/root/work/abslink"
+ln -s /proc/self/fd/0 "$TD/root/work/proclink"
 
 cat > "$TD/payload.c" <<'EOF'
 static inline long sc(long n, long a, long b, long c) {
@@ -170,6 +171,30 @@ void _start(void) {
     if (xup >= 0) { sc6(57, xup, 0, 0, 0, 0, 0); fail(32); }
     if (xup != -18) fail(33);
     sc6(57, bfd, 0, 0, 0, 0, 0);
+    /* openat2 NO_MAGICLINKS: both a direct /proc/self path and a symlink
+     * whose target is a magic link must be ELOOP, not followed. */
+    struct how hml = {0, 0, 0x02};
+    if (sc6(437, -100, (long)"/work/proclink", (long)&hml, sizeof(hml), 0, 0) != -40) fail(38);
+    if (sc6(437, -100, (long)"/proc/self/status", (long)&hml, sizeof(hml), 0, 0) != -40) fail(39);
+    struct how hns = {0, 0, 0x04};
+    if (sc6(437, -100, (long)"/proc/self/status", (long)&hns, sizeof(hns), 0, 0) != -40) fail(46);
+    /* RESOLVE_CACHED is accepted and forwarded to the final host lookup. */
+    struct how hcache = {0, 0, 0x20};
+    long cf = sc6(437, -100, (long)"/work/sub/file", (long)&hcache, sizeof(hcache), 0, 0);
+    if (cf < 0) fail(40);
+    sc6(57, cf, 0, 0, 0, 0, 0);
+    /* openat2 how validation: bad size is EINVAL, bad pointer is EFAULT,
+     * and a larger how (future fields) is accepted after copying 24 bytes. */
+    struct how hok = {0, 0, 0};
+    if (sc6(437, -100, (long)"/work/sub/file", (long)&hok, 8, 0, 0) != -22) fail(41);
+    if (sc6(437, -100, (long)"/work/sub/file", 0, sizeof(hok), 0, 0) != -14) fail(42);
+    long big = sc6(437, -100, (long)"/work/sub/file", (long)&hok, sizeof(hok) + 16, 0, 0);
+    if (big < 0) fail(43);
+    sc6(57, big, 0, 0, 0, 0, 0);
+    hok.mode = 0644; /* mode without O_CREAT/O_TMPFILE */
+    if (sc6(437, -100, (long)"/work/sub/file", (long)&hok, sizeof(hok), 0, 0) != -22) fail(44);
+    hok.mode = 0; hok.flags = 1ULL << 40; /* flags openat would truncate */
+    if (sc6(437, -100, (long)"/work/sub/file", (long)&hok, sizeof(hok), 0, 0) != -22) fail(45);
     /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);

@@ -238,4 +238,128 @@ check_statx "fallback" "$fallback"
 grep -q 'features .*statx=0' "$fallback_err" ||
     fail "forced-fallback run did not measure statx=0"
 
-echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx fallback flags)"
+# faccessat2/fchmodat2 fallback conformance: force both syscalls to ENOSYS
+# with a tiny seccomp launcher, then verify flag validation, no-follow,
+# AT_EMPTY_PATH and the fchmodat fallback actually work.
+cat > "$TD/access.c" <<'AEOF'
+typedef unsigned long u64;
+static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2),
+                     "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+static char b[512]; static int n;
+static void put(const char *s) { while (*s) b[n++] = *s++; }
+static void num(long v) {
+    char t[24]; int i = 0, m = v < 0;
+    unsigned long u = m ? (unsigned long)-v : (unsigned long)v;
+    if (m) b[n++] = '-';
+    do { t[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (i) b[n++] = t[--i];
+}
+static void one(const char *name, long v) {
+    put(name); b[n++] = '='; num(v); b[n++] = '\n';
+}
+void _start(void) {
+    one("access_r", sc6(439, -100, (long)"/target", 4, 0, 0, 0));
+    one("access_link", sc6(439, -100, (long)"/link", 0, 0x100, 0, 0));
+    one("access_badmode", sc6(439, -100, (long)"/target", 8, 0, 0, 0));
+    one("access_badflag", sc6(439, -100, (long)"/target", 4, 0x4000, 0, 0));
+    one("access_null", sc6(439, -100, 0, 4, 0, 0, 0));
+    one("access_empty", sc6(439, -100, (long)"", 4, 0, 0, 0));
+    one("access_badfd", sc6(439, 999, (long)"", 4, 0x1000, 0, 0));
+    long fd = sc6(56, -100, (long)"/target", 0, 0, 0, 0);
+    one("access_fd", fd < 0 ? fd : sc6(439, fd, (long)"", 4, 0x1000, 0, 0));
+    if (fd >= 0) sc6(57, fd, 0, 0, 0, 0, 0);
+    long pfd = sc6(56, -100, (long)"/target", 0x200000 | 0x80000, 0, 0, 0);
+    one("access_fd_path", pfd < 0 ? pfd : sc6(439, pfd, (long)"", 4, 0x1000, 0, 0));
+    one("chmod_nofollow_link", sc6(452, -100, (long)"/link", 0600, 0x100, 0, 0));
+    one("chmod_ok", sc6(452, -100, (long)"/target", 0600, 0, 0, 0));
+    one("chmod_badflag", sc6(452, -100, (long)"/target", 0644, 0x4000, 0, 0));
+    one("chmod_null", sc6(452, -100, 0, 0600, 0, 0, 0));
+    one("chmod_empty", sc6(452, -100, (long)"", 0600, 0, 0, 0));
+    one("chmod_badfd", sc6(452, 999, (long)"", 0600, 0x1000, 0, 0));
+    long wfd = sc6(56, -100, (long)"/target", 2, 0, 0, 0);
+    one("chmod_fd", wfd < 0 ? wfd : sc6(452, wfd, (long)"", 0644, 0x1000, 0, 0));
+    if (wfd >= 0) sc6(57, wfd, 0, 0, 0, 0, 0);
+    one("chmod_fd_path", pfd < 0 ? pfd : sc6(452, pfd, (long)"", 0600, 0x1000, 0, 0));
+    if (pfd >= 0) sc6(57, pfd, 0, 0, 0, 0, 0);
+    sc6(64, 1, (long)b, n, 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+AEOF
+cat > "$TD/no_access.c" <<'NEOF'
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned char u8;
+struct sf { u16 code; u8 jt, jf; u32 k; };
+struct sp { u16 len; void *filter; };
+static inline long sc(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2),
+                     "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+static struct sf filt[] = {
+    { 0x20, 0, 0, 0 },             /* A = seccomp_data.nr */
+    { 0x15, 0, 1, 439 },            /* faccessat2 -> ERRNO(ENOSYS), else skip */
+    { 0x06, 0, 0, 0x00050026 },
+    { 0x15, 0, 1, 452 },            /* fchmodat2 -> ERRNO(ENOSYS), else skip */
+    { 0x06, 0, 0, 0x00050026 },
+    { 0x06, 0, 0, 0x7fff0000 },     /* ALLOW */
+};
+void _start(void) {
+    long *sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+    long argc = sp[0]; char **argv = (char **)(sp + 1);
+    char **envp = argv + argc + 2;
+    struct sp prog = { 6, filt };
+    if (sc(167, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0) < 0 ||
+        sc(167, 22 /* PR_SET_SECCOMP */, 2, (long)&prog, 0, 0, 0) < 0)
+        sc(94, 2, 0, 0, 0, 0, 0);
+    sc(221, (long)argv[1], (long)(argv + 1), (long)envp, 0, 0, 0);
+    sc(94, 2, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+NEOF
+for src in access no_access; do
+    "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+        -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+        -Wl,-e,_start "$TD/$src.c" -o "$TD/$src" 2>/dev/null ||
+        fail "cannot build $src probe"
+done
+mkdir -p "$TD/accessroot"
+cp "$TD/access" "$TD/accessroot/access"
+printf 'payload\n' > "$TD/accessroot/target"
+chmod 0644 "$TD/accessroot/target"
+ln -s target "$TD/accessroot/link"
+access_err=$TD/access.err
+access_out=$("$TD/no_access" "$FP" --clean-env --no-svc-patch -v -0 \
+             -k 6.6.0-fastproot -r "$TD/accessroot" /access 2>"$access_err") ||
+    fail "faccessat2/fchmodat2 fallback probe failed"
+for want in access_r=0 access_link=0 access_badmode=-22 access_badflag=-22 \
+            access_null=-14 access_empty=-2 access_badfd=-9 access_fd=0 access_fd_path=0 \
+            chmod_nofollow_link=-95 chmod_ok=0 chmod_badflag=-22 \
+            chmod_null=-14 chmod_empty=-2 chmod_badfd=-9 chmod_fd=0 chmod_fd_path=0; do
+    printf '%s\n' "$access_out" | grep -qx "$want" ||
+        fail "faccessat2/fchmodat2 fallback missing '$want': $access_out"
+done
+grep -q 'features .*faccessat2=0' "$access_err" ||
+    fail "forced-fallback run did not measure faccessat2=0"
+grep -q 'features .*fchmodat2=0' "$access_err" ||
+    fail "forced-fallback run did not measure fchmodat2=0"
+
+echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"

@@ -80,6 +80,8 @@ void fp_scratch_release(FpScratch *s);
 #define FP_XLATE_NO_XDEV     0x2U
 #define FP_XLATE_IN_ROOT     0x4U
 #define FP_XLATE_FD_REOPEN   0x8U  /* open may follow an external fd/N magic link */
+#define FP_XLATE_NO_MAGICLINKS 0x10U
+int fp_path_has_magiclink(const char *path);
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s);

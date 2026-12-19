@@ -16,7 +16,10 @@ scripts/fp-rootfs restore debian debian.tar.gz
 scripts/fp-rootfs remove debian --yes       # moves to .removed-*; no deletion
 ```
 
-`install NAME URL` accepts an explicit archive; otherwise a proot-distro
+`install NAME URL` accepts an explicit archive (gzip, xz, bzip2 or zstd
+compression, detected from the archive content; backup honors the requested
+`.tar.gz`/`.tar.xz`/`.tar.bz2`/`.tar.zst`, other names are uncompressed
+`.tar`); otherwise a proot-distro
 release asset is used (`FP_PD_VER`, default `v4.29.0`, with a `v4.29.0`
 fallback). Alpine uses the official minirootfs. `--force` replaces an existing
 tree after moving the old one to `NAME.old.<epoch>`.

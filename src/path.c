@@ -450,6 +450,57 @@ static int proc_id_is_self(const char *id, size_t len, long my_pid) {
     return v == my_pid;
 }
 
+int fp_path_has_magiclink(const char *path) {
+    if (!path) return 0;
+    if (fp_strstr(path, "/dev/fd/") != NULL) return 1;
+    const char *p = path;
+    while ((p = fp_strstr(p, "/proc/")) != NULL) {
+        const char *q = p + 6;
+        const char *seg = q;
+        while (*q && *q != '/') q++;
+        size_t idlen = (size_t)(q - seg);
+        int id_numeric = idlen > 0 && idlen <= 18;
+        if (id_numeric) {
+            for (size_t i = 0; i < idlen; i++)
+                if (seg[i] < '0' || seg[i] > '9') { id_numeric = 0; break; }
+        }
+        int id_self = (idlen == 4 && fp_strncmp(seg, "self", 4) == 0) ||
+                      (idlen == 11 && fp_strncmp(seg, "thread-self", 11) == 0);
+        /* /proc/self and /proc/thread-self are themselves magic symlinks, so
+         * every descendant path traverses one. */
+        if (id_self) return 1;
+        if (id_numeric && *q == '/') {
+            const char *r = q + 1;
+            if (fp_strncmp(r, "task/", 5) == 0) {
+                const char *d = r + 5;
+                if (*d >= '0' && *d <= '9') {
+                    while (*d >= '0' && *d <= '9') d++;
+                    if (*d == '/') r = d + 1;
+                    else r = NULL;
+                } else {
+                    r = NULL;
+                }
+            }
+            if (r) {
+                const char *end = fp_strchr(r, '/');
+                size_t nlen = end ? (size_t)(end - r) : fp_strlen(r);
+                if (nlen == 2 && fp_strncmp(r, "fd", 2) == 0) {
+                    if (r[2] == '/' && r[3] >= '0' && r[3] <= '9')
+                        return 1;
+                } else if ((nlen == 4 && fp_strncmp(r, "root", 4) == 0) ||
+                           (nlen == 3 && fp_strncmp(r, "cwd", 3) == 0) ||
+                           (nlen == 3 && fp_strncmp(r, "exe", 3) == 0) ||
+                           (nlen == 3 && fp_strncmp(r, "mem", 3) == 0) ||
+                           (nlen == 9 && fp_strncmp(r, "map_files", 9) == 0)) {
+                    return 1;
+                }
+            }
+        }
+        p += 6;
+    }
+    return 0;
+}
+
 /* /proc/<self|thread-self|tid>[/task/<tid>]/{root,cwd,exe,fd/N,mem,map_files}
  * are magic links to host kernel objects; none may fall back to the host
  * /proc via android_compat. */
@@ -1136,7 +1187,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
     if (ulen >= FP_PATH_MAX)
         return -FP_ENAMETOOLONG;
 
-    if (!(flags & (FP_XLATE_NO_SYMLINKS | FP_XLATE_NO_XDEV)) &&
+    if (!(flags & (FP_XLATE_NO_SYMLINKS | FP_XLATE_NO_XDEV | FP_XLATE_NO_MAGICLINKS)) &&
         (dirfd == FP_AT_FDCWD || user_path[0] == '/') && fp_vroot_is_root() &&
         try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
                        st_out, st_valid, st_rc, NULL, NULL, NULL, s))
@@ -1295,6 +1346,12 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
         }
         fp_memcpy(cur_guest + cgl, comp, clen + 1);
 
+        /* RESOLVE_NO_MAGICLINKS/NO_SYMLINKS apply to every component already
+         * walked, including /proc/self itself (a magic symlink) and relative
+         * paths that only become /proc/self/... after cwd or a symlink. */
+        if ((flags & (FP_XLATE_NO_MAGICLINKS | FP_XLATE_NO_SYMLINKS)) &&
+            fp_path_has_magiclink(cur_guest))
+            return -FP_ELOOP;
         /* Special /proc/<self|thread-self|pid>[/task/<tid>]/{exe,root,cwd,fd}
          * handling.  Foreign pids in the same UID cannot expose host magic
          * links; only our own process/threads are translated. */
@@ -1308,6 +1365,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                                 fp_strcmp(what, "root") == 0 ||
                                 fp_strcmp(what, "cwd") == 0 ||
                                 fp_strncmp(what, "fd/", 3) == 0);
+                if (is_magic && (flags & FP_XLATE_NO_MAGICLINKS))
+                    return -FP_ELOOP;
                 if (is_magic && !same)
                     return -FP_EACCES;
                 if (same && fp_strcmp(what, "exe") == 0) {
@@ -1489,6 +1548,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             if (ln < 0)
                 return (int)ln;
             s->scratch2[ln] = '\0';
+            if ((flags & FP_XLATE_NO_MAGICLINKS) &&
+                fp_path_has_magiclink(s->scratch2))
+                return -FP_ELOOP;
             if (fp_strstr(s->scratch2, "/.fp.l2s.") != NULL)
                 s->l2s_hit = 1;
 

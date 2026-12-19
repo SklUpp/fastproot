@@ -16,9 +16,9 @@ run for this document.
 - *kernel state* — fd table, host cwd, uid/gid, umask, seccomp filter. Survives
   `execve` of the loader.
 - *kernel state reset by exec* — caught signal dispositions revert to default (ignored
-  ones stay ignored) and the alternate signal stack is disabled. The loader reinstalls
-  its SIGSYS handler on every exec (`src/loader.c:828`); it never installs an altstack.
-  Kernel semantics [I].
+  ones stay ignored) and the alternate signal stack is disabled. The loader installs
+  its runtime altstack and reinstalls the SIGSYS handler on every exec (`src/loader.c`).
+  A guest `sigaltstack` replaces that stack. Kernel semantics [I].
 - *exec* always means `execve` of `cfg.loader_path`, not the loader's initial
   `fp_jump_to_guest` (`src/loader_entry.S:47-52`). The initial guest handoff is a jump
   in the same address space; only a guest `execve` re-runs the loader
@@ -176,7 +176,7 @@ The loader has three state lifetimes, and most bugs come from confusing them:
 - Writers: loader startup only. Readers: gate map (`src/loader.c:808-820`), PT_LOAD
   rounding (`src/loader.c:593-628`), brk rounding (`src/trap.c:66`), the handler's
   gate-IP test (`src/trap.c:2495`), svc-patch relay sizing (`src/svc_patch.c:286`),
-  synthetic `st_blksize` (`src/trap.c:782,794,1777`).
+  synthesized `stat`/`statx` `st_blksize` (`g_page_size`).
 - Signal context: read-only, yes.
 - Survives exec: re-derived from the new process auxv on every loader exec.
 - Visible to vfork child: shared read-only.
@@ -190,8 +190,8 @@ The loader has three state lifetimes, and most bugs come from confusing them:
 - Writers: `fp_features_probe` once per exec (`src/features.c:56-70`), before guest code
   (`src/loader.c:836`). Probe arguments are side-effect-free baits; `-ENOSYS`/`-EPERM`
   mean "absent", any other result means "present".
-- Readers: statx/openat2/faccessat2/fchmodat2 fallbacks (`src/trap.c:991`, `:1661`,
-  `:1831`, `:2104`) and the dump (`src/features.c:73`).
+- Readers: statx/openat2/faccessat2/fchmodat2 fallbacks (`src/trap.c` statx/openat2/faccessat/fchmodat handlers)
+  and the dump (`src/features.c:73`).
 - Signal context: read-only, yes.
 - Survives exec: no; the bits are re-measured on every exec because the outer Android
   filter is not queryable and a previous measurement may not apply to a different
@@ -396,10 +396,10 @@ use of the same slot):
   execs (`src/trap.c:1566-1569`).
 - Invariants: after startup, `g_state.guest_cwd` is mutated only while the owner holds
   the odd `g_cwd_word`; self-reentry only enqueues pending data and the owner drains it
-  before publishing an even sequence. `fp_virtual_root_set` normally publishes a
-  complete slot under `g_vroot_wlock`, but it deliberately bypasses the lock on
-  provable self-re-entry and after the bounded spin expires; that path may expose a
-  torn publish. H4 is resolved for the cwd seqlock (residual only the fixed 8-slot
+  before publishing an even sequence. `fp_virtual_root_set` publishes a
+  complete slot under `g_vroot_wlock`; on provable self-re-entry or bounded-spin
+  exhaustion it returns fail-closed without publishing a torn slot. H4 is resolved
+  for the cwd seqlock (residual only the fixed 8-slot
   pending-ring capacity under extremely deep nested re-entry).
 
 ### 3.13 vfork state: `g_vfork_active`, `g_proc_pid`, snapshot, altstack
@@ -492,12 +492,15 @@ use of the same slot):
 | SIGCHLD | **not intercepted** | — | guest disposition | same |
 | vfork hooks | inside SIGSYS dispatch (clone) and on parent resume | yes | dispatch stack / guest stack | see 3.13 |
 
-Consequences of "no `ucontext`": the clone demotion test is `!uc`
-(`src/trap.c:1513`), so the Tier B path and the gate's offset-64 dispatch slot always
-take fork semantics for `CLONE_VM|CLONE_VFORK`. `clone` is not in the svc-patch set
-(`src/svc_patch.c:29-98`) and preload does not wrap it, so an ordinary libc `vfork`
-still arrives through SIGSYS with a `ucontext`. A guest calling the gate page's raw
-offset-0 entry executes its syscall directly and never reaches dispatch at all.
+Clone paths: ordinary `clone`/`vfork` from a guest reaches the early BPF gate in
+`src/fastproot.c` and therefore dispatches through SIGSYS with a `ucontext`; all
+non-thread clones are gated (including explicit-stack `CLONE_VM|CLONE_VFORK`
+from glibc `posix_spawn`) and `CLONE_THREAD` stays native. `clone` is not in
+the registry table, so `src/svc_patch.c` does not patch its `svc` sites and
+preload does not wrap it. The `fp_svc_dispatch` clone branch exists for relay
+frames that happen to carry `clone` (and restores an explicit child SP in
+`regs[31]`); a guest calling the gate page's raw offset-0 entry executes its
+syscall directly and never reaches dispatch at all.
 
 SIGSEGV/SIGCHLD facts (verified by grep over `src/` and `include/`):
 
@@ -511,9 +514,12 @@ SIGSEGV/SIGCHLD facts (verified by grep over `src/` and `include/`):
   `process_vm_*` so the kernel never observes the guest SIGSYS bit; after a guest
   `seccomp(SECCOMP_SET_MODE_FILTER)` the fallback applies the mask once and
   immediately unblocks SIGSYS (the guest cannot observe the bit, but this avoids
-  assuming the guest filter permits `process_vm_*`). The loader carries the
-  active-filter marker across guest `execve` in its internal `__FP_SECCOMP`
-  environment entry and strips it before the guest runs.
+  assuming the guest filter permits `process_vm_*`). With an active guest filter,
+  `copy_from_guest`/`copy_to_guest` also fall back to direct copies, so invalid
+  guest pointers can fault instead of returning `EFAULT`; valid pointers and the
+  non-filter path stay kernel-mediated. The loader carries the active-filter
+  marker across guest `execve` in its internal `__FP_SECCOMP` environment entry
+  and strips it before the guest runs.
 - The loader never reaps guest children; only the launcher reaps its direct child
   (`src/fastproot.c:814-816`). Guest forked/vforked children are ordinary kernel
   children, so guest SIGCHLD semantics are native.
@@ -532,7 +538,7 @@ re-entry behaviour:
 | `g_vdirs[i].lock` | spin | self-deadlock on nested access to the same fd |
 | `g_fdcache[i].lock` | non-blocking | miss, never deadlock |
 | `g_cwd_word` write side | wait foreign owner; self-reentry buffers in `g_cwd_pending` | self-reentry never writes shared cwd; owner drains pending ring before even publish (H4 resolved, 8-slot residual) |
-| `g_vroot_wlock` | bounded spin + tid self-re-entry | degrades to torn publish, never hangs |
+| `g_vroot_wlock` | bounded spin + tid self-re-entry | fail-closed: self-re-entry/timeout returns without publishing a torn slot |
 
 ## 5. Hazards
 
@@ -559,9 +565,10 @@ the child altstack is the 32768-byte `stack_pad` (`include/fp_runtime.h:32`). Th
 24576 threshold must cover the signal frame + dispatch + a 16 KiB exec block; nothing
 checks it. Separately, when `0 < altstack < 24576`, the handler blocks *all* maskable
 signals for the whole duration of the syscall (`src/trap.c:2551-2559`), changing guest
-signal semantics for the duration of a potentially blocking syscall. On a fresh loader
-image no altstack exists at all (`sigaltstack` is never called; exec resets it [I]), so
-every vfork is demoted to fork until the guest installs one.
+signal semantics for the duration of a potentially blocking syscall. Every loader
+image installs a runtime altstack (`fp_trap_init`), so a fresh guest has one; the
+guest can replace or disable it, and vfork is demoted to fork while the active
+altstack is absent or smaller than 24576 bytes.
 
 **H4 (resolved, residual).** `fp_cwd_set` used to spin forever on an odd
 `g_cwd_seq`; a signal handler interrupting the same thread inside `chdir` deadlocked.

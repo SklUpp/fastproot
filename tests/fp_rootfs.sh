@@ -161,6 +161,8 @@ if [ "$hardlink_fixture" = 1 ]; then
         lifecycle_fail "hardlink identity was not preserved in snapshot"
 fi
 [ "$(stat -c %a "$upper/snapdir/mode")" = 444 ] || lifecycle_fail "read-only mode was not preserved"
+[ -f "$upper/unreadable" ] || lifecycle_fail "unreadable rootfs entry was not preserved"
+[ "$(stat -c %a "$upper/unreadable")" = 110 ] || lifecycle_fail "unreadable entry mode was not preserved"
 [ "$(readlink "$upper/snapdir/link")" = hard_a ] || lifecycle_fail "relative symlink was not preserved"
 [ -p "$upper/snapdir/fifo" ] || lifecycle_fail "FIFO was not preserved in snapshot"
 if ! diff_out=$(run_fp_rootfs run demo --ephemeral --diff /guest 2>"$TD/ephemeral-fid.err"); then
@@ -512,5 +514,55 @@ fi
     lifecycle_fail "failed restrictive-umask restore removed existing rootfs"
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_umask_modes\n'
+
+# Compressed archives are detected from content, not just .tar.gz/.tar.xz;
+# backup also honours the requested bzip2/zstd suffix.
+fmt_stage="$TD/fmt-stage"
+mkdir -p "$fmt_stage/etc" "$fmt_stage/tmp" || exit 2
+printf 'ID=fmt\n' > "$fmt_stage/etc/os-release"
+tar -cf "$TD/fmt.tar" -C "$fmt_stage" . || exit 2
+rm -rf "$fmt_stage"
+if ! run_perm 077 install fmt-raw "file://$TD/fmt.tar" \
+    >"$TD/fmt-install-raw.out" 2>"$TD/fmt-install-raw.err"; then
+    cat "$TD/fmt-install-raw.err" >&2
+    lifecycle_fail "install failed for raw .tar"
+fi
+[ -f "$TD/perm-roots/fmt-raw/etc/os-release" ] ||
+    lifecycle_fail "install for raw .tar produced no rootfs"
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS archive_format_tar\n'
+for fmt in bz2 zst; do
+    case $fmt in
+        bz2) comp=bzip2; comp_args=(-c) ;;
+        zst) comp=zstd; comp_args=(-q -c) ;;
+    esac
+    command -v "$comp" >/dev/null 2>&1 || continue
+    "$comp" "${comp_args[@]}" "$TD/fmt.tar" > "$TD/fmt.tar.$fmt" 2>/dev/null || continue
+    name="fmt-$fmt"
+    if ! run_perm 077 install "$name" "file://$TD/fmt.tar.$fmt" \
+        >"$TD/fmt-install-$fmt.out" 2>"$TD/fmt-install-$fmt.err"; then
+        cat "$TD/fmt-install-$fmt.err" >&2
+        lifecycle_fail "install failed for .tar.$fmt"
+    fi
+    [ -f "$TD/perm-roots/$name/etc/os-release" ] ||
+        lifecycle_fail "install for .tar.$fmt produced no rootfs"
+    if ! run_perm 077 backup "$name" "$TD/fmt-backup-$fmt.tar.$fmt" \
+        >"$TD/fmt-backup-$fmt.out" 2>"$TD/fmt-backup-$fmt.err"; then
+        cat "$TD/fmt-backup-$fmt.err" >&2
+        lifecycle_fail "backup failed for .tar.$fmt"
+    fi
+    "$comp" -dc "$TD/fmt-backup-$fmt.tar.$fmt" >/dev/null 2>&1 ||
+        lifecycle_fail "backup for .tar.$fmt is not valid $fmt data"
+    printf 'changed\n' > "$TD/perm-roots/$name/changed"
+    if ! run_perm 077 restore "$name" "$TD/fmt-backup-$fmt.tar.$fmt" \
+        >"$TD/fmt-restore-$fmt.out" 2>"$TD/fmt-restore-$fmt.err"; then
+        cat "$TD/fmt-restore-$fmt.err" >&2
+        lifecycle_fail "restore failed for .tar.$fmt"
+    fi
+    [ ! -e "$TD/perm-roots/$name/changed" ] ||
+        lifecycle_fail "restore for .tar.$fmt left changed file"
+    FP_PASS=$((FP_PASS + 1))
+    printf 'PASS archive_format_%s\n' "$fmt"
+done
 
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"
