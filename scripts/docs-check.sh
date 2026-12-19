@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # docs-check.sh — self-contained documentation gate: ADR shape, local links,
-# README CLI options vs `fastproot --help`. No network, no package installs.
+# CLI reference options vs `fastproot --help`. No network, no package installs.
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
@@ -185,7 +185,7 @@ done <<EOF
 $md_list
 EOF
 
-# --- (c) README CLI options are accepted by bin/fastproot --------------------
+# --- (c) CLI reference options are accepted by bin/fastproot ----------------
 
 if [ ! -f bin/fastproot ]; then
     err "bin/fastproot not found; build it first (make) before running docs-check"
@@ -197,29 +197,27 @@ else
         err "bin/fastproot --help produced no output"
     fi
 
-    # Every `--option` in the section must be accepted by this CLI. The
-    # exceptions below belong to tools the section only mentions (proot-distro
-    # passthrough flags, `dpkg --configure`), not to fastproot itself.
-    awk '/^## Опции CLI/{insec=1; next} /^## /{insec=0} insec && /^- /' README.md >"$tmp"
-    if [ ! -s "$tmp" ]; then
-        err "no CLI option lines found in the '## Опции CLI' section of README.md"
-    fi
+    if [ ! -f docs/reference/cli.md ]; then
+        err "docs/reference/cli.md not found"
+    else
+        # Every `--option` listed as a bullet in the reference must be accepted
+        # by this CLI.
+        awk '/^- /' docs/reference/cli.md >"$tmp"
+        if [ ! -s "$tmp" ]; then
+            err "no CLI option lines found in docs/reference/cli.md"
+        fi
 
-    while IFS= read -r line; do
-        opts=$(printf '%s\n' "$line" |
-            grep -oE -- '--[a-z0-9][a-z0-9-]*' | sort -u)
-        [ -n "$opts" ] || continue
-        for opt in $opts; do
-            case $opt in
-                --configure)
-                    continue
-                    ;;
-            esac
-            if ! printf '%s\n' "$help" | grep -qE -- "(^|[^a-z0-9-])${opt}([^a-z0-9-]|$)"; then
-                err "README option '$opt' is not accepted by bin/fastproot --help"
-            fi
-        done
-    done <"$tmp"
+        while IFS= read -r line; do
+            opts=$(printf '%s\n' "$line" |
+                grep -oE -- '--[a-z0-9][a-z0-9-]*' | sort -u)
+            [ -n "$opts" ] || continue
+            for opt in $opts; do
+                if ! printf '%s\n' "$help" | grep -qE -- "(^|[^a-z0-9-])${opt}([^a-z0-9-]|$)"; then
+                    err "CLI reference option '$opt' is not accepted by bin/fastproot --help"
+                fi
+            done
+        done <"$tmp"
+    fi
 fi
 
 if [ "$fail" -ne 0 ]; then

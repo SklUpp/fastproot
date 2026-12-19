@@ -11,7 +11,10 @@ reference, explanation. Один документ может закрывать 
 
 | Документ | Квадрант | О чём |
 |---|---|---|
-| [`README.md`](../README.md) | Tutorial + reference | установка, быстрый старт в Termux и Android-приложении, профили запуска, опции CLI, troubleshooting |
+| [`README.md`](../README.md) | Tutorial + index | зачем нужен fastproot, быстрый старт, границы и навигация по документации |
+| [`docs/reference/cli.md`](reference/cli.md) | Reference | флаги fastproot, переменные окружения, runtime-каталог и proot-distro compatibility |
+| [`docs/how-to/android-app.md`](how-to/android-app.md) | How-to | `jniLibs`, `targetSdk = 28`, Kotlin-интеграция и `--probe` |
+| [`docs/how-to/troubleshooting.md`](how-to/troubleshooting.md) | How-to | диагностика типовых ошибок запуска |
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Explanation | arc42-описание: топология, три уровня перехвата, path engine, ограничения, производительность, указатель на ADR, глоссарий |
 | [`LIMITATIONS.md`](../LIMITATIONS.md) | Explanation | осознанные границы и обходные пути |
 | [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость с ядрами Android 4.14–6.12, страницы 4/16 KiB, seccomp/SELinux |
@@ -23,8 +26,10 @@ reference, explanation. Один документ может закрывать 
 
 ## По задачам
 
-- **Первый запуск** → `README.md`, разделы «Быстрый старт…».
-- **Выбрать флаги** (`-r`, `-b`, `:ro`, `-0`, `-L`, `--diag`, …) → `README.md` §«Опции CLI».
+- **Первый запуск** → `README.md`, раздел «Быстрый старт».
+- **Выбрать флаги** (`-r`, `-b`, `:ro`, `-0`, `-L`, `--diag`, …) → [`reference/cli.md`](reference/cli.md).
+- **Запустить из Android-приложения** → [`how-to/android-app.md`](how-to/android-app.md).
+- **Разобраться с ошибкой** → [`how-to/troubleshooting.md`](how-to/troubleshooting.md), `KERNELS.md`, `LIMITATIONS.md`.
 - **Понять, почему так устроено** → `ARCHITECTURE.md` и `docs/adr/`.
 - **Диагностировать сбой на устройстве** → `KERNELS.md`, `LIMITATIONS.md`.
 - **Менять состояние загрузчика/trap** → `docs/STATE-MODEL.md`.

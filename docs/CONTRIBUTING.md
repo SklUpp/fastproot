@@ -15,7 +15,7 @@
 
 | Изменение | Обязательные документы |
 |---|---|
-| Видимое пользователю поведение, флаги, сообщения | [`../README.md`](../README.md) (разделы запуска и «Опции CLI»), [`reference/README.md`](reference/README.md) |
+| Видимое пользователю поведение, флаги, сообщения | [`../README.md`](../README.md) (быстрый старт), [`reference/cli.md`](reference/cli.md) (флаги), [`reference/README.md`](reference/README.md) |
 | Архитектура, ABI, перехват, политика безопасности | [`../ARCHITECTURE.md`](../ARCHITECTURE.md) и новый/обновлённый ADR в [`adr/`](adr/) |
 | Поведение на ядрах/Android, seccomp, SELinux, страницы | [`../KERNELS.md`](../KERNELS.md) и [`../LIMITATIONS.md`](../LIMITATIONS.md) |
 | Тестовые среды и матрицы | [`../tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md) |
@@ -29,9 +29,9 @@
 
 ## Проверка и ревью
 
-- Локально и в CI: `bash scripts/docs-check.sh` (или `make docs-check`, если
-  цель добавлена). Проверяются ADR, локальные ссылки и якоря, соответствие
-  `--help` опциям из README; скрипт не требует сети.
+- Локально и в CI: `bash scripts/docs-check.sh` (или `make docs-check`).
+  Проверяются ADR, локальные ссылки и якоря, соответствие `--help` опциям из
+  `reference/cli.md`; скрипт не требует сети.
 - Изменение документации ревьюится владельцем затронутой области; ADR требует
   одобрения мейнтейнера до перевода в `Accepted`.
 - Падающий `docs-check` блокирует слияние.
