@@ -17,11 +17,25 @@
 
 | Артефакт | Назначение |
 |---|---|
+| `install.sh` | Установщик: выбирает `.deb` для Linux `arm64`/Termux, проверяет `SHA256SUMS.txt` и ставит пакет |
 | `fastproot_arm64.deb` / `fastproot_<version>_arm64.deb` | Debian/Ubuntu/Linux `arm64`: `/usr/bin/fastproot`, `/usr/libexec/fastproot/`, man-страница, bash completion |
 | `fastproot-linux-arm64.tar.gz` | Linux/glibc без пакетного менеджера |
 | `fastproot_aarch64.deb` / `fastproot_<version>_aarch64.deb` | Termux: установка в `$PREFIX` через `dpkg -i` |
 | `fastproot-termux-arm64.tar.gz` | Termux без `dpkg` |
 | `fastproot-android-jnilibs-arm64-v8a.zip` | Интеграция в APK: `.so` для `jniLibs/arm64-v8a/` и `kotlin/Fastproot.kt` |
+
+### Скриптом
+
+`install.sh` из последнего релиза сам выбирает `.deb` для Linux `arm64` или
+Termux, проверяет сумму и устанавливает пакет. Rootfs скрипт не ставит.
+
+```sh
+curl -fsSLO https://github.com/SklUpp/fastproot/releases/latest/download/install.sh
+bash install.sh
+```
+
+Для закреплённой версии: `bash install.sh --tag v0.1.0`; только скачать и
+проверить: `bash install.sh --download-only`.
 
 ### Debian / Ubuntu `arm64`
 

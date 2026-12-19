@@ -227,8 +227,10 @@ jobs:
           touch -d "@$EPOCH" dist/jnilibs/arm64-v8a/*.so dist/jnilibs/kotlin/Fastproot.kt
           (cd dist/jnilibs && find arm64-v8a kotlin -type f | sort | TZ=UTC zip -X -q -@ ../fastproot-android-jnilibs-arm64-v8a.zip)
 
+          install -m 755 scripts/install.sh dist/install.sh
           cd dist
-          sha256sum fastproot-linux-arm64.tar.gz \
+          sha256sum install.sh \
+                      fastproot-linux-arm64.tar.gz \
                       fastproot-termux-arm64.tar.gz \
                       fastproot-android-jnilibs-arm64-v8a.zip \
                       fastproot_arm64.deb \
@@ -262,6 +264,7 @@ jobs:
         with:
           name: fastproot-arm64
           path: |
+            dist/install.sh
             dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
@@ -276,6 +279,7 @@ jobs:
           name: fastproot ${{ github.ref_name }}
           body_path: .github/release-body.md
           files: |
+            dist/install.sh
             dist/fastproot-linux-arm64.tar.gz
             dist/fastproot-termux-arm64.tar.gz
             dist/fastproot-android-jnilibs-arm64-v8a.zip
@@ -343,7 +347,19 @@ jobs:
           test -x "$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr/bin/fastproot"
           test -x "$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr/libexec/fastproot/fastproot-loader"
           test -f "$RUNNER_TEMP/deb-termux/data/data/com.termux/files/usr/share/man/man1/fastproot.1"
+          test -f "$RUNNER_TEMP/artifact/install.sh"
 
+      - name: Install via release installer
+        working-directory: ${{ runner.temp }}/elsewhere
+        env:
+          FP_RELEASE_BASE: file://${{ runner.temp }}/artifact
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/artifact/install.sh"
+          test -x /usr/bin/fastproot
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home" TMPDIR="$RUNNER_TEMP/tmp" \
+              fastproot --probe > installed-probe.json
+          jq -e '.ok and .abi == "aarch64" and .gate_ok and .seccomp_ok' installed-probe.json >/dev/null
 
       - name: Probe from a clean shell outside the checkout
         working-directory: ${{ runner.temp }}/elsewhere

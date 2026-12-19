@@ -5,6 +5,7 @@
 
 | Файл | Для чего |
 |---|---|
+| `install.sh` | Установщик для Linux `arm64`/Termux: скачивает и проверяет `.deb`, затем ставит его |
 | `fastproot_arm64.deb` / `fastproot_<version>_arm64.deb` | Debian/Ubuntu/Linux `arm64`, glibc: `/usr/bin/fastproot`, `/usr/libexec/fastproot/`, man, bash completion |
 | `fastproot-linux-arm64.tar.gz` | Тот же Linux-бинарник без установки пакета |
 | `fastproot_aarch64.deb` / `fastproot_<version>_aarch64.deb` | Termux `dpkg -i`; раскладка под `$PREFIX` |
@@ -16,6 +17,18 @@
 `dpkg -i` и `apt install` устанавливают уже скачанный локальный файл и не
 загружают его с GitHub. Команды ниже скачивают последний релиз через
 `releases/latest/download/...`.
+
+### Скриптом
+
+`install.sh` выбирает `.deb` для Linux `arm64` или Termux, проверяет сумму и
+устанавливает пакет; rootfs он не ставит. Для закреплённой версии:
+`bash install.sh --tag v0.1.0`; только скачать и проверить:
+`bash install.sh --download-only`.
+
+```sh
+curl -fsSLO https://github.com/SklUpp/fastproot/releases/latest/download/install.sh
+bash install.sh
+```
 
 ### Debian/Ubuntu `arm64`
 
