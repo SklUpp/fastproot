@@ -660,6 +660,16 @@ struct fp_vfork_hdr {
     uint8_t dumpable;
     uint8_t pad[3];
 };
+_Static_assert(FP_SCRATCH_SLOTS > 2, "vfork needs dispatch, Tier B and vfork slots");
+_Static_assert(sizeof(((FpScratch *)0)->guest2) >= sizeof(struct fp_vfork_hdr),
+               "vfork snapshot header must fit guest2");
+_Static_assert(sizeof(((FpScratch *)0)->scratch) >= FP_DIRFD_SAFE_SZ,
+               "vfork dirfd snapshot must fit scratch");
+_Static_assert(sizeof(((FpScratch *)0)->stack_pad) >= FP_ALTSTACK_FRAME_MIN,
+               "vfork child altstack must cover the dispatch frame");
+_Static_assert(offsetof(FpScratch, stack_pad) +
+                   sizeof(((FpScratch *)0)->stack_pad) <= sizeof(FpScratch),
+               "stack_pad must be inside FpScratch");
 
 static void vfork_snapshot(FpScratch *vs) {
     struct fp_vfork_hdr *h = (struct fp_vfork_hdr *)(void *)vs->guest2;
@@ -747,6 +757,7 @@ static void vdir_clear_unlocked(int fd) {
 }
 
 static void vdir_clear(int fd) {
+    if (fp_in_vfork_child()) return;
     if (!vdir_lock_acquire()) return;
     vdir_clear_unlocked(fd);
     vdir_lock_release();
@@ -773,7 +784,7 @@ static void vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
 }
 
 static void vdir_register(int fd, const char *guest_dir, int synthetic) {
-    if (fd < 0) return;
+    if (fd < 0 || fp_in_vfork_child()) return;
     size_t glen = fp_strlen(guest_dir);
     if (glen >= 256) return;
     uint64_t dev = 0, ino = 0;
@@ -791,7 +802,7 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
 #define FP_SYNTH_BASE 0x7fff0000ULL
 
 static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint64_t eof_pos) {
-    if (!vdir_lock_acquire()) return;
+    if (fp_in_vfork_child() || !vdir_lock_acquire()) return;
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
         g_vdirs[i].emitted = emitted;
@@ -855,6 +866,7 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz) {
 }
 
 static void vdir_alias(int oldfd, int newfd) {
+    if (fp_in_vfork_child()) return;
     char guest[256];
     int syn = 0, found = 0;
     guest[0] = '\0';
@@ -2368,7 +2380,7 @@ static volatile uint64_t g_ro_lock;
 static char g_ro_file[FP_PATH_MAX + 80];
 static int g_ro_file_on;
 
-static void ro_registry_init(void) {
+void fp_ro_registry_init(void) {
     g_ro_file[0] = '\0';
     g_ro_file_on = 0;
     if (!g_cfg || !g_cfg->tmp_dir[0] || !g_cfg->rootfs[0])
@@ -4336,7 +4348,6 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
 
 void fp_trap_init(void) {
     g_proc_pid = (int)fp_sc0(FP_NR_getpid);
-    ro_registry_init();
     runtime_altstack_install(g_runtime_altstack, sizeof(g_runtime_altstack));
     struct fp_k_sigaction sa;
     fp_memset(&sa, 0, sizeof(sa));

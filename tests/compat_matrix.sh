@@ -21,7 +21,7 @@ TD=$(mktemp -d "$TMPBASE/fp-compat.XXXXXX") || exit 2
 trap 'chmod -R u+rwX "$TD" 2>/dev/null; rm -rf "$TD"' EXIT INT TERM
 mkdir -p "$TD/tmp"
 export FP_TMP_DIR="$TD/tmp"
-mkdir -p "$TD/root/work/sub" "$TD/root/dev/shm" "$TD/root/proc" "$TD/rohost" "$TD/root/locked"
+mkdir -p "$TD/root/work/sub" "$TD/root/dev/shm" "$TD/root/proc" "$TD/rohost" "$TD/movedhost" "$TD/root/locked"
 LONGDIR=$(printf '%*s' 95 '' | tr ' ' a)
 mkdir -p "$TD/root/work/$LONGDIR" "$TD/bindhost/sub"
 printf 'locked\n' > "$TD/root/locked/file"
@@ -272,7 +272,7 @@ void _start(void) {
     if (fd < 0) sc6(94, 53, 0, 0, 0, 0, 0);
     /* Rename through the writable alias so the fd no longer resolves via RO. */
     if (sc6(276, -100, (long)"/work/rw/ro.txt", -100,
-            (long)"/work/rw/moved.txt", 0, 0) < 0)
+            (long)"/work/moved/moved.txt", 0, 0) < 0)
         sc6(94, 54, 0, 0, 0, 0, 0);
     for (int i = 0; i < 64; i++) cbuf[i] = 0;
     *(unsigned long *)(cbuf + 0) = 20;
@@ -611,7 +611,8 @@ if [ "$rc" -ne 0 ] || [ "$out" != "MEMFD_OK" ]; then
     exit 1
 fi
 scm_out=$("$FP" -r "$TD/root" -b /dev -b /proc \
-        -b "$TD/rohost:/work/ro:ro" -b "$TD/rohost:/work/rw" -w /work \
+        -b "$TD/rohost:/work/ro:ro" -b "$TD/rohost:/work/rw" \
+        -b "$TD/movedhost:/work/moved" -w /work \
         /work/scm 2>"$TD/scm.err")
 scm_rc=$?
 if [ "$scm_rc" -ne 0 ]; then

@@ -1362,6 +1362,7 @@ static int load_config(char *const envp[]) {
 
     g_cfg = cfg;
     g_cfg_fd = fd_used;
+    fp_ro_registry_init();
     return 0;
 }
 

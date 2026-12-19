@@ -66,6 +66,7 @@ extern uint32_t g_features;
 #define fp_have(f) ((g_features >> (uint32_t)(f)) & 1U)
 void fp_features_probe(void);
 void fp_features_dump(void);
+void fp_ro_registry_init(void);
 /* Format the measured table as "name=0/1 name=0/1 ..." (no prefix, no
  * newline) for the --probe JSON; returns the byte length written. */
 int fp_features_format(char *buf, size_t size);

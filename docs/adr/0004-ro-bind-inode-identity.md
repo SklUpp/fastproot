@@ -21,21 +21,28 @@ Read-only membership is decided per operation:
   even when it reaches the same inode as a read-only bind.
 - **Descriptor-scoped metadata** (`fchmod`, `fchown`, `fchownat(AT_EMPTY_PATH)`,
   `utimensat(fd)`) cannot rely on the current path. Every inode opened through
-  a read-only bind path is recorded as `(st_dev, st_ino)`. The set has 256
-  entries, duplicate suppression, and an overflow flag. A matching inode is
-  denied `EROFS` even when the descriptor was obtained through a writable
-  alias; on overflow, descriptor metadata is denied fail-closed until the next
-  exec. An fd whose inode is absent from the set falls back to the
+  a read-only bind path is recorded as `(st_dev, st_ino)` in a 1024-entry
+  per-process table with duplicate suppression and an overflow flag. A matching
+  inode is denied `EROFS` even when the descriptor was obtained through a
+  writable alias; on overflow, descriptor metadata is denied fail-closed. The
+  entry is also appended to a shared, bounded registry file under the private
+  runtime directory (keyed by rootfs and bind configuration, capped at 64 KiB
+  with an all-ones overflow sentinel). Receivers after `SCM_RIGHTS`, rename out
+  of the read-only bind, and processes of the same runtime configuration consult
+  that shared file. An fd whose inode is absent from both sets falls back to the
   readlink/detranslate check, so a descriptor that was never observed through a
   read-only bind path and currently names a writable alias is allowed.
 
 ## Consequences
 
 - Positive: descriptor metadata is rename-proof and clone-safe; an fd to a
-  known read-only inode cannot change metadata through a writable alias.
+  known read-only inode cannot change metadata through a writable alias,
+  including after `SCM_RIGHTS` or in another process of the same runtime.
 - Positive: path checks and fd checks agree on which binds are read-only.
 - Negative: path-based writes through a writable alias remain possible; only
   descriptor metadata is constrained by inode identity.
 - Negative: inode reuse can cause a false denial until the next exec.
-- Negative: cross-process `SCM_RIGHTS` plus rename remains a theoretical
-  residual; it is documented in `LIMITATIONS.md`.
+- Negative: the shared registry is append-only/best-effort; if its directory is
+  not shared or writable across processes, receipt-time pinning and current-path
+  checks still apply, but the cross-process rename boundary remains (documented
+  in `LIMITATIONS.md`).
