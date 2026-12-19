@@ -136,30 +136,32 @@ move_into_place() { # <staged-dir> <dest>: fail rather than nest inside existing
 # mkdir lock so staging trees are never committed concurrently.  The lock owner
 # PID allows a lock left by a dead process to be reclaimed.  A live owner is
 # waited for; the bounded wait avoids hanging forever on an unrelated lock.
-LOCK_NAME=''
-LOCK_DIR=''
+LOCK_NAMES=()
+LOCK_DIRS=()
 LOCK_HELD=0
 LOCK_TIMEOUT=30
 release_mutation_lock() {
-    [ "$LOCK_HELD" = 1 ] || return 0
-    local dir=$LOCK_DIR owner=''
+    [ "${#LOCK_DIRS[@]}" -gt 0 ] || { LOCK_HELD=0; return 0; }
+    local dirs=("${LOCK_DIRS[@]}") i dir owner=''
     LOCK_HELD=0
-    LOCK_DIR=''
-    LOCK_NAME=''
-    [ -n "$dir" ] || return 0
-    [ -f "$dir/pid" ] && owner=$(cat "$dir/pid" 2>/dev/null || :)
-    if [ -n "$owner" ] && [ "$owner" != "$$" ]; then
-        return 0
-    fi
-    rm -rf -- "$dir"
+    LOCK_NAMES=()
+    LOCK_DIRS=()
+    for ((i = ${#dirs[@]} - 1; i >= 0; i--)); do
+        dir=${dirs[$i]}
+        [ -n "$dir" ] || continue
+        owner=''
+        [ -f "$dir/pid" ] && owner=$(cat "$dir/pid" 2>/dev/null || :)
+        if [ -n "$owner" ] && [ "$owner" != "$$" ]; then
+            continue
+        fi
+        rm -rf -- "$dir"
+    done
 }
-acquire_mutation_lock() { # <name>: reentrant for reset's nested remove/install
-    local name=$1
-    if [ "$LOCK_HELD" = 1 ]; then
-        [ "$LOCK_NAME" = "$name" ] ||
-            die "internal error: mutation lock $LOCK_NAME held for $name"
-        return 0
-    fi
+acquire_mutation_lock() { # <name>: reentrant; rename holds two names
+    local name=$1 i
+    for ((i = 0; i < ${#LOCK_NAMES[@]}; i++)); do
+        [ "${LOCK_NAMES[$i]}" = "$name" ] && return 0
+    done
     local lock="$ROOTDIR/.lock.$name"
     local start deadline now owner check
     start=$(date +%s)
@@ -193,16 +195,14 @@ acquire_mutation_lock() { # <name>: reentrant for reset's nested remove/install
             die "rootfs '$name' is locked by another operation: $lock"
         sleep 0.1 2>/dev/null || sleep 1
     done
-    LOCK_NAME=$name
-    LOCK_DIR=$lock
     if ! printf '%s\n' "$$" > "$lock/pid" 2>/dev/null; then
         if [ ! -f "$lock/pid" ]; then
             rmdir -- "$lock" 2>/dev/null || :
         fi
-        LOCK_NAME=''
-        LOCK_DIR=''
         die "cannot initialize mutation lock: $lock"
     fi
+    LOCK_NAMES+=("$name")
+    LOCK_DIRS+=("$lock")
     LOCK_HELD=1
 }
 reclaim_lock_dir() { # <lock>: atomically quarantine a stale lock before removal
@@ -358,6 +358,7 @@ Commands:
   backup NAME [FILE]   tar.gz excluding /dev,/proc,/sys
   restore NAME FILE    replace rootfs from backup (keeps old as .old.*)
   reset NAME           backup, move old aside, install fresh
+  rename OLD NEW       rename an installed rootfs (destination must not exist)
   remove NAME --yes    move rootfs to .removed-* (no deletion)
   doctor NAME          fastproot --doctor
 
@@ -568,6 +569,32 @@ cmd_restore() {
     RESTORE_TMP=''
     printf 'restored %s\n' "$name"
 }
+cmd_rename() {
+    local old=$1 new=$2
+    valid_name "$old" || die "invalid rootfs name: $old"
+    valid_name "$new" || die "invalid rootfs name: $new"
+    [ "$old" != "$new" ] || die "rename source and destination are the same"
+    local src dest
+    src=$(path_for "$old")
+    dest=$(path_for "$new")
+    [ -d "$src" ] || die "not installed: $old"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        die "destination exists: $new"
+    fi
+    # Names are locked in sorted order so concurrent renames cannot deadlock.
+    local first=$old second=$new
+    if [[ "$first" > "$second" ]]; then
+        first=$new second=$old
+    fi
+    acquire_mutation_lock "$first"
+    acquire_mutation_lock "$second"
+    [ -d "$src" ] || die "not installed: $old"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        die "destination exists: $new"
+    fi
+    move_noreplace "$src" "$dest" || die "cannot rename $old -> $new"
+    printf 'renamed %s -> %s\n' "$old" "$new"
+}
 cmd_remove() {
     local name=$1 yes=${2:-}
     [ "$yes" = --yes ] || die "refusing to remove without --yes"
@@ -589,6 +616,7 @@ case $cmd in
     run) [ $# -ge 2 ] || die "run NAME CMD..."; name=$1; shift; exec_guest "$name" "$@" ;;
     backup) [ $# -ge 1 ] || die "backup NAME [FILE]"; cmd_backup "$@" ;;
     restore) [ $# -ge 2 ] || die "restore NAME FILE"; cmd_restore "$@" ;;
+    rename) [ $# -eq 2 ] || die "rename OLD NEW"; cmd_rename "$1" "$2" ;;
     reset)
         [ $# -ge 1 ] || die "reset NAME"; name=$1
         valid_name "$name" || die "invalid rootfs name"

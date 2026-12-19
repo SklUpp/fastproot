@@ -565,4 +565,29 @@ for fmt in bz2 zst; do
     printf 'PASS archive_format_%s\n' "$fmt"
 done
 
+# rename: atomically move an installed rootfs, refuse collisions, leave no locks.
+mkdir -p "$TD/rename-roots/alpha/etc" "$TD/rename-roots/occupied/etc" || exit 2
+printf 'ID=alpha\n' > "$TD/rename-roots/alpha/etc/os-release"
+printf 'ID=occupied\n' > "$TD/rename-roots/occupied/etc/os-release"
+run_rename() {
+    env FP="$FP" FP_ROOTFS_DIR="$TD/rename-roots" FP_TMP_DIR="$TD/fp-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+}
+if run_rename rename alpha occupied >"$TD/rename-collision.out" 2>"$TD/rename-collision.err"; then
+    lifecycle_fail "rename accepted an existing destination"
+fi
+[ -d "$TD/rename-roots/alpha" ] && [ -d "$TD/rename-roots/occupied" ] ||
+    lifecycle_fail "failed rename changed the rootfs tree"
+if ! run_rename rename alpha gamma >"$TD/rename-ok.out" 2>"$TD/rename-ok.err"; then
+    cat "$TD/rename-ok.err" >&2
+    lifecycle_fail "rename failed"
+fi
+[ -d "$TD/rename-roots/gamma" ] && [ ! -e "$TD/rename-roots/alpha" ] ||
+    lifecycle_fail "rename did not move the rootfs"
+if find "$TD/rename-roots" -maxdepth 1 -name '.lock.*' -print -quit | grep -q .; then
+    lifecycle_fail "rename leaked a mutation lock"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS rename\n'
+
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"

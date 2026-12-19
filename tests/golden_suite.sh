@@ -530,6 +530,104 @@ out=$("$FP" -0 -r "$TD/root" "${BINDS[@]}" -w /work /work/mt_sig)
 [ "$out" = "MT_SIG_SPAWN_OK" ] || fail "mt_sig got: $out"
 pass "8-thread pthread_sigmask + fchown + SIGUSR1 + vfork/execve"
 
+cat > "$TD/mt_vfork.c" << 'EOF'
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile int child_touched = 0;
+static _Atomic int sibling_ready = 0;
+
+static void *sibling(void *arg) {
+    (void)arg;
+    atomic_store(&sibling_ready, 1);
+    for (;;) pause();
+    return NULL;
+}
+
+int main(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, sibling, NULL) != 0) return 1;
+    while (!atomic_load(&sibling_ready)) sched_yield();
+    pid_t p = vfork();
+    if (p < 0) return 2;
+    if (p == 0) {
+        child_touched = 1;
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        return 3;
+    if (child_touched != 0) return 4;
+    printf("MT_VFORK_DEMOTED_OK\n");
+    fflush(stdout);
+    _exit(0);
+}
+EOF
+clang -O2 -pthread "$TD/mt_vfork.c" -o "$TD/root/work/mt_vfork"
+out=$("$FP" -0 -r "$TD/root" "${BINDS[@]}" -w /work /work/mt_vfork)
+[ "$out" = "MT_VFORK_DEMOTED_OK" ] || fail "mt_vfork got: $out"
+pass "multithreaded vfork demoted to fork-like clone"
+
+mkdir -p "$TD/vroot/work" "$TD/vbind"
+cat > "$TD/vdir_exec.c" << 'EOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+extern char **environ;
+struct linux_dirent64 {
+    unsigned long d_ino;
+    long d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+static int has_name(int fd, const char *want) {
+    char buf[4096];
+    for (;;) {
+        long n = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+        if (n <= 0) return 0;
+        long pos = 0;
+        while (pos < n) {
+            struct linux_dirent64 *de = (void *)(buf + pos);
+            if (de->d_reclen < 19 || pos + de->d_reclen > n) return 0;
+            if (strcmp(de->d_name, want) == 0) return 1;
+            pos += de->d_reclen;
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "child") == 0) {
+        int fd = atoi(argv[2]);
+        if (!has_name(fd, "bound")) return 1;
+        printf("VDIR_EXEC_OK\n");
+        return 0;
+    }
+    int fd = open("/work", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 2;
+    char fdbuf[16];
+    snprintf(fdbuf, sizeof fdbuf, "%d", fd);
+    char *av[] = { argv[0], "child", fdbuf, NULL };
+    execve(argv[0], av, environ);
+    return 3;
+}
+EOF
+clang -O2 "$TD/vdir_exec.c" -o "$TD/vroot/work/vdir_exec"
+out=$("$FP" -0 -r "$TD/vroot" -b /dev -b /proc "${LIBBINDS[@]}" \
+      -b "$TD/vbind:/work/bound" -w /work /work/vdir_exec)
+[ "$out" = "VDIR_EXEC_OK" ] || fail "vdir exec inheritance got: $out"
+pass "inherited bind-parent dirfd keeps synthetic children across exec"
+
 cat > "$TD/rust_edges.c" << 'EOF'
 #define _GNU_SOURCE
 #include <errno.h>

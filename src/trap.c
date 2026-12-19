@@ -639,6 +639,7 @@ static int has_bind_children(const char *guest_dir) {
 #define FP_DIRFD_SAFE_SZ 1024
 static volatile uint32_t g_vdir_high_count = 0;
 static uint8_t g_dirfd_safe[FP_DIRFD_SAFE_SZ];
+static uint8_t g_vdir_probed[FP_DIRFD_SAFE_SZ];
 static int g_proc_pid;
 static volatile uint32_t g_vfork_active;
 
@@ -648,10 +649,55 @@ int fp_in_vfork_child(void) {
     return (int)fp_sc0(FP_NR_getpid) != g_proc_pid;
 }
 
+/* CLONE_VFORK suspends only the calling task; sibling threads keep running and
+ * can race the vfork snapshot/restore.  Demote vfork to a fork-like clone
+ * whenever the thread group has more than one task.  /proc/self/task is the
+ * authoritative view; if it is unavailable, a non-leader caller is still
+ * detected with gettid != getpid. */
+static int process_has_other_threads(void) {
+    char buf[512];
+    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/task",
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (dfd >= 0) {
+        int count = 0, bad = 0;
+        for (;;) {
+            long n = fp_sc3(FP_NR_getdents64, dfd, (long)buf, sizeof(buf));
+            if (n == -FP_EINTR) continue;
+            if (n < 0) { bad = 1; break; }
+            if (n == 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct fp_linux_dirent64 *de =
+                    (struct fp_linux_dirent64 *)(buf + pos);
+                if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                    pos + (long)de->d_reclen > n) {
+                    bad = 1;
+                    break;
+                }
+                const char *nm = de->d_name;
+                if (nm[0] >= '0' && nm[0] <= '9') {
+                    const char *p = nm;
+                    while (*p >= '0' && *p <= '9') p++;
+                    if (*p == '\0' && ++count > 1) break;
+                }
+                pos += de->d_reclen;
+            }
+            if (bad || count > 1) break;
+        }
+        fp_sc1(FP_NR_close, dfd);
+        if (!bad) return count > 1;
+    }
+    long tid = fp_sc0(FP_NR_gettid);
+    long pid = fp_sc0(FP_NR_getpid);
+    if (tid < 0 || pid < 0) return 0;
+    return tid != pid;
+}
+
 /* A vfork child runs translated syscalls in the parent's mm (CLONE_VM), so
  * chroot/setuid/prctl(dumpable) inside it would silently rewrite the frozen
  * parent's state. Snapshot before clone, restore once the parent resumes (it
- * is suspended for the child's whole life, so the restore is race-free).
+ * is suspended for the child's whole life; single-threaded restore is
+ * race-free; multithreaded callers are demoted to a fork-like clone above).
  * The snapshot lives in the vfork scratch slot's string fields; the child's
  * alternate stack is the separate stack_pad span above them. */
 struct fp_vfork_hdr {
@@ -900,8 +946,10 @@ static void vdir_alias(int oldfd, int newfd) {
  * object (accepted, duplicated or SCM_RIGHTS-received descriptor). */
 static void guest_fd_forget(int fd) {
     if (fd < 0 || fp_in_vfork_child()) return;
-    if (fd < FP_DIRFD_SAFE_SZ)
+    if (fd < FP_DIRFD_SAFE_SZ) {
         __atomic_store_n(&g_dirfd_safe[fd], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vdir_probed[fd], 0, __ATOMIC_RELAXED);
+    }
     vdir_clear(fd);
     fp_fdcache_drop_dirfd(fd);
 }
@@ -1051,6 +1099,8 @@ static int dev_has_explicit_bind(void) {
     return 0;
 }
 
+static int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s);
+
 static long emit_guest_dirent(char *buf, size_t off, uint64_t ino, int64_t doff,
                               uint16_t reclen, uint8_t dtype, const char *name,
                               size_t nlen) {
@@ -1079,6 +1129,25 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
                         &already_done, &kernel_eof, &emitted, &eof_pos,
                         &slot_dev, &slot_ino);
+    if (!dir_guest[0] && fd >= 0 && !fp_in_vfork_child()) {
+        /* vdir slots are process-image state; an inherited directory fd
+         * across exec must still synthesize bind children and /dev entries.
+         * Reconstruct it from the fd's guest path on first getdents. */
+        FpScratch *ds = fp_scratch_acquire();
+        if (ds) {
+            if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
+                (has_bind_children(ds->guest1) ||
+                 (g_cfg->android_compat && fp_strcmp(ds->guest1, "/dev") == 0))) {
+                vdir_register(fd, ds->guest1, 0);
+                (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
+                                    &already_done, &kernel_eof, &emitted, &eof_pos,
+                                    &slot_dev, &slot_ino);
+            }
+            fp_scratch_release(ds);
+        }
+    }
+    if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
+        __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
 
     if (!dir_guest[0]) {
         long r = read_dents_filtered(fd, buf, sz);
@@ -1490,10 +1559,12 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
             ro_ino_add(res);
         /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
         if (is_tmpfile || fp_in_vfork_child()) return res;
-        if (res < FP_DIRFD_SAFE_SZ)
+        if (res < FP_DIRFD_SAFE_SZ) {
             __atomic_store_n(&g_dirfd_safe[res],
                              (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
                              __ATOMIC_RELAXED);
+            __atomic_store_n(&g_vdir_probed[res], 1, __ATOMIC_RELAXED);
+        }
         if (has_bind_children(s->guest1) ||
             (g_cfg->android_compat && fp_strcmp(s->guest1, "/dev") == 0))
             vdir_register((int)res, s->guest1, syn);
@@ -2670,7 +2741,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_getdents64:
         if ((a0 >= 0 && a0 < 64 &&
              (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << a0))) ||
-            (a0 >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))
+            (a0 >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0) ||
+            (a0 >= 0 && a0 < FP_DIRFD_SAFE_SZ &&
+             !__atomic_load_n(&g_vdir_probed[a0], __ATOMIC_RELAXED)))
             return handle_getdents64((int)a0, (void *)a1, (size_t)a2);
         return read_dents_filtered((int)a0, (void *)a1, (size_t)a2);
 
@@ -2877,6 +2950,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         uint64_t orig_child_stack = (uint64_t)a1;
         int is_vfork = ((cflags & (FP_CLONE_VM | FP_CLONE_VFORK)) == (FP_CLONE_VM | FP_CLONE_VFORK)) &&
                        !(cflags & FP_CLONE_THREAD);
+        int mt = is_vfork ? process_has_other_threads() : 0;
         FpScratch *vs = is_vfork ? fp_scratch_acquire() : NULL;
         int alt_ok = is_vfork && vs && uc &&
                      uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
@@ -2890,7 +2964,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
          * rt_sigreturn; other explicit-stack clones are demoted to a private-mm
          * fork-like clone with the same child-SP restoration. */
         int share_vfork = alt_ok && a1 != 0 && !(cflags & FP_CLONE_THREAD);
-        if ((is_vfork && !alt_ok) ||
+        if ((is_vfork && (!alt_ok || mt)) ||
             (a1 != 0 && !(cflags & FP_CLONE_THREAD) && !share_vfork)) {
             cflags &= ~(long)(FP_CLONE_VM | FP_CLONE_VFORK);
             a1 = 0;

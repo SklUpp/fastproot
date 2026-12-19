@@ -66,7 +66,7 @@ listed only where one exists.
 | scratch pool + `FpScratch` | trap | slots leased | yes (CAS) | new pool | shared; slot ownership is the guard |
 | `g_dircache`, `g_dir_epoch`, `g_cntfrq` | path | mutable | yes (seqlock/atomics) | lost | shared; child writes refused |
 | `g_fdcache`, `g_dirfd_safe` | path/trap | mutable | yes (non-blocking/lock-free) | lost (pins CLOEXEC) | shared; child writes refused |
-| `g_vdirs`, `g_vdir_mask`, `g_vdir_high_count`, `g_vdir_word` | trap | mutable | yes (owner-tagged lock) | lost | shared; child mutators refused |
+| `g_vdirs`, `g_vdir_mask`, `g_vdir_high_count`, `g_vdir_word`, `g_vdir_probed` | trap | mutable | yes (owner-tagged lock) | lost; inherited fds re-probed on first getdents | shared; child mutators refused |
 | `g_brk_*` | trap | mutable | yes (owner-tagged lock) | lost (region dies) | shared; **not** snapshotted |
 | `g_cwd_word`, `g_cwd_pending`, `g_vroot_slot`, `g_vroot_cur`, `g_vroot_wlock` | path | mutable | yes (owner-tagged seqlock/pending ring; double buffer) | view via `__FP_CWD`/`__FP_ROOT` | shared; snapshot/restore; child reads host cwd |
 | `g_vfork_active`, `g_proc_pid` | trap | mutable | yes | re-init (`getpid`) | counter inherited, pid differs |
@@ -257,8 +257,16 @@ listed only where one exists.
   dirfd/vdir bookkeeping when the open happens in a vfork child. Reads
   (`fp_vdir_guest`, `vdir_snapshot`) remain available in the child.
 - `g_vdir_mask`/`g_vdir_high_count` are atomic presence hints; entries are
-  validated by `fstat` `(dev, ino)` before use. `getdents64` virtualizes only
-  when tracking survives; exec loses the table (H7).
+  validated by `fstat` `(dev, ino)` before use.
+- `g_vdir_probed[FP_DIRFD_SAFE_SZ]` (1024 bytes, per process image) records
+  whether an fd has already been checked for on-demand reconstruction. After
+  exec the table is zeroed; the first `getdents64` on an untracked fd `< 1024`
+  reconstructs its guest path through `guest_dirfd_guest`/`/proc/self/fd` and,
+  when the directory is a bind parent or `/dev`, registers it with `synthetic=0`.
+  Traced `openat` marks its new fd probed (registration already happened), and
+  `guest_fd_forget` clears the bit for received/duplicated fds. Fds `>= 1024`,
+  and synthetic tmp-dir-backed bind parents whose guest path cannot be
+  detranslated, remain lost across exec (H7).
 
 ### 3.12 brk emulation (`g_brk_*`)
 
@@ -299,6 +307,12 @@ listed only where one exists.
   swapped into the child's `ucontext` altstack; the parent restores the original
   altstack and state after `clone` returns. On `clone` failure the parent also
   restores the ucontext stack/SP and decrements the counter.
+- Multithreaded callers are detected before snapshotting via a `/proc/self/task`
+  numeric-entry scan (`process_has_other_threads`), with `gettid != getpid` as
+  the fallback when `/proc` is unavailable. Such a `CLONE_VM|CLONE_VFORK` clone
+  is demoted to a fork-like clone (VM/VFORK cleared, child stack cleared and
+  restored in the ucontext), so it gets a private mm instead of racing sibling
+  threads through the shared snapshot.
 - Ordinary guest `clone`/`vfork` reaches the early BPF gate and dispatches through
   the SIGSYS handler with a `ucontext`; `CLONE_THREAD` stays native. Explicit-stack
   clones are demoted appropriately in the clone handler; a raw offset-0 gate
@@ -391,20 +405,26 @@ reset to default in the launcher child before exec, and `SIGSYS` is unblocked in
 
 ## 5. Hazards and residual contracts
 
-**H1. vfork snapshot/restore races with sibling threads.** `CLONE_VFORK` suspends
-only the calling task; other threads in the same thread group can keep running
-and mutate shared state while the vfork child runs. The parent restores ids,
-umask, dumpable, vroot, cwd, and `g_dirfd_safe` from the snapshot, potentially
-overwriting a sibling's concurrent change [I]. `vfork_snapshot`/`vfork_restore`
-assume the single-threaded caller contract.
+**H1. vfork snapshot/restore on multithreaded processes (residual).**
+`CLONE_VFORK` suspends only the calling task; sibling threads in the same thread
+group can keep running and mutate shared state while the child runs. The clone
+handler now scans `/proc/self/task` and demotes any multithreaded vfork to a
+private-mm fork-like clone, removing the snapshot race for the normal case.
+Residual: if `/proc/self/task` is unavailable or malformed and the caller is the
+thread-group leader, `process_has_other_threads` falls back to `gettid == getpid`
+and cannot see sibling threads; such a launch keeps the legacy snapshot path
+[I]. `vfork_snapshot`/`vfork_restore` otherwise still assume the single-threaded
+caller contract.
 
-**H2. vfork child mutations not covered by the snapshot.** vdir mutations are now
-refused in a vfork child, `dircache_store`/fdcache mutators are refused, and
-`close_range` skips cache invalidation in the child. Remaining shared state not
-restored includes `g_brk_*`, `g_dircache` epoch/mappings (invalidations are safe
-but not restored), `g_state.guest_exe`, and guest fds themselves. A child doing
-more than immediate `exec` can still disturb the parent's allocator or metadata
-view; this is the Linux vfork contract, not a security boundary.
+**H2. vfork child mutations not covered by the snapshot.** True (single-threaded)
+vfork children still share the parent's mm. vdir mutations are refused in a
+vfork child, `dircache_store`/fdcache mutators are refused, and `close_range`
+skips cache invalidation in the child. Remaining shared state not restored
+includes `g_brk_*`, `g_dircache` epoch/mappings (invalidations are safe but not
+restored), `g_state.guest_exe`, and guest fds themselves. A child doing more
+than immediate `exec` can still disturb the parent's allocator or metadata view;
+this is the Linux vfork contract, not a security boundary. Multithreaded callers
+are demoted and do not enter this path unless the H1 fallback occurs.
 
 **H3. Altstack thresholds.** `FP_ALTSTACK_FRAME_MIN` (24576), `FP_EXEC_BLOCK_MAX`
 (16384), `FP_RUNTIME_ALTSTACK_SIZE` (128 KiB), and `stack_pad` (32 KiB) are
@@ -433,10 +453,15 @@ alive. A daemonized grandchild that outlives the launcher keeps working only
 while its inherited config fd remains open; if it closed the fd, its next loader
 exec exits 126.
 
-**H7. Exec loses virtual-directory and dirfd bookkeeping.** `g_vdirs`,
-`g_dirfd_safe`, dircache and fdcache are per-image statics, while non-CLOEXEC
-guest fds survive exec. A directory fd that had synthetic bind entries can lose
-synthetic listing after exec; `getdents64` then sees the raw host directory.
+**H7. Exec loses virtual-directory and dirfd bookkeeping (partially mitigated).**
+`g_vdirs`, `g_dirfd_safe`, dircache, fdcache and `g_vdir_probed` are per-image
+statics, while non-CLOEXEC guest fds survive exec. On the first `getdents64` of
+an untracked fd `< 1024`, the handler reconstructs its guest path from
+`/proc/self/fd` and registers bind-parent or `/dev` directories with
+`synthetic=0`, restoring synthetic bind/`/dev` entries. Residual: fds `>= 1024`
+are not probed, synthetic tmp-dir-backed bind parents cannot be detranslated to
+their guest spelling, and the dirfd-safe/dircache/fdcache fast-path hints start
+cold after exec (correctness falls back to the normal path walker).
 
 **H8. Config is trusted by magic/version only.** Any same-uid process can point
 `FP_CFG_FILE`/`FP_CFG_FD` at a crafted struct with a valid header. The loader is

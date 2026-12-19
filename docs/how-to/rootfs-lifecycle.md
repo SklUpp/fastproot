@@ -13,6 +13,7 @@ scripts/fp-rootfs run debian -- /bin/sh -c 'uname -m'
 scripts/fp-rootfs doctor debian
 scripts/fp-rootfs backup debian debian.tar.gz
 scripts/fp-rootfs restore debian debian.tar.gz
+scripts/fp-rootfs rename debian debian-test # destination must not exist; locks both names
 scripts/fp-rootfs remove debian --yes       # moves to .removed-*; no deletion
 ```
 
