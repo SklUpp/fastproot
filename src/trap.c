@@ -654,6 +654,7 @@ int fp_in_vfork_child(void) {
  * whenever the thread group has more than one task.  /proc/self/task is the
  * authoritative view; if it is unavailable, a non-leader caller is still
  * detected with gettid != getpid. */
+static int g_child_dbg;
 static int process_has_other_threads(void) {
     char buf[512];
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/task",
@@ -3142,6 +3143,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                 ? orig_child_stack : 0;
         long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
         if (r == 0) {
+            if (!is_vfork) {
+                g_child_dbg = 1;
+                (void)fp_sc3(FP_NR_write, 2, (long)"CHILD\n", 6);
+            }
             /* The kernel normally switches an explicit-stack clone child to
              * child_stack before returning from the syscall.  In the demoted
              * and shared-vfork-with-NULL-stack paths, restore the requested
@@ -4416,6 +4421,11 @@ static int overlay_write_syscall(long nr, long a2)
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              struct fp_ucontext *uc)
 {
+    if (g_child_dbg) {
+        char b[32];
+        fp_snprintf(b, sizeof(b), "S %ld\n", nr);
+        (void)fp_sc3(FP_NR_write, 2, (long)b, fp_strlen(b));
+    }
     int ow = overlay_write_syscall(nr, a2);
     fp_overlay_set_write(ow);
     long r = dispatch_syscall_inner(nr, a0, a1, a2, a3, a4, a5, uc);
