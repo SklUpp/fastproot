@@ -186,6 +186,8 @@ long fp_safe_copy_from_guest(void *dst, const void *src, size_t len);
 long fp_safe_copy_to_guest(void *dst, const void *src, size_t len);
 void fp_overlay_set_write(int on);
 int fp_overlay_whiteout(const char *guest);
+int fp_overlay_map_guest(const char *guest, char *host_out);
+int fp_overlay_hidden(const char *dir_guest, const char *name);
 int fp_overlay_hidden(const char *dir_guest, const char *name);
 void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);

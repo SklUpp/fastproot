@@ -1261,14 +1261,16 @@ static int cfg_reject_fd(const char *msg) {
  * fallback (unchanged historical semantics), CFG_READ_REJECT only after a
  * loud rejection for a full-size but malformed or mismatched payload (never
  * falls back). */
-static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg) {
+static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg, int *bad_magic) {
     char msg[176];
     FpCfgHeader h;
     long rd = fp_sc4(FP_NR_pread64, fd, (long)&h, sizeof(h), 0);
     if (rd != (long)sizeof(h)) return CFG_READ_SHORT;
 
-    if (h.magic != FP_CFG_HDR_MAGIC)
+    if (h.magic != FP_CFG_HDR_MAGIC) {
+        if (bad_magic) *bad_magic = 1;
         return CFG_READ_SHORT;
+    }
     if (h.abi != FP_LAUNCH_ABI) {
         fp_snprintf(msg, sizeof(msg), "header ABI %u, loader ABI %u",
                     h.abi, (unsigned)FP_LAUNCH_ABI);
@@ -1338,11 +1340,12 @@ static int load_config(char *const envp[]) {
     int rc = -1;
     int fd_used = -1;
     int attempted = 0;
+    int bad_magic = 0;
     if (fd_str) {
         int cfd = (int)parse_dec(fd_str);
         if (cfd >= 0) {
             attempted = 1;
-            rc = cfg_read_fd(cfd, env_abi, cfg);
+            rc = cfg_read_fd(cfd, env_abi, cfg, &bad_magic);
             if (rc == 0) fd_used = cfd;
             if (rc == -2) return -FP_EINVAL;
         }
@@ -1354,15 +1357,17 @@ static int load_config(char *const envp[]) {
                           FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (ffd >= 0) {
             attempted = 1;
-            rc = cfg_read_fd((int)ffd, env_abi, cfg);
+            rc = cfg_read_fd((int)ffd, env_abi, cfg, &bad_magic);
             fp_sc1(FP_NR_close, ffd);
             if (rc == -2) return -FP_EINVAL;
         }
     }
 
-    if (rc != 0)
+    if (rc != 0) {
+        if (bad_magic) return cfg_reject("bad header magic");
         return cfg_reject(attempted ? "truncated config payload"
                                     : "no config payload (FP_CFG_FD/FP_CFG_FILE)");
+    }
 
     g_cfg = cfg;
     g_cfg_fd = fd_used;

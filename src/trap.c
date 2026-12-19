@@ -4408,7 +4408,7 @@ static int overlay_write_syscall(long nr, long a2)
 }
 
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                             uint64_t *uc)
+                             struct fp_ucontext *uc)
 {
     int ow = overlay_write_syscall(nr, a2);
     fp_overlay_set_write(ow);
