@@ -513,11 +513,13 @@ path (`LIMITATIONS.md`).
 `--overlay=DIR` stores the upper tree in `FpConfig.rootfs` and the lower
 rootfs in `FpConfig.overlay_lower` (ABI 8). Reads resolve to upper when an
 upper object exists and to lower otherwise; `fp_overlay_set_write()` marks
-open-for-write/create as mode 1 (remove whiteouts, create upper parents) and
-read-open as mode 2 (copy-up existing lower objects without touching
-whiteouts). Deletions write a marker to `DIR/.fp-wh/<guest path>`; getdents
-merges upper and lower listings and filters whiteout names. The upper tree is
-persistent and is not removed by the launcher.
+open-for-write/create as mode 1 (remove exact whiteouts, copy-up/create upper
+objects) and read-open as mode 2 (plain read fallthrough; it never copies
+objects up or creates directories). Deletions of lower objects write an
+encoded marker to `DIR/.fp-wh/<guest path>.wh` (components are percent-encoded
+so markers cannot collide with parent directories, and ancestor whiteouts hide
+entire subtrees); getdents merges upper and lower listings and filters whiteout
+names. The upper tree is persistent and is not removed by the launcher.
 
 Private `.fp-rt-*` directories are removed on normal, signal, and fork-error
 paths. If a daemon descendant outlives the launcher, runtime state is kept

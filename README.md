@@ -127,6 +127,7 @@ tests/compat_matrix.sh             # ftruncate RO, removed cwd, openat2 scope, m
 ```sh
 tests/envs/prepare_envs.sh --check      # какие окружения готовы (--install/--force)
 tests/tools_matrix.sh --all             # нативные тулзы в Debian/Ubuntu/Alpine (gcc, git, sqlite3, ...)
+tests/workloads_matrix.sh                     # overlay: реальный git/make-проект, большая директория, snapshot+diff комбо
 tests/chains.sh                         # связки: pipe/tar/fork/make/exec/openssl/sqlite/rsync
 tests/deep.sh                           # threads, 5k файлов, FIFO, сокеты, mmap, flock, signals, rlimit, svc-cap
 tests/perf_matrix.sh                    # те же нагрузки proot vs fastproot (min of 3)
@@ -165,7 +166,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `--isolate-abstract-sockets` / `--share-abstract-sockets` — opt-in тегирование abstract `AF_UNIX` имён по конфигурации rootfs (17-байтный префикс; имя гостя до 90 байт), по умолчанию имена общие с хостом (`share`). Изоляция полезна для сервисов, но ломает ожидания X11/Steam, которые намеренно используют общие abstract endpoints
 - pathname `AF_UNIX` с гостевым путём, который в host-пространстве длиннее 108 байт, получает короткий alias в приватном runtime-каталоге (вне rootfs и bind-источников): `<unix_dir>/.fp-ux-<hash>/<basename>`, общий для процессов этого runtime и удаляемый после выхода; `getsockname`/`getpeername`/`recvmsg` возвращают исходный гостевой путь. Если приватный каталог недоступен или alias не помещается, используется прежний одноразовый `/proc/self/fd/N/...` fallback
 - `--track-close` — трапить `close(2)` и сбрасывать кэши/учёт guest fd при успешном закрытии; медленнее, по умолчанию выключено (см. `LIMITATIONS.md`, H5)
-- `--overlay=DIR` — ленивый copy-up overlay: `DIR` — верхний слой (создаётся пустым), чтение идёт из `-r`, первый open/write копирует файл наверх, удаления создают whiteout в `DIR/.fp-wh`; листинги объединяют оба слоя; это не kernel overlay и требует явного `-r`, а открытые из lower файлы (включая библиотеки) копируются целиком
+- `--overlay=DIR` — ленивый copy-up overlay: `DIR` — верхний слой (создаётся пустым), чтение идёт из `-r` без копирования, первый write (open на запись/создание) копирует файл наверх, удаления создают whiteout в `DIR/.fp-wh`; листинги объединяют оба слоя; это не kernel overlay и требует явного `-r`, а изменяемые файлы lower (включая библиотеки) копируются целиком при записи
 - `--ephemeral` — запустить гостя в временной полной копии rootfs (приватный runtime-каталог внутри `tmp_dir`), удаляемой после выхода; файлы, каталоги и symlink'и копируются с сохранением режимов (каталоги временно открываются на запись, поэтому деревья с 0555/0500 без файловых ошибок), с попыткой `FICLONE`, затем `copy_file_range`, затем `read/write`
 - `--upper=DIR` — запустить в постоянной snapshot-директории (если она пуста, инициализируется из `-r`; иначе используется как есть). Это полный снимок дерева, а не kernel overlay; сохраняются режимы, symlink'и, FIFO, mtime и hardlink-идентичность (при поддержке `link()`), sockets/device nodes пропускаются
 - `--diff` — после `--ephemeral`/`--upper` напечатать `A`/`D`/`M` для добавленных/удалённых/изменённых путей относительно исходного rootfs (сравнение по типу/режиму/размеру/mtime)

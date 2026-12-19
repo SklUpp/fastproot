@@ -496,6 +496,7 @@ jobs:
         run: |
           set -euo pipefail
           tests/tools_matrix.sh --all
+          tests/workloads_matrix.sh
           tests/chains.sh
           tests/deep.sh
 
@@ -561,6 +562,7 @@ jobs:
         run: |
           set -euo pipefail
           tests/tools_matrix.sh --all
+          tests/workloads_matrix.sh
           tests/deep.sh
 
       - name: Legacy syscall and golden suites (Debian)
@@ -616,6 +618,7 @@ jobs:
           set -euo pipefail
           R="$ENVROOT/${{ matrix.env }}"
           tests/tools_matrix.sh --all "$R"
+          tests/workloads_matrix.sh "$R"
           tests/chains.sh "$R"
           tests/deep.sh "$R"
 

@@ -396,14 +396,16 @@ if ! "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
 fi
 mkdir -p "$TD/accessroot/etc" "$TD/ovupper"
 printf 'base\n' > "$TD/accessroot/etc/alpine-release"
+printf 'lower\n' > "$TD/accessroot/etc/ovtest"
 cp "$TD/ovprobe" "$TD/accessroot/ovprobe"
 "$FP" --clean-env --overlay="$TD/ovupper" -0 -k 6.6.0-fastproot \
     -r "$TD/accessroot" /ovprobe 2>"$TD/ov.err" ||
     fail "overlay copy-up/read/merge/unlink probe failed: $(cat "$TD/ov.err")"
-[ -f "$TD/accessroot/etc/ovtest" ] && fail "overlay changed the lower tree"
+grep -q '^lower$' "$TD/accessroot/etc/ovtest" ||
+    fail "overlay changed the lower file"
 grep -q '^base$' "$TD/accessroot/etc/alpine-release" ||
     fail "overlay corrupted lower rootfs content"
-[ -f "$TD/ovupper/.fp-wh/etc/ovtest" ] ||
+[ -f "$TD/ovupper/.fp-wh/etc/ovtest.wh" ] ||
     fail "overlay deletion did not create a whiteout marker"
 
 echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"

@@ -665,6 +665,19 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
     return 0;
 }
 
+/* Component-walk lookup: resolve an existing upper/lower object without
+ * applying write/create semantics (no copy-up, no EEXIST, no whiteout
+ * errors).  The final path still uses fp_guest_to_host in the active mode. */
+static int fp_guest_to_host_lookup(const char *guest_path, char *host_out) {
+    if (!g_cfg->overlay_lower[0])
+        return fp_guest_to_host(guest_path, host_out);
+    int saved = fp_overlay_mode();
+    fp_overlay_set_write(6);
+    int r = fp_guest_to_host(guest_path, host_out);
+    fp_overlay_set_write(saved);
+    return r;
+}
+
 int fp_detranslate_path(const char *host_path, char *guest_out) {
     size_t hlen = fp_strlen(host_path);
     int best_idx = -1;
@@ -1022,6 +1035,10 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     if (pinned_dirfd) *pinned_dirfd = -1;
     if (pinned_slot) *pinned_slot = -1;
     if (base_out) *base_out = NULL;
+    /* Overlay resolution can pick a lower child even when the parent exists
+     * only in upper; pinning/dircache would resolve the child against the
+     * upper parent only.  Always use the component walker for overlay paths. */
+    if (g_cfg->overlay_lower[0]) return 0;
 
     const char *full_guest = user_path;
     if (user_path[0] != '/') {
@@ -1281,7 +1298,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
     const char *xdev_start = scope_used ? scope_base_guest : cur_guest;
     int xdev_base_mount = xdev_active ? guest_mount_domain(xdev_start) : -1;
     int xdev_have = 0;
-    if (xdev_active && fp_guest_to_host(xdev_start, s->scratch2) == 0) {
+    if (xdev_active && fp_guest_to_host_lookup(xdev_start, s->scratch2) == 0) {
         struct fp_stat xs;
         if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch2,
                    (long)&xs, 0) == 0) {
@@ -1331,7 +1348,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             if (xdev_active && guest_mount_domain(cur_guest) != xdev_base_mount)
                 return -FP_EXDEV;
             if (xdev_active && xdev_have &&
-                fp_guest_to_host(cur_guest, cur_host) == 0) {
+                fp_guest_to_host_lookup(cur_guest, cur_host) == 0) {
                 struct fp_stat xs;
                 if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host,
                            (long)&xs, 0) == 0 &&
@@ -1447,7 +1464,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         fp_strcpy(cur_guest, s->guest1);
                         continue;
                     }
-                    if (fp_guest_to_host(cur_guest, cur_host) < 0)
+                    if (fp_guest_to_host_lookup(cur_guest, cur_host) < 0)
                         return -FP_ENOENT;
                     long ln = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
                                      (long)cur_host, (long)s->scratch2,
@@ -1488,7 +1505,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             }
         }
 
-        int rc = fp_guest_to_host(cur_guest, cur_host);
+        int rc = fp_guest_to_host_lookup(cur_guest, cur_host);
         if (rc < 0)
             return rc;
 

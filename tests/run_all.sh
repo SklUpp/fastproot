@@ -88,6 +88,7 @@ if [ "$TIER" != fast ]; then
     run_suite golden_suite "$FPROOT_REPO/tests/golden_suite.sh"
     run_suite android_corpus "$FPROOT_REPO/tests/android_corpus.sh"
     run_suite tools_matrix "$FPROOT_REPO/tests/tools_matrix.sh" --all
+    run_suite workloads_matrix "$FPROOT_REPO/tests/workloads_matrix.sh"
     run_suite chains "$FPROOT_REPO/tests/chains.sh"
     if [ "$TIER" = nightly ]; then
         FP_DEEP_HEAVY=1 run_suite deep "$FPROOT_REPO/tests/deep.sh"

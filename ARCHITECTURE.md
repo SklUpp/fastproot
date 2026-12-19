@@ -215,7 +215,7 @@ fastproot-loader (static PIE, -nostdlib, без зависимости от glib
    rootfs (ценой совместимости с X11/Steam и лимита имени 90 байт). Snapshot
    режимы `--ephemeral`/`--upper` — полные копии дерева (ускоренные
    `FICLONE`/`copy_file_range`), сохраняющие hardlink/FIFO/mtime/xattr, а не kernel overlay;
-   `--overlay=DIR` — ленивый userspace copy-up поверх `-r` с whiteout-маркерами в `DIR/.fp-wh` и слиянием каталогов при `getdents64` (открытые из lower файлы копируются целиком при первом open/write). SysV IPC fastproot не
+   `--overlay=DIR` — ленивый userspace copy-up поверх `-r` с whiteout-маркерами в `DIR/.fp-wh` и слиянием каталогов при `getdents64` (чтение идёт из lower без копирования, изменяемые файлы копируются целиком при первом write). SysV IPC fastproot не
    эмулирует и не блокирует; на Android его убивает платформенный
    seccomp-фильтр (`SECCOMP_RET_KILL`), см. [ADR 0006](docs/adr/0006-no-sysv-ipc.md).
    Opt-in тегирование abstract-имён — совместимый режим для доверенных

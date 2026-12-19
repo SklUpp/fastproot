@@ -602,6 +602,7 @@ typedef struct {
     uint8_t used;
     uint32_t emitted;
     uint64_t eof_pos;
+    uint64_t ov_off;
     uint64_t dev;
     uint64_t ino;
     char guest[256];
@@ -814,6 +815,7 @@ static void vdir_clear_unlocked(int fd) {
         g_vdirs[i].kernel_eof = 0;
         g_vdirs[i].emitted = 0;
         g_vdirs[i].eof_pos = 0;
+        g_vdirs[i].ov_off = 0;
         g_vdirs[i].dev = 0;
         g_vdirs[i].ino = 0;
         g_vdirs[i].guest[0] = '\0';
@@ -840,6 +842,7 @@ static void vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
         g_vdirs[i].kernel_eof = 0;
         g_vdirs[i].emitted = 0;
         g_vdirs[i].eof_pos = 0;
+        g_vdirs[i].ov_off = 0;
         g_vdirs[i].dev = dev;
         g_vdirs[i].ino = ino;
         fp_strcpy(g_vdirs[i].guest, guest_dir);
@@ -868,7 +871,8 @@ static void vdir_register(int fd, const char *guest_dir, int synthetic) {
  * intercepted, so a second listing pass sees only the kernel part. */
 #define FP_SYNTH_BASE 0x7fff0000ULL
 
-static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint64_t eof_pos) {
+static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done,
+                       uint64_t eof_pos, uint64_t ov_off) {
     if (fp_in_vfork_child() || !vdir_lock_acquire()) return;
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
@@ -876,6 +880,7 @@ static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint6
         g_vdirs[i].kernel_eof = (uint8_t)kernel_eof;
         g_vdirs[i].done = (uint8_t)done;
         g_vdirs[i].eof_pos = eof_pos;
+        g_vdirs[i].ov_off = ov_off;
         break;
     }
     vdir_lock_release();
@@ -883,7 +888,7 @@ static void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done, uint6
 
 static int vdir_snapshot(int fd, char *dir_guest, size_t dir_guest_sz,
                          int *is_syn, int *already_done, int *kernel_eof,
-                         uint32_t *emitted, uint64_t *eof_pos,
+                         uint32_t *emitted, uint64_t *eof_pos, uint64_t *ov_off,
                          uint64_t *slot_dev, uint64_t *slot_ino) {
     int found = 0;
     if (dir_guest_sz == 0 || !vdir_lock_acquire()) return 0;
@@ -896,6 +901,7 @@ static int vdir_snapshot(int fd, char *dir_guest, size_t dir_guest_sz,
         *kernel_eof = g_vdirs[i].kernel_eof;
         *emitted = g_vdirs[i].emitted;
         *eof_pos = g_vdirs[i].eof_pos;
+        *ov_off = g_vdirs[i].ov_off;
         *slot_dev = g_vdirs[i].dev;
         *slot_ino = g_vdirs[i].ino;
         found = 1;
@@ -1150,10 +1156,9 @@ struct fp_seen_ent { const char *p; size_t n; };
  * Callers only enter here when --overlay is active. */
 static __attribute__((noinline)) long overlay_merge_dirents(
         int fd, char *buf, size_t sz, const char *dir_guest, size_t dlen,
-        struct fp_seen_ent *seen, int *nseen, uint32_t *idx, uint32_t emitted,
+        struct fp_seen_ent *seen, int nseen, uint32_t *idx, uint32_t emitted,
         size_t *out_off, uint32_t *cursor, int *truncated,
-        const char *cand_guest, const char *cand_rootfs,
-        char *name_store, size_t name_cap, size_t *name_used, int max_seen) {
+        const char *cand_guest, const char *cand_rootfs, uint64_t *ov_off) {
     char up[FP_PATH_MAX], lo[FP_PATH_MAX];
     struct fp_stat fst, ust, lst, st;
     if (fp_snprintf(up, sizeof(up), "%s%s", g_cfg->rootfs, dir_guest) >= (int)sizeof(up) ||
@@ -1174,11 +1179,20 @@ static __attribute__((noinline)) long overlay_merge_dirents(
     long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)other,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (ofd < 0) return 0;
+    int use_off = 0;
+    if (*ov_off) {
+        long sr = fp_sc3(FP_NR_lseek, ofd, (long)*ov_off, 0 /* SEEK_SET */);
+        if (sr >= 0) use_off = 1;
+        else *ov_off = 0;
+    }
+    uint64_t next_off = use_off ? *ov_off : 0;
     char dbuf[4096];
     int done = 0;
+    int lower_eof = 0;
     while (!done && !*truncated) {
         long dn = fp_sc3(FP_NR_getdents64, ofd, (long)dbuf, sizeof(dbuf));
-        if (dn <= 0) break;
+        if (dn < 0) { *ov_off = 0; fp_sc1(FP_NR_close, ofd); return 0; }
+        if (dn == 0) { lower_eof = 1; break; }
         size_t doff = 0;
         while (doff + 20 <= (size_t)dn) {
             struct fp_linux_dirent64 *d2 = (struct fp_linux_dirent64 *)(dbuf + doff);
@@ -1187,60 +1201,70 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             doff += rl;
             const char *nm = d2->d_name;
             size_t nlen = fp_strlen(nm);
+            uint64_t cur_off = (uint64_t)d2->d_off;
             if (nlen == 0 || nlen >= 256 || fp_strcmp(nm, ".") == 0 ||
                 fp_strcmp(nm, "..") == 0 ||
                 (fp_strcmp(dir_guest, "/") == 0 && fp_strcmp(nm, ".fp-wh") == 0) ||
-                fp_overlay_hidden(dir_guest, nm))
+                fp_overlay_hidden(dir_guest, nm)) {
+                next_off = cur_off;
                 continue;
+            }
             int dup = 0;
-            for (int si = 0; si < *nseen; si++)
+            for (int si = 0; si < nseen; si++)
                 if (seen[si].n == nlen && fp_memcmp(seen[si].p, nm, nlen) == 0) {
                     dup = 1; break;
                 }
-            if (dup) continue;
-            if (*nseen >= max_seen || *name_used + nlen + 1 > name_cap) {
+            if (dup) { next_off = cur_off; continue; }
+            if (dlen + 1 + nlen >= FP_PATH_MAX) {
                 done = 1;
                 break;
             }
-            if (dlen + 1 + nlen < FP_PATH_MAX) {
-                char *cg = (char *)cand_guest;
-                char *cr = (char *)cand_rootfs;
-                if (dlen == 1) {
-                    fp_memcpy(cg + 1, nm, nlen);
-                    cg[0] = '/';
-                    cg[1 + nlen] = '\0';
-                } else {
-                    fp_memcpy(cg, dir_guest, dlen);
-                    cg[dlen] = '/';
-                    fp_memcpy(cg + dlen + 1, nm, nlen);
-                    cg[dlen + 1 + nlen] = '\0';
-                }
-                if (fp_snprintf(cr, FP_PATH_MAX, "%s%s", own,
-                                cg + (dlen == 1 ? 1 : dlen + 1)) < FP_PATH_MAX) {
-                    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                               (long)cr, (long)&st,
-                               FP_AT_SYMLINK_NOFOLLOW) == 0)
-                        continue;
-                }
+            char *cg = (char *)cand_guest;
+            char *cr = (char *)cand_rootfs;
+            if (dlen == 1) {
+                fp_memcpy(cg + 1, nm, nlen);
+                cg[0] = '/';
+                cg[1 + nlen] = '\0';
+            } else {
+                fp_memcpy(cg, dir_guest, dlen);
+                cg[dlen] = '/';
+                fp_memcpy(cg + dlen + 1, nm, nlen);
+                cg[dlen + 1 + nlen] = '\0';
             }
-            fp_memcpy(name_store + *name_used, nm, nlen + 1);
-            seen[*nseen].p = name_store + *name_used;
-            seen[*nseen].n = nlen;
-            *name_used += nlen + 1;
-            (*nseen)++;
+            if (fp_snprintf(cr, FP_PATH_MAX, "%s/%s", own, nm) >= FP_PATH_MAX) {
+                done = 1;
+                break;
+            }
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                       (long)cr, (long)&st,
+                       FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                next_off = cur_off;
+                continue;
+            }
+            if (!use_off) {
+                if ((*idx)++ < emitted) {
+                    next_off = cur_off;
+                    continue;
+                }
+            } else {
+                (*idx)++;
+            }
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
-            if ((*idx)++ < emitted) continue;
             if (*out_off + reclen > sz) { *truncated = 1; break; }
             long er = emit_guest_dirent(buf, *out_off, d2->d_ino,
-                                        (int64_t)(FP_SYNTH_BASE + 0x40000 + *idx),
+                                        (int64_t)(FP_SYNTH_BASE + 0x100000 + *cursor),
                                         (uint16_t)reclen,
                                         d2->d_type ? d2->d_type : 0, nm, nlen);
             if (er < 0) { fp_sc1(FP_NR_close, ofd); return er; }
             *out_off += reclen;
             (*cursor)++;
+            next_off = cur_off;
         }
     }
     fp_sc1(FP_NR_close, ofd);
+    if (*truncated) *ov_off = next_off;
+    else if (lower_eof || done) *ov_off = 0;
+    else *ov_off = next_off;
     return 0;
 }
 
@@ -1251,12 +1275,13 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     int kernel_eof = 0;
     uint32_t emitted = 0;
     uint64_t eof_pos = 0;
+    uint64_t ov_off = 0;
     uint64_t slot_dev = 0, slot_ino = 0;
     dir_guest[0] = 0;
 
     (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
                         &already_done, &kernel_eof, &emitted, &eof_pos,
-                        &slot_dev, &slot_ino);
+                        &ov_off, &slot_dev, &slot_ino);
     if (!dir_guest[0] && fd >= 0 && !fp_in_vfork_child()) {
         /* vdir slots are process-image state; an inherited directory fd
          * across exec must still synthesize bind children and /dev entries.
@@ -1270,7 +1295,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                 vdir_register(fd, ds->guest1, 0);
                 (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
                                     &already_done, &kernel_eof, &emitted, &eof_pos,
-                                    &slot_dev, &slot_ino);
+                                    &ov_off, &slot_dev, &slot_ino);
             }
             fp_scratch_release(ds);
         }
@@ -1301,6 +1326,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         long pos = fp_sc3(FP_NR_lseek, fd, 0, 0 /* SEEK_CUR */);
         if (pos >= 0 && (uint64_t)pos != eof_pos) {
             emitted = 0;
+            ov_off = 0;
             already_done = 0;
             kernel_eof = 0;
         }
@@ -1313,7 +1339,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         kernel_eof = 1;
         long pos = fp_sc3(FP_NR_lseek, fd, 0, 0 /* SEEK_CUR */);
         eof_pos = pos > 0 ? (uint64_t)pos : 0;
-        vdir_store(fd, emitted, 1, 0, eof_pos);
+        vdir_store(fd, emitted, 1, 0, eof_pos, ov_off);
     }
 
     /* Synthetic entries are written straight to the guest buffer, so first
@@ -1424,13 +1450,10 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     /* --overlay: merge the other tree into the directory listing. */
     if (!truncated && g_cfg->overlay_lower[0] && dir_guest[0] == '/') {
-        size_t ov_name_used = 0;
         long oer = overlay_merge_dirents(fd, (char *)buf, sz, dir_guest, dlen,
-                                         seen, &nseen, &idx, emitted,
+                                         seen, nseen, &idx, emitted,
                                          &out_off, &cursor, &truncated,
-                                         cand_guest, cand_rootfs,
-                                         s->xguest1, FP_PATH_MAX, &ov_name_used,
-                                         (int)(sizeof(seen) / sizeof(seen[0])));
+                                         cand_guest, cand_rootfs, &ov_off);
         if (oer < 0) { fp_scratch_release(s); return oer; }
     }
 
@@ -1456,7 +1479,26 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                     break;
                 }
             if (dup) continue;
-            if (!is_syn) {
+            if (g_cfg->overlay_lower[0]) {
+                struct fp_stat rst;
+                int present = 0;
+                if (g_cfg->rootfs_len + 5 + nlen < FP_PATH_MAX) {
+                    fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s/dev/%s",
+                                g_cfg->rootfs, name);
+                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                      (long)cand_rootfs, (long)&rst,
+                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
+                }
+                if (!present && !fp_overlay_hidden("/dev", name) &&
+                    fp_strlen(g_cfg->overlay_lower) + 5 + nlen < FP_PATH_MAX) {
+                    fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s/dev/%s",
+                                g_cfg->overlay_lower, name);
+                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                      (long)cand_rootfs, (long)&rst,
+                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
+                }
+                if (present) continue;
+            } else if (!is_syn) {
                 /* A real rootfs /dev entry is listed by the kernel already;
                  * only absent names are spliced in. */
                 struct fp_stat rst;
@@ -1495,7 +1537,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         }
     }
 
-    vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos);
+    vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos, ov_off);
     fp_scratch_release(s);
     return (long)out_off;
 }
@@ -4392,22 +4434,27 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
 static int overlay_write_syscall(long nr, long a2)
 {
-    if (nr == FP_NR_openat) {
-        long fl = a2;
-        return (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) ? 1 : 2;
-    }
-    if (nr == FP_NR_openat2) {
+    if (nr == FP_NR_openat || nr == FP_NR_openat2) {
         uint64_t fl = 0;
-        if (copy_from_guest(&fl, (const void *)a2, sizeof(fl)) == (long)sizeof(fl) &&
-            (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)))
-            return 1;
+        if (nr == FP_NR_openat) {
+            fl = (uint64_t)a2;
+        } else if (copy_from_guest(&fl, (const void *)a2, sizeof(fl)) != (long)sizeof(fl)) {
+            return 2;
+        }
+        int wr = (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_TRUNC | FP_O_APPEND)) != 0;
+        int cr = (fl & FP_O_CREAT) != 0;
+        if (cr && (fl & FP_O_EXCL)) return 5;
+        if (cr) return 3;
+        if (wr) return 4;
         return 2;
     }
     switch (nr) {
-    case FP_NR_mkdirat:
     case FP_NR_unlinkat:
+        return (a2 & FP_AT_REMOVEDIR) ? 7 : 1;
     case FP_NR_renameat:
     case FP_NR_renameat2:
+        return 8;
+    case FP_NR_mkdirat:
     case FP_NR_symlinkat:
     case FP_NR_linkat:
     case FP_NR_mknodat:

@@ -1394,7 +1394,7 @@ static void usage(FILE *out) {
         "      --track-close          Trap close(2) to invalidate guest fd caches (slower)\n"
         "      --ephemeral            Run in a temporary full-tree rootfs snapshot (discard on exit)\n"
         "      --upper=DIR            Run in a persistent snapshot directory (initialized from -r)\n"
-        "      --overlay=DIR          Hardlink-mirror rootfs into DIR, copy-up on first access\n"
+        "      --overlay=DIR          Lazy copy-up upper layer over -r; copy-up on write\n"
         "      --diff                 After --ephemeral/--upper, print added/removed/changed paths\n"
         "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"

@@ -8,6 +8,7 @@
  * under upper/.fp-wh so the lower entry stays hidden. */
 static int g_overlay_write_mode;
 void fp_overlay_set_write(int on) { g_overlay_write_mode = on; }
+int fp_overlay_mode(void) { return g_overlay_write_mode; }
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
     size_t al = fp_strlen(a), bl = fp_strlen(b);
@@ -22,21 +23,104 @@ static int ov_stat(const char *p, struct fp_stat *st, int follow) {
                   follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-static int ov_whiteout_path(const char *guest, char *out, size_t cap) {
-    size_t ul = fp_strlen(g_cfg->rootfs);
-    if (ul + 8 + fp_strlen(guest) + 1 > cap) return 0;
-    fp_memcpy(out, g_cfg->rootfs, ul);
-    fp_memcpy(out + ul, "/.fp-wh", 7);
-    fp_strcpy(out + ul + 7, guest);
+/* Whiteout markers live in upper/.fp-wh/<encoded guest path>.wh.  Guest path
+ * components encode every non-alphanumeric byte (including '.'), so a marker
+ * file can never collide with a directory holding nested markers, and a guest
+ * name that looks like a marker is encoded differently. */
+static int ov_enc_component(char *out, size_t cap, size_t *len,
+                            const char *s, size_t n) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t l = *len;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') || c == '_' || c == '-';
+        if (plain) {
+            if (l + 1 >= cap) return 0;
+            out[l++] = (char)c;
+        } else {
+            if (l + 3 >= cap) return 0;
+            out[l++] = '%';
+            out[l++] = hex[c >> 4];
+            out[l++] = hex[c & 15];
+        }
+    }
+    *len = l;
     return 1;
 }
 
-static int ov_is_whiteout(const char *guest) {
+static int ov_whiteout_path(const char *guest, char *out, size_t cap) {
+    if (!guest || guest[0] != '/' || guest[1] == '\0') return 0;
+    size_t ul = fp_strlen(g_cfg->rootfs);
+    if (ul + 7 + 1 > cap) return 0;
+    fp_memcpy(out, g_cfg->rootfs, ul);
+    fp_memcpy(out + ul, "/.fp-wh", 7);
+    size_t len = ul + 7;
+    const char *p = guest + 1;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t n = (size_t)(e - p);
+        const char *q = e;
+        while (*q == '/') q++;
+        int last = (*q == '\0');
+        if (len + 1 >= cap) return 0;
+        out[len++] = '/';
+        if (!ov_enc_component(out, cap, &len, p, n)) return 0;
+        if (last) {
+            if (len + 3 >= cap) return 0;
+            out[len++] = '.';
+            out[len++] = 'w';
+            out[len++] = 'h';
+        }
+        p = e;
+    }
+    out[len] = '\0';
+    return len > ul + 7;
+}
+
+static int ov_marker_exists(const char *guest) {
     char p[FP_PATH_MAX];
     struct fp_stat st;
     if (!ov_whiteout_path(guest, p, sizeof(p))) return 0;
-    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
-                  FP_AT_SYMLINK_NOFOLLOW) == 0;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
+               FP_AT_SYMLINK_NOFOLLOW) != 0)
+        return 0;
+    return (st.st_mode & 0170000U) == 0100000U;
+}
+
+static int ov_has_whiteout_ancestor(const char *guest) {
+    char prefix[FP_PATH_MAX];
+    size_t pl = 1;
+    prefix[0] = '/';
+    prefix[1] = '\0';
+    const char *p = guest;
+    while (*p == '/') p++;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t n = (size_t)(e - p);
+        const char *q = e;
+        while (*q == '/') q++;
+        int last = (*q == '\0');
+        if (pl > 1) {
+            if (pl + 1 >= sizeof(prefix)) break;
+            prefix[pl++] = '/';
+        }
+        if (pl + n >= sizeof(prefix)) break;
+        fp_memcpy(prefix + pl, p, n);
+        pl += n;
+        prefix[pl] = '\0';
+        if (!last && ov_marker_exists(prefix)) return 1;
+        p = q;
+    }
+    return 0;
+}
+
+static int ov_is_whiteout(const char *guest) {
+    return ov_has_whiteout_ancestor(guest) || ov_marker_exists(guest);
 }
 
 
@@ -60,32 +144,31 @@ int fp_overlay_whiteout(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
         fp_strcmp(guest, "/") == 0)
         return 0;
+    /* A marker is only needed when the lower tree actually has the object.
+     * Deleting an upper-only file (git lock files, temp files) must not leave
+     * stale whiteouts or parent directories behind. */
+    char lo[FP_PATH_MAX];
+    struct fp_stat lst;
+    if (!ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
+        return -FP_ENAMETOOLONG;
+    if (!ov_stat(lo, &lst, 0)) return 0;
     char p[FP_PATH_MAX];
     if (!ov_whiteout_path(guest, p, sizeof(p))) return -FP_ENAMETOOLONG;
-    /* create upper/.fp-wh/a/b as needed */
-    char dir[FP_PATH_MAX];
+    char whroot[FP_PATH_MAX];
     size_t ul = fp_strlen(g_cfg->rootfs);
-    if (ul + 8 >= sizeof(dir)) return -FP_ENAMETOOLONG;
-    fp_memcpy(dir, g_cfg->rootfs, ul);
-    fp_strcpy(dir + ul, "/.fp-wh");
-    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)dir, 0700);
+    if (ul + 8 >= sizeof(whroot)) return -FP_ENAMETOOLONG;
+    fp_memcpy(whroot, g_cfg->rootfs, ul);
+    fp_strcpy(whroot + ul, "/.fp-wh");
+    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)whroot, 0700);
     if (r < 0 && r != -FP_EEXIST) return r;
-    size_t dl = fp_strlen(dir);
-    const char *p0 = guest + 1;
-    while (*p0) {
-        const char *sl = fp_strchr(p0, '/');
-        size_t n = sl ? (size_t)(sl - p0) : fp_strlen(p0);
-        if (dl + 1 + n + 1 >= sizeof(dir)) return -FP_ENAMETOOLONG;
-        dir[dl] = '/';
-        fp_memcpy(dir + dl + 1, p0, n);
-        dir[dl + 1 + n] = '\0';
-        if (sl) {
-            r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)dir, 0700);
+    size_t base = ul + 7;  /* end of "/.fp-wh" */
+    for (size_t i = base; p[i]; i++) {
+        if (p[i] == '/' && i > base) {
+            p[i] = '\0';
+            r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)p, 0700);
+            p[i] = '/';
             if (r < 0 && r != -FP_EEXIST) return r;
         }
-        if (!sl) break;
-        dl += 1 + n;
-        p0 = sl + 1;
     }
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)p,
                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
@@ -185,6 +268,213 @@ static int ov_copy_up(const char *lower, const char *upper,
     return 0;
 }
 
+static __attribute__((noinline)) int ov_copy_symlink_at(int lfd, int ufd,
+                                                        const char *name) {
+    char tgt[FP_PATH_MAX];
+    long n = fp_sc4(FP_NR_readlinkat, lfd, (long)name, (long)tgt,
+                    sizeof(tgt) - 1);
+    if (n < 0) return (int)n;
+    tgt[n] = '\0';
+    long r = fp_sc3(FP_NR_symlinkat, (long)tgt, ufd, (long)name);
+    return r == 0 || r == -FP_EEXIST ? 0 : (int)r;
+}
+
+static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
+                                                     const char *name,
+                                                     const struct fp_stat *st) {
+    static uint32_t seq;
+    uint32_t n = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+    long pid = fp_sc0(FP_NR_getpid);
+    char tmp[64];
+    if (fp_snprintf(tmp, sizeof(tmp), ".fp-cu.%ld.%u", pid, n) >= (int)sizeof(tmp))
+        return -FP_ENAMETOOLONG;
+    long in = fp_sc4(FP_NR_openat, lfd, (long)name,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (in < 0) return (int)in;
+    long out = fp_sc4(FP_NR_openat, ufd, (long)tmp,
+                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
+    if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
+    char buf[1024];
+    int ok = 1;
+    for (;;) {
+        long r = fp_sc3(FP_NR_read, in, (long)buf, sizeof(buf));
+        if (r == 0) break;
+        if (r < 0) { if (r == -FP_EINTR) continue; ok = 0; break; }
+        long off = 0;
+        while (off < r) {
+            long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
+            if (w < 0) { if (w == -FP_EINTR) continue; ok = 0; break; }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    fp_sc1(FP_NR_close, in);
+    if (ok && fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777)) != 0)
+        ok = 0;
+    fp_sc1(FP_NR_close, out);
+    if (ok && fp_sc4(FP_NR_renameat, ufd, (long)tmp, ufd, (long)name) != 0)
+        ok = 0;
+    if (!ok) fp_sc3(FP_NR_unlinkat, ufd, (long)tmp, 0);
+    return ok ? 0 : -FP_EIO;
+}
+
+static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth) {
+    if (depth > 24) return -FP_ELOOP;
+    char buf[256];
+    for (;;) {
+        long dn = fp_sc3(FP_NR_getdents64, lfd, (long)buf, sizeof(buf));
+        if (dn == 0) return 0;
+        if (dn < 0) return (int)dn;
+        size_t off = 0;
+        while (off + 20 <= (size_t)dn) {
+            struct fp_linux_dirent64 *d =
+                (struct fp_linux_dirent64 *)(buf + off);
+            size_t rl = d->d_reclen;
+            if (rl < 20 || off + rl > (size_t)dn) return -FP_EIO;
+            off += rl;
+            const char *nm = d->d_name;
+            if (fp_strcmp(nm, ".") == 0 || fp_strcmp(nm, "..") == 0)
+                continue;
+            struct fp_stat cst;
+            long sr = fp_sc4(FP_NR_newfstatat, lfd, (long)nm, (long)&cst,
+                             FP_AT_SYMLINK_NOFOLLOW);
+            if (sr < 0) return (int)sr;
+            unsigned type = cst.st_mode & 0170000U;
+            int r;
+            if (type == 0040000U) {
+                r = (int)fp_sc3(FP_NR_mkdirat, ufd, (long)nm, 0700);
+                if (r < 0 && r != -FP_EEXIST) return r;
+                long cl = fp_sc4(FP_NR_openat, lfd, (long)nm,
+                                 FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                if (cl < 0) return (int)cl;
+                long cu = fp_sc4(FP_NR_openat, ufd, (long)nm,
+                                 FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                if (cu < 0) { fp_sc1(FP_NR_close, cl); return (int)cu; }
+                r = ov_copy_tree_at((int)cl, (int)cu, depth + 1);
+                if (r == 0)
+                    (void)fp_sc2(FP_NR_fchmod, cu, (long)(cst.st_mode & 07777));
+                fp_sc1(FP_NR_close, cu);
+                fp_sc1(FP_NR_close, cl);
+                if (r < 0) return r;
+            } else if (type == 0100000U) {
+                r = ov_copy_file_at(lfd, ufd, nm, &cst);
+                if (r < 0) return r;
+            } else if (type == 0120000U) {
+                r = ov_copy_symlink_at(lfd, ufd, nm);
+                if (r < 0) return r;
+            } else {
+                r = (int)fp_sc4(FP_NR_mknodat, ufd, (long)nm,
+                                (long)cst.st_mode, (long)cst.st_rdev);
+                if (r < 0 && r != -FP_EEXIST) return r;
+            }
+        }
+    }
+}
+
+static int ov_copy_up_dir_tree(const char *lower, const char *upper,
+                               const struct fp_stat *st) {
+    int r = ov_copy_up(lower, upper, st);
+    if (r < 0) return r;
+    long lfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (lfd < 0) return (int)lfd;
+    long ufd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)upper,
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (ufd < 0) { fp_sc1(FP_NR_close, lfd); return (int)ufd; }
+    r = ov_copy_tree_at((int)lfd, (int)ufd, 0);
+    if (r == 0) (void)fp_sc2(FP_NR_fchmod, ufd, (long)(st->st_mode & 07777));
+    fp_sc1(FP_NR_close, ufd);
+    fp_sc1(FP_NR_close, lfd);
+    return r;
+}
+
+/* Returns 1 if the lower directory still has a guest-visible child (one not
+ * hidden by a whiteout), 0 if empty/hidden, or negative errno. */
+static int ov_lower_dir_has_visible_entries(const char *dir_guest,
+                                            const char *lower_dir) {
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower_dir,
+                     FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return (int)fd;
+    char buf[512];
+    int result = 0;
+    for (;;) {
+        long n = fp_sc3(FP_NR_getdents64, fd, (long)buf, sizeof(buf));
+        if (n < 0) { result = (int)n; break; }
+        if (n == 0) break;
+        size_t off = 0;
+        while (off + 20 <= (size_t)n) {
+            struct fp_linux_dirent64 *d =
+                (struct fp_linux_dirent64 *)(buf + off);
+            size_t rl = d->d_reclen;
+            if (rl < 20 || off + rl > (size_t)n) {
+                result = -FP_EIO;
+                break;
+            }
+            off += rl;
+            const char *nm = d->d_name;
+            if (fp_strcmp(nm, ".") == 0 || fp_strcmp(nm, "..") == 0)
+                continue;
+            char child[FP_PATH_MAX];
+            int cn;
+            if (dir_guest[0] == '/' && dir_guest[1] == '\0')
+                cn = fp_snprintf(child, sizeof(child), "/%s", nm);
+            else
+                cn = fp_snprintf(child, sizeof(child), "%s/%s",
+                                 dir_guest, nm);
+            if (cn >= (int)sizeof(child) || !ov_marker_exists(child)) {
+                result = 1;
+                break;
+            }
+        }
+        if (result != 0) break;
+    }
+    fp_sc1(FP_NR_close, fd);
+    return result;
+}
+
+/* Ensure the guest-visible parent directory exists and that the upper
+ * parent chain exists so creations land in the upper tree.  A guest-visible
+ * parent may live only in lower, in which case we materialize its directory
+ * chain in upper; a missing parent stays ENOENT (never conjure directories). */
+static int ov_ensure_upper_parents(const char *guest, const char *up) {
+    const char *slash = fp_strrchr(guest, '/');
+    if (!slash) return -FP_EINVAL;
+    size_t plen = (size_t)(slash - guest);
+    size_t base = fp_strlen(g_cfg->rootfs);
+    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)g_cfg->rootfs, 0700);
+    if (r < 0 && r != -FP_EEXIST) return (int)r;
+    if (plen == 0) return 0;
+    char par[FP_PATH_MAX];
+    if (plen >= sizeof(par)) return -FP_ENAMETOOLONG;
+    fp_memcpy(par, guest, plen);
+    par[plen] = '\0';
+    char upar[FP_PATH_MAX], lpar[FP_PATH_MAX];
+    if (!ov_join(upar, sizeof(upar), g_cfg->rootfs, par) ||
+        !ov_join(lpar, sizeof(lpar), g_cfg->overlay_lower, par))
+        return -FP_ENAMETOOLONG;
+    struct fp_stat st;
+    if (ov_stat(upar, &st, 0)) {
+        if ((st.st_mode & 0170000U) != 0040000U) return -FP_ENOTDIR;
+        return 0;
+    }
+    if (!ov_stat(lpar, &st, 1)) return -FP_ENOENT;
+    if ((st.st_mode & 0170000U) != 0040000U) return -FP_ENOTDIR;
+    size_t total = base + plen;
+    if (total >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    char tmp[FP_PATH_MAX];
+    fp_memcpy(tmp, up, total);
+    tmp[total] = '\0';
+    for (size_t i = base + 1; i <= total; i++) {
+        if (tmp[i] != '/' && tmp[i] != '\0') continue;
+        char save = tmp[i];
+        tmp[i] = '\0';
+        r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)tmp, 0700);
+        tmp[i] = save;
+        if (r < 0 && r != -FP_EEXIST) return (int)r;
+    }
+    return 0;
+}
+
 /* Returns 1 when it replaced *host_out, 0 for default, negative errno. */
 int fp_overlay_map_guest(const char *guest, char *host_out) {
     if (!g_cfg->overlay_lower[0] || guest[0] != '/') return 0;
@@ -196,59 +486,100 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
             return 1;
         }
     }
+    int mode = g_overlay_write_mode;
     char up[FP_PATH_MAX], lo[FP_PATH_MAX];
     if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest) ||
         !ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
         return -FP_ENAMETOOLONG;
     struct fp_stat su, sl;
     int ue = ov_stat(up, &su, 0);
-    if (ov_is_whiteout(guest)) {
-        if (g_overlay_write_mode != 1)
+    if (mode == 6) {  /* path-walk lookup: ignore whiteouts, read-only */
+        if (ue) { fp_strcpy(host_out, up); return 1; }
+        if (ov_stat(lo, &sl, 0)) { fp_strcpy(host_out, lo); return 1; }
+        fp_strcpy(host_out, up);
+        return 1;
+    }
+    if (ov_has_whiteout_ancestor(guest))
+        return -FP_ENOENT;
+    int had_wh = 0;
+    if (ov_marker_exists(guest)) {
+        if (mode == 0 || mode == 2 || mode == 4 || mode == 7)
             return -FP_ENOENT;
         ov_remove_whiteout(guest);
+        had_wh = 1;
         ue = 0;
     }
     int le = ov_stat(lo, &sl, 0);
-    if (g_overlay_write_mode) {
+    int r;
+    if (mode == 7) {  /* rmdir: lower children are part of the merged view */
+        if (le && !((sl.st_mode & 0170000U) == 0040000U)) {
+            if (!ue) return -FP_ENOTDIR;
+        } else if (le) {
+            int vis = ov_lower_dir_has_visible_entries(guest, lo);
+            if (vis < 0) return vis;
+            if (vis) return -FP_ENOTEMPTY;
+        }
         if (!ue && le) {
-            int r = ov_copy_up(lo, up, &sl);
+            r = ov_copy_up(lo, up, &sl);
             if (r < 0) return r;
-        } else if (!ue && !le && g_overlay_write_mode == 1) {
-            /* ensure upper parents so creation lands in the upper tree */
-            char tmp[FP_PATH_MAX];
-            const char *slash = fp_strrchr(guest, '/');
-            size_t base = fp_strlen(g_cfg->rootfs);
-            size_t gl = fp_strlen(guest);
-            size_t cast = slash ? (size_t)(slash - guest) : 0;
-            if (base + cast + 1 < sizeof(tmp)) {
-                fp_memcpy(tmp, g_cfg->rootfs, base);
-                if (cast) fp_memcpy(tmp + base, guest, cast);
-                tmp[base + cast] = '\0';
-                if (base + cast > base) {
-                    for (size_t i = base + 1; i <= base + cast; i++) {
-                        if (tmp[i] == '/' || tmp[i] == '\0') {
-                            char save = tmp[i];
-                            tmp[i] = '\0';
-                            (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)tmp, 0700);
-                            tmp[i] = save;
-                        }
-                    }
-                }
-            }
-            (void)gl;
+        } else if (!ue && !le) {
+            /* Let the kernel report ENOENT (or ENOTDIR for a bad parent). */
         }
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (ue) {
-        /* For directories prefer the upper tree only if it has no lower
-         * counterpart; the getdents merge handles the combined listing. */
+    if (mode == 0 || mode == 2) {
+        if (ue) { fp_strcpy(host_out, up); return 1; }
+        if (le) { fp_strcpy(host_out, lo); return 1; }
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (le) {
-        fp_strcpy(host_out, lo);
+    if (mode == 4) {  /* open for write without O_CREAT */
+        if (ue) { fp_strcpy(host_out, up); return 1; }
+        if (le) {
+            r = ov_copy_up(lo, up, &sl);
+            if (r < 0) return r;
+        }
+        fp_strcpy(host_out, up);
         return 1;
+    }
+    if (mode == 5) {  /* O_CREAT|O_EXCL */
+        if (had_wh) {
+            r = ov_ensure_upper_parents(guest, up);
+            if (r < 0) return r;
+            fp_strcpy(host_out, up);
+            return 1;
+        }
+        if (ue) { fp_strcpy(host_out, up); return 1; }
+        if (le) return -FP_EEXIST;
+        r = ov_ensure_upper_parents(guest, up);
+        if (r < 0) return r;
+        fp_strcpy(host_out, up);
+        return 1;
+    }
+    if (mode == 3) {  /* O_CREAT without O_EXCL */
+        if (ue) { fp_strcpy(host_out, up); return 1; }
+        if (le && !had_wh) {
+            r = ov_copy_up(lo, up, &sl);
+            if (r < 0) return r;
+            fp_strcpy(host_out, up);
+            return 1;
+        }
+        r = ov_ensure_upper_parents(guest, up);
+        if (r < 0) return r;
+        fp_strcpy(host_out, up);
+        return 1;
+    }
+    /* mode 1: other mutating syscalls; mode 8: rename source/dest */
+    if (!ue && le && !had_wh) {
+        if (mode == 8 && ((sl.st_mode & 0170000U) == 0040000U))
+            r = ov_copy_up_dir_tree(lo, up, &sl);
+        else
+            r = ov_copy_up(lo, up, &sl);
+        if (r < 0) return r;
+    } else if (!ue && !le) {
+        r = ov_ensure_upper_parents(guest, up);
+        if (r < 0) return r;
     }
     fp_strcpy(host_out, up);
     return 1;
