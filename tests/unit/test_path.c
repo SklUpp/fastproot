@@ -681,6 +681,50 @@ static void t_clean_fd(void)
     ENDCASE();
 }
 
+static void t_bind_helpers(void)
+{
+    CASE("bind-helpers");
+    preset();
+    FpBind *b = g_cfg->binds;
+    fp_strcpy(b[0].host, "/ro"); b[0].hlen = 3;
+    fp_strcpy(b[0].guest, "/mnt"); b[0].glen = 4;
+    b[0].ro = 1;
+    fp_strcpy(b[1].host, "/rw"); b[1].hlen = 3;
+    fp_strcpy(b[1].guest, "/mnt/rw"); b[1].glen = 7;
+    b[1].ro = 0;
+    g_cfg->nbinds = 2;
+
+    EXPECT(fp_is_mountpoint("/") == 1);
+    EXPECT(fp_is_mountpoint("/mnt") == 1);
+    EXPECT(fp_is_mountpoint("/mnt/rw") == 1);
+    EXPECT(fp_is_mountpoint("/mnt/x") == 0);
+    EXPECT(fp_is_mountpoint("/mnt2") == 0);
+
+    EXPECT(fp_host_is_ro_prefix("/ro") == 1);
+    EXPECT(fp_host_is_ro_prefix("/ro/x") == 1);
+    EXPECT(fp_host_is_ro_prefix("/rox") == 0);
+    EXPECT(fp_host_is_ro_prefix("/rw/x") == 0);
+    EXPECT(fp_host_is_ro_prefix("/") == 0);
+
+    EXPECT(fp_guest_is_ro_bind("/mnt") == 1);
+    EXPECT(fp_guest_is_ro_bind("/mnt/x") == 1);
+    EXPECT(fp_guest_is_ro_bind("/mnt/rw") == 0);
+    EXPECT(fp_guest_is_ro_bind("/mnt/rw/x") == 0);
+    EXPECT(fp_guest_is_ro_bind("/mnt2") == 0);
+
+    EXPECT(fp_guest_has_covering_bind("/mnt") == 1);
+    EXPECT(fp_guest_has_covering_bind("/mnt/x") == 1);
+    EXPECT(fp_guest_has_covering_bind("/mnt/rw/x") == 1);
+    EXPECT(fp_guest_has_covering_bind("/mnt2") == 0);
+
+    EXPECT(fp_is_virtual_bind_parent("/") == 0);
+    EXPECT(fp_is_virtual_bind_parent("/mnt") == 1);
+    EXPECT(fp_is_virtual_bind_parent("/mnt/rw") == 0);
+    EXPECT(fp_is_virtual_bind_parent("/mnt2") == 0);
+    postset();
+    ENDCASE();
+}
+
 static void t_compat_shm(void)
 {
     CASE("compat-shm");
@@ -815,6 +859,7 @@ int main(void)
     t_dirfd();
     t_l2s();
     t_clean_fd();
+    t_bind_helpers();
     t_compat_shm();
     t_compat_dev_whitelist();
     t_compat_guest();

@@ -8,6 +8,7 @@ tests/
   lib.sh                 shared helpers, FP/ENVROOT/PROOT defaults, binds
   run_all.sh             orchestrator (all suites or --scripts-only)
   run_tests.sh           legacy syscall/ELF suite
+  fallback_runtime.sh    guest seccomp ENOSYS/EPERM -> runtime fallback validation
   compat_matrix.sh       ftruncate RO, removed cwd, openat2 scope, memfd execveat
   golden_suite.sh        legacy golden/edge-case suite
   android_corpus.sh      Android/bionic host cases (skips on non-Android)
@@ -81,8 +82,12 @@ Behaviour:
   then `$FP_ENVS_CACHE`, then the pinned release URL, then a known-good
   fallback tag. Alpine uses the official minirootfs.
 - **Extraction** uses `--strip-components=1` for proot-distro tars (their top
-  directory is the distro name) and `0` for the Alpine minirootfs. Extraction
-  goes to `roots/.<name>.extract.<pid>` and is moved into place only on success.
+  directory is the distro name) and `0` for the Alpine minirootfs. It runs as
+  the current user (never `sudo`) and excludes `dev/*` when non-root, because
+  the guest binds `/dev`; extraction goes to `roots/.<name>.extract.XXXXXX`
+  and is moved into place only on success. The root directory is left
+  owner-writable after provisioning so suites can create their shared work
+  directories.
 - **Existing but invalid** root: the script refuses unless `--force`; `--force`
   renames the old tree to `roots/<name>.old.<epoch>` and extracts fresh.
 - **`--check` exit code** is 1 when a core root (Debian/Ubuntu/Alpine) is

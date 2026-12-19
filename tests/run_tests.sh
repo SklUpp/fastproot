@@ -55,12 +55,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if alpine_ready; then
-  echo "[0/10] Doctor preflight (Alpine)"
+  echo "[0/11] Doctor preflight (Alpine)"
   "$FP" --doctor -r "$ALPINE_ROOTFS" >/dev/null
   FP="$FP" FP_ROOTFS_DIR="$ENVROOT" "$ROOT_DIR/scripts/fp-rootfs" run alpine /bin/true
 fi
 
-echo "[1/10] Static no-libc ELF test (getcwd, openat, execve chain)"
+echo "[1/11] Static no-libc ELF test (getcwd, openat, execve chain)"
 mkdir -p "$TD/sroot/work" "$TD/sroot/tmp" "$TD/sroot/proc" "$TD/sroot/dev"
 cat > "$TD/static.c" << 'EOF'
 #include <stdint.h>
@@ -97,7 +97,7 @@ out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/static_bin)
 expected=$(printf 'STATIC_CWD=/work\nSTATIC_READ_OK')
 [ "$out" = "$expected" ] || { printf "static_bin mismatch:\n%s\n" "$out" >&2; exit 1; }
 
-echo "[2/10] Blocked syscalls fail closed (io_uring/handle/mount/ns/fanotify)"
+echo "[2/11] Blocked syscalls fail closed (io_uring/handle/mount/ns/fanotify)"
 cat > "$TD/blocked.c" << 'EOF'
 static inline long sc(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
@@ -123,7 +123,7 @@ clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/blocked.
 "$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
 "$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
 
-echo "[3/10] CLI flags, change-id credentials, relative PATH exec"
+echo "[3/11] CLI flags, change-id credentials, relative PATH exec"
 check_rc2() {
   set +e
   "$@" >/dev/null 2>&1
@@ -230,7 +230,7 @@ lp=$(grep '^LD_PRELOAD=' <<<"$out" || true)
 [ -z "$lp" ] || [ "$lp" = "LD_PRELOAD=/.fp/libfp_preload.so" ] \
   || { echo "distro clean-env leaked host LD_PRELOAD: $lp" >&2; exit 1; }
 
-echo "[4/10] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
+echo "[4/11] Unix socket accept4/recvmsg (guest addr, SCM_RIGHTS, >108B host path)"
 cat > "$TD/unixsock.c" << 'EOF'
 #define _GNU_SOURCE
 #include <sys/socket.h>
@@ -336,7 +336,7 @@ mkdir -p "$LONGDIR" "$SHORTDIR"
 "$FP" -r "$TD/sroot" "${BINDS[@]}" \
   -b "$LONGDIR:/tmp" -b "$SHORTDIR:/short" -w /work /work/unixsock
 
-echo "[5/10] Alpine (musl + busybox) built-in commands test"
+echo "[5/11] Alpine (musl + busybox) built-in commands test"
 if [ ! -e "$ALPINE_ROOTFS" ]; then
   echo "SKIP: Alpine rootfs not present at $ALPINE_ROOTFS (run tests/envs/prepare_envs.sh)"
 elif ! alpine_ready; then
@@ -357,7 +357,7 @@ else
     '
 fi
 
-echo "[6/10] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
+echo "[6/11] Debian Trixie (glibc) built-in linux env & coreutils + find benchmark"
 if [ ! -e "$DEB_ROOTFS" ]; then
   echo "SKIP: Debian rootfs not present at $DEB_ROOTFS (run tests/envs/prepare_envs.sh)"
 elif ! debian_ready; then
@@ -408,7 +408,7 @@ else
   echo "find /usr fastproot: ms=$(( (t1 - t0) / 1000000 )) entries=$n_fp"
 fi
 
-echo "[7/10] External dev tools (node/npm & cargo --version) inside fastproot"
+echo "[7/11] External dev tools (node/npm & cargo --version) inside fastproot"
 mkdir -p "$TD/devroot/tmp" "$TD/devroot/work" "$TD/devroot/dev" "$TD/devroot/proc" "$TD/devroot/system" "$TD/devroot/apex" "$TD/devroot/data/data/com.termux/files/usr"
 if [ -x "$PREFIX/bin/node" ]; then
   "$FP" -r "$TD/devroot" "${BINDS[@]}" -b "$PREFIX/tmp:/tmp" -w /work \
@@ -423,7 +423,7 @@ else
   echo "SKIP: cargo not present at $PREFIX/bin/cargo"
 fi
 
-echo "[8/10] Two-path syscalls, link2symlink nlink and audit socket emulation"
+echo "[8/11] Two-path syscalls, link2symlink nlink and audit socket emulation"
 cat > "$TD/twopath.c" << 'EOF'
 static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr;
@@ -508,16 +508,21 @@ clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/audit.c"
 out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/audit_sock)
 [ "$out" = "AUDIT_SOCK_EPROTONOSUPPORT" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
 
-echo "[8b/10] Compatibility: ftruncate RO, removed cwd, openat2 scope, memfd execveat"
+echo "[8b/11] Compatibility: ftruncate RO, removed cwd, openat2 scope, memfd execveat"
 out=$(bash "$ROOT_DIR/tests/compat_matrix.sh" "$FP") || { echo "compat_matrix failed: $out" >&2; exit 1; }
 [ "$out" = "COMPAT_MATRIX_OK" ] || { echo "compat_matrix got '$out'" >&2; exit 1; }
 
-echo "[9/10] Runtime syscall feature table matches native probe"
+echo "[9/11] Runtime syscall feature table matches native probe"
 rc=0
 bash "$ROOT_DIR/tests/features_test.sh" || rc=$?
 [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
 
-echo "[10/10] Guest syscall coverage (unclassified nr fails; skip without root/strace)"
+echo "[10/11] Runtime ENOSYS fallbacks (openat2/renameat2/statx/access/chmod/close_range)"
+rc=0
+bash "$ROOT_DIR/tests/fallback_runtime.sh" || rc=$?
+[ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
+
+echo "[11/11] Guest syscall coverage (unclassified nr fails; skip without root/strace)"
 rc=0
 bash "$ROOT_DIR/tests/syscall_coverage.sh" || rc=$?
 [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
