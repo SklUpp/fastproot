@@ -165,6 +165,49 @@ static void t_proc_escape(void)
     ENDCASE();
 }
 
+static void t_magiclink_flags(void)
+{
+    CASE("magiclink-flags");
+    char host[FP_PATH_MAX], guest[FP_PATH_MAX];
+    int special = FP_SPECIAL_NONE;
+    preset();
+    EXPECT(fp_path_has_magiclink(NULL) == 0);
+    EXPECT(fp_path_has_magiclink("/etc/passwd") == 0);
+    EXPECT(fp_path_has_magiclink("/proc") == 0);
+    EXPECT(fp_path_has_magiclink("/proc/self") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/self/status") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/thread-self/cwd") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/fd/3") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/task/123/fd/3") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/root") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/cwd/x") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/exe") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/mem") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/map_files") == 1);
+    EXPECT(fp_path_has_magiclink("/proc/123/fdinfo/3") == 0);
+    EXPECT(fp_path_has_magiclink("/proc/123/status") == 0);
+    EXPECT(fp_path_has_magiclink("/proc/123/task/foo/fd/3") == 0);
+    EXPECT(fp_path_has_magiclink("/proc/123/fd/") == 0);
+    EXPECT(fp_path_has_magiclink("/proc/abc/fd/3") == 0);
+    EXPECT(fp_path_has_magiclink("/dev/fd/3") == 1);
+    EXPECT(fp_path_has_magiclink("/dev/fd") == 0);
+
+    EXPECT(fp_translate_path_scoped_ex(
+               FP_AT_FDCWD, "/proc/self/fd/3", 0, host, guest, &special,
+               FP_XLATE_NO_MAGICLINKS | FP_XLATE_FD_REOPEN, ts, NULL) == -FP_ELOOP);
+    EXPECT(fp_translate_path_scoped_ex(
+               FP_AT_FDCWD, "/proc/self/status", 0, host, guest, &special,
+               FP_XLATE_NO_SYMLINKS, ts, NULL) == -FP_ELOOP);
+    EXPECT(fp_translate_path_scoped_ex(
+               FP_AT_FDCWD, "/proclink", 1, host, guest, &special,
+               FP_XLATE_NO_MAGICLINKS, ts, NULL) == -FP_ELOOP);
+    EXPECT(fp_translate_path_scoped_ex(
+               FP_AT_FDCWD, "/l", 0, host, guest, &special,
+               FP_XLATE_NO_SYMLINKS, ts, NULL) == -FP_ELOOP);
+    postset();
+    ENDCASE();
+}
+
 static void t_guest_to_host(void)
 {
     CASE("guest-to-host");
@@ -759,6 +802,7 @@ int main(void)
     t_compact();
     t_prefix_pop_pid();
     t_proc_escape();
+    t_magiclink_flags();
     t_guest_to_host();
     t_detranslate();
     t_vroot();

@@ -146,35 +146,25 @@ fetch_archive() { # <name> -> path (downloading into CACHE when absent)
 extract_root() { # <name> <archive>
     local name=$1 src=$2 dest="$ENVROOT/$1" strip tmp
     strip=$(strip_for "$name")
-    tmp="$ENVROOT/.$name.extract.$$"
-    rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+    mkdir -p "$ENVROOT" || return 1
+    tmp=$(mktemp -d "$ENVROOT/.$name.extract.XXXXXX") || return 1
     printf 'extract %s (strip=%s)\n' "$src" "$strip" >&2
-    local tar_cmd=(tar) fell_back=0
-    if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-        tar_cmd=(sudo tar)
+    # Extract as the current user: a root-owned tree (from sudo tar) can leave
+    # the runner unable to create fixture files such as /work.  Non-root
+    # extraction cannot mknod dev/*, and the guest binds /dev anyway.
+    local tar_args=(-x --strip-components="$strip" -C "$tmp")
+    if [ "$(id -u)" != 0 ]; then
+        tar_args+=(--exclude='dev/*' --exclude='*/dev/*')
     fi
     case $src in
-        *.tar.xz) "${tar_cmd[@]}" -xJf "$src" --strip-components="$strip" -C "$tmp" ;;
-        *.tar.gz|*.tgz) "${tar_cmd[@]}" -xzf "$src" --strip-components="$strip" -C "$tmp" ;;
+        *.tar.xz) tar "${tar_args[@]}" -Jf "$src" ;;
+        *.tar.gz|*.tgz) tar "${tar_args[@]}" -zf "$src" ;;
         *) echo "unknown archive type: $src" >&2; rm -rf "$tmp"; return 1 ;;
-    esac
-    if [ $? -ne 0 ]; then
-        # Non-root hosts cannot mknod dev/*; the guest binds /dev anyway.
-        rm -rf "$tmp"; mkdir -p "$tmp" || return 1
-        case $src in
-            *.tar.xz) tar -xJf "$src" --strip-components="$strip" -C "$tmp" --exclude='dev/*' ;;
-            *.tar.gz|*.tgz) tar -xzf "$src" --strip-components="$strip" -C "$tmp" --exclude='dev/*' ;;
-        esac || { rm -rf "$tmp"; return 1; }
-        mkdir -p "$tmp/dev" || { rm -rf "$tmp"; return 1; }
-        fell_back=1
-    fi
-    if [ "$fell_back" = 0 ] && [ "${tar_cmd[0]}" = sudo ]; then
-        sudo chown -R "$(id -u):$(id -g)" "$tmp" || true
-    fi
-    # Some proot-distro archives carry 0500 root-owned directories.  The
-    # runtime fakes uid 0 but host DAC still applies, so package managers
-    # could not create files under /usr.  Give the extracting owner write
-    # access while preserving executable bits.
+    esac || { rm -rf "$tmp"; return 1; }
+    mkdir -p "$tmp/dev" || { rm -rf "$tmp"; return 1; }
+    # Some proot-distro archives carry 0500 directories.  The runtime fakes
+    # uid 0 but host DAC still applies, so give the owner write access while
+    # preserving executable bits.
     chmod -R u+rwX "$tmp" 2>/dev/null || true
 
     if [ -e "$dest" ] || [ -L "$dest" ]; then

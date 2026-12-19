@@ -137,6 +137,7 @@ static const struct FNode fnodes[] = {
     {"/r/bin/prog", 'f', 0}, {"/r/.fp.l2s.9", 'f', 0},
     {"/r/l", 'l', "t"}, {"/r/abs", 'l', "/b"},
     {"/r/loop", 'l', "loop"}, {"/r/sh", 'l', "/.fp.l2s.9"},
+    {"/r/proclink", 'l', "/proc/self/fd/0"},
 };
 static const struct FNode *find_node(const char *p)
 {
