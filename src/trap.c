@@ -3091,6 +3091,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         FpScratch *vs = is_vfork ? fp_scratch_acquire() : NULL;
         int alt_ok = is_vfork && vs && uc &&
                      uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
+        if (is_vfork) {
+            char dbg[96];
+            fp_snprintf(dbg, sizeof(dbg), "FPDBG clone mt=%d cs=%d alt=%d fl=%d\n",
+                        mt, a1 != 0, alt_ok, (int)cflags);
+            (void)fp_sc3(FP_NR_write, 2, (long)dbg, fp_strlen(dbg));
+        }
         /* A vfork child resumes on the caller's stack, below the frozen
          * parent's frame. That is only safe when the parent's kernel frame
          * sits on an alternate stack big enough for our handler; without one
