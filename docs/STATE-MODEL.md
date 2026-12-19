@@ -505,8 +505,13 @@ SIGSEGV/SIGCHLD facts (verified by grep over `src/` and `include/`):
   SIGHUP/SIGWINCH forwarding and SIGTTIN/SIGTTOU ignore, then resets them in its child
   before exec (`src/fastproot.c:659-688`).
 - `rt_sigaction` for every signal except SIGSYS is passed to the kernel unchanged,
-  except that the SIGSYS bit is stripped from the mask (`src/trap.c:1348-1366`);
-  `rt_sigprocmask` does the same (`src/trap.c:1337-1346`).
+  except that the SIGSYS bit is stripped from the mask (`src/trap.c`);
+  `rt_sigprocmask` strips SIGSYS before applying a guest mask. While the guest has
+  not installed its own seccomp filter, the mask is read/written with
+  `process_vm_*` so the kernel never observes the guest SIGSYS bit; after a guest
+  `seccomp(SECCOMP_SET_MODE_FILTER)` the fallback applies the mask once and
+  immediately unblocks SIGSYS (the guest cannot observe the bit, but this avoids
+  assuming the guest filter permits `process_vm_*`).
 - The loader never reaps guest children; only the launcher reaps its direct child
   (`src/fastproot.c:814-816`). Guest forked/vforked children are ordinary kernel
   children, so guest SIGCHLD semantics are native.
@@ -619,7 +624,7 @@ diagnostic and no distinction from a real allocation failure.
 
 **H12. SIGSYS integrity depends on the guest not using the raw gate entry.**
 `rt_sigprocmask`/`rt_sigaction` virtualization strips the SIGSYS bit
-(`src/trap.c:1337-1366`) so the guest cannot block or replace the interception
+(`guest_rt_sigprocmask`, `rt_sigaction` dispatch) so the guest cannot block or replace the interception
 mechanism. Calling the gate's offset-64 dispatch slot is safe in that respect: it
 reaches `dispatch_syscall`, which performs the stripping. But the gate page's raw
 offset-0 entry (`mov x8,x6; svc #0; ret`, `src/loader_entry.S:27-29`) executes any

@@ -60,6 +60,10 @@ static struct fp_k_sigaction g_guest_sigsys_act;
 /* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
  * 32-bit owner tid.  The owner is published atomically with the held bit. */
 static volatile uint64_t g_sigact_word = 0;
+/* Set when the guest installs its own seccomp filter (seccomp() op 1).  Trap
+ * helpers use process_vm_* only when this is clear, since guest filters may
+ * block process_vm_* (or any other syscall we would otherwise consume). */
+static volatile uint32_t g_guest_seccomp = 0;
 /* The handler runs asynchronously and only needs the guest function pointer.
  * Publish it separately with an atomic store so a concurrent guest
  * rt_sigaction() cannot tear or race the unlocked handler read. */
@@ -2611,6 +2615,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             return -FP_EINVAL;
         return fp_sc5(nr, a0, a1, a2, a3, a4);
 
+    case FP_NR_seccomp:
+        /* SECCOMP_SET_MODE_FILTER = 1; mark conservatively before native
+         * installation so concurrent trap handlers never race the filter. */
+        if (a0 == 1)
+            __atomic_store_n(&g_guest_seccomp, 1U, __ATOMIC_RELEASE);
+        return fp_sc3(nr, a0, a1, a2);
+
     case FP_NR_uname: {
         long r = fp_sc1(FP_NR_uname, a0);
         if (r == 0 && g_cfg->compat_uname && a0) {
@@ -4025,20 +4036,52 @@ static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
  * This preserves native error ordering (EFAULT before EINVAL, invalid how
  * ignored for a pure query) and leaves exactly the guest-requested mask in
  * place, minus SIGSYS, without an old-mask restore window. */
-static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
+static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
+                                           uint64_t *newmask);
+
+static long guest_rt_sigprocmask_safe(int how, long setp, long oldp,
+                                       uint64_t *newmask) {
+    const uint64_t sigsys_bit = 1ULL << (FP_SIGSYS - 1);
+    uint64_t nv = 0;
+    long cr = copy_from_guest(&nv, (const void *)setp, 8);
+    if (cr == -FP_EFAULT) return -FP_EFAULT;
+    if (cr != 0)
+        return guest_rt_sigprocmask_fallback(how, setp, oldp, newmask);
+    if (how != FP_SIG_BLOCK && how != FP_SIG_UNBLOCK && how != FP_SIG_SETMASK)
+        return -FP_EINVAL;
+    uint64_t clean = nv & ~sigsys_bit;
+    uint64_t oldm = 0;
+    long r = fp_sc4(FP_NR_rt_sigprocmask, how, (long)&clean, (long)&oldm, 8);
+    if (r < 0) return r;
+    uint64_t cur = 0;
+    long q = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&cur, 8);
+    if (q < 0) return q;
+    if (newmask) *newmask = cur & ~sigsys_bit;
+    if (oldp && copy_to_guest((void *)oldp, &oldm, 8) != 0)
+        return -FP_EFAULT;
+    return 0;
+}
+
+static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
+                                           uint64_t *newmask) {
     const uint64_t sigsys_bit = 1ULL << (FP_SIGSYS - 1);
     if (!setp)
         return fp_sc4(FP_NR_rt_sigprocmask, how, 0L, oldp, 8);
     long r = fp_sc4(FP_NR_rt_sigprocmask, how, setp, oldp, 8);
-    /* Clear runtime-owned SIGSYS immediately (guest SETMASK/BLOCK may have
-     * included the bit), then mirror the real mask for sigreturn. */
-    uint64_t sigsys_only = sigsys_bit;
     uint64_t cur = 0;
+    uint64_t sigsys_only = sigsys_bit;
     (void)fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_UNBLOCK, (long)&sigsys_only, 0L, 8);
     long q = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&cur, 8);
     if (q < 0) return r < 0 ? r : q;
     if (newmask) *newmask = cur & ~sigsys_bit;
     return r;
+}
+
+static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
+    if (!setp) return fp_sc4(FP_NR_rt_sigprocmask, how, 0L, oldp, 8);
+    if (__atomic_load_n(&g_guest_seccomp, __ATOMIC_ACQUIRE) == 0)
+        return guest_rt_sigprocmask_safe(how, setp, oldp, newmask);
+    return guest_rt_sigprocmask_fallback(how, setp, oldp, newmask);
 }
 
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {

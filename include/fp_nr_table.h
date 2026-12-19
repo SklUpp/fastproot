@@ -214,6 +214,9 @@ typedef struct {
     X(FP_NR_listmount, "listmount",                                          \
       FP_TIER_BPF_TRACED | FP_TIER_ENOSYS | FP_TIER_FEATURE_PROBE,        \
       "listmount")                                                           \
+    /* Seccomp filter installation: allowed, but observed so trap helpers can
+     * pick process_vm_* only when the guest has not installed its own filter. */ \
+    X(FP_NR_seccomp, "seccomp", FP_TIER_BPF_TRACED, 0)                       \
     /* Conditional traps: only present when the matching feature is on. */   \
     X(FP_NR_uname, "uname",                                                  \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_UNAME, 0)           \

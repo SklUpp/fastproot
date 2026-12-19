@@ -80,7 +80,7 @@ static void t_unique(void)
             if (table[i].nr == table[j].nr) dup++;
     }
     EXPECT(dup == 0);
-    EXPECT(TABLE_N == 123);
+    EXPECT(TABLE_N == 124);
     ENDCASE();
 }
 
@@ -127,7 +127,7 @@ static void t_traced(void)
         FP_NR_setns, FP_NR_fanotify_mark, FP_NR_landlock_create_ruleset,
         FP_NR_landlock_add_rule, FP_NR_landlock_restrict_self,
         FP_NR_memfd_secret, FP_NR_map_shadow_stack, FP_NR_statmount,
-        FP_NR_listmount, FP_NR_uname, FP_NR_fstat, FP_NR_fchown,
+        FP_NR_listmount, FP_NR_seccomp, FP_NR_uname, FP_NR_fstat, FP_NR_fchown,
         FP_NR_getuid, FP_NR_geteuid, FP_NR_getgid, FP_NR_getegid,
         FP_NR_getresuid, FP_NR_getresgid, FP_NR_getgroups, FP_NR_setuid,
         FP_NR_setgid, FP_NR_setreuid, FP_NR_setregid, FP_NR_setresuid,
@@ -158,7 +158,7 @@ static void t_traced(void)
         FP_NR_setns, FP_NR_fanotify_mark, FP_NR_landlock_create_ruleset,
         FP_NR_landlock_add_rule, FP_NR_landlock_restrict_self,
         FP_NR_memfd_secret, FP_NR_map_shadow_stack, FP_NR_statmount,
-        FP_NR_listmount,
+        FP_NR_listmount, FP_NR_seccomp,
     };
     int emitted = 0;
     for (size_t i = 0; i < TABLE_N; i++) {
@@ -168,10 +168,10 @@ static void t_traced(void)
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0) == 86);
-    EXPECT(count_traced(1, 0) == 87);
-    EXPECT(count_traced(0, 1) == 104);
-    EXPECT(count_traced(1, 1) == 105);
+    EXPECT(count_traced(0, 0) == 87);
+    EXPECT(count_traced(1, 0) == 88);
+    EXPECT(count_traced(0, 1) == 105);
+    EXPECT(count_traced(1, 1) == 106);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
     ENDCASE();

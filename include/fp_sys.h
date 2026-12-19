@@ -157,6 +157,7 @@
 #define FP_NR_futex             98
 #define FP_NR_process_vm_readv  270
 #define FP_NR_process_vm_writev 271
+#define FP_NR_seccomp           277
 #define FP_NR_memfd_create      279
 #define FP_NR_pidfd_open        434
 #define FP_NR_futex_waitv       449

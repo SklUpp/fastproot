@@ -80,7 +80,12 @@ typedef unsigned char u8;
 #define SYS_linkat 37
 #define SYS_renameat 38
 #define SYS_getpid 172
+#define SYS_kill 129
+#define SYS_rt_sigaction 134
 #define SYS_exit_group 94
+#define SIGUSR1 10
+#define SIGSYS 31
+#define SA_RESTORER 0x04000000UL
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_EMPTY_PATH 0x1000
@@ -104,6 +109,21 @@ static inline long sc(long nr, long a0, long a1, long a2, long a3, long a4) {
                      : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
                      : "memory", "cc");
     return x0;
+}
+
+struct k_sa {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    u64 mask;
+};
+static volatile long sig_hit;
+static void usr1_handler(int sig) {
+    (void)sig;
+    if (sc(SYS_rt_sigprocmask, 0, 0, 0, 8, 0) == 0) sig_hit = 1;
+}
+__attribute__((naked)) static void sig_restorer(void) {
+    __asm__ volatile("mov x8, #139\n\tsvc #0\n\tret\n");
 }
 
 static char out[16384];
@@ -421,6 +441,23 @@ void start_c(long argc, char **argv) {
     if (ror >= 0) sc(SYS_close, ror, 0, 0, 0, 0);
     kv("fd_reopen_denied", sc(SYS_openat, AT_FDCWD, (long)rolink, O_WRONLY | O_TRUNC, 0, 0));
 
+    /* A pending SIGUSR1 must run its handler with SIGSYS still unblocked when
+     * SETMASK asks for a mask containing SIGSYS.  If the runtime briefly
+     * installs the guest SIGSYS bit before stripping it, the handler's gated
+     * syscall dies with SIGSYS. */
+    sig_hit = 0;
+    struct k_sa sa = { (void *)usr1_handler, SA_RESTORER,
+                       (void *)sig_restorer, 0 };
+    long ra = sc(SYS_rt_sigaction, SIGUSR1, (long)&sa, 0, 8, 0);
+    u64 blk_usr = 1ULL << (SIGUSR1 - 1), saved_mask = 0;
+    u64 set_sys = 1ULL << (SIGSYS - 1);
+    long rb = sc(SYS_rt_sigprocmask, 0, (long)&blk_usr, (long)&saved_mask, 8, 0);
+    long rk = sc(SYS_kill, sc(SYS_getpid, 0, 0, 0, 0, 0), SIGUSR1, 0, 0, 0);
+    long rs = sc(SYS_rt_sigprocmask, 2, (long)&set_sys, 0, 8, 0);
+    long rr = sc(SYS_rt_sigprocmask, 2, (long)&saved_mask, 0, 8, 0);
+    kv("sigwin", (ra == 0 && rb == 0 && rk == 0 && rs == 0 && rr == 0 &&
+                  sig_hit == 1) ? 1 : 0);
+
     sc(SYS_write, 1, (long)out, outn, 0, 0);
     sc(SYS_exit_group, 0, 0, 0, 0, 0);
     for (;;) {}
@@ -497,6 +534,7 @@ add_case bind-inside     "bind contents readable; /mnt/../work clamps"
 add_case fault-getdents  "getdents64 synthetic pass returns EFAULT on a bad buffer"
 add_case fault-sigmask   "rt_sigprocmask bad pointers return EFAULT without blocking SIGSYS"
 add_case fd-reopen       "external fd magic link cannot be promoted to write"
+add_case signal-window   "pending signal handler never observes SIGSYS blocked by SETMASK"
 add_case host-canary     "host canaries untouched after every run"
 
 # --- run matrix ------------------------------------------------------------
@@ -674,6 +712,7 @@ for R in "${ROOTS[@]}"; do
     need fault-sigmask sigprocmask_badbuf 1
     needpos fd-reopen fd_reopen_read
     need fd-reopen fd_reopen_denied -13
+    need signal-window sigwin 1
     [ "$(cat "$OUTSIDE/rofile" 2>/dev/null)" = "ROFILE" ] ||
         bad fd-reopen "$RUNLABEL outside/rofile was modified"
 
