@@ -468,7 +468,7 @@ int fp_proc_escape_subpath(const char *p) {
     if (fp_strcmp(what, "root") == 0 || fp_strncmp(what, "root/", 5) == 0 ||
         fp_strcmp(what, "cwd") == 0 || fp_strncmp(what, "cwd/", 4) == 0 ||
         fp_strcmp(what, "exe") == 0 || fp_strncmp(what, "exe/", 4) == 0 ||
-        fp_strcmp(what, "fd") == 0 || fp_strncmp(what, "fd/", 3) == 0 ||
+        fp_strncmp(what, "fd/", 3) == 0 ||
         fp_strcmp(what, "mem") == 0 || fp_strncmp(what, "mem/", 4) == 0 ||
         fp_strcmp(what, "map_files") == 0 || fp_strncmp(what, "map_files/", 10) == 0)
         return 1;
@@ -1399,8 +1399,25 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         /* Same compat mapping the dirfd argument uses,
                          * so both spellings of one descriptor agree. */
                         if (!fp_compat_guest_for_host(s->scratch2, cur_guest,
-                                                      FP_PATH_MAX))
+                                                      FP_PATH_MAX)) {
+                            /* Reopening an inherited host descriptor (stdin,
+                             * pipes, sockets, memfds) is not a path escape:
+                             * the guest already owns the fd.  Only allow the
+                             * final non-directory object; a directory fd must
+                             * stay unresolvable so it cannot anchor a host
+                             * path walk. */
+                            struct fp_stat fst;
+                            if (is_final && !trailing_slash &&
+                                fp_sc2(FP_NR_fstat, fdnum, (long)&fst) == 0 &&
+                                !FP_S_ISDIR(fst.st_mode)) {
+                                fp_snprintf(cur_host, FP_PATH_MAX,
+                                            "/proc/self/fd/%ld", fdnum);
+                                fp_strcpy(host_out, cur_host);
+                                if (guest_out) fp_strcpy(guest_out, cur_guest);
+                                return 0;
+                            }
                             return -FP_EACCES;
+                        }
                     }
                     continue;
                 }

@@ -1314,9 +1314,10 @@ out=$("$FP" -0 -L -r "$TD/root" "${BINDS[@]}" -w /work /work/rust_edges)
 pass "l2s O_NOFOLLOW + renameat2(RENAME_NOREPLACE) + fcntl(F_DUPFD) + MT fork+setsid+execve"
 
 echo HOST > "$HOME/.fp_host_marker"
+printf 'HOSTSTDIN\n' > "$TD/host_stdin"
 mkdir -p "$TD/apktmp"
 printf x > "$TD/root/work/bmark"
-out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -b "$TD/root/work:/virt/b" -w /work /work/rust_edges procself 3<"$HOME")
+out=$(FP_TMP_DIR="$TD/apktmp" "$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -b "$TD/root/work:/virt/b" -w /work /work/rust_edges procself 3<"$HOME" <"$TD/host_stdin")
 rm -f "$HOME/.fp_host_marker"
 case "$out" in PROCSELF_OK*) ;; *) fail "zero-bind /proc/self check got: $out (rc=$?)" ;; esac
 out=$("$FP" -0 -r "$TD/root" "${ZEROBINDS[@]}" -w /work /work/rust_edges dirents)
