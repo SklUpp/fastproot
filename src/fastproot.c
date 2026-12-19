@@ -1265,7 +1265,7 @@ static void usage(FILE *out) {
         "\nCore:\n"
         "  -r, --rootfs=PATH          Guest rootfs directory (default /)\n"
         "  -b, --bind=HOST[:GUEST[:ro]]  Bind host path into guest (ro = EROFS)\n"
-        "  -w, --pwd=PATH             Initial guest working directory (default /)\n"
+        "  -w, --pwd=PATH, --cwd=PATH Initial guest working directory (default /)\n"
         "  -0, --root-id              Emulate uid/gid 0\n"
         "  -i, --change-id=UID[:GID]  Emulate uid/gid (gid defaults to uid)\n"
         "  -k, --kernel-release=REL   Emulate uname -r\n"
@@ -1427,7 +1427,8 @@ int main(int argc, char **argv) {
             normalize_path(val, cfg.rootfs, sizeof(cfg.rootfs));
             cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
             have_rootfs = 1;
-        } else if (strcmp(arg, "-w") == 0 || strncmp(arg, "--pwd=", 6) == 0) {
+        } else if (strcmp(arg, "-w") == 0 || strncmp(arg, "--pwd=", 6) == 0 ||
+                   strncmp(arg, "--cwd=", 6) == 0) {
             const char *val = (arg[1] == 'w') ? (++i < argc ? argv[i] : NULL) : arg + 6;
             if (!val) { usage(stderr); return 2; }
             normalize_guest_path(val, init_cwd, sizeof(init_cwd));
@@ -1957,6 +1958,9 @@ int main(int argc, char **argv) {
         sigaction(SIGWINCH, &sa_dfl, NULL);
         sigaction(SIGTTOU, &sa_dfl, NULL);
         sigaction(SIGTTIN, &sa_dfl, NULL);
+        /* The launcher may be started by a runner/pipeline that inherited
+         * SIG_IGN for SIGPIPE; guests expect the normal default disposition. */
+        sigaction(SIGPIPE, &sa_dfl, NULL);
         (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         /* __FP_PROBE is launcher-internal: a value inherited from the caller

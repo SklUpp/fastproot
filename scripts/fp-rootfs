@@ -17,6 +17,7 @@ die() { printf 'fp-rootfs: %s\n' "$*" >&2; exit 1; }
 INSTALL_TMP=''
 INSTALL_DL=''
 RESTORE_TMP=''
+BACKUP_TMP=''
 make_tree_removable() { # <dir>: make private staging dirs traversable/writable for cleanup
     local dir=$1 entry
     chmod u+rwx -- "$dir" 2>/dev/null || :
@@ -77,6 +78,12 @@ cleanup_restore() {
         remove_tree "$RESTORE_TMP" || :
     fi
     RESTORE_TMP=''
+}
+cleanup_backup() {
+    if [ -n "$BACKUP_TMP" ]; then
+        rm -f -- "$BACKUP_TMP" || :
+    fi
+    BACKUP_TMP=''
 }
 MOVED_PATH=''
 # GNU mv (and compatible implementations) -T makes the destination exact,
@@ -164,16 +171,16 @@ acquire_mutation_lock() { # <name>: reentrant for reset's nested remove/install
                     *)
                         if ! kill -0 "$owner" 2>/dev/null; then
                             check=$(cat "$lock/pid" 2>/dev/null || :)
-                            if [ "$check" = "$owner" ]; then
-                                rm -rf -- "$lock"
+                            if [ "$check" = "$owner" ] && reclaim_lock_dir "$lock"; then
                                 continue
                             fi
                         fi
                         ;;
                 esac
             elif [ $((now - start)) -ge 2 ]; then
-                rm -rf -- "$lock"
-                continue
+                if [ ! -f "$lock/pid" ] && reclaim_lock_dir "$lock"; then
+                    continue
+                fi
             fi
         fi
         [ "$now" -lt "$deadline" ] ||
@@ -183,16 +190,27 @@ acquire_mutation_lock() { # <name>: reentrant for reset's nested remove/install
     LOCK_NAME=$name
     LOCK_DIR=$lock
     if ! printf '%s\n' "$$" > "$lock/pid" 2>/dev/null; then
-        rm -rf -- "$lock"
+        if [ ! -f "$lock/pid" ]; then
+            rmdir -- "$lock" 2>/dev/null || :
+        fi
         LOCK_NAME=''
         LOCK_DIR=''
         die "cannot initialize mutation lock: $lock"
     fi
     LOCK_HELD=1
 }
+reclaim_lock_dir() { # <lock>: atomically quarantine a stale lock before removal
+    local lock=$1 trash="$1.reclaim.$$.$RANDOM"
+    if mv -T -- "$lock" "$trash" 2>/dev/null; then
+        rm -rf -- "$trash" || :
+        return 0
+    fi
+    return 1
+}
 cleanup_all() {
     cleanup_install || :
     cleanup_restore || :
+    cleanup_backup || :
     release_mutation_lock || :
 }
 trap cleanup_all EXIT
@@ -488,8 +506,13 @@ cmd_backup() {
     local src; src=$(path_for "$name")
     [ -f "$src/etc/os-release" ] || [ -f "$src/etc/alpine-release" ] || die "not installed: $name"
     [ -n "$file" ] || file="./$name-$(date +%Y%m%d-%H%M%S).tar.gz"
-    tar -C "$src" --exclude='./dev' --exclude='./proc' --exclude='./sys' \
-        -czf "$file" . || die "backup failed"
+    acquire_mutation_lock "$name"
+    case "$file" in
+        *.xz) BACKUP_TMP="${file}.tmp.$$"; tar -C "$src" --exclude='./dev' --exclude='./proc' --exclude='./sys' -cJf "$BACKUP_TMP" . || die "backup failed" ;;
+        *) BACKUP_TMP="${file}.tmp.$$"; tar -C "$src" --exclude='./dev' --exclude='./proc' --exclude='./sys' -czf "$BACKUP_TMP" . || die "backup failed" ;;
+    esac
+    mv -f -- "$BACKUP_TMP" "$file" || die "backup commit failed"
+    BACKUP_TMP=''
     printf '%s\n' "$file"
 }
 cmd_restore() {
@@ -503,7 +526,7 @@ cmd_restore() {
     local tmp
     tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX") || die "cannot create restore temp directory"
     RESTORE_TMP=$tmp
-    (umask 000; tar -xzf "$file" -C "$tmp") || die "restore extract failed"
+    (umask 000; tar -xf "$file" -C "$tmp") || die "restore extract failed"
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] || die "backup is not a rootfs"
     ensure_runtime_dirs "$tmp" || die "cannot prepare rootfs directories"
     if [ -e "$dest" ] || [ -L "$dest" ]; then

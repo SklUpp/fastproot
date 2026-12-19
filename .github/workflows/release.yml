@@ -441,6 +441,11 @@ jobs:
       - name: Build
         run: make clean && make
 
+      - name: Launch ABI and probe JSON contract
+        env:
+          CC: clang
+        run: bash tests/probe_test.sh
+
       - name: fp-rootfs profile tests
         timeout-minutes: 5
         run: bash tests/fp_rootfs.sh

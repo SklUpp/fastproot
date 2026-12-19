@@ -211,7 +211,7 @@ else
         [ -n "$opts" ] || continue
         for opt in $opts; do
             case $opt in
-                --kill-on-exit | --sysvipc | --ashmem-memfd | --shared-tmp | --cwd | --configure)
+                --kill-on-exit | --sysvipc | --ashmem-memfd | --shared-tmp | --configure)
                     continue
                     ;;
             esac

@@ -1088,6 +1088,19 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         vdir_store(fd, emitted, 1, 0, eof_pos);
     }
 
+    /* Synthetic entries are written straight to the guest buffer, so first
+     * fault-check that range through the kernel.  /dev/zero avoids both user
+     * pointer dereferences and process_vm_*, which guest seccomp may block. */
+    if (sz > 0) {
+        size_t probe = sz < 65536 ? sz : 65536;
+        int zfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/dev/zero",
+                              FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        if (zfd < 0) return zfd;
+        long zr = fp_sc3(FP_NR_read, zfd, (long)buf, (long)probe);
+        (void)fp_sc1(FP_NR_close, zfd);
+        if (zr != (long)probe) return zr < 0 ? zr : -FP_EFAULT;
+    }
+
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
     struct { const char *p; size_t n; } seen[FP_MAX_BINDS + FP_DEV_WHITELIST_N + 1];

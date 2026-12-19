@@ -30,7 +30,14 @@ command -v "$CC" >/dev/null 2>&1 || { note "SKIP: no C compiler ($CC)"; exit 77;
 [ -x "$FP" ] || fail "missing $FP (run make first)"
 [ -x "$LOADER" ] || fail "missing $LOADER (run make first)"
 
-TD=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/fp-probe.XXXXXX") || fail "mktemp"
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ]; then
+    TMPBASE=$TMPDIR
+elif [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ] && [ -w "$PREFIX/tmp" ]; then
+    TMPBASE=$PREFIX/tmp
+else
+    TMPBASE=/tmp
+fi
+TD=$(mktemp -d "$TMPBASE/fp-probe.XXXXXX") || fail "mktemp"
 trap 'rm -rf "$TD"' EXIT
 
 ABI=$(sed -n 's/^#define[[:space:]][[:space:]]*FP_LAUNCH_ABI[[:space:]][[:space:]]*\([0-9][0-9]*\)U\{0,1\}.*/\1/p' \

@@ -12,6 +12,7 @@
 #   - -L shadows hidden from listings; guessed-shadow hardlink stays inside
 #   - cross-root rename/link through ".." out of a bind is denied
 #   - -b host:/mnt then ".." out clamps to the guest root
+#   - getdents64 on synthetic-entry pass returns EFAULT for a bad buffer
 # Positive controls (guest /etc/passwd, /work, /mnt, /proc/self/fd re-entry)
 # prove legitimate access still works.
 #
@@ -105,6 +106,7 @@ static inline long sc(long nr, long a0, long a1, long a2, long a3, long a4) {
 }
 
 static char out[16384];
+static char dbuf[16384];
 static int outn;
 static unsigned long stbuf[32];   /* aligned struct stat scratch */
 static void put(const char *s) { while (*s) out[outn++] = *s++; }
@@ -381,6 +383,14 @@ void start_c(long argc, char **argv) {
     kv("bind_inside_ok", has("/mnt/inside", "INSIDE"));
     kv("bind_clamp_ok", has("/mnt/../work/open_ok", "OPEN"));
 
+    /* Drain the real rootfs entries, then pass a NULL buffer as the kernel
+     * enters the synthetic bind-entry pass: it must report EFAULT, not fault. */
+    long rdfd = sc(SYS_openat, AT_FDCWD, (long)"/", O_RDONLY | O_DIRECTORY, 0, 0);
+    long rd1 = rdfd >= 0 ? sc(SYS_getdents64, rdfd, (long)dbuf, sizeof dbuf, 0, 0) : -1;
+    long rdbad = rdfd >= 0 ? sc(SYS_getdents64, rdfd, 0, 4096, 0, 0) : -1;
+    if (rdfd >= 0) sc(SYS_close, rdfd, 0, 0, 0, 0);
+    kv("getdents_badbuf", (rd1 > 0 && rdbad == -14) ? 1 : 0);
+
     sc(SYS_write, 1, (long)out, outn, 0, 0);
     sc(SYS_exit_group, 0, 0, 0, 0, 0);
     for (;;) {}
@@ -454,6 +464,7 @@ add_case cross-escape    "rename/link through .. out of a bind is denied"
 add_case cross-inside    "rename inside a bind still works"
 add_case bind-escape     ".. out of a bind mount clamps to the guest root"
 add_case bind-inside     "bind contents readable; /mnt/../work clamps"
+add_case fault-getdents  "getdents64 synthetic pass returns EFAULT on a bad buffer"
 add_case host-canary     "host canaries untouched after every run"
 
 # --- run matrix ------------------------------------------------------------
@@ -624,6 +635,7 @@ for R in "${ROOTS[@]}"; do
     needpos bind-inside bind_inside
     need bind-inside bind_inside_ok 1
     need bind-inside bind_clamp_ok 1
+    need fault-getdents getdents_badbuf 1
 
     # host canaries: no escape ever touched them
     [ "$(cat "$OUTSIDE/canary" 2>/dev/null)" = CANARY ] ||

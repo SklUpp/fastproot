@@ -326,15 +326,17 @@ static int validate_elf_fd(long fd, FpScratch *s) {
                 ph.p_offset > (uint64_t)fst.st_size ||
                 ph.p_filesz > (uint64_t)fst.st_size - ph.p_offset)
                 return -FP_ENOEXEC;
-            char interp[FP_PATH_MAX];
+            /* These buffers live in FpScratch, not the loader stack: posix_spawn
+             * children may run the loader on a deliberately small stack. */
+            char *interp = s->xhost1;
+            char *ih = s->xguest1;
             if (fp_sc4(FP_NR_pread64, fd, (long)interp, (long)ph.p_filesz,
                        (long)ph.p_offset) != (long)ph.p_filesz)
                 return -FP_ENOEXEC;
             interp[ph.p_filesz] = '\0';
             if (interp[0] == '\0' || fp_strchr(interp, '\0') != interp + ph.p_filesz - 1)
                 return -FP_ENOEXEC;
-            char ih[FP_PATH_MAX], ig[FP_PATH_MAX];
-            int tr = fp_translate_path(FP_AT_FDCWD, interp, 1, ih, ig, NULL, s);
+            int tr = fp_translate_path(FP_AT_FDCWD, interp, 1, ih, NULL, NULL, s);
             if (tr < 0) return tr;
             if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)ih, 1 /* X_OK */) != 0)
                 return -FP_ENOENT;
