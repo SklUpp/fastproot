@@ -201,7 +201,7 @@ than a release CI gate.
 
 ### 5.4 Kernel-version gaps not covered by emulation
 
-- `close_range` (5.9) has an explicit ENOSYS fallback in `src/trap.c` (flags `0` and `CLOSE_RANGE_CLOEXEC`; other flags stay `ENOSYS`).
+- `close_range` (5.9) has an explicit ENOSYS fallback in `src/trap.c` (flags `0` and `CLOSE_RANGE_CLOEXEC`; other flags stay `ENOSYS`), scanning host `/proc/self/fd` and propagating enumeration errors (`EIO`/faults) instead of reporting success.
 - `pidfd_open` (5.3) / `pidfd_getfd` (5.6) are forwarded; older kernels return
   `ENOSYS` naturally and callers handle it.
 - `clone3`/`rseq`/`futex_waitv` fail closed with `ENOSYS`, which is the

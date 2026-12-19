@@ -72,7 +72,7 @@ fastproot-loader (static PIE, -nostdlib, без зависимости от glib
 4. **Async-signal-safe scratch-слоты, `vfork`, `close_range`, динамический `execve` и чистое окружение**:
    - Обработчик `SIGSYS` компилируется с `-mgeneral-regs-only`; трамплин `fp_svc_entry` сохраняет 256 байт GPR/NZCV-фрейма (без SIMD/FP).
    - `fp_loader_main` скрывает внутренние `__FP_*`/`FP_CFG_*` из гостевого `environ`, а `fp_exec_in_process` собирает `argv`/`envp` на стековом пуле `16 KiB` (большие блоки до 1 MiB — через приватный `mmap`, ошибка `-E2BIG` выше лимита, без утечки VMA в `vfork`/`posix_spawn`), сохраняет виртуальный `chroot` (`__FP_ROOT`) и креды (`__FP_IDS`), ре-инжектит конфиг при `execve(..., NULL)` / `env -i` и ограничивает поиск `PATH` только первичным CLI-запуском.
-   - `close_range` сбрасывает `O_PATH` dirfd кэш, очищает `g_dirfd_safe`/`g_vdirs` и эмулируется через хостовый `/proc/self/fd` на ядрах Linux `< 5.9` (`-ENOSYS`).
+   - `close_range` сбрасывает `O_PATH` dirfd кэш, очищает `g_dirfd_safe`/`g_vdirs` и эмулируется через хостовый `/proc/self/fd` на ядрах Linux `< 5.9` (`-ENOSYS`); ошибки `getdents64`/повреждённые записи каталога возвращаются гостю, а не маскируются успехом.
    - Стек гостя строится на реальном ядерном `[stack]` VMA ниже `orig_sp`; эмулируется `brk` (до `256 MiB` с `MADV_DONTNEED` при сжатии), пробрасывается vDSO (`AT_SYSINFO_EHDR`).
 
 ---

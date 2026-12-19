@@ -2598,12 +2598,20 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                               FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
             if (dfd < 0) return -FP_ENOSYS;
             char dbuf[2048];
+            long err = 0;
             for (;;) {
                 long n = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
-                if (n <= 0) break;
+                if (n == -FP_EINTR) continue;
+                if (n < 0) { err = n; break; }
+                if (n == 0) break;
                 long pos = 0;
                 while (pos < n) {
                     struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(dbuf + pos);
+                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                        pos + (long)de->d_reclen > n) {
+                        err = -FP_EIO;
+                        break;
+                    }
                     if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
                         uint64_t fdnum = 0;
                         const char *p = de->d_name;
@@ -2621,9 +2629,10 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                     }
                     pos += de->d_reclen;
                 }
+                if (err) break;
             }
             fp_sc1(FP_NR_close, dfd);
-            return 0;
+            return err;
         }
         return r;
     }

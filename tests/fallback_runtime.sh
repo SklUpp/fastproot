@@ -116,6 +116,13 @@ static struct sock_filter filt[] = {
     { 0x06, 0, 0, SECCOMP_RET_ALLOW },
 };
 
+static struct sock_filter filt_eio[] = {
+    { 0x20, 0, 0, 0 },                    /* A = seccomp_data.nr */
+    { 0x15, 0, 1, 61 },                   /* getdents64 */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 5 },
+    { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+};
+
 static long stat_path(const char *path, unsigned int *mode) {
     char st[256];
     long r = sc6(79, AT_FDCWD, (long)path, (long)st, 0, 0, 0);
@@ -295,6 +302,12 @@ void _start(void) {
         one("close_range_many_left", left);
     }
 
+    /* close_range fallback must propagate /proc/self/fd enumeration errors
+     * instead of reporting success with descriptors still open. */
+    struct sock_fprog egprog = { (u16)(sizeof(filt_eio) / sizeof(filt_eio[0])), filt_eio };
+    if (sc6(277, 1, 0, (long)&egprog, 0, 0, 0) != 0) fail(3);
+    one("close_range_getdents_eio", sc6(436, 0, 96, 0, 0, 0, 0));
+
     sc6(64, 1, (long)out, outn, 0, 0, 0);
     sc6(94, 0, 0, 0, 0, 0, 0);
     for (;;) {}
@@ -363,6 +376,7 @@ want "linkat_fallback_regular=1"
 want "openat2_l2s_nofollow=0"
 want "openat2_l2s_nofollow_read=111"
 want "close_range_reversed=-22"
+want "close_range_getdents_eio=-5"
 want "close_range_many_prepare=0"
 want "close_range_many=0"
 want "close_range_many_left=0"
