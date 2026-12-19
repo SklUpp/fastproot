@@ -1428,7 +1428,14 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                 s->l2s_hit = 1;
 
             if (s->scratch2[0] == '/') {
-                fp_strcpy(cur_guest, vroot);
+                if (scope_used) {
+                    if (flags & FP_XLATE_IN_ROOT)
+                        fp_strcpy(cur_guest, scope_base_guest);
+                    else
+                        return -FP_EXDEV;
+                } else {
+                    fp_strcpy(cur_guest, vroot);
+                }
             } else {
                 pop_component(cur_guest);
             }

@@ -78,6 +78,7 @@ void fp_scratch_release(FpScratch *s);
 /* Path translation (path.c) */
 #define FP_XLATE_NO_SYMLINKS 0x1U
 #define FP_XLATE_NO_XDEV     0x2U
+#define FP_XLATE_IN_ROOT     0x4U
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s);

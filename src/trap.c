@@ -2686,20 +2686,20 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         int is_vfork = ((cflags & (FP_CLONE_VM | FP_CLONE_VFORK)) == (FP_CLONE_VM | FP_CLONE_VFORK)) &&
                        !(cflags & FP_CLONE_THREAD);
         FpScratch *vs = is_vfork ? fp_scratch_acquire() : NULL;
+        int alt_ok = is_vfork && vs && uc &&
+                     uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
         /* A vfork child resumes on the caller's stack, below the frozen
          * parent's frame. That is only safe when the parent's kernel frame
          * sits on an alternate stack big enough for our handler; without one
          * (SS_DISABLE, < 16 KiB, or no scratch slot) the child would clobber
-         * the parent's resume state. Explicit child stacks (glibc
-         * posix_spawn's CLONE_VM|CLONE_VFORK fallback) also cannot be passed
-         * through our C handler unchanged: the kernel switches SP before the
-         * handler epilogue, so the child would unwind with the wrong frame.
-         * fork() is a conforming vfork() implementation, so demote both
-         * cases to a fork-like clone with private mm; the child's requested
-         * child_stack is restored in its copied ucontext (or svc frame)
-         * before returning to guest code. */
-        if ((is_vfork && (!vs || !uc || uc->uc_stack.ss_size < FP_ALTSTACK_FRAME_MIN)) ||
-            (a1 != 0 && !(cflags & FP_CLONE_THREAD))) {
+         * the parent's resume state. Explicit-stack vfork (glibc posix_spawn)
+         * keeps its shared-mm semantics by cloning with a NULL stack and
+         * restoring the requested child SP in the child ucontext before
+         * rt_sigreturn; other explicit-stack clones are demoted to a private-mm
+         * fork-like clone with the same child-SP restoration. */
+        int share_vfork = alt_ok && a1 != 0 && !(cflags & FP_CLONE_THREAD);
+        if ((is_vfork && !alt_ok) ||
+            (a1 != 0 && !(cflags & FP_CLONE_THREAD) && !share_vfork)) {
             cflags &= ~(long)(FP_CLONE_VM | FP_CLONE_VFORK);
             a1 = 0;
             if (vs) fp_scratch_release(vs);
@@ -2710,9 +2710,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         void *saved_sp = NULL;
         size_t saved_size = 0;
         int saved_flags = 0;
+        uint64_t saved_uc_sp = 0;
         if (is_vfork) {
             __atomic_add_fetch(&g_vfork_active, 1U, __ATOMIC_SEQ_CST);
             vfork_snapshot(vs);
+            saved_uc_sp = uc ? uc->sp : 0;
+            if (share_vfork) a1 = 0;
             /* aarch64 rt_sigreturn re-installs uc_stack, so point it at a
              * child-private altstack before the vfork child returns.
              * Otherwise the child's later SIGSYS frames overwrite the
@@ -2731,12 +2734,12 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
         if (r == 0) {
             /* The kernel normally switches an explicit-stack clone child to
-             * child_stack before returning from the syscall.  We demoted that
-             * clone to fork-like, so the child still holds the interrupted
-             * signal context's parent SP; restore the requested child SP in
-             * the child's copied ucontext before rt_sigreturn.  This keeps
-             * libc clone/posix_spawn wrappers (which read fn/arg from the
-             * child stack) working. */
+             * child_stack before returning from the syscall.  In the demoted
+             * and shared-vfork-with-NULL-stack paths, restore the requested
+             * child SP in the child's ucontext before rt_sigreturn.  This
+             * keeps libc clone/posix_spawn wrappers (which read fn/arg from
+             * the child stack) working while preserving CLONE_VM error-field
+             * sharing for explicit-stack vfork. */
             if (uc && child_sp != 0)
                 uc->sp = child_sp;
             if (!is_vfork) {
@@ -2779,6 +2782,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                 uc->uc_stack.ss_sp = saved_sp;
                 uc->uc_stack.ss_flags = saved_flags;
                 uc->uc_stack.ss_size = saved_size;
+                if (uc) uc->sp = saved_uc_sp;
                 vfork_restore(vs);
                 __atomic_sub_fetch(&g_vfork_active, 1U, __ATOMIC_SEQ_CST);
             }
@@ -2904,6 +2908,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         unsigned xflags = 0;
         if (resf & FP_RESOLVE_NO_SYMLINKS) xflags |= FP_XLATE_NO_SYMLINKS;
         if (resf & FP_RESOLVE_NO_XDEV) xflags |= FP_XLATE_NO_XDEV;
+        if (resf & FP_RESOLVE_IN_ROOT) xflags |= FP_XLATE_IN_ROOT;
         int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
         const char *path = upath;
         int target_dfd = (int)a0;
@@ -3859,21 +3864,28 @@ static int dispatch_child_keeps_stack(uint64_t flags, uint64_t child_stack, long
 
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
     (void)resume_pc;
+    uint64_t orig_child_stack = regs[1];
+    uint64_t cflags = regs[0];
+    long r;
     FpScratch *stk = fp_scratch_acquire();
     if (stk) {
         uintptr_t new_sp = ((uintptr_t)(stk->stack_pad + sizeof(stk->stack_pad))) & ~15ULL;
-        long r = fp_dispatch_on_stack((long)regs[8],
-                                      (long)regs[0], (long)regs[1], (long)regs[2],
-                                      (long)regs[3], (long)regs[4], (long)regs[5],
-                                      new_sp);
+        r = fp_dispatch_on_stack((long)regs[8],
+                                 (long)regs[0], (long)regs[1], (long)regs[2],
+                                 (long)regs[3], (long)regs[4], (long)regs[5],
+                                 new_sp);
         if (!((long)regs[8] == FP_NR_clone &&
               dispatch_child_keeps_stack(regs[0], regs[1], r)))
             fp_scratch_release(stk);
-        return r;
+    } else {
+        r = dispatch_syscall((long)regs[8],
+                             (long)regs[0], (long)regs[1], (long)regs[2],
+                             (long)regs[3], (long)regs[4], (long)regs[5], NULL);
     }
-    return dispatch_syscall((long)regs[8],
-                            (long)regs[0], (long)regs[1], (long)regs[2],
-                            (long)regs[3], (long)regs[4], (long)regs[5], NULL);
+    if (r == 0 && (long)regs[8] == FP_NR_clone && orig_child_stack != 0 &&
+        !(cflags & FP_CLONE_THREAD))
+        regs[31] = orig_child_stack;
+    return r;
 }
 
 long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {

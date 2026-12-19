@@ -31,6 +31,7 @@ printf 'data\n' > "$TD/root/work/sub/file"
 printf 'bound\n' > "$TD/bindhost/file"
 printf 'bound-sub\n' > "$TD/bindhost/sub/file"
 ln -s sub/file "$TD/root/work/link"
+ln -s /sub/file "$TD/root/work/abslink"
 
 cat > "$TD/payload.c" <<'EOF'
 static inline long sc(long n, long a, long b, long c) {
@@ -116,6 +117,13 @@ void _start(void) {
     long f3 = sc6(437, d, (long)"sub/file", (long)&ho, sizeof(ho), 0, 0);
     if (f3 < 0) fail(18);
     sc6(57, f3, 0, 0, 0, 0, 0);
+    hb.flags = 0; hb.mode = 0; hb.resolve = 0x08;
+    long abs_b = sc6(437, d, (long)"abslink", (long)&hb, sizeof(hb), 0, 0);
+    if (abs_b >= 0 || abs_b != -18) { if (abs_b >= 0) sc6(57, abs_b, 0, 0, 0, 0, 0); fail(36); }
+    hi.flags = 0; hi.mode = 0; hi.resolve = 0x10;
+    long abs_i = sc6(437, d, (long)"abslink", (long)&hi, sizeof(hi), 0, 0);
+    if (abs_i < 0) fail(37);
+    sc6(57, abs_i, 0, 0, 0, 0, 0);
     /* synthesized /proc/self/status and guest-path /proc/self/maps */
     long sfd = sc6(56, -100, (long)"/proc/self/status", 0, 0, 0, 0);
     if (sfd < 0) fail(19);

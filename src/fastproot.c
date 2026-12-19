@@ -702,6 +702,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
         if (fchown(out, st->st_uid, st->st_gid) != 0) {
             /* Unprivileged owners cannot always be restored; keep copy. */
         }
+        copy_snapshot_xattrs(src, dst);
         if (fchmod(out, (mode_t)(st->st_mode & 07777)) != 0) {
             saved = errno;
             ok = 0;
@@ -721,7 +722,6 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
         errno = saved ? saved : EIO;
         return -1;
     }
-    copy_snapshot_xattrs(src, dst);
     return 0;
 }
 
