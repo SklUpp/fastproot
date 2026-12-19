@@ -123,6 +123,15 @@ static struct sock_filter filt_eio[] = {
     { 0x06, 0, 0, SECCOMP_RET_ALLOW },
 };
 
+static struct sock_filter filt_pvm[] = {
+    { 0x20, 0, 0, 0 },                    /* A = seccomp_data.nr */
+    { 0x15, 0, 1, 270 },                  /* process_vm_readv */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 1 },
+    { 0x15, 0, 1, 271 },                  /* process_vm_writev */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 1 },
+    { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+};
+
 static long stat_path(const char *path, unsigned int *mode) {
     char st[256];
     long r = sc6(79, AT_FDCWD, (long)path, (long)st, 0, 0, 0);
@@ -308,6 +317,19 @@ void _start(void) {
     if (sc6(277, 1, 0, (long)&egprog, 0, 0, 0) != 0) fail(3);
     one("close_range_getdents_eio", sc6(436, 0, 96, 0, 0, 0, 0));
 
+    /* A guest filter may deny process_vm_readv/writev; kernel-mediated copies
+     * must still work and an invalid guest pointer must return EFAULT rather
+     * than fault the runtime in user space. */
+    struct sock_fprog pvprog = { (u16)(sizeof(filt_pvm) / sizeof(filt_pvm[0])), filt_pvm };
+    if (sc6(277, 1, 0, (long)&pvprog, 0, 0, 0) != 0) fail(3);
+    one("openat2_invalid_how_safe", sc6(437, AT_FDCWD, (long)"/one",
+                                        (long)16, sizeof(struct how), 0, 0));
+    struct how hsc = { O_RDONLY | O_CLOEXEC, 0, 0 };
+    long scf = sc6(437, AT_FDCWD, (long)"/one", (long)&hsc,
+                   sizeof(hsc), 0, 0);
+    one("openat2_safe_copy_valid", scf < 0 ? -1 : read_byte(scf));
+    if (scf >= 0) sc6(57, scf, 0, 0, 0, 0, 0);
+
     sc6(64, 1, (long)out, outn, 0, 0, 0);
     sc6(94, 0, 0, 0, 0, 0, 0);
     for (;;) {}
@@ -377,6 +399,8 @@ want "openat2_l2s_nofollow=0"
 want "openat2_l2s_nofollow_read=111"
 want "close_range_reversed=-22"
 want "close_range_getdents_eio=-5"
+want "openat2_invalid_how_safe=-14"
+want "openat2_safe_copy_valid=111"
 want "close_range_many_prepare=0"
 want "close_range_many=0"
 want "close_range_many_left=0"

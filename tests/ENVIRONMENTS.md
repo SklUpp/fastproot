@@ -8,7 +8,7 @@ tests/
   lib.sh                 shared helpers, FP/ENVROOT/PROOT defaults, binds
   run_all.sh             orchestrator (all suites or --scripts-only)
   run_tests.sh           legacy syscall/ELF suite
-  fallback_runtime.sh    guest seccomp ENOSYS/EPERM -> runtime fallback validation
+  fallback_runtime.sh    guest seccomp ENOSYS/EPERM -> runtime fallback validation, safe memfd copies when process_vm_* is denied
   compat_matrix.sh       ftruncate RO, removed cwd, openat2 scope, memfd execveat
   golden_suite.sh        legacy golden/edge-case suite
   android_corpus.sh      Android/bionic host cases (skips on non-Android)

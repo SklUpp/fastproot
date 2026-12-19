@@ -23,6 +23,8 @@ The guest ELF and its `PT_INTERP` are additionally patched at exec time
 ## Consequences
 
 - Positive: no per-syscall context switch; guest `ptrace` remains free.
+  A debugger sees `SIGSYS` stops from `SECCOMP_RET_TRAP`; use
+  `handle SIGSYS nostop noprint pass` to let the in-process handler run.
 - Positive: the runtime works inside the Android app sandbox without a tracer
   process or extra privileges.
 - Negative: the handler runs on the guest thread and must be async-signal-safe.

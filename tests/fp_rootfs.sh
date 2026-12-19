@@ -590,4 +590,42 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS rename\n'
 
+# copy/sync: host<->rootfs PATH:/file mapping, checksum sync and escape refusal.
+mkdir -p "$TD/copy-roots/box/work" "$TD/copy-src/sub" || exit 2
+printf 'hello\n' > "$TD/copy-src/a.txt"
+printf 'nested\n' > "$TD/copy-src/sub/b.txt"
+run_copy() {
+    env FP="$FP" FP_ROOTFS_DIR="$TD/copy-roots" FP_TMP_DIR="$TD/fp-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+}
+if ! run_copy copy "$TD/copy-src/a.txt" box:/work/a.txt >"$TD/copy-ok.out" 2>"$TD/copy-ok.err"; then
+    cat "$TD/copy-ok.err" >&2
+    lifecycle_fail "copy into rootfs failed"
+fi
+[ "$(cat "$TD/copy-roots/box/work/a.txt")" = hello ] ||
+    lifecycle_fail "copy into rootfs produced wrong data"
+if ! run_copy sync "$TD/copy-src" box:/work/tree >"$TD/sync-ok.out" 2>"$TD/sync-ok.err"; then
+    cat "$TD/sync-ok.err" >&2
+    lifecycle_fail "sync into rootfs failed"
+fi
+[ "$(cat "$TD/copy-roots/box/work/tree/sub/b.txt")" = nested ] ||
+    lifecycle_fail "sync into rootfs produced wrong data"
+if run_copy copy box:/../etc/passwd "$TD/copy-pwn" \
+    >"$TD/copy-escape.out" 2>"$TD/copy-escape.err"; then
+    lifecycle_fail "copy accepted an escaping container path"
+fi
+# Sync only rewrites changed content when --checksum is given.
+printf 'changed\n' > "$TD/copy-roots/box/work/tree/sub/b.txt"
+run_copy sync --checksum "$TD/copy-src" box:/work/tree >"$TD/sync2.out" 2>"$TD/sync2.err" ||
+    lifecycle_fail "checksum sync failed"
+[ "$(cat "$TD/copy-roots/box/work/tree/sub/b.txt")" = nested ] ||
+    lifecycle_fail "checksum sync did not restore content"
+if ! run_copy ps >"$TD/ps.out" 2>"$TD/ps.err"; then
+    lifecycle_fail "ps failed"
+fi
+grep -q 'no active sessions' "$TD/ps.out" ||
+    lifecycle_fail "ps output unexpected: $(cat "$TD/ps.out")"
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS copy_sync_ps\n'
+
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"

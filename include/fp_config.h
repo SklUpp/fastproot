@@ -22,7 +22,7 @@
  * Bump FP_LAUNCH_ABI whenever the payload layout or launch semantics change:
  * the loader refuses to consume any config field unless its own constant, the
  * environment value and the header all agree. */
-#define FP_LAUNCH_ABI    6U
+#define FP_LAUNCH_ABI    8U
 #define FP_ABI_ENV       "__FP_ABI"
 #define FP_PROBE_ENV     "__FP_PROBE"
 #define FP_CFG_HDR_MAGIC 0x46504348U /* "FPCH" */
@@ -60,6 +60,7 @@ typedef struct {
     uint8_t isolate_abstract; /* tag abstract AF_UNIX names per runtime view */
     uint8_t fake_proc_stat;   /* synthesize /proc/{stat,loadavg,uptime} */
     uint8_t resolv_override;
+    uint8_t track_close;      /* trap close(2) to invalidate guest fd caches */
     uint32_t real_uid;
     uint32_t real_gid;
     uint32_t target_uid;
@@ -74,6 +75,7 @@ typedef struct {
     char rt_dir[FP_PATH_MAX];   /* private runtime files, hidden from guest paths */
     char unix_dir[FP_PATH_MAX]; /* private runtime dir for long AF_UNIX aliases */
     char rootfs[FP_PATH_MAX];
+    char overlay_lower[FP_PATH_MAX]; /* lower rootfs when rootfs is an overlay upper */
     char linkerconfig_file[FP_PATH_MAX];
     char resolv_file[FP_PATH_MAX];
     char shm_dir[FP_PATH_MAX];

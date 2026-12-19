@@ -636,7 +636,7 @@ static int has_bind_children(const char *guest_dir) {
     return 0;
 }
 
-#define FP_DIRFD_SAFE_SZ 1024
+#define FP_DIRFD_SAFE_SZ 4096
 static volatile uint32_t g_vdir_high_count = 0;
 static uint8_t g_dirfd_safe[FP_DIRFD_SAFE_SZ];
 static uint8_t g_vdir_probed[FP_DIRFD_SAFE_SZ];
@@ -686,6 +686,27 @@ static int process_has_other_threads(void) {
         }
         fp_sc1(FP_NR_close, dfd);
         if (!bad) return count > 1;
+    }
+    {
+        long sfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/status",
+                          FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        if (sfd >= 0) {
+            char st[4096];
+            long n = fp_sc3(FP_NR_read, sfd, (long)st, sizeof(st) - 1);
+            fp_sc1(FP_NR_close, sfd);
+            if (n > 0) {
+                st[n] = '\0';
+                const char *p = fp_strstr(st, "Threads:");
+                if (p) {
+                    p += 8;
+                    while (*p == ' ' || *p == '\t') p++;
+                    long threads = 0;
+                    while (*p >= '0' && *p <= '9')
+                        threads = threads * 10 + (*p++ - '0');
+                    if (threads > 0) return threads > 1;
+                }
+            }
+        }
     }
     long tid = fp_sc0(FP_NR_gettid);
     long pid = fp_sc0(FP_NR_getpid);
@@ -1700,9 +1721,14 @@ static long fchmod_fd_fallback(int fd, long mode, int flags) {
  * produce -EFAULT, not a loader SIGSEGV. process_vm_writev on self needs no
  * privilege; if the host denies it, fail closed rather than write blindly. */
 static long copy_to_guest(void *dst, const void *src, size_t len) {
-    /* An installed guest filter may deny process_vm_writev; the runtime then
-     * has no fault-safe copy and copies directly (an invalid pointer faults). */
+    /* An installed guest filter may deny process_vm_writev; use the memfd
+     * kernel-copy path first, and fall back to a direct copy only when that
+     * facility itself is denied by the guest filter. */
     if (fp_guest_seccomp_active()) {
+        long r = fp_safe_copy_to_guest(dst, src, len);
+        if (r == 0) return 0;
+        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
+            return r;
         fp_memcpy(dst, src, len);
         return 0;
     }
@@ -1717,13 +1743,17 @@ static long copy_to_guest(void *dst, const void *src, size_t len) {
 
 static long copy_from_guest(void *dst, const void *src, size_t len) {
     if (fp_guest_seccomp_active()) {
+        long r = fp_safe_copy_from_guest(dst, src, len);
+        if (r == 0) return 0;
+        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
+            return r;
         fp_memcpy(dst, src, len);
         return 0;
     }
-    struct { void *base; size_t len; } local = { dst, len };
-    struct { void *base; size_t len; } remote = { (void *)src, len };
+    struct { void *base; size_t len; } local = { (void *)src, len };
+    struct { void *base; size_t len; } remote = { dst, len };
     long pid = fp_sc0(FP_NR_getpid);
-    long r = fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
+    long r = fp_sc6(FP_NR_process_vm_writev, pid, (long)&local, 1,
                     (long)&remote, 1, 0);
     if (r == (long)len) return 0;
     return r < 0 ? r : -FP_EFAULT;
@@ -1962,6 +1992,10 @@ static long write_full(long fd, const void *buf, size_t n) {
 
 static long copy_in(void *dst, const void *src, size_t len) {
     if (fp_guest_seccomp_active()) {
+        long r = fp_safe_copy_from_guest(dst, src, len);
+        if (r == 0) return (long)len;
+        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
+            return r;
         fp_memcpy(dst, src, len);
         return (long)len;
     }
@@ -2652,6 +2686,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
     case FP_NR_unshare:
     case FP_NR_setns:
         return -FP_ENOSYS;
+
+    case FP_NR_close: {
+        long r = fp_sc1(FP_NR_close, a0);
+        if (r == 0 && a0 >= 0 && a0 < 0x7fffffffL)
+            guest_fd_forget((int)a0);
+        return r;
+    }
 
     case FP_NR_close_range: {
         uint32_t c_first = (uint32_t)a0;

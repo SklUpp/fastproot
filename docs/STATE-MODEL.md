@@ -439,26 +439,29 @@ altstack.
 8-slot pending ring; self-reentry never writes the shared buffer. Residual:
 more than 8 nested reentrant `chdir` calls can overwrite an older pending entry.
 
-**H5. fd ownership between guest and loader caches.** `close(2)` is Tier 0 and
-the loader never learns a cached pin or `g_dirfd_safe` fd was closed. A guest
-can close a pin at `>= 8192` and later let `F_DUPFD_CLOEXEC` reuse the number;
-identity checks and poison handling cover the raced slot, but the plain-close
-race remains a documented risk. `g_dirfd_safe[fd]` is only as fresh as the last
-traced fd operation.
+**H5. fd ownership between guest and loader caches (opt-in mitigation).**
+`close(2)` is Tier 0 by default and the loader never learns a cached pin or
+`g_dirfd_safe` fd was closed. A guest can close a pin at `>= 8192` and later let
+`F_DUPFD_CLOEXEC` reuse the number; identity checks and poison handling cover
+the raced slot, but the plain-close race remains a documented risk.
+`g_dirfd_safe[fd]` is only as fresh as the last traced fd operation.
+`--track-close` removes `close` from the fast allowlist, traps it, and calls
+`guest_fd_forget()` on success, at the cost of one trap per close.
 
-**H6. Config handoff dies with the launcher's direct child.** The launcher
-unlinks `FP_CFG_FILE`, `linkerconfig`, `resolv`, shm and the private runtime
-directory after its direct child exits, unless adopted descendants are still
-alive. A daemonized grandchild that outlives the launcher keeps working only
-while its inherited config fd remains open; if it closed the fd, its next loader
-exec exits 126.
+**H6. Config handoff depends on direct child/fd (mitigated).** The launcher
+keeps its private runtime directory while adopted descendants are alive. The
+loader falls back from `FP_CFG_FD` to `FP_CFG_FILE` when the fd is closed,
+truncated, or contains unrelated bytes after fd-number reuse (bad header magic
+is a fallback case, not a hard reject); a daemonized grandchild with a valid
+config file therefore keeps execing. If the launcher is not the subreaper (or
+the runtime directory was already removed), later execs still fail closed.
 
 **H7. Exec loses virtual-directory and dirfd bookkeeping (partially mitigated).**
 `g_vdirs`, `g_dirfd_safe`, dircache, fdcache and `g_vdir_probed` are per-image
 statics, while non-CLOEXEC guest fds survive exec. On the first `getdents64` of
-an untracked fd `< 1024`, the handler reconstructs its guest path from
+an untracked fd `< 4096`, the handler reconstructs its guest path from
 `/proc/self/fd` and registers bind-parent or `/dev` directories with
-`synthetic=0`, restoring synthetic bind/`/dev` entries. Residual: fds `>= 1024`
+`synthetic=0`, restoring synthetic bind/`/dev` entries. Residual: fds `>= 4096`
 are not probed, synthetic tmp-dir-backed bind parents cannot be detranslated to
 their guest spelling, and the dirfd-safe/dircache/fdcache fast-path hints start
 cold after exec (correctness falls back to the normal path walker).
@@ -495,12 +498,15 @@ escape through lexical normalization. `fp_translate_path_stat` probes the dirfd
 with an `AT_EMPTY_PATH` no-follow stat when the first component is dot-like and
 returns `ENOTDIR` when it is not a directory.
 
-**H14. Guest-seccomp pointer fault tradeoff.** Once a guest installs its own
-seccomp filter, `process_vm_*` cannot be assumed allowed. Direct-copy fallbacks
-preserve valid-pointer behavior and avoid SIGSYS death, but invalid guest
-pointers can produce `SIGSEGV` instead of `EFAULT`. This is a deliberate,
-documented tradeoff (`LIMITATIONS.md`); it applies to pointer copies, mask
-handling, and the exec argv/envp staging path.
+**H14. Guest-seccomp pointer fault tradeoff (mitigated).** Once a guest installs
+its own seccomp filter, `process_vm_*` cannot be assumed allowed. The runtime
+first uses `fp_safe_copy_from_guest`/`fp_safe_copy_to_guest` (memfd-mediated
+kernel copies), which reject invalid guest pointers with `EFAULT` without
+faulting the runtime. A direct-copy fallback remains only when the guest filter
+also denies the memfd facility (`ENOSYS`/`EPERM`/`EACCES`); in that narrower
+case invalid guest pointers can still produce `SIGSEGV` instead of `EFAULT`.
+This applies to pointer copies, mask handling, and the exec argv/envp staging
+path (`LIMITATIONS.md`).
 
 ## 6. Compile-time invariants currently enforced
 
@@ -508,7 +514,7 @@ handling, and the exec argv/envp staging path.
   chain limits consistent, `FP_SHEBANG_POOL_MAX >= FP_EXEC_BLOCK_MAX`.
 - `src/features.c`: feature-probe table count equals `FP_FEAT_COUNT`.
 - `src/trap.c`: vfork header fits in `FpScratch.guest2`; `scratch` fits the
-  1024-byte `g_dirfd_safe` snapshot; `stack_pad >= FP_ALTSTACK_FRAME_MIN` and is
+  4096-byte `g_dirfd_safe` snapshot; `stack_pad >= FP_ALTSTACK_FRAME_MIN` and is
   the trailing reserved span; `FP_SCRATCH_SLOTS > 2`.
 - `src/svc_patch.c`: cache header layout size.
 

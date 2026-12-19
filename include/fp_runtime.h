@@ -178,6 +178,14 @@ uint32_t fp_sockaddr_copy_len(uint32_t klen, uint32_t guest_cap);
 /* Trap & dispatch (trap.c) */
 void fp_trap_init(void);
 int fp_guest_seccomp_active(void);
+/* Kernel-mediated copy helpers for the active-guest-seccomp case.
+ * Return 0 on success, -EFAULT on an invalid guest pointer, and
+ * -ENOSYS/-EPERM when the memfd scratch facility is unavailable (caller may
+ * fall back to a direct copy only in that case). */
+long fp_safe_copy_from_guest(void *dst, const void *src, size_t len);
+long fp_safe_copy_to_guest(void *dst, const void *src, size_t len);
+void fp_overlay_set_write(int on);
+int fp_overlay_whiteout(const char *guest);
 void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc);

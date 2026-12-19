@@ -1658,3 +1658,55 @@ int fp_translate_path(int dirfd, const char *user_path, int follow_final,
     return fp_translate_path_stat_ex(dirfd, user_path, follow_final, host_out, guest_out,
                                      special_out, NULL, NULL, NULL, 0U, s);
 }
+
+/* Kernel-mediated guest-memory copy used only after a guest installs its own
+ * seccomp filter.  process_vm_* is a guest-visible helper syscall and may be
+ * blocked; a private memfd lets write(2)/pread64(2) perform the same
+ * copy_from_user/copy_to_user validation without dereferencing a guest pointer
+ * in the runtime.  A filter that blocks memfd_create itself (or the copy
+ * syscalls with ENOSYS/EPERM) reports "unavailable" so callers can preserve
+ * the legacy direct-copy behavior. */
+static int safe_copy_memfd(void) {
+    long fd = fp_sc2(FP_NR_memfd_create, (long)"fp-copy", 1 /* MFD_CLOEXEC */);
+    if (fd < 0 && fd != -FP_ENOSYS && fd != -FP_EPERM && fd != -FP_EACCES)
+        return (int)fd;
+    if (fd < 0)
+        fd = fp_sc2(FP_NR_memfd_create, (long)"fp-copy", 0);
+    return (int)fd;
+}
+
+long fp_safe_copy_from_guest(void *dst, const void *src, size_t len) {
+    if (len == 0) return 0;
+    long fd = safe_copy_memfd();
+    if (fd < 0) return fd;
+    long w = fp_sc3(FP_NR_write, fd, (long)src, (long)len);
+    long r = -FP_EFAULT;
+    if (w == (long)len)
+        r = fp_sc4(FP_NR_pread64, fd, (long)dst, (long)len, 0);
+    (void)fp_sc1(FP_NR_close, fd);
+    if (w < 0 && (w == -FP_ENOSYS || w == -FP_EPERM || w == -FP_EACCES))
+        return w;
+    if (w == (long)len && r == (long)len)
+        return 0;
+    if (r < 0 && r != -FP_EFAULT)
+        return r;
+    return -FP_EFAULT;
+}
+
+long fp_safe_copy_to_guest(void *dst, const void *src, size_t len) {
+    if (len == 0) return 0;
+    long fd = safe_copy_memfd();
+    if (fd < 0) return fd;
+    long w = fp_sc4(FP_NR_pwrite64, fd, (long)src, (long)len, 0);
+    long r = -FP_EFAULT;
+    if (w == (long)len)
+        r = fp_sc4(FP_NR_pread64, fd, (long)dst, (long)len, 0);
+    (void)fp_sc1(FP_NR_close, fd);
+    if (w < 0 && (w == -FP_ENOSYS || w == -FP_EPERM || w == -FP_EACCES))
+        return w;
+    if (w == (long)len && r == (long)len)
+        return 0;
+    if (r < 0 && r != -FP_EFAULT)
+        return r;
+    return -FP_EFAULT;
+}

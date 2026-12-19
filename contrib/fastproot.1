@@ -17,7 +17,7 @@ Guest root directory (default \fB/\fR).
 .BR \-b ", " \-\-bind =HOST[:GUEST]
 Bind a host path into the guest.
 .TP
-.BR \-w ", " \-\-pwd =PATH
+.BR \-w ", " \-\-pwd =PATH ", " \-\-cwd =PATH
 Initial guest working directory.
 .TP
 .BR \-0 ", " \-\-root\-id
@@ -58,8 +58,38 @@ Override the loader or preload library.
 .B \-\-no\-svc\-patch, \-\-no\-preload, \-\-no\-android\-compat
 Disable the corresponding runtime tier.
 .TP
+.B \-\-isolate\-abstract\-sockets, \-\-share\-abstract\-sockets
+Tag abstract AF_UNIX names per runtime view, or share the host namespace
+(the default).
+.TP
+.B \-\-track-close
+Trap close(2) so guest fd bookkeeping and caches are invalidated on close.
+This is slower and off by default.
+.TP
+.B \-\-ephemeral
+Run in a temporary full-tree rootfs snapshot discarded on exit.
+.TP
+.B \-\-upper =DIR
+Run in a persistent snapshot directory initialized from the rootfs.
+.TP
+.B \-\-diff
+After \fB\-\-ephemeral\fR or \fB\-\-upper\fR, print added/removed/changed paths.
+.TP
+.B \-\-kill\-on\-exit, \-\-no\-kill\-on\-exit
+Kill adopted background descendants when the launcher exits, or leave them
+running so their private runtime tree stays until reclamation.
+.TP
+.B \-\-sysvipc, \-\-no\-sysvipc, \-\-ashmem\-memfd, \-\-shared\-tmp, \-p
+Accepted as no-op compatibility flags for a proot-distro drop-in.
+.TP
 .B \-\-probe
 Print one line of preflight JSON and exit.
+.TP
+.B \-\-doctor
+Print human-readable rootfs/runtime preflight and exit.
+.TP
+.BR \-v ", " \-\-verbose
+Enable verbose logging.
 .TP
 .B \-\-version, \-\-help
 Print version or help.

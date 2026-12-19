@@ -359,6 +359,10 @@ Commands:
   restore NAME FILE    replace rootfs from backup (keeps old as .old.*)
   reset NAME           backup, move old aside, install fresh
   rename OLD NEW       rename an installed rootfs (destination must not exist)
+  copy [--move] SRC DST   copy files between host and NAME:/path
+  sync [--checksum] SRC DST  recursively copy only differing files
+  ps [NAME]            list active fastproot sessions for installed rootfs
+  kill PID [SIGNAL]    signal a verified fastproot session (default TERM)
   remove NAME --yes    move rootfs to .removed-* (no deletion)
   doctor NAME          fastproot --doctor
 
@@ -569,6 +573,169 @@ cmd_restore() {
     RESTORE_TMP=''
     printf 'restored %s\n' "$name"
 }
+# Resolve a host path or NAME:/guest/path reference.  Container paths must be
+# absolute, cannot contain .. components, and their existing parent directory
+# must resolve inside the installed rootfs (symlink escape is rejected).
+ref_to_host() {
+    local arg=$1 name rest root root_real parent real_parent
+    case "$arg" in
+        *:*)
+            name=${arg%%:*}
+            rest=${arg#*:}
+            valid_name "$name" || die "invalid container reference: $arg"
+            root=$(path_for "$name")
+            [ -d "$root" ] || die "not installed: $name"
+            [ -n "$rest" ] || die "missing path in container reference: $arg"
+            case "$rest" in
+                /*) ;;
+                *) die "container path must be absolute: $arg" ;;
+            esac
+            case "$rest" in
+                *"/../"*|*"/..") die "container path may not contain '..': $arg" ;;
+            esac
+            case "$rest" in
+                *"/."|*"/./"*) die "container path may not contain '.': $arg" ;;
+            esac
+            root_real=$(realpath -- "$root") || die "cannot resolve rootfs: $root"
+            parent=$(dirname -- "$rest")
+            if [ -e "$root$parent" ] || [ -L "$root$parent" ]; then
+                real_parent=$(realpath -- "$root$parent") || die "cannot resolve path: $arg"
+                case "$real_parent" in
+                    "$root_real"|"$root_real"/*) ;;
+                    *) die "container path escapes rootfs: $arg" ;;
+                esac
+            fi
+            printf '%s%s' "$root" "$rest"
+            ;;
+        *) printf '%s' "$arg" ;;
+    esac
+}
+sync_tree() {
+    local src=$1 dst=$2 checksum=$3 entry base s d need
+    mkdir -p -- "$dst" || return 1
+    local nullglob_was=0
+    shopt -q nullglob && nullglob_was=1
+    shopt -s nullglob
+    for entry in "$src"/*; do
+        base=${entry##*/}
+        s=$entry
+        d=$dst/$base
+        if [ -L "$s" ]; then
+            [ -L "$d" ] && [ "$(readlink -- "$s")" = "$(readlink -- "$d")" ] ||
+                ln -sfn -- "$(readlink -- "$s")" "$d" || { shopt -u nullglob; return 1; }
+        elif [ -d "$s" ]; then
+            [ -e "$d" ] && [ ! -d "$d" ] && rm -f -- "$d"
+            sync_tree "$s" "$d" "$checksum" || { shopt -u nullglob; return 1; }
+            chmod --reference="$s" "$d" 2>/dev/null || :
+            touch -r "$s" "$d" 2>/dev/null || :
+        elif [ -f "$s" ]; then
+            need=1
+            if [ -f "$d" ]; then
+                if [ "$checksum" = 1 ]; then
+                    cmp -s -- "$s" "$d" && need=0
+                else
+                    [ "$(stat -c '%s' -- "$s")" = "$(stat -c '%s' -- "$d")" ] &&
+                    [ "$(stat -c '%Y' -- "$s")" = "$(stat -c '%Y' -- "$d")" ] && need=0
+                fi
+            fi
+            if [ "$need" = 1 ]; then
+                cp --preserve=mode,timestamps -- "$s" "$d.fp-sync.$$" &&
+                mv -f -- "$d.fp-sync.$$" "$d" || { shopt -u nullglob; return 1; }
+            fi
+        fi
+        # Explicitly skip block/char devices, FIFOs and sockets.
+    done
+    [ "$nullglob_was" = 1 ] || shopt -u nullglob
+    return 0
+}
+cmd_copy() {
+    local move=0 src='' dst='' arg
+    local -a rest_args=()
+    local seen=0
+    for arg in "$@"; do
+        if [ "$seen" = 0 ]; then
+            case "$arg" in
+                --move) move=1; continue ;;
+                --recursive|-r) continue ;;
+                *) seen=1 ;;
+            esac
+        fi
+        rest_args+=("$arg")
+    done
+    [ "${#rest_args[@]}" -eq 2 ] || die "copy [--move] SRC DST"
+    src=$(ref_to_host "${rest_args[0]}")
+    dst=$(ref_to_host "${rest_args[1]}")
+    [ -e "$src" ] || [ -L "$src" ] || die "no such source: ${rest_args[0]}"
+    if [ -d "$src" ] && [ ! -L "$src" ] && [ -d "$dst" ]; then
+        :
+    fi
+    cp -R -P --preserve=mode,timestamps -- "$src" "$dst" || die "copy failed"
+    if [ "$move" = 1 ]; then
+        remove_tree "$src" || die "move cleanup failed"
+    fi
+    printf 'copied %s -> %s\n' "${rest_args[0]}" "${rest_args[1]}"
+}
+cmd_sync() {
+    local checksum=0 src='' dst=''
+    local -a rest_args=()
+    local arg seen=0
+    for arg in "$@"; do
+        if [ "$seen" = 0 ]; then
+            case "$arg" in
+                --checksum) checksum=1; continue ;;
+                --recursive|-r) continue ;;
+                *) seen=1 ;;
+            esac
+        fi
+        rest_args+=("$arg")
+    done
+    [ "${#rest_args[@]}" -eq 2 ] || die "sync [--checksum] SRC DST"
+    src=$(ref_to_host "${rest_args[0]}")
+    dst=$(ref_to_host "${rest_args[1]}")
+    [ -d "$src" ] || die "sync source is not a directory: ${rest_args[0]}"
+    sync_tree "$src" "$dst" "$checksum" || die "sync failed"
+    printf 'synced %s -> %s\n' "${rest_args[0]}" "${rest_args[1]}"
+}
+cmd_ps() {
+    local filter=${1:-} d d2 pid cmd root name shown=0
+    for d in /proc/[0-9]*; do
+        pid=${d##*/}
+        cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+        case "$cmd" in
+            *fastproot*) ;;
+            *) continue ;;
+        esac
+        root=''
+        for d2 in "$ROOTDIR"/*; do
+            [ -d "$d2" ] || continue
+            name=${d2##*/}
+            case "$cmd" in
+                *"$d2"*) root=$name; break ;;
+            esac
+        done
+        [ -n "$root" ] || continue
+        [ -z "$filter" ] || [ "$root" = "$filter" ] || continue
+        printf '%s %s %s\n' "$pid" "$root" "$cmd"
+        shown=1
+    done
+    [ "$shown" = 1 ] || printf 'no active sessions\n'
+}
+cmd_kill() {
+    local pid=${1:-} sig=${2:-TERM} cmd
+    [ -n "$pid" ] || die "kill PID [SIGNAL]"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "invalid pid: $pid"
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || die "no such process: $pid"
+    case "$cmd" in
+        *fastproot*) ;;
+        *) die "refusing to signal non-fastproot process: $pid" ;;
+    esac
+    case "$cmd" in
+        *"$ROOTDIR"/*) ;;
+        *) die "refusing to signal process outside $ROOTDIR: $pid" ;;
+    esac
+    kill -s "$sig" "$pid" || die "kill failed"
+    printf 'signalled %s with %s\n' "$pid" "$sig"
+}
 cmd_rename() {
     local old=$1 new=$2
     valid_name "$old" || die "invalid rootfs name: $old"
@@ -617,6 +784,10 @@ case $cmd in
     backup) [ $# -ge 1 ] || die "backup NAME [FILE]"; cmd_backup "$@" ;;
     restore) [ $# -ge 2 ] || die "restore NAME FILE"; cmd_restore "$@" ;;
     rename) [ $# -eq 2 ] || die "rename OLD NEW"; cmd_rename "$1" "$2" ;;
+    copy|cp) [ $# -ge 2 ] || die "copy [--move] SRC DST"; cmd_copy "$@" ;;
+    sync) [ $# -ge 2 ] || die "sync [--checksum] SRC DST"; cmd_sync "$@" ;;
+    ps) cmd_ps "${1:-}" ;;
+    kill) cmd_kill "${1:-}" "${2:-TERM}" ;;
     reset)
         [ $# -ge 1 ] || die "reset NAME"; name=$1
         valid_name "$name" || die "invalid rootfs name"

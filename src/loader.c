@@ -247,10 +247,14 @@ void fp_diag_debug(const char *key, const char *detail) {
 static int guest_read_mem(void *dst, uintptr_t src, size_t len) {
     /* With an active guest seccomp filter, process_vm_readv may be blocked
      * (even with KILL), which would abort execve() before the kernel ever sees
-     * argv/envp.  Copy directly: an unmapped pointer can then fault instead of
-     * returning EFAULT, but valid exec arguments keep working under a guest
-     * filter that blocks or kills the helper syscall. */
+     * argv/envp.  Use the memfd kernel-copy path first; only if the guest
+     * filter also denies that facility do a direct copy (an unmapped pointer
+     * can then fault instead of returning EFAULT). */
     if (fp_guest_seccomp_active()) {
+        long r = fp_safe_copy_from_guest(dst, (const void *)src, len);
+        if (r == 0) return 0;
+        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
+            return (int)r;
         fp_memcpy(dst, (const void *)src, len);
         return 0;
     }
@@ -1264,7 +1268,7 @@ static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg) {
     if (rd != (long)sizeof(h)) return CFG_READ_SHORT;
 
     if (h.magic != FP_CFG_HDR_MAGIC)
-        return cfg_reject_fd("bad header magic");
+        return CFG_READ_SHORT;
     if (h.abi != FP_LAUNCH_ABI) {
         fp_snprintf(msg, sizeof(msg), "header ABI %u, loader ABI %u",
                     h.abi, (unsigned)FP_LAUNCH_ABI);

@@ -250,6 +250,7 @@ static int install_seccomp(const FpConfig *cfg) {
             /* ioctl is request-selective: the dedicated block below traps only
              * the pty requests Android refuses and lets all others through. */
             if (d->nr == FP_NR_ioctl) continue;
+            if (d->nr == FP_NR_close && cfg->track_close) continue;
             if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
                 fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
                 return -1;
@@ -1337,8 +1338,10 @@ static void usage(FILE *out) {
         "                             Tag abstract AF_UNIX names per rootfs/config view\n"
         "      --share-abstract-sockets\n"
         "                             Share the host abstract AF_UNIX namespace (default)\n"
+        "      --track-close          Trap close(2) to invalidate guest fd caches (slower)\n"
         "      --ephemeral            Run in a temporary full-tree rootfs snapshot (discard on exit)\n"
         "      --upper=DIR            Run in a persistent snapshot directory (initialized from -r)\n"
+        "      --overlay=DIR          Hardlink-mirror rootfs into DIR, copy-up on first access\n"
         "      --diff                 After --ephemeral/--upper, print added/removed/changed paths\n"
         "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"
@@ -1386,6 +1389,7 @@ int main(int argc, char **argv) {
     int do_diff = 0;
     int kill_on_exit = 0;
     const char *upper_dir = NULL;
+    const char *overlay_dir = NULL;
     int cmd_idx = argc;
 
     for (int i = 1; i < argc; i++) {
@@ -1451,10 +1455,17 @@ int main(int argc, char **argv) {
             cfg.isolate_abstract = 1;
         } else if (strcmp(arg, "--share-abstract-sockets") == 0) {
             cfg.isolate_abstract = 0;
+        } else if (strcmp(arg, "--track-close") == 0) {
+            cfg.track_close = 1;
         } else if (strcmp(arg, "--ephemeral") == 0) {
             ephemeral = 1;
         } else if (strcmp(arg, "--diff") == 0) {
             do_diff = 1;
+        } else if (strncmp(arg, "--overlay=", 10) == 0) {
+            overlay_dir = arg + 10;
+        } else if (strcmp(arg, "--overlay") == 0) {
+            overlay_dir = (++i < argc) ? argv[i] : NULL;
+            if (!overlay_dir) { usage(stderr); return 2; }
         } else if (strncmp(arg, "--upper=", 8) == 0) {
             upper_dir = arg + 8;
         } else if (strcmp(arg, "--upper") == 0) {
@@ -1743,6 +1754,10 @@ int main(int argc, char **argv) {
     int snapshot_active = 0;
     if (ephemeral && upper_dir) {
         fprintf(stderr, "fastproot: --ephemeral and --upper are mutually exclusive\n");
+        return 2;
+    }
+    if (overlay_dir && (ephemeral || upper_dir || do_diff)) {
+        fprintf(stderr, "fastproot: --overlay cannot be combined with --ephemeral/--upper/--diff\n");
         return 2;
     }
     if (do_diff && !ephemeral && !upper_dir) {

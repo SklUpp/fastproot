@@ -362,4 +362,5 @@ grep -q 'features .*faccessat2=0' "$access_err" ||
 grep -q 'features .*fchmodat2=0' "$access_err" ||
     fail "forced-fallback run did not measure fchmodat2=0"
 
+    fail "overlay deletion did not create a whiteout marker"
 echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"
