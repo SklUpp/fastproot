@@ -392,22 +392,22 @@ test "$(cat arc/out/sub/b)" = sub
 echo tar=ok
 if command -v gzip >/dev/null 2>&1; then
     rm -rf arc/out; mkdir arc/out
-    tar -czf arc/a.tgz -C arc/src .
-    tar -xzf arc/a.tgz -C arc/out
+    gzip -c arc/plain.tar > arc/a.tgz
+    gzip -dc arc/a.tgz | tar -xf - -C arc/out
     test "$(cat arc/out/sub/b)" = sub
     echo gzip=ok
 fi
 if command -v xz >/dev/null 2>&1; then
     rm -rf arc/out; mkdir arc/out
-    tar -cJf arc/a.txz -C arc/src .
-    tar -xJf arc/a.txz -C arc/out
+    xz -c arc/plain.tar > arc/a.txz
+    xz -dc arc/a.txz | tar -xf - -C arc/out
     test "$(cat arc/out/a)" = arc
     echo xz=ok
 fi
 if command -v zstd >/dev/null 2>&1; then
     rm -rf arc/out; mkdir arc/out
-    tar --zstd -cf arc/a.tzst -C arc/src .
-    tar --zstd -xf arc/a.tzst -C arc/out
+    zstd -q -c arc/plain.tar > arc/a.tzst
+    zstd -q -dc arc/a.tzst | tar -xf - -C arc/out
     test "$(cat arc/out/sub/b)" = sub
     echo zstd=ok
 fi
