@@ -4421,6 +4421,10 @@ static int overlay_write_syscall(long nr, long a2)
 static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              struct fp_ucontext *uc)
 {
+    if (!g_child_dbg && fp_strstr(g_state.guest_exe, "jspawnhelper")) {
+        g_child_dbg = 1;
+        (void)fp_sc3(FP_NR_write, 2, (long)"JD\n", 3);
+    }
     if (g_child_dbg) {
         char b[32];
         fp_snprintf(b, sizeof(b), "S %ld\n", nr);

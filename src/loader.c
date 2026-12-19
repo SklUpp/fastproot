@@ -850,12 +850,17 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
             (exec_guest[vl] == '/' || exec_guest[vl] == '\0'))
             exec_guest = (exec_guest[vl] == '\0') ? "/" : exec_guest + vl;
     }
+    if (fp_strstr(exec_guest, "jspawnhelper")) {
+        (void)fp_sc3(FP_NR_write, 2, (long)"E1:jspawnhelper\n", 15);
+    }
     fp_cwd_get(s->scratch2, FP_PATH_MAX);
     long er = exec_build_and_run(argv, envp, argc_orig, envc_orig,
                               exec_guest, cur_vroot,
                               shebang_prefix, shebang_cnt, consume_argv0,
                               s->scratch2, exec_mask, has_mask, exec_fd, s);
     if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
+    if (fp_strstr(exec_guest, "jspawnhelper"))
+        (void)fp_sc3(FP_NR_write, 2, (long)"E2:host_exec_ret\n", 16);
     return er;
 }
 
@@ -1566,6 +1571,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     }
     guest_argv[guest_argc] = NULL;
     fp_strcpy(g_state.guest_exe, canon_guest);
+    if (fp_strstr(canon_guest, "jspawnhelper"))
+        (void)fp_sc3(FP_NR_write, 2, (long)"L1:jspawnhelper\n", 16);
 
     LoadedElf main_elf, interp_elf;
     long map_rc;
@@ -1760,5 +1767,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_memcpy(comm, bname, fp_strnlen(bname, 15));
     fp_sc2(FP_NR_prctl, FP_PR_SET_NAME, (long)comm);
 
+    if (fp_strstr(g_state.guest_exe, "jspawnhelper"))
+        (void)fp_sc3(FP_NR_write, 2, (long)"L2:jump\n", 9);
     fp_jump_to_guest((uint64_t)entry_pc, (uint64_t)guest_sp);
 }
