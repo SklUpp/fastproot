@@ -1152,7 +1152,8 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         int fd, char *buf, size_t sz, const char *dir_guest, size_t dlen,
         struct fp_seen_ent *seen, int *nseen, uint32_t *idx, uint32_t emitted,
         size_t *out_off, uint32_t *cursor, int *truncated,
-        const char *cand_guest, const char *cand_rootfs) {
+        const char *cand_guest, const char *cand_rootfs,
+        char *name_store, size_t name_cap, size_t *name_used, int max_seen) {
     char up[FP_PATH_MAX], lo[FP_PATH_MAX];
     struct fp_stat fst, ust, lst, st;
     if (fp_snprintf(up, sizeof(up), "%s%s", g_cfg->rootfs, dir_guest) >= (int)sizeof(up) ||
@@ -1197,6 +1198,10 @@ static __attribute__((noinline)) long overlay_merge_dirents(
                     dup = 1; break;
                 }
             if (dup) continue;
+            if (*nseen >= max_seen || *name_used + nlen + 1 > name_cap) {
+                done = 1;
+                break;
+            }
             if (dlen + 1 + nlen < FP_PATH_MAX) {
                 char *cg = (char *)cand_guest;
                 char *cr = (char *)cand_rootfs;
@@ -1218,8 +1223,10 @@ static __attribute__((noinline)) long overlay_merge_dirents(
                         continue;
                 }
             }
-            seen[*nseen].p = nm;
+            fp_memcpy(name_store + *name_used, nm, nlen + 1);
+            seen[*nseen].p = name_store + *name_used;
             seen[*nseen].n = nlen;
+            *name_used += nlen + 1;
             (*nseen)++;
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if ((*idx)++ < emitted) continue;
@@ -1417,10 +1424,13 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     /* --overlay: merge the other tree into the directory listing. */
     if (!truncated && g_cfg->overlay_lower[0] && dir_guest[0] == '/') {
+        size_t ov_name_used = 0;
         long oer = overlay_merge_dirents(fd, (char *)buf, sz, dir_guest, dlen,
                                          seen, &nseen, &idx, emitted,
                                          &out_off, &cursor, &truncated,
-                                         cand_guest, cand_rootfs);
+                                         cand_guest, cand_rootfs,
+                                         s->xguest1, FP_PATH_MAX, &ov_name_used,
+                                         (int)(sizeof(seen) / sizeof(seen[0])));
         if (oer < 0) { fp_scratch_release(s); return oer; }
     }
 
