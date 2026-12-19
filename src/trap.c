@@ -82,6 +82,13 @@ uint32_t fp_guest_argc = 0;
 uint32_t fp_guest_envc = 0;
 uint32_t fp_guest_auxv_words = 0;
 
+static uint32_t fp_thread_token(void) {
+    uint64_t tp = 0;
+    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
+    uint32_t v = (uint32_t)(tp ^ (tp >> 32));
+    return v ? v : 1U;
+}
+
 static int tid_lock_acquire(volatile uint64_t *word, uint32_t tid) {
     /* The critical sections can be interrupted by a guest handler that calls
      * the same syscall again.  Never spin forever on our own lock: self
@@ -119,7 +126,7 @@ static void brk_lock_release(void) {
 }
 
 static long emulate_brk(uintptr_t req) {
-    uint32_t my_tid = (uint32_t)fp_sc0(FP_NR_gettid);
+    uint32_t my_tid = fp_thread_token();
     if (!brk_lock_acquire(my_tid))
         return (long)__atomic_load_n(&g_brk_cur, __ATOMIC_RELAXED);
     if (g_brk_base == 0) {
@@ -587,7 +594,7 @@ static volatile uint64_t g_vdir_mask = 0;
 static volatile uint64_t g_vdir_word = 0;
 
 static int vdir_lock_acquire(void) {
-    return tid_lock_acquire(&g_vdir_word, (uint32_t)fp_sc0(FP_NR_gettid));
+    return tid_lock_acquire(&g_vdir_word, fp_thread_token());
 }
 
 static void vdir_lock_release(void) {
@@ -1017,18 +1024,16 @@ static int dev_has_explicit_bind(void) {
 static long emit_guest_dirent(char *buf, size_t off, uint64_t ino, int64_t doff,
                               uint16_t reclen, uint8_t dtype, const char *name,
                               size_t nlen) {
-    char tmp[512];
     struct fp_linux_dirent64 *de;
-    if (reclen > sizeof(tmp) || 19 + nlen + 1 > reclen) return -FP_EINVAL;
-    fp_memset(tmp, 0, reclen);
-    de = (struct fp_linux_dirent64 *)tmp;
+    if (19 + nlen + 1 > reclen) return -FP_EINVAL;
+    de = (struct fp_linux_dirent64 *)(buf + off);
     de->d_ino = ino;
     de->d_off = doff;
     de->d_reclen = reclen;
     de->d_type = dtype;
     fp_memcpy(de->d_name, name, nlen);
     de->d_name[nlen] = '\0';
-    return copy_to_guest(buf + off, tmp, reclen);
+    return 0;
 }
 
 static long handle_getdents64(int fd, void *buf, size_t sz) {
@@ -1083,11 +1088,6 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         vdir_store(fd, emitted, 1, 0, eof_pos);
     }
 
-    if (sz > 0) {
-        size_t probe = sz < 65536 ? sz : 65536;
-        long cv = copy_to_guest(buf, buf, probe);
-        if (cv < 0) return cv;
-    }
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
     struct { const char *p; size_t n; } seen[FP_MAX_BINDS + FP_DEV_WHITELIST_N + 1];
@@ -2346,7 +2346,7 @@ static int ro_ino_has(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return 0;
-    if (!tid_lock_acquire(&g_ro_lock, (uint32_t)fp_sc0(FP_NR_gettid)))
+    if (!tid_lock_acquire(&g_ro_lock, fp_thread_token()))
         return 1; /* fail closed on self re-entry/contention */
     int found = g_ro_ino_full;
     for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
@@ -2363,7 +2363,7 @@ static void ro_ino_add(long fd) {
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return;
     int added = 0;
-    if (!tid_lock_acquire(&g_ro_lock, (uint32_t)fp_sc0(FP_NR_gettid))) {
+    if (!tid_lock_acquire(&g_ro_lock, fp_thread_token())) {
         __atomic_store_n(&g_ro_ino_full, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -2581,8 +2581,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         long set_ptr = a1;
         if (set_ptr) {
             if (a3 != 8) return -FP_EINVAL;
-            if (copy_from_guest(&clean, (const void *)set_ptr, 8) != 0)
-                return -FP_EFAULT;
+            clean = *(const uint64_t *)set_ptr;
             clean &= ~(1ULL << (FP_SIGSYS - 1));
             set_ptr = (long)&clean;
         }
@@ -2594,7 +2593,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
         const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
         struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
         if (sig == FP_SIGSYS) {
-            uint32_t tid = (uint32_t)fp_sc0(FP_NR_gettid);
+            uint32_t tid = fp_thread_token();
             if (!tid_lock_acquire(&g_sigact_word, tid))
                 return -FP_EBUSY;
             if (oldact) *oldact = g_guest_sigsys_act;
@@ -4027,21 +4026,14 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         uint64_t cur = uc->uc_sigmask[0];
         /* Read and validate *setp before writing *oldp: sigprocmask(how, &m, &m) aliases them. */
         if (setp) {
-            uint64_t nv = 0;
-            if (copy_from_guest(&nv, setp, 8) != 0) {
-                uc->regs[0] = (uint64_t)(-FP_EFAULT);
-                return;
-            }
+            uint64_t nv = *setp;
             uint64_t clean = nv & ~(1ULL << (FP_SIGSYS - 1));
             if (how == FP_SIG_BLOCK) uc->uc_sigmask[0] = (cur | clean);
             else if (how == FP_SIG_UNBLOCK) uc->uc_sigmask[0] = (cur & ~clean);
             else if (how == FP_SIG_SETMASK) uc->uc_sigmask[0] = clean;
             else { uc->regs[0] = (uint64_t)(-FP_EINVAL); return; }
         }
-        if (oldp && copy_to_guest(oldp, &cur, 8) != 0) {
-            uc->regs[0] = (uint64_t)(-FP_EFAULT);
-            return;
-        }
+        if (oldp) *oldp = cur;
         uc->regs[0] = 0;
         return;
     }
