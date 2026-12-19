@@ -51,7 +51,7 @@ mkdir -p "$TMPBASE" ||
     { echo "security_path: no writable temp dir ($TMPBASE)" >&2; exit 2; }
 TD=$(mktemp -d "$TMPBASE/fp-secpath.XXXXXX") ||
     { echo "security_path: cannot create run dir under $TMPBASE" >&2; exit 2; }
-cleanup() { exec 9<&- 8<&- 2>/dev/null || true; rm -rf "$TD"; }
+cleanup() { exec 9<&- 8<&- 7<&- 2>/dev/null || true; rm -rf "$TD"; }
 trap cleanup EXIT
 mkdir -p "$TD/probe"
 
@@ -199,6 +199,7 @@ void start_c(long argc, char **argv) {
     long outfd = argc > 1 ? parse_num(argv[1]) : -1;
     const char *hostcan = argc > 2 ? argv[2] : "/nonexistent";
     long filefd = argc > 3 ? parse_num(argv[3]) : -1;
+    long rofilefd = argc > 4 ? parse_num(argv[4]) : -1;
 
     char p[4100], q[128], st[256];
 
@@ -398,6 +399,8 @@ void start_c(long argc, char **argv) {
     long sm_get = sc(SYS_rt_sigprocmask, 0, 0, (long)&sm_old, 8, 0);
     long sm_badset = sc(SYS_rt_sigprocmask, 0, 1, 0, 8, 0);
     long sm_badold = sc(SYS_rt_sigprocmask, 0, (long)&sm_zero, 1, 8, 0);
+    long sm_badhow_null = sc(SYS_rt_sigprocmask, 99, 0, (long)&sm_zero, 8, 0);
+    long sm_badhow_set = sc(SYS_rt_sigprocmask, 99, (long)&sm_zero, 0, 8, 0);
     long sm_get2 = sc(SYS_rt_sigprocmask, 0, 0, (long)&sm_after, 8, 0);
     u64 sm_syss = (1ULL << 30);
     long sm_setsys = sc(SYS_rt_sigprocmask, 2, (long)&sm_syss, 0, 8, 0);
@@ -407,7 +410,16 @@ void start_c(long argc, char **argv) {
     kv("sigprocmask_badbuf",
        (sm_get == 0 && sm_get2 == 0 && sm_setsys == 0 && sm_vget == 0 &&
         sm_restore == 0 && sm_badset == -14 && sm_badold == -14 &&
+        sm_badhow_null == 0 && sm_badhow_set == -22 &&
         sm_old == sm_after && (sm_verify & (1ULL << 30)) == 0) ? 1 : 0);
+
+    /* An inherited read-only fd may be reopened read-only, never promoted to
+     * write/truncate through the host magic link outside the rootfs. */
+    char rolink[64]; scpy(rolink, "/proc/self/fd/"); scatnum(rolink, rofilefd);
+    long ror = sc(SYS_openat, AT_FDCWD, (long)rolink, O_RDONLY, 0, 0);
+    kv("fd_reopen_read", ror);
+    if (ror >= 0) sc(SYS_close, ror, 0, 0, 0, 0);
+    kv("fd_reopen_denied", sc(SYS_openat, AT_FDCWD, (long)rolink, O_WRONLY | O_TRUNC, 0, 0));
 
     sc(SYS_write, 1, (long)out, outn, 0, 0);
     sc(SYS_exit_group, 0, 0, 0, 0, 0);
@@ -484,6 +496,7 @@ add_case bind-escape     ".. out of a bind mount clamps to the guest root"
 add_case bind-inside     "bind contents readable; /mnt/../work clamps"
 add_case fault-getdents  "getdents64 synthetic pass returns EFAULT on a bad buffer"
 add_case fault-sigmask   "rt_sigprocmask bad pointers return EFAULT without blocking SIGSYS"
+add_case fd-reopen       "external fd magic link cannot be promoted to write"
 add_case host-canary     "host canaries untouched after every run"
 
 # --- run matrix ------------------------------------------------------------
@@ -497,19 +510,22 @@ for R in "${ROOTS[@]}"; do
     printf 'CANARY\n' > "$OUTSIDE/canary"
     printf 'ESCAPED\n' > "$WORK/dst"    # sibling "../dst" would name
     printf 'DFILE\n' > "$WORK/dfile"    # host target of the regular-file fd
+    printf 'ROFILE\n' > "$OUTSIDE/rofile"  # external read-only inherited fd
     RUNLABEL="$(basename "$R")/${mode}"
     if [ "$mode" = nosvc ]; then MODEARG=(--no-svc-patch); else MODEARG=(); fi
 
     exec 9<"$OUTSIDE"
     exec 8<"$WORK/dfile"
+    exec 7<"$OUTSIDE/rofile"
     "$FP" --clean-env ${MODEARG[@]+"${MODEARG[@]}"} -0 -L -k "$FP_KREL" \
         -r "$R" "${BINDS[@]}" \
         -b "$WORK:/work" -b "$EXT:/mnt" -b "$TD/probe:/probe" \
         -b "$TD/gfile:/open_ok" \
-        /probe/security_probe 9 "$OUTSIDE/canary" 8 >"$TD/out" 2>"$TD/err"
+        /probe/security_probe 9 "$OUTSIDE/canary" 8 7 >"$TD/out" 2>"$TD/err"
     prc=$?
     exec 9<&-
     exec 8<&-
+    exec 7<&-
 
     PROBE_ERR=""
     [ "$prc" -eq 0 ] || PROBE_ERR="probe exited $prc"
@@ -656,6 +672,10 @@ for R in "${ROOTS[@]}"; do
     need bind-inside bind_clamp_ok 1
     need fault-getdents getdents_badbuf 1
     need fault-sigmask sigprocmask_badbuf 1
+    needpos fd-reopen fd_reopen_read
+    need fd-reopen fd_reopen_denied -13
+    [ "$(cat "$OUTSIDE/rofile" 2>/dev/null)" = "ROFILE" ] ||
+        bad fd-reopen "$RUNLABEL outside/rofile was modified"
 
     # host canaries: no escape ever touched them
     [ "$(cat "$OUTSIDE/canary" 2>/dev/null)" = CANARY ] ||

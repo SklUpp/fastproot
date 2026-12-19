@@ -260,6 +260,7 @@
 #define FP_F_DUPFD          0
 #define FP_F_DUPFD_CLOEXEC  1030
 #define FP_F_GETFD          1
+#define FP_F_GETFL          3
 #define FP_F_SETFD          2
 #define FP_FD_CLOEXEC       1
 #define FP_CLOCK_MONOTONIC  1

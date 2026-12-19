@@ -1404,6 +1404,35 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
  * openat2 cannot drift. */
 static long ro_deny(const char *guest);
 
+/* A kernel /proc/self/fd/N magic link bypasses guest path policy.  Reopening
+ * an inherited host descriptor must not gain access the original fd lacked:
+ * compare requested data access with the descriptor's own F_GETFL mode. */
+static int magic_fd_open_denied(const char *host, int fl) {
+    if (fp_strncmp(host, "/proc/self/fd/", 14) != 0) return 0;
+    const char *p = host + 14;
+    long fd = 0;
+    int n = 0;
+    while (*p >= '0' && *p <= '9' && n < 9) {
+        fd = fd * 10 + (*p - '0');
+        p++;
+        n++;
+    }
+    if (n == 0 || *p != '\0') return 0;
+    if (fl & FP_O_PATH) return 0;
+    long fst = fp_sc3(FP_NR_fcntl, fd, FP_F_GETFL, 0);
+    if (fst < 0) return 1;            /* fail closed if the fd raced away */
+    int orig = (int)fst & FP_O_ACCMODE;
+    int want = fl & FP_O_ACCMODE;
+    int want_write = want == FP_O_WRONLY || want == FP_O_RDWR ||
+                     (fl & (FP_O_TRUNC | FP_O_APPEND)) != 0;
+    int have_read = orig == FP_O_RDONLY || orig == FP_O_RDWR;
+    int have_write = orig == FP_O_WRONLY || orig == FP_O_RDWR;
+    if (want == FP_O_RDONLY) return have_read && (!want_write || have_write) ? 0 : 1;
+    if (want == FP_O_WRONLY) return have_write ? 0 : 1;
+    if (want == FP_O_RDWR) return orig == FP_O_RDWR ? 0 : 1;
+    return 1;
+}
+
 static long open_tail(long res, int fl, long mode, FpScratch *s) {
     int is_tmpfile = ((fl & FP_O_TMPFILE) == FP_O_TMPFILE);
     int syn = 0;
@@ -1411,6 +1440,7 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
         const char *fb = compat_fallback_host(res, s->guest1,
                                               !is_tmpfile && (fl & FP_O_DIRECTORY) != 0, s);
         if (fb) {
+            if (magic_fd_open_denied(fb, fl)) return -FP_EACCES;
             res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)fb, fl, mode);
             syn = (fb == g_cfg->tmp_dir);
         }
@@ -1437,6 +1467,7 @@ static long open_tail(long res, int fl, long mode, FpScratch *s) {
 static long open_epilogue(int fl, long mode, int special, FpScratch *s,
                           const struct fp_open_how *open2) {
     long res;
+    if (magic_fd_open_denied(s->host1, fl)) return -FP_EACCES;
     if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
         android_compat_host_override(s->guest1, s->host2))
         res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
@@ -2948,8 +2979,9 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             }
         }
         int follow = !((a2 & FP_O_NOFOLLOW) || ((a2 & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        int rc = fp_translate_path((int)a0, upath, follow,
-                                   s->host1, s->guest1, &special, s);
+        int rc = fp_translate_path_ex((int)a0, upath, follow,
+                                      s->host1, s->guest1, &special,
+                                      FP_XLATE_FD_REOPEN, s);
         if (rc < 0) { res = rc; break; }
         long fake2 = fake_proc_open(s->guest1, (int)a2, s);
         if (fake2 >= 0) { res = fake2; break; }
@@ -2973,7 +3005,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
             res = -FP_ELOOP;
             break;
         }
-        unsigned xflags = 0;
+        unsigned xflags = FP_XLATE_FD_REOPEN;
         if (resf & FP_RESOLVE_NO_SYMLINKS) xflags |= FP_XLATE_NO_SYMLINKS;
         if (resf & FP_RESOLVE_NO_XDEV) xflags |= FP_XLATE_NO_XDEV;
         if (resf & FP_RESOLVE_IN_ROOT) xflags |= FP_XLATE_IN_ROOT;
@@ -3988,38 +4020,25 @@ static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
 }
 
 /* Guest rt_sigprocmask without process_vm_* (guest seccomp may block it):
- * let the host kernel validate/copy the guest pointers, then strip the
- * runtime-owned SIGSYS bit from the resulting mask.  The real mask is left at
- * the guest-visible target on success, and restored on an oldp EFAULT. */
+ * let the host kernel copy/validate the guest pointers and apply the request
+ * atomically, then clear the runtime-owned SIGSYS bit from the real mask.
+ * This preserves native error ordering (EFAULT before EINVAL, invalid how
+ * ignored for a pure query) and leaves exactly the guest-requested mask in
+ * place, minus SIGSYS, without an old-mask restore window. */
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
     const uint64_t sigsys_bit = 1ULL << (FP_SIGSYS - 1);
-    if (how != FP_SIG_BLOCK && how != FP_SIG_UNBLOCK && how != FP_SIG_SETMASK)
-        return -FP_EINVAL;
-    if (!setp) {
-        if (oldp) {
-            long r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, oldp, 8);
-            if (r < 0) return r;
-        }
-        return 0;
-    }
-    uint64_t oldm = 0;
-    long r = fp_sc4(FP_NR_rt_sigprocmask, how, setp, (long)&oldm, 8);
-    if (r < 0) return r;
-    uint64_t newm = 0;
-    r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&newm, 8);
-    if (r < 0) return r;
-    oldm &= ~sigsys_bit;
-    if (oldp) {
-        r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK, (long)&oldm, 0L, 8);
-        if (r < 0) return r;
-        r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, oldp, 8);
-        if (r < 0) return r;
-    }
-    uint64_t target = newm & ~sigsys_bit;
-    r = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK, (long)&target, 0L, 8);
-    if (r < 0) return r;
-    if (newmask) *newmask = target;
-    return 0;
+    if (!setp)
+        return fp_sc4(FP_NR_rt_sigprocmask, how, 0L, oldp, 8);
+    long r = fp_sc4(FP_NR_rt_sigprocmask, how, setp, oldp, 8);
+    /* Clear runtime-owned SIGSYS immediately (guest SETMASK/BLOCK may have
+     * included the bit), then mirror the real mask for sigreturn. */
+    uint64_t sigsys_only = sigsys_bit;
+    uint64_t cur = 0;
+    (void)fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_UNBLOCK, (long)&sigsys_only, 0L, 8);
+    long q = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&cur, 8);
+    if (q < 0) return r < 0 ? r : q;
+    if (newmask) *newmask = cur & ~sigsys_bit;
+    return r;
 }
 
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
@@ -4065,7 +4084,8 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         uint64_t newmask = uc->uc_sigmask[0];
         long r = guest_rt_sigprocmask((int)uc->regs[0], (long)uc->regs[1],
                                        (long)uc->regs[2], &newmask);
-        if (r == 0 && uc->regs[1]) uc->uc_sigmask[0] = newmask;
+        /* Even an oldp EFAULT can leave the kernel-applied mask changed. */
+        if (uc->regs[1]) uc->uc_sigmask[0] = newmask;
         uc->regs[0] = (uint64_t)r;
         return;
     }

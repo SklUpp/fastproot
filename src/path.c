@@ -1408,6 +1408,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                              * path walk. */
                             struct fp_stat fst;
                             if (is_final && !trailing_slash &&
+                                (flags & FP_XLATE_FD_REOPEN) &&
                                 fp_sc2(FP_NR_fstat, fdnum, (long)&fst) == 0 &&
                                 !FP_S_ISDIR(fst.st_mode)) {
                                 fp_snprintf(cur_host, FP_PATH_MAX,
