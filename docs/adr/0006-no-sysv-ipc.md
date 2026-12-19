@@ -7,14 +7,23 @@
 
 On Android, the app seccomp policy terminates the process with
 `SECCOMP_RET_KILL` for the SysV IPC syscalls (`shmget`, `semget`, `msgget`).
-A stacked seccomp filter cannot override a higher-precedence kill action, and
-fastproot does not use a ptrace tracer that could intercept before the filter.
+A stacked seccomp filter cannot override a higher-precedence kill action. A
+ptrace-based tracer can stop the tracee at syscall entry before seccomp
+evaluation and rewrite the call; Termux PRoot exposes such a tracer and a
+`--sysvipc` emulation of SysV shared memory. fastproot deliberately has no
+external tracer (ADR 0001), so it cannot intercept that path; the flag is
+accepted only for CLI compatibility.
 
 ## Decision
 
-We will not implement SysV IPC. `/dev/shm` remains a virtual directory backed
-by the runtime temp directory; callers that need shared memory must use
-file-backed mappings, `memfd_create` (where supported), or pipes.
+We will not implement SysV IPC. On hosts whose policy allows the calls they
+pass through natively to the host namespace; on Android the kill action makes
+them unreachable. `/dev/shm` remains a virtual directory backed by the runtime
+temp directory; callers that need shared memory must use file-backed mappings,
+`memfd_create` (where supported), or pipes. `--sysvipc`, `--no-sysvipc`,
+`--ashmem-memfd`, `--shared-tmp`, and `-p` are accepted as compatibility
+no-ops for a proot-distro drop-in; emulation of shared memory or shared `/tmp`
+is not enabled by them.
 
 ## Consequences
 

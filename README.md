@@ -1,9 +1,50 @@
 # fastproot
 
-Беc-`ptrace`, адаптивная замена `PRoot` для `aarch64` Android / Linux.
-Подробное устройство см. в [`ARCHITECTURE.md`](./ARCHITECTURE.md), карта
-документации и правила — в [`docs/README.md`](./docs/README.md), решения —
-в [`docs/adr/`](./docs/adr/).
+Слой выполнения Linux-программ без `ptrace` поверх готового `aarch64` rootfs
+(Android / Termux и обычный Linux). Это не дистрибутив, не виртуальная машина и
+не песочница: лаунчер, ELF/shebang-загрузчик и runtime транслируют пути и
+syscall'ы гостю из уже подготовленного rootfs. Подробное устройство см. в
+[`ARCHITECTURE.md`](./ARCHITECTURE.md), ограничения — в
+[`LIMITATIONS.md`](./LIMITATIONS.md), сравнение с PRoot и соседними runtime —
+в [`docs/explanation/ecosystem.md`](./docs/explanation/ecosystem.md), карта
+документации и правила — в [`docs/README.md`](./docs/README.md), решения — в
+[`docs/adr/`](./docs/adr/).
+
+## Роль слоя и требования к rootfs
+
+`fastproot` работает как инструментальный слой (`launcher + loader +
+path/syscall runtime`) поверх заранее подготовленного rootfs. Он не создаёт и
+не наполняет rootfs: `libc`, динамический интерпретатор, пакеты, `/etc` и
+прикладные утилиты должны уже быть внутри.
+
+Что нужно готовому rootfs:
+
+- хост — Android/Termux или Linux `aarch64` с поддержкой `seccomp`-фильтров
+  (без root на хосте); для 16 KiB страниц и особенностей Android см.
+  `KERNELS.md`;
+- архитектура и ABI — Linux `aarch64`; x86/x86_64 и 32-bit не поддерживаются
+  (встроенного QEMU нет);
+- динамические ELF требуют своего `PT_INTERP` и библиотек внутри rootfs
+  (`ld-linux-aarch64` для glibc, `ld-musl-aarch64` для musl); статические ELF
+  самодостаточны; скрипты `#!` требуют интерпретатор внутри rootfs с правом
+  исполнения;
+- rootfs должен быть читаем и исполняем процессом хоста; для записи нужен
+  writable rootfs, writable bind (`-b`), либо один из режимов
+  `--ephemeral`/`--upper=DIR`/`--overlay=DIR`;
+- `-r PATH` принимает любой распакованный rootfs; `--distro=NAME` — только
+  удобный путь к rootfs установленного `proot-distro`; `scripts/fp-rootfs` —
+  опциональная обвязка жизненного цикла (скачивание, backup/restore, doctor);
+- проверка готовности: `fastproot --doctor -r PATH` (shell, `os-release`,
+  loader/preload, tmp, gate/seccomp) и `fastproot --probe`.
+
+Границы слоя: транслируются пользовательские syscall'ы, пути, `/proc`/`/dev`
+заглушки, ELF/shebang и состояние процессов. Слой не даёт kernel
+namespaces/mount, не эмулирует SysV IPC (на Android app-uid его убивает
+платформенный `SECCOMP_RET_KILL`; Termux PRoot с `ptrace` и `--sysvipc` — другая
+модель с другой ценой, см. `docs/explanation/ecosystem.md` и ADR 0006), не
+запускает чужие архитектуры и не является границей безопасности. Хост-ограничения
+и матрица ядер — в [`LIMITATIONS.md`](./LIMITATIONS.md) и
+[`KERNELS.md`](./KERNELS.md).
 
 ## Быстрый старт в Termux
 
@@ -155,7 +196,7 @@ Android/Termux-артефакты кросс-собираются с `--target=a
 - `--umask=MODE` — стартовый `umask` для гостя (восьмеричный, например `022`)
 - `--clean-env` — запускать гостя с чистым окружением: унаследованные `LD_*`/`LD_LIBRARY_PATH` и прочие переменные хоста не протекают (устраняет `CANNOT LINK EXECUTABLE`)
 - `--distro=NAME` — взять rootfs установленного `proot-distro` (`$PREFIX/var/lib/proot-distro/installed-rootfs/NAME`) вместо `-r PATH`; ошибка подскажет, если rootfs не установлен
-- `PD_PROOT_BIN=/path/to/fastproot proot-distro login NAME` — drop-in для `proot-distro`: принимаются его флаги (`--kill-on-exit` (реально завершает adopted фоновых потомков через subreaper; без него runtime-каталог фонового гостя сохраняется), `--link2symlink`, `--sysvipc`, `--kernel-release=\Linux\host\rel\...\`, `-L`, `-p`, `--ashmem-memfd`, `--shared-tmp`, `--change-id`, `--rootfs=`, `--cwd=`, `--bind=`); `-q` (чужой ELF) отклоняется явно
+- `PD_PROOT_BIN=/path/to/fastproot proot-distro login NAME` — CLI-совместимый запуск вместо proot: реально поддержаны `--kill-on-exit`/`--no-kill-on-exit` (`--kill-on-exit` завершает adopted фоновых потомков через subreaper; без него runtime-каталог фонового гостя сохраняется), `--link2symlink`/`-L`, `--kernel-release=\Linux\host\rel\...\`, `--change-id=`, `--rootfs=`, `--cwd=`, `--bind=`; `--sysvipc`, `--no-sysvipc`, `--ashmem-memfd`, `--shared-tmp`, `-p` принимаются только как no-op для совместимости (SysV IPC не эмулируется, `/tmp` самим CLI не bind-ится; `--shared-tmp` реализуется в `scripts/fp-rootfs login/run`); `-q` (чужой ELF) отклоняется явно (см. ADR 0006)
 - `--loader=PATH`, `--preload=PATH` — явные пути к загрузчику и preload-библиотеке (плюс `FASTPROOT_LOADER`/`FASTPROOT_PRELOAD`)
 - `FASTPROOT_DEBUG=1` — печатать keyed-диагностику загрузчика в stderr (`fastproot: <key>: ...`); фатальные ключи печатаются всегда
 - `--no-svc-patch` — отключить бинарный патчинг `svc #0` (оставить Tier C `SECCOMP_RET_TRAP` / Tier A preload)

@@ -17,7 +17,7 @@ reference, explanation. Один документ может закрывать 
 | [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость с ядрами Android 4.14–6.12, страницы 4/16 KiB, seccomp/SELinux |
 | [`docs/STATE-MODEL.md`](STATE-MODEL.md) | Reference | контракты владения разделяемым состоянием загрузчика и trap-слоя |
 | [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md) | How-to + reference | rootfs-образы, профили вызова и запуск тестовых матриц |
-| [`docs/explanation/ecosystem.md`](explanation/ecosystem.md) | Explanation | сравнение с proot/chroot-ng/uproot/termux-exec и план заимствования идей |
+| [`docs/explanation/ecosystem.md`](explanation/ecosystem.md) | Explanation | сравнение с Termux PRoot/chroot-ng/uproot/termux-exec, границы моделей и план заимствования идей |
 | [`docs/adr/`](adr/) | Explanation | решения с контекстом, альтернативами и последствиями (ADR) |
 | [`docs/CONTRIBUTING.md`](CONTRIBUTING.md) | How-to | правила docs-as-code: языки, триггеры обновления, проверка, ревью |
 

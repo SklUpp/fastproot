@@ -6,9 +6,13 @@ fastproot \- zero-ptrace Linux/Android aarch64 runtime
 [\fIOPTIONS\fR] [\fB--\fR] [\fICOMMAND\fR [\fIARGS\fR...]]
 .SH DESCRIPTION
 .B fastproot
-runs a guest filesystem without \fBptrace\fR: a static-pie loader maps the
-guest, a seccomp filter and a \fIsvc #0\fR patcher translate paths, and a
-freestanding \fBLD_PRELOAD\fR handles glibc and musl guests.
+is a zero-\fBptrace\fR runtime layer over an already prepared aarch64 Linux
+rootfs; it does not provide the rootfs, a virtual machine, or a security
+sandbox. A static-pie loader maps the guest, a seccomp filter and a \fIsvc
+#0\fR patcher translate paths, and a freestanding \fBLD_PRELOAD\fR handles
+glibc and musl guests. Dynamic guests need their \fBPT_INTERP\fR and shared
+libraries inside the rootfs; static ELF guests need only the aarch64 ABI.
+Use \fB\-\-doctor \-r PATH\fR to check rootfs readiness.
 .SH OPTIONS
 .TP
 .BR \-r ", " \-\-rootfs =PATH

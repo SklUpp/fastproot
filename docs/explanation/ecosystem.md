@@ -5,11 +5,14 @@
 
 ## termux/proot и termux/proot-distro
 
-- [termux/proot](https://github.com/termux/proot) — классический ptrace-транслятор;
-  seccomp-фильтр используется только для ускорения и перехвата части системных
-  вызовов, а не для замены ptrace. В `src/tracee/seccomp.c` `openat2` сводится к
-  `openat` с потерей большинства `resolve`-флагов (кроме специальной обработки
-  `RESOLVE_IN_ROOT`).
+- [termux/proot](https://github.com/termux/proot) — классический `ptrace`-транслятор;
+  трейсер останавливает каждый syscall на входе и выходе, включая сырые
+  `svc #0` в статических и JIT-бинарниках, и может менять вызов/эмулировать
+  результат. Это даёт перехват шире, чем `LD_PRELOAD` или `seccomp`, но ценой
+  двух остановов на syscall и одного последовательного цикла `event_loop()`.
+  В Termux-форке есть `--sysvipc`: эмуляция SysV shared memory (в разных
+  сборках через `libandroid-shmem` или собственную реализацию), не создающая
+  настоящих kernel-объектов и namespace-границ.
 - [termux/proot-distro](https://github.com/termux/proot-distro) — готовые rootfs,
   bind-mounts Android-разделов (`/system`, `/apex`, `/vendor`, `/linkerconfig`),
   хранилище `/sdcard` и фейковые файлы `/proc`/`/sys` из `proot_distro/sysdata.py`.
@@ -18,11 +21,29 @@
 Что уже есть в fastproot: селективный bind-профиль, синтез
 `/proc/{stat,loadavg,uptime,cmdline,environ,auxv,mounts}`, совместимость с флагами
 `proot-distro login`, более полная трансляция `openat2` (включая `BENEATH`,
-`IN_ROOT`, `NO_MAGICLINKS`, `NO_SYMLINKS`, `CACHED`). В `scripts/fp-rootfs`
-реализованы готовые профили `--isolated` (только базовые `/dev`, `/proc`, `/sys`;
-без автоматических `/system`/`/apex`/`/vendor`) и `--minimal` (он же плюс
+`IN_ROOT`, `NO_MAGICLINKS`, `NO_SYMLINKS`, `NO_XDEV`, `CACHED`). В
+`scripts/fp-rootfs` реализованы готовые профили `--isolated`
+(только базовые `/dev`, `/proc`, `/sys`; без автоматических
+`/system`/`/apex`/`/vendor`) и `--minimal` (он же плюс
 `--no-android-compat --fake-proc-stat=off`), с приоритетом явных
 `--shared-tmp`/`--shared-home`; покрытие — `tests/fp_rootfs.sh`.
+
+### Где модели расходятся
+
+| Аспект | Termux PRoot (`ptrace`) | fastproot (без `ptrace`) |
+|---|---|---|
+| Перехват | остановка на каждом syscall, включая статику/JIT | seccomp BPF + `svc`-патч + preload; отмеченные nr идут в `SIGSYS`, остальные — нативно или Tier 0 |
+| SysV IPC | `--sysvipc` эмулирует `shm*` (не реальные kernel-объекты) | не перехватывает и не эмулирует; на Android `shmget`/`semget`/`msgget` убиваются платформенным `SECCOMP_RET_KILL`; `--sysvipc` — принятый no-op |
+| `ptrace(2)` | занят трейсером процесса/конфликтует с вложенной отладкой | не перехватывается; гостевой `gdb` работает с `handle SIGSYS nostop noprint pass` для trap-путей |
+| Стоимость | 2 останова на syscall, узкое место в одном трейсере | нативные Tier 0; `svc`-патч/preload/`SIGSYS` — без смены процесса |
+| Namespaces/mount | не даёт; эмулирует только видимые пути и часть ответов | не даёт; fail-closed `ENOSYS` |
+| Rootfs | готовый rootfs снаружи | готовый rootfs снаружи (`-r PATH`); поставка — пользователь, `proot-distro` или `scripts/fp-rootfs`, не runtime |
+
+Вывод: PRoot может закрыть отдельные дыры вроде SysV shared memory ценой
+постоянного трейсера; fastproot не пытается подменить ядро и оставляет такие
+вызовы нативными (на Linux-хосте, если политика их разрешает) либо
+недоступными (на Android). Это записано в ADR 0001 и ADR 0006; менять модель
+надо отдельным ADR, а не ожиданием, что seccomp-стек обойдёт `RET_KILL`.
 
 ## sylirre/fake-chroot-ng
 
@@ -48,10 +69,14 @@ freestanding ELF loader, AArch64, Apache-2.0. В README и `docs/DESIGN.md` оп
   адресное пространство с runtime.
 
 В fastproot уже реализованы `maps`/`status`, whitelist `/dev` с синтетическим
-getdents, opt-in abstract `AF_UNIX` и длинные pathname-сокеты. Остаются
-эмуляция `rtnetlink`, guest `ptrace`/debugger и явный ADR для оставшихся
-namespace-поверхностей; SysV IPC остаётся осознанно fail-closed (см. ADR 0006),
-пока не появится per-namespace broker.
+getdents, opt-in abstract `AF_UNIX` и длинные pathname-сокеты. Host `ptrace` не
+перехватывается и остаётся доступен гостю (для `gdb` на trap-путях нужно
+`handle SIGSYS nostop noprint pass`); chroot-ng эмулирует вложенный `ptrace` для
+isolated-процессов, тогда как fastproot сознательно оставляет реальный.
+Эмуляция `rtnetlink` и SysV IPC через broker в текущую модель не входят:
+SysV IPC на Android упирается в платформенный `SECCOMP_RET_KILL` (ADR 0006),
+а mount/namespaces остаются fail-closed `ENOSYS`; для их появления нужна
+другая модель перехвата, а не расширение seccomp-слоя.
 
 ## wahyuzero/uproot
 
@@ -66,11 +91,12 @@ Android/Termux и обычного Linux (MPL-2.0, один статически
 - заявленная поддержка 4/16 KiB страниц (16 KiB на устройствах пока требует
   проверки) и бенчмарки на реальных устройствах.
 
-Для fastproot это в первую очередь образец для `--ephemeral`/слоёв: сейчас
-изменяемый rootfs копируется целиком, а userspace overlay или
-`FICLONE`/`copy_file_range`-baseline дал бы мгновенный старт и откат.
-GPU-слой и resource controls — отдельные продуктовые функции, не часть
-path engine.
+Для fastproot это образец для слоёв: `--ephemeral`, `--upper=DIR`, `--diff` и
+userspace `--overlay=DIR` (ленивый copy-up с whiteout-маркерами и слиянием
+каталогов) уже реализованы. Это не kernel overlay: изменённые файлы lower
+копируются целиком, а `FICLONE`/`copy_file_range` используются только как
+ускорение снимков. GPU-слой и resource controls — отдельные продуктовые
+функции, не часть path engine, и в текущий объём не входят.
 
 ## termux/termux-exec
 
@@ -103,7 +129,11 @@ user namespaces они недоступны. Поэтому fastproot продо
   приватный runtime alias, snapshot-режимы `--ephemeral`/`--upper=DIR` с `--diff`,
   сохранением hardlink/FIFO/mtime/xattr и ускорением `FICLONE` →
   `copy_file_range` → `read/write`.
-- Реализовано: userspace `--overlay=DIR` (ленивый copy-up с whiteout-маркерами и слиянием каталогов); остаётся истинный kernel overlay/CoW без копирования открытых файлов,
-  реальный Android 16 KiB E2E и APK instrumentation. Вне текущего объёма:
-  resource controls, rtnetlink-эмуляция, SysV/POSIX-mq broker и guest
-  `ptrace`/debugger.
+- Реализовано: userspace `--overlay=DIR` (ленивый copy-up с whiteout-маркерами
+  и слиянием каталогов).
+- Вне текущего объёма: настоящий kernel overlay/CoW без копирования открытых
+  файлов, Android 16 KiB E2E и APK instrumentation, resource controls,
+  `rtnetlink`-эмуляция, SysV/POSIX-mq broker и эмуляция guest `ptrace`.
+  Последние четыре требуют другой модели перехвата (ptrace/LD_PRELOAD/демон);
+  реальный `ptrace` при этом остаётся доступен отладчику гостя, см.
+  [ADR 0006](../adr/0006-no-sysv-ipc.md) и [`LIMITATIONS.md`](../../LIMITATIONS.md).

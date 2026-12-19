@@ -31,7 +31,9 @@ tree after moving the old one to `NAME.old.<epoch>`.
 
 Launch options for `login`/`run`:
 
-- `--shared-tmp` bind the host temp directory at `/tmp`;
+- `--shared-tmp` bind the host temp directory at `/tmp` (implemented by
+  `scripts/fp-rootfs` as a `-b` bind; direct `fastproot --shared-tmp` is
+  accepted only as a compatibility no-op);
 - `--termux-home` (alias `--shared-home`) bind `$HOME` at `/root`;
 - `--ephemeral` use fastproot's native temporary snapshot for this launch and
   discard it on exit (`FICLONE`/`copy_file_range` acceleration when available;
