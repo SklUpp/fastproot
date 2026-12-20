@@ -9,7 +9,7 @@ tutorial, how-to, reference, explanation; формулировки — в дух
 
 | Документ | Тип | О чём |
 |---|---|---|
-| [`README.md`](../README.md) | Tutorial + индекс | установка релизов через `install.sh`, быстрый старт, границы, ссылки |
+| [`README.md`](../README.md) | Tutorial + индекс | установка релизов через `install.sh`, быстрый старт, ссылки |
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Explanation | назначение, топология, три уровня перехвата, путь, компоненты, интеграция, производительность |
 | [`LIMITATIONS.md`](../LIMITATIONS.md) | Explanation | осознанные границы и обходные пути |
 | [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость Android/Linux 4.14–6.12, 4/16 KiB страницы, seccomp/SELinux |
@@ -27,7 +27,7 @@ tutorial, how-to, reference, explanation; формулировки — в дух
 - **Первый запуск** → [`README.md`](../README.md), разделы «Установка» и «Быстрый старт».
 - **Выбрать флаги** → `fastproot --help`, `man fastproot`, [`contrib/fastproot.1`](../contrib/fastproot.1).
 - **Установить или обслуживать rootfs** → [`how-to/rootfs-lifecycle.md`](how-to/rootfs-lifecycle.md).
-- **Запустить из Android-приложения** → [`README.md`](../README.md), раздел «Android-приложение».
+- **Запустить из Android-приложения** → [`ARCHITECTURE.md`](../ARCHITECTURE.md), раздел «6. Android-приложение».
 - **Разобраться с ошибкой** → `fastproot --doctor`, `fastproot --probe`; [`LIMITATIONS.md`](../LIMITATIONS.md), [`KERNELS.md`](../KERNELS.md).
 - **Понять, почему так устроено** → [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`docs/explanation/ecosystem.md`](explanation/ecosystem.md), [`docs/adr/`](adr/).
 - **Запустить или добавить тесты** → [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).
