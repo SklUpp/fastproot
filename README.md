@@ -1,31 +1,36 @@
 # fastproot
 
-Запускайте Linux-программы для `aarch64` в готовом rootfs на Android/Termux и Linux — без root, `ptrace` и виртуальной машины.
+Rootless-запуск Linux-программ для `aarch64` на Android/Termux и Linux: без root, `ptrace` и виртуальной машины.
 
-`fastproot` — лаунчер и runtime-слой: транслирует гостю пути, `/proc`, `/dev` и системные вызовы, а rootfs остаётся каталогом на хосте. Поддерживается только `aarch64`; это не песочница, не дистрибутив и не замена kernel namespaces.
+`fastproot` — написанный на C лаунчер и runtime-слой. Он транслирует гостю пути, `/proc`, `/dev` и системные вызовы, а rootfs остаётся каталогом на хосте. Это не песочница, не дистрибутив и не замена kernel namespaces; поддерживается только `aarch64`.
 
 ## Установка
+
+Нужны Linux `aarch64` с glibc или Termux `aarch64`. `install.sh` выбирает `.deb` для Debian/Ubuntu или Termux, проверяет `SHA256SUMS.txt` и устанавливает пакет:
 
 ```sh
 curl -fsSLO https://github.com/SklUpp/fastproot/releases/latest/download/install.sh
 bash install.sh
 ```
 
-Скрипт выбирает `.deb` для Debian/Ubuntu `arm64` или Termux, проверяет `SHA256SUMS.txt` и ставит пакет. Остальные сборки — `.deb`, tar-архивы и `jniLibs` для Android — и ручные команды: [GitHub Releases](https://github.com/SklUpp/fastproot/releases/latest).
+Версионированные `.deb`, архивы и `jniLibs` для Android-приложений — в [GitHub Releases](https://github.com/SklUpp/fastproot/releases/latest). Rootfs в пакет не входит.
 
 ## Быстрый старт
 
-Нужен готовый rootfs `aarch64`; динамическому ELF нужны его интерпретатор и библиотеки внутри rootfs.
+Нужен готовый rootfs `aarch64`; динамическому ELF нужны его интерпретатор и библиотеки внутри rootfs. Свой каталог передайте через `-r`; установить rootfs можно через [`scripts/fp-rootfs`](./docs/how-to/rootfs-lifecycle.md) из клона репозитория.
 
 ```sh
 fastproot --clean-env -r /path/to/rootfs -b "$PWD:/work" -w /work /bin/sh
 ```
 
-Проверка: `fastproot --probe`, `fastproot --doctor -r /path/to/rootfs`. Установка и обслуживание rootfs — [`scripts/fp-rootfs`](./docs/how-to/rootfs-lifecycle.md) из клона репозитория.
+Проверьте окружение: `fastproot --probe` и `fastproot --doctor -r /path/to/rootfs`. Флаги — `fastproot --help` и [man-страница](./contrib/fastproot.1).
 
-## Документация
+## Документация и участие
 
-- [Карта документов](./docs/README.md), [флаги и man-страница](./contrib/fastproot.1)
-- [Архитектура](./ARCHITECTURE.md), [ограничения](./LIMITATIONS.md), [ядра](./KERNELS.md)
-- [Разработка и тесты](./docs/CONTRIBUTING.md), [тестовые среды](./tests/ENVIRONMENTS.md)
-- [Сторонние лицензии](./THIRD_PARTY_NOTICES.md); собственный `LICENSE` не указан
+- Карта документов, архитектура и ограничения — [docs/README.md](./docs/README.md).
+- Сборка, тесты и правила — [docs/CONTRIBUTING.md](./docs/CONTRIBUTING.md), [tests/ENVIRONMENTS.md](./tests/ENVIRONMENTS.md).
+- Вопросы и ошибки — [GitHub Issues](https://github.com/SklUpp/fastproot/issues).
+
+## Лицензия
+
+Собственный `LICENSE` в репозитории не указан; условия распространения не заданы. Сторонние компоненты и происхождение идей — [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
