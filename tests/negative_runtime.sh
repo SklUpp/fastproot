@@ -771,7 +771,10 @@ fi
 
 "$FP" --probe >"$TD/p.json" 2>/dev/null &
 ppb=$!
-exp_ppid=$(awk '/^Pid:/{print $2}' /proc/self/status 2>/dev/null)
+exp_ppid=""
+while read -r _k _v _rest; do
+    if [ "$_k" = "Pid:" ]; then exp_ppid=$_v; break; fi
+done < /proc/self/status
 wait "$ppb" 2>/dev/null
 got_ppid=$(sed -n 's/.*"ppid":\([0-9]*\).*/\1/p' "$TD/p.json" | head -n1)
 [ -n "$got_ppid" ] || fail "probe JSON lacks ppid"
