@@ -10,6 +10,13 @@
 #define FP_ENOSYS_MAX 32
 
 static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS };
+
+#define FP_COUNT_ENOSYS(nr, name, tiers, enosys) \
+    + (((tiers) & FP_TIER_ENOSYS) ? 1 : 0)
+enum { FP_ENOSYS_TABLE_COUNT = 0 FP_NR_TABLE(FP_COUNT_ENOSYS) };
+#undef FP_COUNT_ENOSYS
+_Static_assert(FP_ENOSYS_TABLE_COUNT <= FP_ENOSYS_MAX,
+               "ENOSYS tier rows must fit g_enosys_labels");
 static uint32_t g_enosys_bits[FP_NR_BITMAP_WORDS];
 static const char *g_enosys_labels[FP_ENOSYS_MAX];
 static uint8_t g_enosys_ordinal[FP_NR_BITMAP_WORDS * 32U];

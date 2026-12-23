@@ -94,8 +94,8 @@ static volatile uint32_t g_vroot_cur = 0;
  * this bound means the owner thread is not running anymore. */
 #define FP_VROOT_LOCK_MAX (1L << 22)
 static inline void fp_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
-static volatile uint32_t g_vroot_wlock = 0;   /* writer serialisation only */
-static volatile int32_t g_vroot_wowner = -1;  /* tid holding the writer lock */
+/* Lock parity and owner tid+1 share one atomic word. */
+static volatile uint64_t g_vroot_word = 0;
 
 static inline uint32_t fnv1a(const char *s, size_t n) {
     uint32_t h = 2166136261U;
@@ -162,10 +162,10 @@ void fp_locks_reset_after_fork(void) {
      * published, so the child inherits the last committed prefix.  Only the
      * writer lock must be released, otherwise the child's next chroot() spins
      * on a lock whose owner thread does not exist. */
-    uint32_t vw = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
+    uint64_t vw = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
     if (vw & 1U) {
-        __atomic_store_n(&g_vroot_wowner, -1, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_vroot_wlock, (vw & ~1U) + 2U, __ATOMIC_RELEASE);
+        uint64_t rel = ((vw & 0xffffffffULL) & ~1ULL) + 2ULL;
+        __atomic_store_n(&g_vroot_word, rel, __ATOMIC_RELEASE);
     }
     for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
         uint32_t ds = __atomic_load_n(&g_dircache[i].seq, __ATOMIC_RELAXED);
@@ -291,34 +291,38 @@ void fp_virtual_root_set(const char *root) {
      * set) may publish without the lock; a foreign holder always releases, so
      * waiting for it cannot deadlock and must not be turned into a bypass. */
     const int32_t my_tid = (int32_t)fp_sc0(FP_NR_gettid);
-    uint32_t s = 0;
+    const uint64_t owner_bits = ((uint64_t)(uint32_t)(my_tid + 1)) << 32;
+    uint64_t s = 0;
     int locked = 0;
     for (long spins = 0;; spins++) {
-        s = __atomic_load_n(&g_vroot_wlock, __ATOMIC_RELAXED);
+        s = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
         if (!(s & 1U)) {
-            if (__atomic_compare_exchange_n(&g_vroot_wlock, &s, s + 1U, 0,
+            uint64_t want = (s & 0xffffffffULL) + 1ULL | owner_bits;
+            if (__atomic_compare_exchange_n(&g_vroot_word, &s, want, 0,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 locked = 1;
                 break;
             }
             continue;
         }
-        if (__atomic_load_n(&g_vroot_wowner, __ATOMIC_ACQUIRE) == my_tid)
-            return;   /* self re-entry: outer chroot completes and wins */
+        if ((uint32_t)(s >> 32) == (uint32_t)(my_tid + 1))
+            return;
         if (spins > FP_VROOT_LOCK_MAX)
-            return;   /* fail closed rather than publish a torn slot */
+            return;
         fp_cpu_relax();
     }
     if (!locked)
         return;
-    __atomic_store_n(&g_vroot_wowner, my_tid, __ATOMIC_RELEASE);
     fp_dircache_invalidate();
     uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
     fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_vroot_wowner, -1, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_vroot_wlock, (s & ~1U) + 2U, __ATOMIC_RELEASE);
+    {
+        uint64_t curw = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
+        uint64_t rel = ((curw & 0xffffffffULL) & ~1ULL) + 2ULL;
+        __atomic_store_n(&g_vroot_word, rel, __ATOMIC_RELEASE);
+    }
     fp_dircache_invalidate();
 }
 static int path_is_prefix(const char *prefix, size_t plen, const char *path, size_t pathlen) {
@@ -693,18 +697,37 @@ int fp_detranslate_path(const char *host_path, char *guest_out) {
             }
         }
     }
-    /* Check if rootfs is a more specific host prefix than matched bind (or no bind matched) */
-    if (path_is_prefix(g_cfg->rootfs, g_cfg->rootfs_len, host_path, hlen) &&
-        g_cfg->rootfs_len >= best_hlen) {
-        const char *rest = (g_cfg->rootfs_len == 1) ? host_path : host_path + g_cfg->rootfs_len;
-        if (rest[0] == '\0') {
-            fp_strcpy(guest_out, "/");
+    /* Rootfs (upper) and overlay lower root are both host prefixes for the
+     * same guest namespace; choose the longest matching virtual prefix so a
+     * lower-backed cwd/fd/maps path detranslates instead of leaking the host
+     * path or failing ENOENT. */
+    {
+        const char *virt = NULL;
+        uint32_t virt_len = 0;
+        if (path_is_prefix(g_cfg->rootfs, g_cfg->rootfs_len, host_path, hlen)) {
+            virt = g_cfg->rootfs;
+            virt_len = g_cfg->rootfs_len;
+        }
+        if (g_cfg->overlay_lower[0]) {
+            size_t llen = fp_strlen(g_cfg->overlay_lower);
+            if (llen < FP_PATH_MAX &&
+                path_is_prefix(g_cfg->overlay_lower, (uint32_t)llen, host_path, hlen) &&
+                llen > virt_len) {
+                virt = g_cfg->overlay_lower;
+                virt_len = (uint32_t)llen;
+            }
+        }
+        if (virt && virt_len >= best_hlen) {
+            const char *rest = (virt_len == 1) ? host_path : host_path + virt_len;
+            if (rest[0] == '\0') {
+                fp_strcpy(guest_out, "/");
+                return 0;
+            }
+            if (fp_strlen(rest) >= FP_PATH_MAX)
+                return -FP_ENAMETOOLONG;
+            fp_strcpy(guest_out, rest);
             return 0;
         }
-        if (fp_strlen(rest) >= FP_PATH_MAX)
-            return -FP_ENAMETOOLONG;
-        fp_strcpy(guest_out, rest);
-        return 0;
     }
     if (best_idx >= 0) {
         const FpBind *b = &g_cfg->binds[best_idx];
@@ -726,6 +749,21 @@ int fp_detranslate_path(const char *host_path, char *guest_out) {
     return -FP_ENOENT;
 }
 
+static int ent_str_eq(const char *a, const char *b, size_t max) {
+    for (size_t i = 0; i < max; i++) {
+        if (a[i] != b[i]) return 0;
+        if (a[i] == '\0') return 1;
+    }
+    return 0;
+}
+
+static void ent_str_copy(char *out, const char *in, size_t max) {
+    size_t i = 0;
+    if (!max) return;
+    for (; i + 1 < max && in[i]; i++) out[i] = in[i];
+    out[i] = '\0';
+}
+
 static int dircache_lookup(const char *guest_dir, char *host_out) {
     size_t n = fp_strlen(guest_dir);
     uint32_t h = fnv1a(guest_dir, n);
@@ -739,9 +777,9 @@ static int dircache_lookup(const char *guest_dir, char *host_out) {
         uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         if (s1 & 1U) continue;
         if (e->epoch != epoch || e->hash != h) continue;
-        if (fp_strcmp(e->guest, guest_dir) != 0) continue;
+        if (!ent_str_eq(e->guest, guest_dir, FP_PATH_MAX)) continue;
         if ((now - e->ts_ticks) >= ttl) continue;
-        fp_strcpy(host_out, e->host);
+        ent_str_copy(host_out, e->host, FP_PATH_MAX);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) == s1)
             return 1;
@@ -763,7 +801,7 @@ static void dircache_store(const char *guest_dir, const char *host_dir) {
     uint64_t best_ts = UINT64_MAX;
     for (uint32_t w = 0; w < 2; w++) {
         FpDirEntry *e = &g_dircache[base + w];
-        if (e->epoch != epoch || (e->hash == h && fp_strcmp(e->guest, guest_dir) == 0)) {
+        if (e->epoch != epoch || ent_str_eq(e->guest, guest_dir, FP_PATH_MAX)) {
             pick = base + w;
             break;
         }
@@ -803,7 +841,7 @@ static void fdcache_reclaim_poisoned(FpFdEntry *e) {
 
 static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_out) {
     if (slot_out) *slot_out = -1;
-    if (!g_cfg || g_cfg->rlim_nofile < 4096 || fp_in_vfork_child()) return -1;
+    if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN || fp_in_vfork_child()) return -1;
     size_t n = fp_strlen(guest_dir);
     if (n == 0 || n >= FP_PATH_MAX) return -1;
     uint32_t h = fnv1a(guest_dir, n);
@@ -1112,7 +1150,10 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
 
     int can_pin = have_parent && !fp_is_mountpoint(full_guest) &&
                   !(g_cfg->android_compat &&
-                    (fp_strcmp(full_guest, "/linkerconfig/ld.config.txt") == 0 ||
+                    !fp_guest_has_covering_bind(full_guest) &&
+                    (fp_strcmp(full_guest, "/dev") == 0 ||
+                     fp_strncmp(full_guest, "/dev/", 5) == 0 ||
+                     fp_strcmp(full_guest, "/linkerconfig/ld.config.txt") == 0 ||
                      fp_strcmp(full_guest, "/etc/resolv.conf") == 0 ||
                      is_guest_dev_shm(full_guest)));
     if (g_cfg->android_compat && g_cfg->resolv_override &&

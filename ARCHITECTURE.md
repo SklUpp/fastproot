@@ -44,7 +44,7 @@ fastproot-loader (static PIE, -nostdlib, без libc)
  └─ auxv/стек → entry (PT_INTERP или static _start)
 ```
 
-`FpConfig` версионируется: `FP_VERSION = 3`, `FP_LAUNCH_ABI = 8`. Несовпадение
+`FpConfig` версионируется: `FP_VERSION = 3`, `FP_LAUNCH_ABI = 9` (payload переменной длины: заголовок + фиксированная часть + ровно `nbinds` записей привязок). Несовпадение
 ABI отвергается загрузчиком; `--probe` экспортирует `cfg_abi`.
 
 ## 3. Три уровня перехвата (без `ptrace`)

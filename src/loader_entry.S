@@ -81,16 +81,6 @@ fp_svc_entry:
     ldr     x1, [x17, #8]
     bl      fp_svc_dispatch
     str     x0, [sp, #0]
-    /* A demoted explicit-stack clone child has regs[31] (slot 248) set to
-     * child_stack.  Move the saved guest x16/x17 pair to [child_stack-16]
-     * and leave SP there so the relay code's ldp restores them and advances
-     * SP to child_stack before jumping back to the guest. */
-    ldr     x16, [sp, #248]
-    cbz     x16, 1f
-    sub     x17, x16, #16
-    add     x1, sp, #256
-    ldp     x2, x3, [x1, #0]
-    stp     x2, x3, [x17, #0]
 1:  ldr     x0, [sp, #240]
     msr     nzcv, x0
     ldp     x0, x1, [sp, #0]

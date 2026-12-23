@@ -35,7 +35,7 @@ static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 static void svc_stats_write(void) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
     char path[FP_PATH_MAX], buf[48];
-    fp_snprintf(path, sizeof(path), "%s/.fp-svc-stats", g_cfg->tmp_dir);
+    fp_snprintf(path, sizeof(path), "%s/.fp-svc-stats-%ld", g_cfg->tmp_dir, fp_sc0(FP_NR_getpid));
     int n = fp_snprintf(buf, sizeof(buf), "%u %u %u\n",
                         g_cache_hits, g_cache_misses, g_cache_evictions);
     if (n <= 0) return;
@@ -73,7 +73,7 @@ static void svc_cache_evict(void) {
                 break;
             const char *nm = de->d_name;
             if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
-                fp_strcmp(nm, ".fp-svc-stats") != 0 && nent < sizeof(ents) / sizeof(ents[0])) {
+                fp_strncmp(nm, ".fp-svc-stats", 13) != 0 && nent < sizeof(ents) / sizeof(ents[0])) {
                 char full[FP_PATH_MAX];
                 fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
                 struct fp_stat st;
@@ -116,6 +116,8 @@ int fp_svc_is_supported_nr(int nr) {
         if (!(d->tiers & FP_TIER_SVC)) return 0;
         if (d->tiers & FP_TIER_SVC_FAKE_ID0)
             return g_cfg && g_cfg->fake_id0;
+        if (d->tiers & FP_TIER_SVC_UNAME)
+            return g_cfg && g_cfg->compat_uname;
         return 1;
     }
     return 0;
@@ -128,6 +130,7 @@ unsigned fp_svc_supported_count(void) {
         const FpNrDesc *d = &nr_table[i];
         if (!(d->tiers & FP_TIER_SVC)) continue;
         if ((d->tiers & FP_TIER_SVC_FAKE_ID0) && !(g_cfg && g_cfg->fake_id0)) continue;
+        if ((d->tiers & FP_TIER_SVC_UNAME) && !(g_cfg && g_cfg->compat_uname)) continue;
         n++;
     }
     return n;
@@ -153,6 +156,20 @@ static int svc_arg_insn(uint32_t insn) {
         if (((insn >> 10) & 31U) == 8U) return 0;
         if (((insn >> 23) & 3U) & 1U && ((insn >> 5) & 31U) == 8U) return 0;
         return 1;
+    }
+    {
+        uint32_t rn = (insn >> 5) & 31U;
+        int wb = (insn & 0xffc00000U) == 0xa9800000U ||
+                 (insn & 0xffc00000U) == 0xa8800000U ||
+                 (insn & 0xffc00c00U) == 0xf8000c00U ||
+                 (insn & 0xffc00c00U) == 0xf8000400U ||
+                 (insn & 0xffc00c00U) == 0xb8000c00U ||
+                 (insn & 0xffc00c00U) == 0xb8000400U ||
+                 (insn & 0xffc00c00U) == 0xf8400c00U ||
+                 (insn & 0xffc00c00U) == 0xf8400400U ||
+                 (insn & 0xffc00c00U) == 0xb8400c00U ||
+                 (insn & 0xffc00c00U) == 0xb8400400U;
+        if (wb && rn == 8U) return 0;
     }
     /* mov/sxtw/uxtw/add/sub/ldr/stp/movk/movz */
     if ((insn & 0xffc00000U) == 0x29000000U ||

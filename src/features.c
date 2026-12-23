@@ -32,9 +32,9 @@ static const struct fp_feat_args g_feat_args[FP_FEAT_COUNT] = {
     [FP_FEAT_CLONE3] = { 0, 0, 0, 0, 0, 0 },
     [FP_FEAT_IO_URING_SETUP] = { 0, 0, 0, 0, 0, 0 },
     /* size must be nonzero: 0 would be the version query, not an error. */
-    [FP_FEAT_LANDLOCK_CREATE_RULESET] = { 0, 8, 0, 0, 0, 0 },
-    [FP_FEAT_LANDLOCK_ADD_RULE] = { 0, 0, 0, 0, 0, 0 },
-    [FP_FEAT_LANDLOCK_RESTRICT_SELF] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_LANDLOCK_CREATE_RULESET] = { -1, 8, 0, 0, 0, 0 },
+    [FP_FEAT_LANDLOCK_ADD_RULE] = { -1, 0, 0, 0, 0, 0 },
+    [FP_FEAT_LANDLOCK_RESTRICT_SELF] = { -1, 0, 0, 0, 0, 0 },
     [FP_FEAT_MEMFD_SECRET] = { 0xffffffffL, 0, 0, 0, 0, 0 },
     [FP_FEAT_MAP_SHADOW_STACK] = { 0, 0, 0, 0, 0, 0 },
     [FP_FEAT_STATMOUNT] = { 0, 0, 0, 0, 0, 0 },
@@ -52,6 +52,8 @@ enum { FP_FEATURE_TABLE_COUNT = 0 FP_NR_TABLE(FP_COUNT_FEAT) };
 #undef FP_COUNT_FEAT
 _Static_assert(FP_FEATURE_TABLE_COUNT == FP_FEAT_COUNT,
                "FEATURE_PROBE rows must match FP_FEAT_COUNT");
+_Static_assert(FP_FEAT_COUNT <= 32,
+               "feature bits must fit the 32-bit feature mask");
 
 void fp_features_probe(void) {
     uint32_t have = 0;

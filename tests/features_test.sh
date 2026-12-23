@@ -386,6 +386,28 @@ void _start(void){
  if(!sawlower || !sawupper) sc6(94,14,0,0,0,0,0);
  sc6(35,-100,(long)"/etc/ovtest",0,0,0,0);
  fd=sc6(56,-100,(long)"/etc/ovtest",0,0,0,0); if(fd!=-2) sc6(94,15,0,0,0,0,0);
+ /* openat2 write-create under overlay must copy up, not stay read-only. */
+ { struct { unsigned long long flags; unsigned long long mode; unsigned resolve; unsigned pad; } how;
+   how.flags=1|0x40; how.mode=0644; how.resolve=0; how.pad=0;
+   long f2=sc6(437,-100,(long)"/etc/ov2",(long)&how,sizeof(how),0,0);
+   if(f2<0) sc6(94,16,0,0,0,0,0);
+   if(sc6(64,f2,(long)"ok",2,0,0,0)!=2) sc6(94,17,0,0,0,0,0);
+   sc6(57,f2,0,0,0,0,0); }
+ /* fchmodat on a whiteouted path stays ENOENT: no resurrection. */
+ if(sc6(53,-100,(long)"/etc/ovtest",0644,0,0,0)!=-2) sc6(94,18,0,0,0,0,0);
+ fd=sc6(56,-100,(long)"/etc/ovtest",0,0,0,0); if(fd!=-2) sc6(94,19,0,0,0,0,0);
+ /* lseek(fd,0,SEEK_CUR) on a dirfd reports the offset, not a rewind. */
+ fd=sc6(56,-100,(long)"/etc",0x4000,0,0,0); if(fd<0) sc6(94,20,0,0,0,0,0);
+ { char sb[48]; if(sc6(61,fd,(long)sb,sizeof(sb),0,0,0)<=0) sc6(94,21,0,0,0,0,0); }
+ if(sc6(62,fd,0,1,0,0,0)<=0) sc6(94,22,0,0,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ /* RESOLVE_BENEATH allows sub/../file that stays under the dirfd. */
+ { struct { unsigned long long flags; unsigned long long mode; unsigned resolve; unsigned pad; } how;
+   long dfd=sc6(56,-100,(long)"/etc",0x4000,0,0,0); if(dfd<0) sc6(94,23,0,0,0,0,0);
+   how.flags=0; how.mode=0; how.resolve=2; how.pad=0;
+   long f3=sc6(437,dfd,(long)"sub/../alpine-release",(long)&how,sizeof(how),0,0);
+   if(f3<0) sc6(94,24,0,0,0,0,0);
+   char c1=0; if(sc6(63,f3,(long)&c1,1,0,0,0)!=1 || c1!='b') sc6(94,25,0,0,0,0,0); }
  sc6(94,0,0,0,0,0,0); for(;;){}
 }
 EOF
@@ -394,7 +416,7 @@ if ! "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
     "$TD/ovprobe.c" -o "$TD/ovprobe" 2>/dev/null; then
     fail "cannot build overlay probe"
 fi
-mkdir -p "$TD/accessroot/etc" "$TD/ovupper"
+mkdir -p "$TD/accessroot/etc/sub" "$TD/ovupper" "$TD/accessroot/dev"
 printf 'base\n' > "$TD/accessroot/etc/alpine-release"
 printf 'lower\n' > "$TD/accessroot/etc/ovtest"
 cp "$TD/ovprobe" "$TD/accessroot/ovprobe"
@@ -407,5 +429,53 @@ grep -q '^base$' "$TD/accessroot/etc/alpine-release" ||
     fail "overlay corrupted lower rootfs content"
 [ -f "$TD/ovupper/.fp-wh/etc/ovtest.wh" ] ||
     fail "overlay deletion did not create a whiteout marker"
+printf 'guestnull\n' > "$TD/accessroot/dev/null"
+cat > "$TD/ovprobe2.c" <<'EOF'
+typedef unsigned short u16; typedef unsigned char u8;
+static long sc6(long n,long a0,long a1,long a2,long a3,long a4,long a5){
+ register long r8 __asm__("x8")=n; register long x0 __asm__("x0")=a0; register long x1 __asm__("x1")=a1;
+ register long x2 __asm__("x2")=a2; register long x3 __asm__("x3")=a3; register long x4 __asm__("x4")=a4;
+ register long x5 __asm__("x5")=a5; __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5):"memory"); return x0; }
+struct iov { void *base; unsigned long len; };
+struct mh { void *name; int namelen; int pad0; struct iov *iov; unsigned long iovlen;
+            void *control; unsigned long controllen; int flags; int pad1; };
+struct mm { struct mh h; unsigned int len; unsigned int pad2; };
+void _start(void){
+ char db[1024];
+ long fd=sc6(56,-100,(long)"/etc",0x4000,0,0,0); if(fd<0) sc6(94,31,0,0,0,0,0);
+ if(sc6(61,fd,(long)db,sizeof(db),0,0,0)<=0) sc6(94,32,0,0,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ long f2=sc6(56,-100,(long)"/etc/alpine-release",0,0,0,0); if(f2<0) sc6(94,33,0,0,0,0,0);
+ if(f2!=fd) { /* lowest-fd reuse did not happen; still must not replay */ }
+ if(sc6(61,f2,(long)db,sizeof(db),0,0,0)!=-20) sc6(94,34,0,0,0,0,0);
+ sc6(57,f2,0,0,0,0,0);
+ long dn=sc6(56,-100,(long)"/dev/null",0,0,0,0); if(dn<0) sc6(94,35,0,0,0,0,0);
+ { char c1=0; long rn=sc6(63,dn,(long)&c1,1,0,0,0); if(rn!=0) sc6(94,36,0,0,0,0,0); }
+ sc6(57,dn,0,0,0,0,0);
+ int sv[2]; sv[0]=sv[1]=-1;
+ if(sc6(199,1,2,0,(long)sv,0,0)!=0) sc6(94,37,0,0,0,0,0);
+ char b1[2]={'a','b'}, b2[3]={'c','d','e'}, r1[2]={0,0}, r2[3]={0,0,0};
+ struct iov i1={b1,2}, i2={b2,3}, j1={r1,2}, j2={r2,3};
+ struct mm s1={0}, s2={0}, t1={0}, t2={0};
+ s1.h.iov=&i1; s1.h.iovlen=1; s2.h.iov=&i2; s2.h.iovlen=1;
+ t1.h.iov=&j1; t1.h.iovlen=1; t2.h.iov=&j2; t2.h.iovlen=1;
+ struct mm sms[2]; sms[0]=s1; sms[1]=s2;
+ struct mm rms[2]; rms[0]=t1; rms[1]=t2;
+ if(sc6(269,sv[0],(long)sms,2,0,0,0)!=2) sc6(94,38,0,0,0,0,0);
+ if(sc6(243,sv[1],(long)rms,2,0,0,0)!=2) sc6(94,39,0,0,0,0,0);
+ if(r1[0]!='a'||r1[1]!='b'||r2[0]!='c'||r2[2]!='e') sc6(94,40,0,0,0,0,0);
+ if(rms[0].len!=2||rms[1].len!=3) sc6(94,41,0,0,0,0,0);
+ sc6(94,0,0,0,0,0,0); for(;;){}
+}
+EOF
+if ! "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+    -fno-stack-protector -fno-builtin -mgeneral-regs-only -Wl,-e,_start \
+    "$TD/ovprobe2.c" -o "$TD/ovprobe2" 2>/dev/null; then
+    fail "cannot build overlay probe2"
+fi
+cp "$TD/ovprobe2" "$TD/accessroot/ovprobe2"
+"$FP" --clean-env --track-close \
+    -r "$TD/accessroot" /ovprobe2 2>"$TD/ov2.err" ||
+    fail "track-close/dev-whitelist/mmsg probe failed: $(cat "$TD/ov2.err")"
 
 echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"

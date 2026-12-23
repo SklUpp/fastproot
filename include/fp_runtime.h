@@ -29,7 +29,7 @@ typedef struct {
     /* Set by the walker when the final symlink resolved through a link2symlink
      * backing file, so a followed stat can report it as a real hardlink. */
     uint32_t l2s_hit;
-    char stack_pad[32768];
+    char stack_pad[128 * 1024];
 } FpScratch;
 
 extern FpConfig *g_cfg;
@@ -189,6 +189,9 @@ int fp_overlay_mode(void);
 int fp_overlay_whiteout(const char *guest);
 int fp_overlay_map_guest(const char *guest, char *host_out);
 int fp_overlay_hidden(const char *dir_guest, const char *name);
+int fp_overlay_clear_whiteout(const char *guest);
+int fp_overlay_gone(const char *guest);
+int fp_overlay_delete_lower(const char *guest, int flags);
 void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc);

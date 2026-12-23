@@ -32,10 +32,10 @@
  * FP_TIER_BPF_TRACED applies for a given run. */
 #define FP_TIER_COND_UNAME    (1U << 5) /* trap only with compat_uname */
 #define FP_TIER_COND_FAKE_ID0 (1U << 6) /* trap only with fake_id0 */
-/* SVC support that only exists with fake_id0 (fchown).  Separate from
- * FP_TIER_COND_FAKE_ID0: fstat/getuid are traced conditionally but patched
- * unconditionally. */
+/* SVC support gated by a run-time feature: patching a syscall the
+ * dispatcher would pass through unchanged only adds relay overhead. */
 #define FP_TIER_SVC_FAKE_ID0  (1U << 7)
+#define FP_TIER_SVC_UNAME     (1U << 8)
 
 typedef struct {
     int nr;
@@ -141,6 +141,8 @@ typedef struct {
     X(FP_NR_accept, "accept", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)        \
     X(FP_NR_accept4, "accept4", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)      \
     X(FP_NR_recvmsg, "recvmsg", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)      \
+    X(FP_NR_sendmmsg, "sendmmsg", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)      \
+    X(FP_NR_recvmmsg, "recvmmsg", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)      \
     X(FP_NR_socket, "socket", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)        \
     X(FP_NR_recvfrom, "recvfrom", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)    \
     X(FP_NR_getsockname, "getsockname",                                      \
@@ -219,26 +221,25 @@ typedef struct {
     X(FP_NR_seccomp, "seccomp", FP_TIER_BPF_TRACED, 0)                       \
     /* Conditional traps: only present when the matching feature is on. */   \
     X(FP_NR_uname, "uname",                                                  \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_UNAME, 0)           \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_UNAME | FP_TIER_SVC_UNAME, 0) \
     X(FP_NR_fstat, "fstat",                                                  \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_fchown, "fchown",                                                \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 |             \
-          FP_TIER_SVC_FAKE_ID0, 0)                                        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_SVC_FAKE_ID0, 0)          \
     X(FP_NR_getuid, "getuid",                                                \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_geteuid, "geteuid",                                              \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getgid, "getgid",                                                \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getegid, "getegid",                                              \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getresuid, "getresuid",                                          \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getresgid, "getresgid",                                          \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getgroups, "getgroups",                                          \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_setuid, "setuid",                                                \
       FP_TIER_BPF_TRACED | FP_TIER_COND_FAKE_ID0, 0)                      \
     X(FP_NR_setgid, "setgid",                                                \

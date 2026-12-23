@@ -6,9 +6,48 @@
  * rootfs; the first write (or open, so fd-based metadata syscalls are safe)
  * copies the object into the upper tree.  Deletions create whiteout markers
  * under upper/.fp-wh so the lower entry stays hidden. */
-static int g_overlay_write_mode;
-void fp_overlay_set_write(int on) { g_overlay_write_mode = on; }
-int fp_overlay_mode(void) { return g_overlay_write_mode; }
+/* Write mode is dispatch state: multithreaded guests must not overwrite each
+ * other's copy-up decision.  TLS is unavailable in the freestanding loader, so
+ * keep a small open-addressed table keyed by TPIDR_EL0 (the same thread token
+ * trap.c uses for its locks).  Callers save/restore around nested dispatch. */
+#define FP_OV_THREAD_SLOTS 128
+struct fp_ov_thread_slot {
+    volatile uint64_t key;
+    volatile int mode;
+};
+static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
+static volatile int g_ov_mode_fallback;
+static volatile int *ov_mode_slot(void) {
+    uint64_t tp = 0;
+    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
+    uint64_t key = tp ^ (tp >> 32);
+    if (!key) key = 1;
+    size_t h = (size_t)((key ^ (key >> 32) ^ (key >> 16)) &
+                         (FP_OV_THREAD_SLOTS - 1));
+    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        size_t idx = (h + i) & (FP_OV_THREAD_SLOTS - 1);
+        uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
+        if (cur == key)
+            return &g_ov_threads[idx].mode;
+        if (!cur) {
+            uint64_t want = key;
+            if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
+                return &g_ov_threads[idx].mode;
+            }
+            if (cur == key)
+                return &g_ov_threads[idx].mode;
+        }
+    }
+    return &g_ov_mode_fallback;
+}
+void fp_overlay_set_write(int on) {
+    __atomic_store_n(ov_mode_slot(), on, __ATOMIC_RELAXED);
+}
+int fp_overlay_mode(void) {
+    return __atomic_load_n(ov_mode_slot(), __ATOMIC_RELAXED);
+}
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
     size_t al = fp_strlen(a), bl = fp_strlen(b);
@@ -179,8 +218,18 @@ int fp_overlay_whiteout(const char *guest) {
 static int ov_remove_whiteout(const char *guest) {
     char p[FP_PATH_MAX];
     if (!ov_whiteout_path(guest, p, sizeof(p))) return 0;
-    (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
-    return 0;
+    long r = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
+    return (r == 0 || r == -FP_ENOENT) ? 0 : (int)r;
+}
+
+int fp_overlay_clear_whiteout(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
+    return ov_remove_whiteout(guest);
+}
+
+int fp_overlay_gone(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
+    return ov_is_whiteout(guest);
 }
 
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st) {
@@ -431,6 +480,34 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
     fp_sc1(FP_NR_close, fd);
     return result;
 }
+/* Delete a lower-only object without copying it up first: the whiteout is
+ * the deletion.  Returns 1 when handled, 0 to let the host syscall on the
+ * upper path proceed (upper exists or object is simply missing). */
+int fp_overlay_delete_lower(const char *guest, int flags) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
+        fp_strcmp(guest, "/") == 0)
+        return 0;
+    if (ov_has_whiteout_ancestor(guest) || ov_marker_exists(guest))
+        return -FP_ENOENT;
+    char up[FP_PATH_MAX], lo[FP_PATH_MAX];
+    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest) ||
+        !ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
+        return -FP_ENAMETOOLONG;
+    struct fp_stat su, sl;
+    if (ov_stat(up, &su, 0)) return 0;
+    if (!ov_stat(lo, &sl, 0)) return 0;
+    int isdir = (sl.st_mode & 0170000U) == 0040000U;
+    if (flags & FP_AT_REMOVEDIR) {
+        if (!isdir) return -FP_ENOTDIR;
+        int vis = ov_lower_dir_has_visible_entries(guest, lo);
+        if (vis < 0) return vis;
+        if (vis) return -FP_ENOTEMPTY;
+    } else if (isdir) {
+        return -FP_EISDIR;
+    }
+    int r = fp_overlay_whiteout(guest);
+    return r < 0 ? r : 1;
+}
 
 /* Ensure the guest-visible parent directory exists and that the upper
  * parent chain exists so creations land in the upper tree.  A guest-visible
@@ -486,7 +563,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
             return 1;
         }
     }
-    int mode = g_overlay_write_mode;
+    int mode = fp_overlay_mode();
     char up[FP_PATH_MAX], lo[FP_PATH_MAX];
     if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest) ||
         !ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
@@ -503,11 +580,13 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
         return -FP_ENOENT;
     int had_wh = 0;
     if (ov_marker_exists(guest)) {
-        if (mode == 0 || mode == 2 || mode == 4 || mode == 7)
+        /* Never drop a whiteout during translation: a later failing syscall
+         * would resurrect the lower object.  Creation modes keep the marker
+         * until the creating syscall succeeds (handlers clear it then). */
+        if (mode == 0 || mode == 2 || mode == 4 || mode == 7 ||
+            mode == 1 || mode == 9)
             return -FP_ENOENT;
-        ov_remove_whiteout(guest);
         had_wh = 1;
-        ue = 0;
     }
     int le = ov_stat(lo, &sl, 0);
     int r;
@@ -570,6 +649,26 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
         fp_strcpy(host_out, up);
         return 1;
     }
+    if (mode == 10) {  /* mkdir/symlink/mknod/link destination: no copy-up */
+        if (!had_wh && ue) { fp_strcpy(host_out, up); return 1; }
+        if (!had_wh && le) return -FP_EEXIST;
+        if (had_wh && ue) { fp_strcpy(host_out, up); return 1; }
+        r = ov_ensure_upper_parents(guest, up);
+        if (r < 0) return r;
+        fp_strcpy(host_out, up);
+        return 1;
+    }
+    if (mode == 9) {  /* unlink: lower-only deletion is emulated by caller */
+        fp_strcpy(host_out, up);
+        return 1;
+    }
+    if (mode == 11) {  /* rename destination: never copy the victim up */
+        if (ue) { fp_strcpy(host_out, up); return 1; }
+        r = ov_ensure_upper_parents(guest, up);
+        if (r < 0) return r;
+        fp_strcpy(host_out, up);
+        return 1;
+    }
     /* mode 1: other mutating syscalls; mode 8: rename source/dest */
     if (!ue && le && !had_wh) {
         if (mode == 8 && ((sl.st_mode & 0170000U) == 0040000U))
@@ -577,7 +676,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
         else
             r = ov_copy_up(lo, up, &sl);
         if (r < 0) return r;
-    } else if (!ue && !le) {
+    } else if (!ue && !le && mode == 8) {
         r = ov_ensure_upper_parents(guest, up);
         if (r < 0) return r;
     }

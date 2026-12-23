@@ -80,7 +80,7 @@ static void t_unique(void)
             if (table[i].nr == table[j].nr) dup++;
     }
     EXPECT(dup == 0);
-    EXPECT(TABLE_N == 124);
+    EXPECT(TABLE_N == 126);
     ENDCASE();
 }
 
@@ -114,7 +114,8 @@ static void t_traced(void)
         FP_NR_lgetxattr, FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_fsetxattr, FP_NR_listxattr,
         FP_NR_llistxattr, FP_NR_removexattr, FP_NR_lremovexattr, FP_NR_fremovexattr,
         FP_NR_inotify_add_watch, FP_NR_bind, FP_NR_connect, FP_NR_sendmsg,
-        FP_NR_accept, FP_NR_accept4, FP_NR_recvmsg, FP_NR_socket,
+        FP_NR_accept, FP_NR_accept4, FP_NR_recvmsg, FP_NR_sendmmsg, FP_NR_recvmmsg,
+        FP_NR_socket,
         FP_NR_recvfrom, FP_NR_getsockname, FP_NR_getpeername,
         FP_NR_rt_sigprocmask, FP_NR_rt_sigaction, FP_NR_brk, FP_NR_dup,
         FP_NR_dup3, FP_NR_close_range, FP_NR_rseq, FP_NR_futex_waitv,
@@ -145,7 +146,8 @@ static void t_traced(void)
         FP_NR_lgetxattr, FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_fsetxattr, FP_NR_listxattr,
         FP_NR_llistxattr, FP_NR_removexattr, FP_NR_lremovexattr, FP_NR_fremovexattr,
         FP_NR_inotify_add_watch, FP_NR_bind, FP_NR_connect, FP_NR_sendmsg,
-        FP_NR_accept, FP_NR_accept4, FP_NR_recvmsg, FP_NR_socket,
+        FP_NR_accept, FP_NR_accept4, FP_NR_recvmsg, FP_NR_sendmmsg, FP_NR_recvmmsg,
+        FP_NR_socket,
         FP_NR_recvfrom, FP_NR_getsockname, FP_NR_getpeername,
         FP_NR_rt_sigprocmask, FP_NR_rt_sigaction, FP_NR_brk, FP_NR_dup,
         FP_NR_dup3, FP_NR_close_range, FP_NR_rseq, FP_NR_futex_waitv,
@@ -158,20 +160,20 @@ static void t_traced(void)
         FP_NR_setns, FP_NR_fanotify_mark, FP_NR_landlock_create_ruleset,
         FP_NR_landlock_add_rule, FP_NR_landlock_restrict_self,
         FP_NR_memfd_secret, FP_NR_map_shadow_stack, FP_NR_statmount,
-        FP_NR_listmount, FP_NR_seccomp,
+        FP_NR_listmount, FP_NR_seccomp, FP_NR_fchown,
     };
     int emitted = 0;
     for (size_t i = 0; i < TABLE_N; i++) {
         if (!traced_active(&table[i], 0, 0)) continue;
         if (emitted < (int)(sizeof(base) / sizeof(base[0])))
-            EXPECT(order[emitted] == table[i].nr);
+            EXPECT(base[emitted] == table[i].nr);
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0) == 87);
-    EXPECT(count_traced(1, 0) == 88);
-    EXPECT(count_traced(0, 1) == 105);
-    EXPECT(count_traced(1, 1) == 106);
+    EXPECT(count_traced(0, 0) == 90);
+    EXPECT(count_traced(1, 0) == 91);
+    EXPECT(count_traced(0, 1) == 107);
+    EXPECT(count_traced(1, 1) == 108);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
     ENDCASE();
@@ -192,7 +194,7 @@ static const int svc_pre_refactor[] = {
     FP_NR_chdir, FP_NR_fchdir, FP_NR_getcwd, FP_NR_rseq,
     FP_NR_set_robust_list, FP_NR_get_robust_list, FP_NR_futex_waitv,
     FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendto,
-    FP_NR_recvmsg, FP_NR_recvfrom, FP_NR_accept, FP_NR_accept4,
+    FP_NR_recvmsg, FP_NR_sendmmsg, FP_NR_recvmmsg, FP_NR_recvfrom, FP_NR_accept, FP_NR_accept4,
     FP_NR_getsockname, FP_NR_getpeername, FP_NR_bind, FP_NR_connect,
     FP_NR_mknodat, FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range,
     FP_NR_fstat, FP_NR_getuid, FP_NR_geteuid, FP_NR_getgid,
@@ -206,10 +208,12 @@ static void t_svc(void)
     check_plain_set("svc", svc_pre_refactor,
                     sizeof(svc_pre_refactor) / sizeof(svc_pre_refactor[0]),
                     FP_TIER_SVC);
-    /* Only fchown is patched conditionally on the fake-id0 feature. */
+    /* fchown/fstat/id rows are patched only with fake_id0; uname only
+     * with compat_uname. */
     EXPECT(lookup(FP_NR_fchown)->tiers & FP_TIER_SVC_FAKE_ID0);
-    EXPECT(!(lookup(FP_NR_fstat)->tiers & FP_TIER_SVC_FAKE_ID0));
+    EXPECT(lookup(FP_NR_fstat)->tiers & FP_TIER_SVC_FAKE_ID0);
     EXPECT(!(lookup(FP_NR_fstat)->tiers & FP_TIER_COND_UNAME));
+    EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_SVC_UNAME);
     ENDCASE();
 }
 
@@ -274,12 +278,16 @@ static void t_svc_matrix(void)
 {
     CASE("registry-svc-matrix");
     int mismatches[2] = { 0, 0 };
+    g_cfg->compat_uname = 1;
     for (int fake = 0; fake <= 1; fake++) {
         g_cfg->fake_id0 = fake;
         for (int nr = -1; nr <= 512; nr++) {
-            /* Independent oracle: the literal pre-refactor switch.  fchown
-             * is the sole fake_id0-gated entry. */
-            int want = in_pre_refactor(nr) && (fake || nr != FP_NR_fchown);
+            int gated = nr == FP_NR_fchown || nr == FP_NR_fstat ||
+                        nr == FP_NR_getuid || nr == FP_NR_geteuid ||
+                        nr == FP_NR_getgid || nr == FP_NR_getegid ||
+                        nr == FP_NR_getresuid || nr == FP_NR_getresgid ||
+                        nr == FP_NR_getgroups;
+            int want = in_pre_refactor(nr) && (fake || !gated);
             if (fp_svc_is_supported_nr(nr) != want) {
                 if (mismatches[fake] == 0)
                     printf("  mismatch fake_id0=%d nr=%d (want %d)\n",
@@ -289,7 +297,6 @@ static void t_svc_matrix(void)
         }
         g_cfg->fake_id0 = 0;
     }
-    /* 68 entries with fake_id0, 67 without. */
     int f0 = 0, f1 = 0;
     for (int nr = -1; nr <= 512; nr++) {
         g_cfg->fake_id0 = 0;
@@ -298,8 +305,9 @@ static void t_svc_matrix(void)
         f1 += fp_svc_is_supported_nr(nr) != 0;
     }
     g_cfg->fake_id0 = 0;
-    EXPECT(f0 == 69);
-    EXPECT(f1 == 70);
+    g_cfg->compat_uname = 0;
+    EXPECT(f0 == 63);
+    EXPECT(f1 == 72);
     EXPECT(mismatches[0] == 0);
     EXPECT(mismatches[1] == 0);
     ENDCASE();

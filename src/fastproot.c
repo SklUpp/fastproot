@@ -62,9 +62,9 @@ static int adopted_descendants_alive(void) {
         close(fd);
         if (n <= 0) continue;
         buf[n] = '\0';
-        const char *pp = strstr(buf, "PPid:\t");
+        const char *pp = strstr(buf, "\nPPid:\t");
         if (!pp) continue;
-        long ppid = strtol(pp + 6, NULL, 10);
+        long ppid = strtol(pp + 7, NULL, 10);
         if (ppid == (long)me) {
             alive++;
             break;
@@ -100,9 +100,9 @@ static void kill_adopted_descendants(void) {
                 close(fd);
                 if (n <= 0) continue;
                 buf[n] = '\0';
-                const char *pp = strstr(buf, "PPid:\t");
+                const char *pp = strstr(buf, "\nPPid:\t");
                 if (!pp) continue;
-                long ppid = strtol(pp + 6, NULL, 10);
+                long ppid = strtol(pp + 7, NULL, 10);
                 if (ppid == (long)me) {
                     kill(p, SIGKILL);
                     found = 1;
@@ -123,12 +123,34 @@ static void trim_trailing_slashes(char *s) {
     while (n > 1 && s[n - 1] == '/') s[--n] = '\0';
 }
 
+static void json_escape(char *out, size_t out_sz, const char *in) {
+    size_t o = 0;
+    if (out_sz == 0) return;
+    for (const unsigned char *p = (const unsigned char *)(in ? in : ""); *p; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            if (o + 2 >= out_sz) break;
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c < 0x20) {
+            if (o + 6 >= out_sz) break;
+            o += (size_t)snprintf(out + o, out_sz - o, "\\u%04x", c);
+        } else {
+            if (o + 1 >= out_sz) break;
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+}
+
 static void normalize_path(const char *in, char *out, size_t out_sz) {
     char tmp[PATH_MAX];
-    if (realpath(in, tmp) != NULL) {
+    char inbuf[PATH_MAX];
+    snprintf(inbuf, sizeof(inbuf), "%s", in ? in : "");
+    if (realpath(inbuf, tmp) != NULL) {
         snprintf(out, out_sz, "%s", tmp);
     } else {
-        snprintf(out, out_sz, "%s", in);
+        snprintf(out, out_sz, "%s", inbuf);
         trim_trailing_slashes(out);
     }
 }
@@ -153,6 +175,8 @@ static int cmp_bind_desc(const void *a, const void *b) {
 static void find_loader_and_preload(const char *cli_loader, const char *cli_preload,
                                     char *loader_out, size_t lsz,
                                     char *preload_out, size_t psz) {
+    loader_out[0] = '\0';
+    preload_out[0] = '\0';
     if (cli_loader && cli_loader[0] && access(cli_loader, X_OK) == 0) {
         normalize_path(cli_loader, loader_out, lsz);
     } else {
@@ -172,13 +196,17 @@ static void find_loader_and_preload(const char *cli_loader, const char *cli_prel
                         "libfastproot_loader.so",
                         "../libexec/fastproot/fastproot-loader",
                     };
+                    int found = 0;
                     for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]); i++) {
                         snprintf(loader_out, lsz, "%s/%s", self, rels[i]);
                         if (access(loader_out, X_OK) == 0) {
                             normalize_path(loader_out, loader_out, lsz);
+                            found = 1;
                             break;
                         }
                     }
+                    if (!found)
+                        loader_out[0] = '\0';
                 }
             }
         }
@@ -247,10 +275,15 @@ static int install_seccomp(const FpConfig *cfg) {
     for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
         const FpNrDesc *d = &nr_table[i];
         if (d->tiers & FP_TIER_FAST_ALLOW) {
-            /* ioctl is request-selective: the dedicated block below traps only
-             * the pty requests Android refuses and lets all others through. */
             if (d->nr == FP_NR_ioctl) continue;
-            if (d->nr == FP_NR_close && cfg->track_close) continue;
+            if (d->nr == FP_NR_close && cfg->track_close) {
+                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
+                    fprintf(stderr, "fastproot: traced syscall table overflow\n");
+                    return -1;
+                }
+                traced[n_traced++] = d->nr;
+                continue;
+            }
             if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
                 fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
                 return -1;
@@ -387,14 +420,20 @@ static int install_seccomp(const FpConfig *cfg) {
 /* Header + config payload shared by FP_CFG_FD and FP_CFG_FILE.  The loader
  * rejects the run unless this header's ABI/version/size match its own. */
 static int write_cfg_payload(int fd, const FpConfig *cfg) {
+    if (cfg->nbinds > FP_MAX_BINDS) return -1;
     FpCfgHeader h = {
         .magic = FP_CFG_HDR_MAGIC,
         .abi = FP_LAUNCH_ABI,
         .version = FP_VERSION,
-        .size = (uint32_t)FP_CFG_PAYLOAD_SIZE,
+        .size = (uint32_t)FP_CFG_PAYLOAD_SIZE_FOR(cfg->nbinds),
     };
     if (write(fd, &h, sizeof(h)) != (ssize_t)sizeof(h)) return -1;
-    if (write(fd, cfg, sizeof(*cfg)) != (ssize_t)sizeof(*cfg)) return -1;
+    if (write(fd, cfg, FP_CFG_FIXED_SIZE) != (ssize_t)FP_CFG_FIXED_SIZE) return -1;
+    for (uint32_t i = 0; i < cfg->nbinds; i++) {
+        if (write(fd, &cfg->binds[i], sizeof(cfg->binds[i])) !=
+            (ssize_t)sizeof(cfg->binds[i]))
+            return -1;
+    }
     return 0;
 }
 
@@ -849,6 +888,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
         errno = saved ? saved : EIO;
         return -1;
     }
+    errno = 0;
     return 0;
 }
 
@@ -1414,7 +1454,7 @@ static void usage(FILE *out) {
 }
 
 int main(int argc, char **argv) {
-    FpConfig cfg;
+    static FpConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.magic = FP_MAGIC;
     cfg.version = FP_VERSION;
@@ -1745,26 +1785,34 @@ int main(int argc, char **argv) {
 
         int ok = gate_ok && seccomp_ok && cfg.loader_path[0] != '\0';
         unsigned chits = 0, cmisses = 0, cevict = 0, cfiles = 0;
-        char stpath[PATH_MAX + 32];
-        snprintf(stpath, sizeof(stpath), "%s/.fp-svc-stats", cfg.tmp_dir);
-        int sfd = open(stpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        FILE *sf = sfd >= 0 ? fdopen(sfd, "r") : NULL;
-        if (!sf && sfd >= 0) close(sfd);
-        if (sf) {
-            if (fscanf(sf, "%u %u %u", &chits, &cmisses, &cevict) != 3)
-                chits = cmisses = cevict = 0;
-            fclose(sf);
-        }
         DIR *cd = opendir(cfg.tmp_dir);
         if (cd) {
             struct dirent *de;
             while ((de = readdir(cd)) != NULL) {
-                if (strncmp(de->d_name, ".fp-svc-", 8) == 0 &&
-                    strcmp(de->d_name, ".fp-svc-stats") != 0)
+                if (strncmp(de->d_name, ".fp-svc-stats", 13) == 0) {
+                    char stpath[PATH_MAX + 32];
+                    snprintf(stpath, sizeof(stpath), "%s/%s", cfg.tmp_dir, de->d_name);
+                    int sfd = open(stpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    FILE *sf = sfd >= 0 ? fdopen(sfd, "r") : NULL;
+                    if (!sf && sfd >= 0) close(sfd);
+                    if (sf) {
+                        unsigned h, m, e;
+                        if (fscanf(sf, "%u %u %u", &h, &m, &e) == 3) {
+                            chits += h; cmisses += m; cevict += e;
+                        }
+                        fclose(sf);
+                    }
+                } else if (strncmp(de->d_name, ".fp-svc-", 8) == 0) {
                     cfiles++;
+                }
             }
             closedir(cd);
         }
+        char esc_loader[PATH_MAX * 2 + 1], esc_preload[PATH_MAX * 2 + 1];
+        char esc_feats[1024];
+        json_escape(esc_loader, sizeof(esc_loader), cfg.loader_path);
+        json_escape(esc_preload, sizeof(esc_preload), cfg.preload_path);
+        json_escape(esc_feats, sizeof(esc_feats), feats);
         printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
                "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
                "\"seccomp_ok\":%s,\"link2symlink\":%d,"
@@ -1775,8 +1823,8 @@ int main(int argc, char **argv) {
                ok ? "true" : "false",
                (unsigned)FP_LAUNCH_ABI,
                (unsigned long long)cfg.page_size,
-               cfg.loader_path,
-               cfg.preload_path,
+               esc_loader,
+               esc_preload,
                gate_ok ? "true" : "false",
                seccomp_ok ? "true" : "false",
                cfg.link2symlink ? 1 : 0,
@@ -1784,7 +1832,7 @@ int main(int argc, char **argv) {
                cfg.svc_patch ? 1 : 0,
                svc_nrs, cache_gen,
                chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
-               feats);
+               esc_feats);
         return ok ? 0 : 1;
     }
 
@@ -1940,7 +1988,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
-        char overlay_root[PATH_MAX], marker[PATH_MAX];
+        char overlay_root[PATH_MAX];
         if (canonicalize_new_path(overlay_dir, overlay_root, sizeof(overlay_root)) != 0) {
             fprintf(stderr, "fastproot: cannot resolve overlay %s: %s\n",
                     overlay_dir, strerror(errno));
@@ -1949,10 +1997,6 @@ int main(int argc, char **argv) {
         if (path_within(overlay_root, orig_rootfs) || path_within(orig_rootfs, overlay_root)) {
             fprintf(stderr, "fastproot: overlay directory must not overlap rootfs: %s\n",
                     overlay_root);
-            return 2;
-        }
-        if (snprintf(marker, sizeof(marker), "%s.fp-ready", overlay_root) >= (int)sizeof(marker)) {
-            fprintf(stderr, "fastproot: overlay path too long\n");
             return 2;
         }
         struct stat ost;
@@ -2042,12 +2086,16 @@ int main(int argc, char **argv) {
                 }
             }
             if (!user_bound_resolv) {
-                char gr[PATH_MAX];
-                snprintf(gr, sizeof(gr), "%s/etc/resolv.conf", cfg.rootfs);
-                int gfd = open(gr, O_RDONLY);
-                if (gfd < 0) {
-                    cfg.resolv_override = 1;
-                } else {
+                const char *bases[2] = { cfg.rootfs, cfg.overlay_lower[0] ? cfg.overlay_lower : NULL };
+                int probed = 0;
+                for (int bi = 0; bi < 2 && !probed; bi++) {
+                    if (!bases[bi] || !bases[bi][0]) continue;
+                    char gr[PATH_MAX];
+                    if (snprintf(gr, sizeof(gr), "%s/etc/resolv.conf", bases[bi]) >= (int)sizeof(gr))
+                        continue;
+                    int gfd = open(gr, O_RDONLY);
+                    if (gfd < 0) continue;
+                    probed = 1;
                     char gbuf[2048];
                     ssize_t gn = read(gfd, gbuf, sizeof(gbuf) - 1);
                     close(gfd);
@@ -2059,6 +2107,8 @@ int main(int argc, char **argv) {
                             cfg.resolv_override = 1;
                     }
                 }
+                if (!probed)
+                    cfg.resolv_override = 1;
             }
         }
 
@@ -2135,8 +2185,15 @@ int main(int argc, char **argv) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         /* __FP_PROBE is launcher-internal: a value inherited from the caller
          * must never turn a real launch into the loader's measurement mode. */
-        unsetenv(FP_PROBE_ENV);
-        unsetenv("__FP_MASK");
+        {
+            static const char *const internal_env[] = {
+                FP_PROBE_ENV, "__FP_MASK", "__FP_EXE", "__FP_EXE_FD",
+                "__FP_ROOT", "__FP_IDS", "__FP_ABI", "__FP_SECCOMP",
+                "__FP_CWD", "FP_CFG_FD", "FP_CFG_FILE", FP_ABI_ENV,
+            };
+            for (size_t i = 0; i < sizeof(internal_env) / sizeof(internal_env[0]); i++)
+                unsetenv(internal_env[i]);
+        }
         char fd_env[32], file_env[PATH_MAX + 16], cwd_env[PATH_MAX + 16];
         char abi_env[16];
         snprintf(fd_env, sizeof(fd_env), "%d", cfd);

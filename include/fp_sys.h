@@ -55,6 +55,9 @@
 #define FP_NR_close             57
 #define FP_NR_getdents64        61
 #define FP_NR_lseek             62
+#define FP_SEEK_SET             0
+#define FP_SEEK_CUR             1
+#define FP_SEEK_END             2
 #define FP_NR_read              63
 #define FP_NR_write             64
 #define FP_NR_pread64           67
@@ -103,6 +106,7 @@
 #define FP_NR_uname             160
 #define FP_NR_prctl             167
 #define FP_NR_getpid            172
+#define FP_NR_kill              129
 #define FP_NR_getuid            174
 #define FP_NR_geteuid           175
 #define FP_NR_getgid            176
@@ -117,6 +121,8 @@
 #define FP_NR_recvfrom          207
 #define FP_NR_sendmsg           211
 #define FP_NR_recvmsg           212
+#define FP_NR_recvmmsg          243
+#define FP_NR_sendmmsg          269
 #define FP_NR_accept4           242
 #define FP_NR_name_to_handle_at 264
 #define FP_NR_open_by_handle_at 265
@@ -406,6 +412,13 @@ struct fp_msghdr {
     int           msg_flags;
     int           __pad1;
 };
+
+struct fp_mmsghdr {
+    struct fp_msghdr msg_hdr;
+    unsigned int msg_len;
+};
+#define FP_MSG_DONTWAIT 0x40
+#define FP_MSG_WAITFORONE 0x10000
 
 #define FP_SOL_SOCKET 1
 #define FP_SCM_RIGHTS 1

@@ -1,6 +1,7 @@
 #ifndef FP_CONFIG_H
 #define FP_CONFIG_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define FP_MAGIC        0x46505254U /* "FPRT" */
@@ -22,7 +23,7 @@
  * Bump FP_LAUNCH_ABI whenever the payload layout or launch semantics change:
  * the loader refuses to consume any config field unless its own constant, the
  * environment value and the header all agree. */
-#define FP_LAUNCH_ABI    8U
+#define FP_LAUNCH_ABI    9U
 #define FP_ABI_ENV       "__FP_ABI"
 #define FP_PROBE_ENV     "__FP_PROBE"
 #define FP_CFG_HDR_MAGIC 0x46504348U /* "FPCH" */
@@ -31,7 +32,7 @@ typedef struct {
     uint32_t magic;   /* FP_CFG_HDR_MAGIC */
     uint32_t abi;     /* FP_LAUNCH_ABI */
     uint32_t version; /* FP_VERSION */
-    uint32_t size;    /* sizeof(FpCfgHeader) + sizeof(FpConfig) */
+    uint32_t size;    /* header + fixed config + nbinds FpBind entries */
 } FpCfgHeader;
 _Static_assert(sizeof(FpCfgHeader) == 16, "FpCfgHeader must stay 4x u32 wide");
 
@@ -84,14 +85,17 @@ typedef struct {
     FpBind binds[FP_MAX_BINDS];
 } FpConfig;
 
-#define FP_CFG_PAYLOAD_SIZE (sizeof(FpCfgHeader) + sizeof(FpConfig))
+/* Wire payload is variable-length: fixed config followed by exactly
+ * nbinds bind records, so a bindless launch writes ~50 KiB, not 1.1 MiB. */
+#define FP_CFG_FIXED_SIZE ((size_t)offsetof(FpConfig, binds))
+#define FP_CFG_PAYLOAD_SIZE_FOR(nbinds) \
+    (sizeof(FpCfgHeader) + FP_CFG_FIXED_SIZE + (size_t)(nbinds) * sizeof(FpBind))
 
 typedef struct {
     char guest_exe[FP_PATH_MAX];
     char guest_cwd[FP_PATH_MAX];
     uint32_t uid, euid, suid, fsuid;
     uint32_t gid, egid, sgid, fsgid;
-    uint32_t umask;
     uint8_t dumpable;
     uint8_t pad[3];
 } FpProcState;

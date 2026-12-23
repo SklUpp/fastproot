@@ -110,9 +110,8 @@ static void t_arg_clobber(void)
     EXPECT(svc_arg_insn(0x14000000U) == 0); /* b */
     EXPECT(svc_arg_insn(SVCW) == 0);
     EXPECT(svc_arg_insn(0x10000000U) == 0); /* adr x0: not in walk list */
-    /* stp writeback through x8 as base is NOT tracked (x8 holds the live
-     * syscall number there, so no compiler emits this mid-sequence). */
-    EXPECT(svc_arg_insn(0xa8810500U) == 1); /* stp x0, x1, [x8], #16 */
+    /* stp writeback through x8 as base updates x8, so it stops the scan. */
+    EXPECT(svc_arg_insn(0xa8810500U) == 0); /* stp x0, x1, [x8], #16 */
     ENDCASE();
 }
 
@@ -213,10 +212,11 @@ static void t_supported_nr(void)
         FP_NR_renameat2, FP_NR_symlinkat, FP_NR_linkat, FP_NR_fchmodat,
         FP_NR_fchmodat2, FP_NR_fchownat, FP_NR_utimensat, FP_NR_chroot,
         FP_NR_statfs, FP_NR_getxattr, FP_NR_chdir, FP_NR_getcwd,
-        FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg,
+        FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendmmsg,
+        FP_NR_recvmmsg,
         FP_NR_accept4, FP_NR_bind, FP_NR_connect, FP_NR_mknodat,
-        FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range, FP_NR_fstat,
-        FP_NR_getuid, FP_NR_uname, FP_NR_rt_sigaction, FP_NR_prctl,
+        FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range,
+        FP_NR_rt_sigaction, FP_NR_prctl,
     };
     for (size_t i = 0; i < sizeof(yes) / sizeof(yes[0]); i++)
         EXPECT(fp_svc_is_supported_nr(yes[i]) == 1);
@@ -227,11 +227,19 @@ static void t_supported_nr(void)
     };
     for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++)
         EXPECT(fp_svc_is_supported_nr(no[i]) == 0);
-    /* fchown is gated on fake_id0. */
+    /* fchown/fstat/id rows are gated on fake_id0; uname on compat_uname. */
     g_cfg->fake_id0 = 0;
     EXPECT(fp_svc_is_supported_nr(FP_NR_fchown) == 0);
+    EXPECT(fp_svc_is_supported_nr(FP_NR_fstat) == 0);
+    EXPECT(fp_svc_is_supported_nr(FP_NR_getuid) == 0);
+    EXPECT(fp_svc_is_supported_nr(FP_NR_uname) == 0);
     g_cfg->fake_id0 = 1;
     EXPECT(fp_svc_is_supported_nr(FP_NR_fchown) == 1);
+    EXPECT(fp_svc_is_supported_nr(FP_NR_fstat) == 1);
+    EXPECT(fp_svc_is_supported_nr(FP_NR_getuid) == 1);
+    g_cfg->compat_uname = 1;
+    EXPECT(fp_svc_is_supported_nr(FP_NR_uname) == 1);
+    g_cfg->compat_uname = 0;
     g_cfg->fake_id0 = 0;
     ENDCASE();
 }

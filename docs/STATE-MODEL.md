@@ -63,7 +63,7 @@ across exec. *Loader restart* — the loader is entered again through
   fd (`FP_CFG_FD`) plus path (`FP_CFG_FILE`). `load_config` reads fd first; a
   full-size read with bad header/size/magic/ABI/version is rejected, only a
   short/unreadable fd payload may fall back to the file. `FP_LAUNCH_ABI` must
-  match; current values are `FP_LAUNCH_ABI=8`, `FP_VERSION=3`
+  match; current values are `FP_LAUNCH_ABI=9`, `FP_VERSION=3`
   (`include/fp_config.h`). Immutable after publication; safe to read in a
   signal handler and shared read-only with vfork children.
 - **Config handoff.** `g_cfg_fd` is the fd that produced a complete config;
@@ -238,7 +238,7 @@ reset in the launcher child before exec.
 ### Overlay and runtime-dir lifecycle
 
 `--overlay=DIR` stores upper in `FpConfig.rootfs` and lower in
-`FpConfig.overlay_lower` (ABI 8). Reads use upper if present, otherwise lower;
+`FpConfig.overlay_lower` (payload переменной длины, ABI 9). Reads use upper if present, otherwise lower;
 `fp_overlay_set_write` marks write/create (remove whiteouts, copy-up/create) vs
 read-open (plain fall-through, no copy-up). Deletions create encoded
 `DIR/.fp-wh/<guest path>.wh`; ancestor whiteouts hide subtrees; `getdents64`

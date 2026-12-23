@@ -11,12 +11,17 @@ extern uint32_t fp_guest_envc;
 extern uint32_t fp_guest_auxv_words;
 
 void __clear_cache(void *start, void *end) {
-    uintptr_t s = (uintptr_t)start & ~63ULL;
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t line = 4ULL << ((ctr >> 16) & 0xfULL);
+    if (!line || (line & (line - 1)) != 0 || line > 4096)
+        line = 64;
+    uintptr_t s = (uintptr_t)start & ~(line - 1);
     uintptr_t e = (uintptr_t)end;
-    for (uintptr_t p = s; p < e; p += 64)
+    for (uintptr_t p = s; p < e; p += line)
         __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
     __asm__ volatile("dsb ish" ::: "memory");
-    for (uintptr_t p = s; p < e; p += 64)
+    for (uintptr_t p = s; p < e; p += line)
         __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
     __asm__ volatile("dsb ish\nisb" ::: "memory");
 }
@@ -36,24 +41,48 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     for (; *fmt; fmt++) {
         if (*fmt != '%') { PUTC(*fmt); continue; }
         fmt++;
+        int zero_pad = 0, left_justify = 0;
+        while (*fmt == '0' || *fmt == '-' || *fmt == '+' || *fmt == ' ' ||
+               *fmt == '#') {
+            if (*fmt == '0') zero_pad = 1;
+            else if (*fmt == '-') left_justify = 1;
+            fmt++;
+        }
+        int width = 0;
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = width * 10 + (*fmt - '0');
+            fmt++;
+        }
+        if (*fmt == '.') {
+            fmt++;
+            while (*fmt >= '0' && *fmt <= '9') fmt++;
+        }
+        if (*fmt == '\0') break;
         int is_long = 0;
         if (*fmt == 'l') { is_long = 1; fmt++; if (*fmt == 'l') fmt++; }
         else if (*fmt == 'z') { is_long = 1; fmt++; }
         if (*fmt == 's') {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
+            int slen = 0;
+            while (s[slen]) slen++;
+            int pad = width > slen ? width - slen : 0;
+            if (!left_justify) while (pad-- > 0) PUTC(' ');
             while (*s) { PUTC(*s++); }
+            if (left_justify) while (pad-- > 0) PUTC(' ');
         } else if (*fmt == 'd' || *fmt == 'u' || *fmt == 'x' || *fmt == 'p') {
             int is_neg = 0;
             unsigned long v;
             int base = (*fmt == 'x' || *fmt == 'p') ? 16 : 10;
+            int prefix_len = 0;
             if (*fmt == 'p') {
-                PUTC('0'); PUTC('x');
+                prefix_len = 2;
                 v = (unsigned long)(uintptr_t)va_arg(ap, void *);
             } else if (*fmt == 'd') {
                 long sv = is_long ? va_arg(ap, long) : (long)va_arg(ap, int);
                 if (sv < 0) { is_neg = 1; v = (unsigned long)(-sv); }
                 else v = (unsigned long)sv;
+                prefix_len = is_neg;
             } else {
                 v = is_long ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned int);
             }
@@ -65,8 +94,16 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                 tmp[n++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
                 v /= (unsigned)base;
             }
-            if (is_neg) PUTC('-');
+            int total = prefix_len + n;
+            int pad = width > total ? width - total : 0;
+            if (!left_justify && !zero_pad) while (pad-- > 0) PUTC(' ');
+            if (prefix_len) {
+                if (is_neg) PUTC('-');
+                else if (*fmt == 'p') { PUTC('0'); PUTC('x'); }
+            }
+            if (!left_justify && zero_pad) while (pad-- > 0) PUTC('0');
             while (n > 0) PUTC(tmp[--n]);
+            if (left_justify) while (pad-- > 0) PUTC(' ');
         } else if (*fmt == 'c') {
             PUTC((char)va_arg(ap, int));
         } else if (*fmt == '%') {
@@ -313,7 +350,7 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
         (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
         eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
-        eh.e_phnum > 4096)
+        eh.e_phnum > 64)
         return -FP_ENOEXEC;
     struct fp_stat fst;
     if (fp_sc2(FP_NR_fstat, fd, (long)&fst) != 0)
@@ -532,12 +569,20 @@ static int resolve_exec_target(const char *user_path, int dirfd, int search_path
     return -FP_ELOOP;
 }
 
-/* True when entry is exactly one ':'-delimited token of val. */
+static const char *preload_delim(const char *p) {
+    for (; *p; p++)
+        if (*p == ':' || *p == ' ' || *p == '\t') return p;
+    return NULL;
+}
+
+/* ld.so separates LD_PRELOAD entries with ':' or whitespace. */
 static int preload_has_entry(const char *val, const char *entry) {
     size_t elen = fp_strlen(entry);
     const char *p = val;
     for (;;) {
-        const char *end = fp_strchr(p, ':');
+        while (*p == ':' || *p == ' ' || *p == '\t') p++;
+        if (!*p) return 0;
+        const char *end = preload_delim(p);
         size_t len = end ? (size_t)(end - p) : fp_strlen(p);
         if (len == elen && fp_strncmp(p, entry, elen) == 0) return 1;
         if (!end) return 0;
@@ -545,9 +590,6 @@ static int preload_has_entry(const char *val, const char *entry) {
     }
 }
 
-/* Remove FP_PRELOAD_GUEST_PATH entries from any position of a colon-separated
- * LD_PRELOAD value. Returns the number of entries removed and writes the
- * remaining list (possibly empty) to out. */
 static int strip_preload_entries(const char *val, char *out, size_t out_sz) {
     const char *pg = FP_PRELOAD_GUEST_PATH;
     size_t pglen = fp_strlen(pg);
@@ -555,7 +597,9 @@ static int strip_preload_entries(const char *val, char *out, size_t out_sz) {
     int removed = 0, have = 0;
     const char *p = val;
     for (;;) {
-        const char *end = fp_strchr(p, ':');
+        while (*p == ':' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *end = preload_delim(p);
         size_t len = end ? (size_t)(end - p) : fp_strlen(p);
         if (len == pglen && fp_strncmp(p, pg, pglen) == 0) {
             removed++;
@@ -864,9 +908,10 @@ typedef struct {
     uintptr_t entry;
     uintptr_t phdr_vaddr;
     uintptr_t end_va;
+    uintptr_t min_va;
     uint16_t  phent;
     uint16_t  phnum;
-    char      interp[512];
+    char      interp[FP_PATH_MAX];
     int       has_interp;
     Elf64_Ehdr ehdr_copy;
 } LoadedElf;
@@ -1061,6 +1106,7 @@ static int map_elf_fd(long fd, LoadedElf *out) {
                 pg = end;
             }
         }
+        __clear_cache((void *)(bias + min_va), (void *)(bias + max_va));
     } else {
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
             if (ph[i].p_type != PT_LOAD) continue;
@@ -1113,6 +1159,7 @@ static int map_elf_fd(long fd, LoadedElf *out) {
     out->phent = eh.e_phentsize;
     out->phnum = eh.e_phnum;
     out->end_va = bias + (uintptr_t)max_va;
+    out->min_va = bias + (uintptr_t)min_va;
     out->ehdr_copy = eh;
     /* Locate the mapped program headers through the LOAD that contains the
      * whole table (base + phdr_vaddr - e_phoff must stay inside that mapping). */
@@ -1286,24 +1333,44 @@ static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg, int *bad_magic) 
                     h.version, (unsigned)FP_VERSION);
         return cfg_reject_fd(msg);
     }
-    if (h.size != (uint32_t)FP_CFG_PAYLOAD_SIZE) {
-        fp_snprintf(msg, sizeof(msg), "header size %u, expected %u",
-                    h.size, (unsigned)FP_CFG_PAYLOAD_SIZE);
-        return cfg_reject_fd(msg);
-    }
-
-    /* A short read is fallback-eligible even with a valid header: the
-     * historical contract lets a partial FP_CFG_FD payload be completed from
-     * FP_CFG_FILE.  Only a full-size but wrong config is a hard rejection. */
-    rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, sizeof(*cfg), (long)sizeof(h));
-    if (rd != (long)sizeof(*cfg))
-        return CFG_READ_SHORT;
-    if (cfg->magic != FP_MAGIC)
-        return cfg_reject_fd("bad config magic");
-    if (cfg->version != FP_VERSION) {
-        fp_snprintf(msg, sizeof(msg), "config version %u, loader version %u",
-                    cfg->version, (unsigned)FP_VERSION);
-        return cfg_reject_fd(msg);
+    {
+        size_t min_size = sizeof(FpCfgHeader) + FP_CFG_FIXED_SIZE;
+        if (h.size < min_size ||
+            ((h.size - min_size) % sizeof(FpBind)) != 0) {
+            fp_snprintf(msg, sizeof(msg), "header size %u is not a valid payload size",
+                        h.size);
+            return cfg_reject_fd(msg);
+        }
+        uint32_t nbinds = (uint32_t)((h.size - min_size) / sizeof(FpBind));
+        if (nbinds > FP_MAX_BINDS) {
+            fp_snprintf(msg, sizeof(msg), "header size %u exceeds max binds",
+                        h.size);
+            return cfg_reject_fd(msg);
+        }
+        fp_memset(cfg, 0, sizeof(*cfg));
+        rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, FP_CFG_FIXED_SIZE,
+                    (long)sizeof(h));
+        if (rd != (long)FP_CFG_FIXED_SIZE)
+            return CFG_READ_SHORT;
+        if (cfg->magic != FP_MAGIC)
+            return cfg_reject_fd("bad config magic");
+        if (cfg->version != FP_VERSION) {
+            fp_snprintf(msg, sizeof(msg), "config version %u, loader version %u",
+                        cfg->version, (unsigned)FP_VERSION);
+            return cfg_reject_fd(msg);
+        }
+        if (cfg->nbinds != nbinds) {
+            fp_snprintf(msg, sizeof(msg), "header binds %u, config binds %u",
+                        nbinds, cfg->nbinds);
+            return cfg_reject_fd(msg);
+        }
+        if (nbinds) {
+            rd = fp_sc4(FP_NR_pread64, fd, (long)cfg->binds,
+                        nbinds * sizeof(FpBind),
+                        (long)(sizeof(h) + FP_CFG_FIXED_SIZE));
+            if (rd != (long)(nbinds * sizeof(FpBind)))
+                return CFG_READ_SHORT;
+        }
     }
     return CFG_READ_OK;
 }
@@ -1594,17 +1661,29 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         }
         interp_base = interp_elf.load_bias;
         entry_pc = interp_elf.entry;
-        if (g_cfg->svc_patch && interp_elf.phdr_vaddr >= interp_elf.ehdr_copy.e_phoff)
-            fp_svc_patch_elf(interp_elf.load_bias,
-                             (void *)interp_elf.phdr_vaddr - interp_elf.ehdr_copy.e_phoff,
-                             host_interp, interp_elf.end_va);
+        if (g_cfg->svc_patch && interp_elf.phdr_vaddr &&
+            interp_elf.phdr_vaddr >= interp_elf.ehdr_copy.e_phoff) {
+            uintptr_t eh_addr = interp_elf.phdr_vaddr - interp_elf.ehdr_copy.e_phoff;
+            if (eh_addr >= interp_elf.min_va &&
+                eh_addr <= interp_elf.end_va &&
+                eh_addr + sizeof(Elf64_Ehdr) >= eh_addr &&
+                eh_addr + sizeof(Elf64_Ehdr) <= interp_elf.end_va)
+                fp_svc_patch_elf(interp_elf.load_bias, (void *)eh_addr,
+                                 host_interp, interp_elf.end_va);
+        }
     }
 
-    if (g_cfg->svc_patch && main_elf.phdr_vaddr >= main_elf.ehdr_copy.e_phoff) {
+    if (g_cfg->svc_patch && main_elf.phdr_vaddr &&
+        main_elf.phdr_vaddr >= main_elf.ehdr_copy.e_phoff) {
         uintptr_t main_hdr_base = main_elf.load_bias;
-        const Elf64_Ehdr *eh_mapped = (const Elf64_Ehdr *)(main_elf.phdr_vaddr - main_elf.ehdr_copy.e_phoff);
-        if (eh_mapped->e_ident[0] == 0x7f && eh_mapped->e_ident[1] == 'E')
-            fp_svc_patch_elf(main_hdr_base, eh_mapped, host_target, main_elf.end_va);
+        uintptr_t eh_addr = main_elf.phdr_vaddr - main_elf.ehdr_copy.e_phoff;
+        if (eh_addr >= main_elf.min_va && eh_addr <= main_elf.end_va &&
+            eh_addr + sizeof(Elf64_Ehdr) >= eh_addr &&
+            eh_addr + sizeof(Elf64_Ehdr) <= main_elf.end_va) {
+            const Elf64_Ehdr *eh_mapped = (const Elf64_Ehdr *)eh_addr;
+            if (eh_mapped->e_ident[0] == 0x7f && eh_mapped->e_ident[1] == 'E')
+                fp_svc_patch_elf(main_hdr_base, eh_mapped, host_target, main_elf.end_va);
+        }
     }
     fp_scratch_release(s);
 

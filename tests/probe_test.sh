@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
         .magic = FP_CFG_HDR_MAGIC,
         .abi = FP_LAUNCH_ABI,
         .version = FP_VERSION,
-        .size = (uint32_t)FP_CFG_PAYLOAD_SIZE,
+        .size = (uint32_t)FP_CFG_PAYLOAD_SIZE_FOR(0),
     };
     FpConfig c;
     memset(&c, 0, sizeof(c));
@@ -85,8 +85,8 @@ int main(int argc, char **argv) {
     }
     if (write(fd, &h, sizeof(h)) != (ssize_t)sizeof(h)) return 4;
     ssize_t n = (strcmp(mode, "short_config") == 0)
-                    ? (ssize_t)(sizeof(c) / 2)
-                    : (ssize_t)sizeof(c);
+                    ? (ssize_t)(FP_CFG_FIXED_SIZE / 2)
+                    : (ssize_t)FP_CFG_FIXED_SIZE;
     if (write(fd, &c, (size_t)n) != n) return 4;
     close(fd);
     return 0;
