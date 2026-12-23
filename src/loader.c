@@ -366,9 +366,15 @@ static int validate_elf_fd(long fd, FpScratch *s) {
         if (fp_sc4(FP_NR_pread64, fd, (long)&ph, sizeof(ph), (long)off) != (long)sizeof(ph))
             return -FP_ENOEXEC;
         if (ph.p_type == PT_LOAD) {
-            if (ph.p_filesz > ph.p_memsz || ph.p_offset > (uint64_t)fst.st_size ||
-                ph.p_filesz > (uint64_t)fst.st_size - ph.p_offset ||
+            /* BSS-only segments (p_filesz==0) may carry a page-aligned
+             * p_offset past EOF; the kernel accepts them, so only
+             * bounds-check the offset when file bytes are mapped. */
+            if (ph.p_filesz > ph.p_memsz ||
                 ph.p_vaddr + ph.p_memsz < ph.p_vaddr)
+                return -FP_ENOEXEC;
+            if (ph.p_filesz > 0 &&
+                (ph.p_offset > (uint64_t)fst.st_size ||
+                 ph.p_filesz > (uint64_t)fst.st_size - ph.p_offset))
                 return -FP_ENOEXEC;
             have_load = 1;
         } else if (ph.p_type == PT_INTERP) {
@@ -1121,6 +1127,11 @@ static int map_elf_fd(long fd, LoadedElf *out) {
             uint64_t file_end  = ph[i].p_vaddr + ph[i].p_filesz;
             uint64_t file_page_end = page_ceil(file_end, g_page_size);
             uint64_t mem_end   = page_ceil(ph[i].p_vaddr + ph[i].p_memsz, g_page_size);
+            /* BSS-only segment whose p_offset lies past EOF has no file
+             * pages to map; the anonymous branch below covers it. */
+            if (ph[i].p_filesz == 0 &&
+                page_floor(ph[i].p_offset, g_page_size) >= st_size)
+                file_page_end = seg_start;
 
             if (file_page_end > seg_start) {
                 int map_prot = (ph[i].p_memsz > ph[i].p_filesz) ? (prot | FP_PROT_WRITE) : prot;
