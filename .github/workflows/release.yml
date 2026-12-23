@@ -574,6 +574,11 @@ jobs:
           CC: clang
         run: bash tests/probe_test.sh
 
+      - name: Negative runtime regression suite
+        env:
+          CC: clang
+        run: bash tests/negative_runtime.sh
+
       - name: fp-rootfs profile tests
         timeout-minutes: 5
         run: bash tests/fp_rootfs.sh
