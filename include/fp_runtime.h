@@ -13,13 +13,16 @@
 
 typedef struct {
     /* Altstack span FIRST in the struct: the scratch pool places a
-     * PROT_NONE guard page immediately before each slot, so stack growth
-     * past ss_sp faults loudly instead of silently corrupting the path
-     * fields below.  aligned(16): ss_sp must be 16-byte aligned.  32 KiB
-     * covers FP_SHEBANG_POOL_MAX and the dispatch frame (asserted in
-     * trap.c); deep overlay copy recursion keeps its large buffers in the
-     * ov_* fields, not on this stack. */
-    __attribute__((aligned(16))) char stack_pad[32 * 1024];
+     * PROT_NONE guard page before each slot, so downward growth past
+     * ss_sp faults loudly instead of silently corrupting the path
+     * fields below.  aligned(16): ss_sp must be 16-byte aligned.  128 KiB
+     * matches FP_RUNTIME_ALTSTACK_SIZE: the vfork child's execve trap
+     * re-enters the loader (map_elf + interpreter lookup) on this stack
+     * and measurably exceeds 32 KiB — with the guard page behind it that
+     * overflow was a hard SIGSEGV, so the span must cover the deepest
+     * dispatch path, not just FP_ALTSTACK_FRAME_MIN.  Deep overlay copy
+     * recursion keeps its large buffers in the ov_* fields, not here. */
+    __attribute__((aligned(16))) char stack_pad[128 * 1024];
     volatile uint32_t in_use;
     uint32_t pad;
     uint64_t pad2;
