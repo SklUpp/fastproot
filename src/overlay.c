@@ -484,7 +484,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                                 (long)cst.st_mode, (long)cst.st_rdev);
                 if (r < 0 && r != -FP_EEXIST) return r;
             }
-            if (save_len > 0) guest[save_len] = '\0';
+            if (save_len > 0) { guest[save_len] = '\0'; glen = save_len; }
         }
     }
 }
