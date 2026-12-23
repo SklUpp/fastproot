@@ -1891,7 +1891,7 @@ static long fchmod_fd_fallback(int fd, long mode, int flags) {
  * back.  Returns 1 when both endpoints lie in VMAs with the wanted
  * permission, 0 when unmapped, -1 when unavailable (memfd fallback). */
 static int guest_range_ok(const void *ptr, size_t len, int want_write) {
-    static char buf[8192];
+    static char buf[32768];
     static volatile uint32_t busy;
     if (len == 0) return 1;
     uintptr_t p0 = (uintptr_t)ptr;
@@ -1923,9 +1923,7 @@ static int guest_range_ok(const void *ptr, size_t len, int want_write) {
             else { bad = 1; break; }
         }
         if (bad) break;
-        while (i < total && buf[i] != '-') i++;
         if (i >= total) break;
-        i++;
         while (i < total) {
             char c = buf[i++];
             if (c >= '0' && c <= '9') e = (e << 4) | (uintptr_t)(c - '0');
