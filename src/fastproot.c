@@ -1814,6 +1814,7 @@ int main(int argc, char **argv) {
         json_escape(esc_preload, sizeof(esc_preload), cfg.preload_path);
         json_escape(esc_feats, sizeof(esc_feats), feats);
         printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
+               "\"pid\":%ld,\"ppid\":%ld,"
                "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
                "\"seccomp_ok\":%s,\"link2symlink\":%d,"
                "\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
@@ -1823,6 +1824,7 @@ int main(int argc, char **argv) {
                ok ? "true" : "false",
                (unsigned)FP_LAUNCH_ABI,
                (unsigned long long)cfg.page_size,
+               (long)getpid(), (long)getppid(),
                esc_loader,
                esc_preload,
                gate_ok ? "true" : "false",
