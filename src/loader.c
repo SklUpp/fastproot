@@ -1105,6 +1105,18 @@ static int map_elf_fd(long fd, LoadedElf *out) {
                           (size_t)(ph[i].p_memsz - ph[i].p_filesz));
             }
         }
+        /* Flush per executable segment only, before protections are
+         * restored: the span between PT_LOADs contains PROT_NONE holes of
+         * the anonymous reservation, and DC CVAC into a hole faults; an
+         * execute-only segment (PF_X without PF_R) would likewise fault
+         * under its final PROT_EXEC-only protection.  Pages are still
+         * PROT_READ|PROT_WRITE from the copy loop here. */
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            if (ph[i].p_type != PT_LOAD || ph[i].p_filesz == 0 ||
+                !(ph[i].p_flags & PF_X)) continue;
+            __clear_cache((void *)(bias + ph[i].p_vaddr),
+                          (void *)(bias + ph[i].p_vaddr + ph[i].p_filesz));
+        }
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
             if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
             uint64_t s = page_floor(ph[i].p_vaddr, g_page_size);
@@ -1121,16 +1133,6 @@ static int map_elf_fd(long fd, LoadedElf *out) {
                 }
                 pg = end;
             }
-        }
-        /* Flush per executable segment only: the span between PT_LOADs
-         * contains PROT_NONE holes of the anonymous reservation, and DC
-         * CVAC into a hole faults.  File bytes are mapped and readable at
-         * this point (protections already restored). */
-        for (uint16_t i = 0; i < eh.e_phnum; i++) {
-            if (ph[i].p_type != PT_LOAD || ph[i].p_filesz == 0 ||
-                !(ph[i].p_flags & PF_X)) continue;
-            __clear_cache((void *)(bias + ph[i].p_vaddr),
-                          (void *)(bias + ph[i].p_vaddr + ph[i].p_filesz));
         }
     } else {
         for (uint16_t i = 0; i < eh.e_phnum; i++) {

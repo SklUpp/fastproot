@@ -58,7 +58,6 @@ fp_svc_entry:
     /* Stack on entry has [sp, #0] = orig x16, [sp, #8] = orig x17.
      * x17 holds address of code[4] (ldp x16, x17, [sp], #16; b site+4). */
     sub     sp, sp, #256
-    str     xzr, [sp, #248]
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
     stp     x4, x5, [sp, #32]
@@ -99,7 +98,6 @@ fp_svc_entry:
     ldp     x28, x29, [sp, #208]
     ldr     x30, [sp, #224]
     ldr     x16, [sp, #232]
-    ldr     x17, [sp, #248]
     add     sp, sp, #256
     br      x16
 .size fp_svc_entry, .-fp_svc_entry

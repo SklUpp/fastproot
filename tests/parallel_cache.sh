@@ -136,21 +136,23 @@ round() { # <round-number>
     rm -f "$CACHE"/.fp-svc-* 2>/dev/null
     d="$COPYDIR/r$r"
     mkdir -p "$d" || { bad "r$r/setup" "mkdir $d"; return; }
+    # Each worker spawns subprocess execs of the runner before printing:
+    # every exec writes .fp-svc-stats-<pid> on the cache-hit path, and the
+    # launcher only unlinks its direct child's file — so without the
+    # write-path trim these accumulate unbounded (the stats-bounded check).
     if [ "$MODE" = busybox ]; then
-        cp -L "$RUNNER" "$d/echo" && chmod 755 "$d/echo" ||
+        cp -L "$RUNNER" "$d/sh" && chmod 755 "$d/sh" ||
             { bad "r$r/setup" "copy $RUNNER"; return; }
-        guestbin="/tmp/${COPYDIR##*/}/r$r/echo"
-        set -- "$guestbin" cache-ok            # busybox dispatches on argv[0]==echo
+        guestbin="/tmp/${COPYDIR##*/}/r$r/sh"
     else
         cp -L "$RUNNER" "$d/run" && chmod 755 "$d/run" ||
             { bad "r$r/setup" "copy $RUNNER"; return; }
         guestbin="/tmp/${COPYDIR##*/}/r$r/run"
-        set -- "$guestbin" -c 'printf "%s\n" cache-ok'
     fi
+    set -- "$guestbin" -c 'i=0; while [ $i -lt 20 ]; do "$0" -c :; i=$((i+1)); done; printf "%s\n" cache-ok' "$guestbin"
 
     local -a fpargs=(--clean-env -0 -L -k "$FP_KREL" -r "$ROOT" "${BINDS[@]}" "$@")
     local ready gofifo gate_ok
-
     # True barrier: each worker first writes its private ready FIFO (blocking
     # until the parent reads it), then blocks reading its release FIFO. The
     # parent reads all ready signals before writing any release, so every
@@ -197,15 +199,20 @@ round() { # <round-number>
 
     # Exactly one published cache file, nothing left mid-rename.
     shopt -s nullglob dotglob
-    local -a finals tmps
-    finals=() tmps=()
+    local -a finals tmps stats
+    finals=() tmps=() stats=()
     for p in "$CACHE"/*; do
         case ${p##*/} in
-            .fp-svc-stats|.fp-svc-stats-*) ;;
+            .fp-svc-stats|.fp-svc-stats-*) stats+=("$p") ;;
             .fp-svc-*.tmp.*) tmps+=("${p##*/}") ;;
             .fp-svc-*) finals+=("$p") ;;
         esac
     done
+    shopt -u nullglob dotglob
+    # Stats files are trimmed on every write (svc_stats_evict keeps the
+    # newest 32): warm-cache subprocesses must not accumulate them.
+    [ "${#stats[@]}" -le 32 ] ||
+        bad "r$r/stats-bounded" "found ${#stats[@]} stats files"
     shopt -u nullglob dotglob
     [ "${#tmps[@]}" -eq 0 ] || bad "r$r/no-tmp" "leftover: ${tmps[*]}"
     local names=""

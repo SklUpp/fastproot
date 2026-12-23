@@ -189,6 +189,17 @@ printf 'W\n' > "$LOWER/etc/wdest2"
 mkdir -p "$LOWER/tree"
 printf 'a\n' > "$LOWER/tree/a"
 printf 'b\n' > "$LOWER/tree/b"
+mkdir -p "$LOWER/mix" "$UPPER/mix"
+printf 'A\n' > "$LOWER/mix/a"
+printf 'LOW\n' > "$LOWER/mix/b"
+printf 'UP\n' > "$UPPER/mix/b"
+mkdir -p "$LOWER/donly" "$LOWER/dfull" "$LOWER/dempty"
+printf 'f\n' > "$LOWER/donly/f"
+printf 'x\n' > "$LOWER/dfull/x"
+printf 'F\n' > "$LOWER/fonly"
+_deep="$LOWER/deep"; for _i in $(seq 1 20); do _deep="$_deep/d$_i"; done
+mkdir -p "$_deep"
+printf 'z\n' > "$_deep/leaf"
 LSRC_HASH_BEFORE=$(hash_of "$LOWER/etc/lsrc")
 TREEA_HASH_BEFORE=$(hash_of "$LOWER/tree/a")
 cat > "$TD/neg_ov2.c" <<EOF
@@ -234,6 +245,21 @@ void _start(void){
  if(sc6(38,-100,(long)"/tree",-100,(long)"/tree2",0,0)!=0) ex(31);
  if(sc6(56,-100,(long)"/tree2/a",0,0,0,0)!=-2) ex(32);
  if(rd1("/tree2/b")!='b') ex(33);
+ /* mixed dir rename: upper /mix exists with its own b; the lower-only a
+  * must be merge-copied before the host rename, upper content wins. */
+ if(sc6(38,-100,(long)"/mix",-100,(long)"/mix2",0,0)!=0) ex(34);
+ if(rd1("/mix2/a")!='A') ex(35);
+ if(rd1("/mix2/b")!='U') ex(36);
+ /* type conflicts against a lower-only destination: mode 11 must not
+  * let the host rename shadow the lower object unchecked. */
+ if(sc6(38,-100,(long)"/fonly",-100,(long)"/donly",0,0)!=-21) ex(37);
+ if(sc6(38,-100,(long)"/donly",-100,(long)"/fonly",0,0)!=-20) ex(38);
+ if(sc6(38,-100,(long)"/donly",-100,(long)"/dfull",0,0)!=-39) ex(39);
+ if(sc6(38,-100,(long)"/donly",-100,(long)"/dempty",0,0)!=0) ex(40);
+ if(rd1("/dempty/f")!='f') ex(41);
+ /* deep tree rename: copy recursion under the altstack guard page */
+ if(sc6(38,-100,(long)"/deep",-100,(long)"/deep2",0,0)!=0) ex(42);
+ if(rd1("/deep2/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/leaf")!='z') ex(43);
  ex(0);
 }
 EOF
@@ -1006,10 +1032,11 @@ void probe_main(long *stack){
  { long ts[2]; ts[0]=0; ts[1]=300000000L;
    r=sc6(243,sv[1],(long)m,4,0,(long)ts,0); }
  if(r!=1) ex(107);
- /* nothing pending, 200ms timeout: -EAGAIN */
+ /* nothing pending, 200ms timeout: expiry returns the count so far,
+  * which is 0 (a blocking first receive is bounded by the deadline) */
  { long ts[2]; ts[0]=0; ts[1]=200000000L;
    r=sc6(243,sv[1],(long)m,4,0,(long)ts,0); }
- if(r!=-11) ex(108);
+ if(r!=0) ex(108);
  /* bad timeout pointer: -EFAULT before any receive */
  if(sc6(64,sv[0],(long)"tre",4,0,0,0)!=4) ex(109);
  r=sc6(243,sv[1],(long)m,1,0x40,1,0);
@@ -1017,6 +1044,19 @@ void probe_main(long *stack){
  /* drain with DONTWAIT+WAITFORONE so later checks start empty */
  r=sc6(243,sv[1],(long)m,4,0x10040,0,0);
  if(r!=1) ex(111);
+ /* {0,0} timeout must still drain an already-queued datagram:
+  * receive-first, deadline only bounds the wait for more. */
+ if(sc6(64,sv[0],(long)"zero",5,0,0,0)!=5) ex(120);
+ { long ts[2]; ts[0]=0; ts[1]=0;
+   r=sc6(243,sv[1],(long)m,1,0,(long)ts,0); }
+ if(r!=1||rb[0][0]!='z') ex(121);
+ /* O_NONBLOCK socket: never waits in ppoll; empty queue is -EAGAIN
+  * even with a timeout attached (then restore blocking). */
+ if(sc6(25,sv[1],4,2048,0,0,0)<0) ex(122);
+ { long ts[2]; ts[0]=0; ts[1]=300000000L;
+   r=sc6(243,sv[1],(long)m,1,0,(long)ts,0); }
+ if(r!=-11) ex(123);
+ if(sc6(25,sv[1],4,0,0,0,0)<0) ex(124);
  /* element 1 straddles into a PROT_NONE page: partial count, no crash.
   * mmap two pages (nr 222), protect the second (nr 226 PROT_NONE=0).
   * Page size comes from AT_PAGESZ (auxv type 6; 16 is AT_HWCAP):

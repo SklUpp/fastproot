@@ -127,6 +127,7 @@ void fp_dircache_invalidate(void) {
 }
 
 void fp_locks_reset_after_fork(void) {
+    fp_guest_range_reset_after_fork();
     for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
         /* Pins held by other threads die with the parent: a stale refs > 0 would
          * make the slot permanently un-evictable in the child. */
@@ -164,7 +165,7 @@ void fp_locks_reset_after_fork(void) {
      * on a lock whose owner thread does not exist. */
     uint64_t vw = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
     if (vw & 1U) {
-        uint64_t rel = ((vw & 0xffffffffULL) & ~1ULL) + 2ULL;
+        uint64_t rel = (uint64_t)(((uint32_t)vw & ~1U) + 2U);
         __atomic_store_n(&g_vroot_word, rel, __ATOMIC_RELEASE);
     }
     for (int i = 0; i < FP_DIR_CACHE_SZ; i++) {
@@ -660,7 +661,11 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
                     fp_strcpy(host_out + g_cfg->rootfs_len, guest_path);
                 }
                 if (g_cfg->overlay_lower[0]) {
-                    int ov = fp_overlay_map_guest(guest_path, host_out);
+                    FpScratch *ovs = fp_overlay_bound_scratch();
+                    int acquired = 0;
+                    if (!ovs) { ovs = fp_scratch_acquire(); acquired = ovs != NULL; }
+                    int ov = ovs ? fp_overlay_map_guest(guest_path, host_out, ovs) : 0;
+                    if (acquired) fp_scratch_release(ovs);
                     if (ov < 0) return ov;
                 }
             }
@@ -1252,7 +1257,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
     if (ulen >= FP_PATH_MAX)
         return -FP_ENAMETOOLONG;
 
-    if (!(flags & (FP_XLATE_NO_SYMLINKS | FP_XLATE_NO_XDEV | FP_XLATE_NO_MAGICLINKS)) &&
+    if (!scope_base_guest &&
+        !(flags & (FP_XLATE_NO_SYMLINKS | FP_XLATE_NO_XDEV | FP_XLATE_NO_MAGICLINKS)) &&
         (dirfd == FP_AT_FDCWD || user_path[0] == '/') && fp_vroot_is_root() &&
         try_fast_clean(dirfd, user_path, follow_final, host_out, guest_out,
                        st_out, st_valid, st_rc, NULL, NULL, NULL, s))

@@ -32,6 +32,7 @@ typedef struct {
  * the cache cannot grow without bound across unrelated guest binaries. */
 static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 
+static void svc_stats_evict(void);
 static void svc_stats_write(void) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
     char path[FP_PATH_MAX], buf[48];
@@ -44,6 +45,11 @@ static void svc_stats_write(void) {
     if (fd < 0) return;
     fp_sc3(FP_NR_write, fd, (long)buf, n);
     fp_sc1(FP_NR_close, fd);
+    /* Bound cumulative stats files here, on the write path itself: on a
+     * warm cache hit svc_cache_evict never runs, and subprocess pids are
+     * unknown to the launcher's reap-time unlink, so without this every
+     * short-lived guest (make/dpkg/sh) would strand one file forever. */
+    svc_stats_evict();
 }
 
 typedef struct {
@@ -53,7 +59,8 @@ typedef struct {
 
 /* Oldest-first eviction shared by cache files and per-pid stats files:
  * sort by mtime ascending, unlink all but the newest `keep`. */
-static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t keep) {
+static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t keep,
+                             int count_evictions) {
     if (n <= keep) return;
     for (size_t i = 1; i < n; i++) {
         FpSvcCacheEnt v = ents[i];
@@ -66,7 +73,7 @@ static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t kee
     }
     size_t drop = n - keep;
     for (size_t i = 0; i < drop; i++) {
-        if (fp_sc3(FP_NR_unlinkat, dfd, (long)ents[i].name, 0) == 0)
+        if (fp_sc3(FP_NR_unlinkat, dfd, (long)ents[i].name, 0) == 0 && count_evictions)
             g_cache_evictions++;
     }
 }
@@ -112,14 +119,55 @@ static void svc_cache_evict(void) {
             off += de->d_reclen;
         }
     }
-    svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES);
+    svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES, 1);
     /* Per-pid stats files are also unlinked by the launcher when the guest
      * exits; this cap only bounds orphans of killed launchers. */
-    svc_evict_oldest(dfd, sents, nstats, FP_SVC_STATS_KEEP);
+    svc_evict_oldest(dfd, sents, nstats, FP_SVC_STATS_KEEP, 0);
     fp_sc1(FP_NR_close, dfd);
     svc_stats_write();
 }
 
+
+/* Trim per-pid stats files to the newest FP_SVC_STATS_KEEP.  Runs on every
+ * svc_stats_write so warm-cache subprocesses cannot accumulate files when
+ * svc_cache_evict (miss path only) never runs.  Listing is bounded by the
+ * trim itself: after the first pass at most KEEP+1 entries exist. */
+static void svc_stats_evict(void) {
+    if (!g_cfg || !g_cfg->tmp_dir[0]) return;
+    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (dfd < 0) return;
+    static FpSvcCacheEnt sents[256];
+    size_t nstats = 0;
+    char dbuf[4096];
+    for (;;) {
+        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        if (r <= 0) break;
+        for (size_t off = 0; off + sizeof(struct fp_linux_dirent64) <= (size_t)r;) {
+            struct fp_linux_dirent64 *de =
+                (struct fp_linux_dirent64 *)(dbuf + off);
+            if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                off + de->d_reclen > (size_t)r)
+                break;
+            const char *nm = de->d_name;
+            if (fp_strncmp(nm, ".fp-svc-stats-", 14) == 0 &&
+                nstats < sizeof(sents) / sizeof(sents[0])) {
+                char full[FP_PATH_MAX];
+                fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
+                struct fp_stat st;
+                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
+                           (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                    sents[nstats].mtime = st.fp_st_mtime;
+                    fp_snprintf(sents[nstats].name, sizeof(sents[nstats].name), "%s", nm);
+                    nstats++;
+                }
+            }
+            off += de->d_reclen;
+        }
+    }
+    svc_evict_oldest(dfd, sents, nstats, FP_SVC_STATS_KEEP, 0);
+    fp_sc1(FP_NR_close, dfd);
+}
 int fp_svc_is_supported_nr(int nr) {
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
 

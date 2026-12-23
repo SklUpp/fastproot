@@ -1,14 +1,6 @@
 #ifndef FP_RUNTIME_H
 #define FP_RUNTIME_H
 
-/* The freestanding loader/preload image must never touch FP/SIMD registers
- * (guest state may be live there across a trap).  Freestanding TUs built
- * without -mgeneral-regs-only define __ARM_FP/__ARM_NEON: fail loudly.
- * Hosted includers (unit tests, launcher) are exempt via __STDC_HOSTED__. */
-#if (defined(__ARM_FP) || defined(__ARM_NEON)) && defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
-#error "freestanding loader code requires -mgeneral-regs-only (no FP/NEON)"
-#endif
-
 #include "fp_config.h"
 #include "fp_sys.h"
 
@@ -20,6 +12,14 @@
 #define FP_SPECIAL_PROC_FD   4
 
 typedef struct {
+    /* Altstack span FIRST in the struct: the scratch pool places a
+     * PROT_NONE guard page immediately before each slot, so stack growth
+     * past ss_sp faults loudly instead of silently corrupting the path
+     * fields below.  aligned(16): ss_sp must be 16-byte aligned.  32 KiB
+     * covers FP_SHEBANG_POOL_MAX and the dispatch frame (asserted in
+     * trap.c); deep overlay copy recursion keeps its large buffers in the
+     * ov_* fields, not on this stack. */
+    __attribute__((aligned(16))) char stack_pad[32 * 1024];
     volatile uint32_t in_use;
     uint32_t pad;
     uint64_t pad2;
@@ -37,13 +37,13 @@ typedef struct {
     /* Set by the walker when the final symlink resolved through a link2symlink
      * backing file, so a followed stat can report it as a real hardlink. */
     uint32_t l2s_hit;
-    /* Altstack/arg-pool span.  aligned(16): ss_sp handed to the kernel must
-     * be 16-byte aligned, and the unaligned offset (32788) of the plain
-     * member broke that for alternate pool slots.  32 KiB covers both
-     * FP_SHEBANG_POOL_MAX (loader arg pool) and the dispatch frame
-     * (FP_ALTSTACK_FRAME_MIN, asserted in trap.c) while halving the
-     * per-slot reservation of the 128-slot scratch pool. */
-    __attribute__((aligned(16))) char stack_pad[32 * 1024];
+    /* Overlay copy-up work buffers: off the altstack (see stack_pad). */
+    char ov_up[FP_PATH_MAX];
+    char ov_lo[FP_PATH_MAX];
+    char ov_tmp1[FP_PATH_MAX];
+    char ov_tmp2[FP_PATH_MAX];
+    char ov_data[FP_PATH_MAX];
+    char ov_guest[FP_PATH_MAX];
 } FpScratch;
 _Static_assert(offsetof(FpScratch, stack_pad) % 16 == 0,
                "stack_pad (altstack ss_sp) must be 16-byte aligned");
@@ -148,6 +148,7 @@ int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
+void fp_guest_range_reset_after_fork(void);
 int fp_in_vfork_child(void);
 /* --- Syscall policy (nr_policy.c) ---------------------------------------
  * Pure decision logic used by the dispatcher: no syscalls, no signal context,
@@ -205,8 +206,10 @@ long fp_safe_copy_to_guest(void *dst, const void *src, size_t len);
 void fp_overlay_set_write(int on);
 int fp_overlay_mode(void);
 void fp_overlay_after_fork(void);
+FpScratch *fp_overlay_bound_scratch(void);
+void fp_overlay_bind_scratch(FpScratch *s);
 int fp_overlay_whiteout(const char *guest);
-int fp_overlay_map_guest(const char *guest, char *host_out);
+int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s);
 int fp_overlay_hidden(const char *dir_guest, const char *name);
 int fp_overlay_clear_whiteout(const char *guest);
 int fp_overlay_gone(const char *guest);

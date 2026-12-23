@@ -16,6 +16,7 @@ struct fp_ov_thread_slot {
     volatile uint64_t gen;
     volatile uint64_t stamp;
     volatile int mode;
+    FpScratch *scratch;   /* slot bound by fp_scratch_acquire (trap.c) */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
 static volatile int g_ov_mode_fallback;
@@ -60,6 +61,7 @@ static volatile int *ov_mode_slot(void) {
                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                     __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELAXED);
                     __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
+                    g_ov_threads[idx].scratch = NULL;
                     __atomic_store_n(&g_ov_threads[idx].stamp,
                                      __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                                      __ATOMIC_RELAXED);
@@ -82,6 +84,7 @@ static volatile int *ov_mode_slot(void) {
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_ov_threads[lru_idx].gen, gen, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[lru_idx].mode, 0, __ATOMIC_RELAXED);
+            g_ov_threads[lru_idx].scratch = NULL;
             __atomic_store_n(&g_ov_threads[lru_idx].stamp,
                              __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                              __ATOMIC_RELAXED);
@@ -97,6 +100,36 @@ void fp_overlay_set_write(int mode) {
 
 int fp_overlay_mode(void) {
     return *ov_mode_slot();
+}
+
+static struct fp_ov_thread_slot *ov_find_my_slot(void) {
+    uint64_t tp = 0;
+    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
+    uint64_t key = tp ^ (tp >> 32);
+    if (!key) key = 1;
+    uint64_t gen = __atomic_load_n(&g_ov_gen, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_RELAXED) == key &&
+            __atomic_load_n(&g_ov_threads[i].gen, __ATOMIC_RELAXED) == gen)
+            return &g_ov_threads[i];
+    }
+    return NULL;
+}
+
+/* The dispatch scratch slot already bound to this thread, so overlay path
+ * mapping can borrow its ov_* buffers without a second pool acquire. */
+FpScratch *fp_overlay_bound_scratch(void) {
+    struct fp_ov_thread_slot *sl = ov_find_my_slot();
+    return sl ? sl->scratch : NULL;
+}
+
+void fp_overlay_bind_scratch(FpScratch *s) {
+    struct fp_ov_thread_slot *sl = ov_find_my_slot();
+    if (!sl) {
+        (void)ov_mode_slot();   /* materialize this thread's slot */
+        sl = ov_find_my_slot();
+    }
+    if (sl) sl->scratch = s;
 }
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
@@ -282,23 +315,24 @@ int fp_overlay_gone(const char *guest) {
     return ov_is_whiteout(guest);
 }
 
-static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st) {
+static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
+                           FpScratch *s) {
     static uint32_t seq;
     uint32_t n = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
     long pid = fp_sc0(FP_NR_getpid);
-    char tmp[FP_PATH_MAX];
-    int tn = fp_snprintf(tmp, sizeof(tmp), "%s.fp-cu.%ld.%u", upper, pid, n);
-    if (tn < 0 || tn >= (int)sizeof(tmp)) return -FP_ENAMETOOLONG;
+    char *tmp = s->ov_tmp2;
+    int tn = fp_snprintf(tmp, FP_PATH_MAX, "%s.fp-cu.%ld.%u", upper, pid, n);
+    if (tn < 0 || tn >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
     long in = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (in < 0) return (int)in;
     long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
-    char buf[4096];
+    char *buf = s->ov_data;
     int ok = 1;
     for (;;) {
-        long r = fp_sc3(FP_NR_read, in, (long)buf, sizeof(buf));
+        long r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
         if (r == 0) break;
         if (r < 0) { if (r == -FP_EINTR) continue; ok = 0; break; }
         long off = 0;
@@ -321,11 +355,11 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
 }
 
 static int ov_copy_up(const char *lower, const char *upper,
-                      const struct fp_stat *st) {
+                      const struct fp_stat *st, FpScratch *s) {
     /* create upper parent directories */
-    char up[FP_PATH_MAX];
+    char *up = s->ov_tmp1;
     size_t ul = fp_strlen(upper);
-    if (ul + 1 >= sizeof(up)) return -FP_ENAMETOOLONG;
+    if (ul + 1 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
     const char *slash = fp_strrchr(upper, '/');
     size_t plen = slash ? (size_t)(slash - upper) : 0;
     if (plen > 0) {
@@ -354,11 +388,11 @@ static int ov_copy_up(const char *lower, const char *upper,
         return (int)r;
     }
     if ((st->st_mode & 0170000U) == 0100000U)
-        return ov_copy_up_file(lower, upper, st);
+        return ov_copy_up_file(lower, upper, st, s);
     if ((st->st_mode & 0170000U) == 0120000U) {
-        char tgt[FP_PATH_MAX];
+        char *tgt = s->ov_tmp2;
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)lower,
-                        (long)tgt, sizeof(tgt) - 1);
+                        (long)tgt, FP_PATH_MAX - 1);
         if (n <= 0) return -FP_EIO;
         tgt[n] = '\0';
         long r = fp_sc3(FP_NR_symlinkat, (long)tgt, FP_AT_FDCWD, (long)upper);
@@ -368,10 +402,10 @@ static int ov_copy_up(const char *lower, const char *upper,
 }
 
 static __attribute__((noinline)) int ov_copy_symlink_at(int lfd, int ufd,
-                                                        const char *name) {
-    char tgt[FP_PATH_MAX];
+                                                        const char *name, FpScratch *s) {
+    char *tgt = s->ov_tmp2;
     long n = fp_sc4(FP_NR_readlinkat, lfd, (long)name, (long)tgt,
-                    sizeof(tgt) - 1);
+                    FP_PATH_MAX - 1);
     if (n < 0) return (int)n;
     tgt[n] = '\0';
     long r = fp_sc3(FP_NR_symlinkat, (long)tgt, ufd, (long)name);
@@ -380,7 +414,7 @@ static __attribute__((noinline)) int ov_copy_symlink_at(int lfd, int ufd,
 
 static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
                                                      const char *name,
-                                                     const struct fp_stat *st) {
+                                                     const struct fp_stat *st, FpScratch *s) {
     static uint32_t seq;
     uint32_t n = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
     long pid = fp_sc0(FP_NR_getpid);
@@ -393,10 +427,10 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
     long out = fp_sc4(FP_NR_openat, ufd, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
-    char buf[1024];
+    char *buf = s->ov_data;
     int ok = 1;
     for (;;) {
-        long r = fp_sc3(FP_NR_read, in, (long)buf, sizeof(buf));
+        long r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
         if (r == 0) break;
         if (r < 0) { if (r == -FP_EINTR) continue; ok = 0; break; }
         long off = 0;
@@ -422,7 +456,7 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
  * skipped: copying every lower entry would resurrect guest-deleted files
  * in the upper tree.  glen==0 disables the check (guest path unknown). */
 static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth,
-                                                     char *guest, size_t glen) {
+                                                     char *guest, size_t glen, FpScratch *s) {
     if (depth > 24) return -FP_ELOOP;
     char buf[256];
     for (;;) {
@@ -457,6 +491,19 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                              FP_AT_SYMLINK_NOFOLLOW);
             if (sr < 0) return (int)sr;
             unsigned type = cst.st_mode & 0170000U;
+            /* Merge copy-up (mixed upper/lower directory): a child that
+             * already exists in the upper tree wins and is not overwritten
+             * with lower content; an upper directory recurses below. */
+            {
+                struct fp_stat ust;
+                int uex = fp_sc4(FP_NR_newfstatat, ufd, (long)nm, (long)&ust,
+                                 FP_AT_SYMLINK_NOFOLLOW) == 0;
+                if (uex && ((ust.st_mode & 0170000U) != 0040000U ||
+                            type != 0040000U)) {
+                    if (save_len > 0) { guest[save_len] = '\0'; glen = save_len; }
+                    continue;
+                }
+            }
             int r;
             if (type == 0040000U) {
                 r = (int)fp_sc3(FP_NR_mkdirat, ufd, (long)nm, 0700);
@@ -467,17 +514,17 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 long cu = fp_sc4(FP_NR_openat, ufd, (long)nm,
                                  FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
                 if (cu < 0) { fp_sc1(FP_NR_close, cl); return (int)cu; }
-                r = ov_copy_tree_at((int)cl, (int)cu, depth + 1, guest, glen);
+                r = ov_copy_tree_at((int)cl, (int)cu, depth + 1, guest, glen, s);
                 if (r == 0)
                     (void)fp_sc2(FP_NR_fchmod, cu, (long)(cst.st_mode & 07777));
                 fp_sc1(FP_NR_close, cu);
                 fp_sc1(FP_NR_close, cl);
                 if (r < 0) return r;
             } else if (type == 0100000U) {
-                r = ov_copy_file_at(lfd, ufd, nm, &cst);
+                r = ov_copy_file_at(lfd, ufd, nm, &cst, s);
                 if (r < 0) return r;
             } else if (type == 0120000U) {
-                r = ov_copy_symlink_at(lfd, ufd, nm);
+                r = ov_copy_symlink_at(lfd, ufd, nm, s);
                 if (r < 0) return r;
             } else {
                 r = (int)fp_sc4(FP_NR_mknodat, ufd, (long)nm,
@@ -490,8 +537,8 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
 }
 
 static int ov_copy_up_dir_tree(const char *lower, const char *upper,
-                               const struct fp_stat *st) {
-    int r = ov_copy_up(lower, upper, st);
+                               const struct fp_stat *st, FpScratch *s) {
+    int r = ov_copy_up(lower, upper, st, s);
     if (r < 0) return r;
     long lfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
@@ -499,8 +546,10 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
     long ufd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)upper,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (ufd < 0) { fp_sc1(FP_NR_close, lfd); return (int)ufd; }
-    /* Guest path = lower path minus the overlay_lower prefix. */
-    char guest[FP_PATH_MAX];
+    /* Guest path = lower path minus the overlay_lower prefix (scratch
+     * buffer: a 4 KiB stack array here sat on the 32 KiB altstack above
+     * up to 24 recursion levels of ov_copy_tree_at). */
+    char *guest = s->ov_guest;
     size_t glen = 0;
     guest[0] = '\0';
     size_t ll = fp_strlen(g_cfg->overlay_lower);
@@ -508,7 +557,7 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
         fp_strcpy(guest, lower + ll);
         glen = fp_strlen(guest);
     }
-    r = ov_copy_tree_at((int)lfd, (int)ufd, 0, guest, glen);
+    r = ov_copy_tree_at((int)lfd, (int)ufd, 0, guest, glen, s);
     if (r == 0) (void)fp_sc2(FP_NR_fchmod, ufd, (long)(st->st_mode & 07777));
     fp_sc1(FP_NR_close, ufd);
     fp_sc1(FP_NR_close, lfd);
@@ -631,7 +680,7 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
 }
 
 /* Returns 1 when it replaced *host_out, 0 for default, negative errno. */
-int fp_overlay_map_guest(const char *guest, char *host_out) {
+int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     if (!g_cfg->overlay_lower[0] || guest[0] != '/') return 0;
     if (fp_strcmp(guest, "/") == 0) {
         /* Keep the merged root listed from the lower tree; writes still build
@@ -642,9 +691,9 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
         }
     }
     int mode = fp_overlay_mode();
-    char up[FP_PATH_MAX], lo[FP_PATH_MAX];
-    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest) ||
-        !ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
+    char *up = s->ov_up, *lo = s->ov_lo;
+    if (!ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest) ||
+        !ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest))
         return -FP_ENAMETOOLONG;
     struct fp_stat su, sl;
     int ue = ov_stat(up, &su, 0);
@@ -677,7 +726,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
             if (vis) return -FP_ENOTEMPTY;
         }
         if (!ue && le) {
-            r = ov_copy_up(lo, up, &sl);
+            r = ov_copy_up(lo, up, &sl, s);
             if (r < 0) return r;
         } else if (!ue && !le) {
             /* Let the kernel report ENOENT (or ENOTDIR for a bad parent). */
@@ -694,7 +743,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
     if (mode == 4) {  /* open for write without O_CREAT */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le) {
-            r = ov_copy_up(lo, up, &sl);
+            r = ov_copy_up(lo, up, &sl, s);
             if (r < 0) return r;
         }
         fp_strcpy(host_out, up);
@@ -717,7 +766,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
     if (mode == 3) {  /* O_CREAT without O_EXCL */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le && !had_wh) {
-            r = ov_copy_up(lo, up, &sl);
+            r = ov_copy_up(lo, up, &sl, s);
             if (r < 0) return r;
             fp_strcpy(host_out, up);
             return 1;
@@ -750,12 +799,21 @@ int fp_overlay_map_guest(const char *guest, char *host_out) {
     /* mode 1: other mutating syscalls; mode 8: rename source/dest */
     if (!ue && le && !had_wh) {
         if (mode == 8 && ((sl.st_mode & 0170000U) == 0040000U))
-            r = ov_copy_up_dir_tree(lo, up, &sl);
+            r = ov_copy_up_dir_tree(lo, up, &sl, s);
         else
-            r = ov_copy_up(lo, up, &sl);
+            r = ov_copy_up(lo, up, &sl, s);
         if (r < 0) return r;
     } else if (!ue && !le && mode == 8) {
         r = ov_ensure_upper_parents(guest, up);
+        if (r < 0) return r;
+    } else if (ue && le && !had_wh && mode == 8 &&
+               ((sl.st_mode & 0170000U) == 0040000U) &&
+               ((su.st_mode & 0170000U) == 0040000U)) {
+        /* Mixed directory rename: the upper dir exists but lower-only
+         * children do not.  A host rename would move only the upper
+         * tree and silently lose them, so merge-copy first (existing
+         * upper children win inside ov_copy_tree_at). */
+        r = ov_copy_up_dir_tree(lo, up, &sl, s);
         if (r < 0) return r;
     }
     fp_strcpy(host_out, up);
