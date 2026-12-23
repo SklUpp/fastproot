@@ -1883,14 +1883,81 @@ static long fchmod_fd_fallback(int fd, long mode, int flags) {
     return fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)fdlink, mode, 0);
 }
 
+/* Validate a guest range against /proc/self/maps.  The gate open/read/close
+ * used here are syscalls any workable sandbox must allow for the guest's
+ * own I/O, unlike memfd_create/process_vm_* which kill-on-deny profiles
+ * (file(1)'s libseccomp sandbox) reject with SECCOMP_RET_KILL_PROCESS: a
+ * kernel-copy helper syscall there kills the process before it can fall
+ * back.  Returns 1 when both endpoints lie in VMAs with the wanted
+ * permission, 0 when unmapped, -1 when unavailable (memfd fallback). */
+static int guest_range_ok(const void *ptr, size_t len, int want_write) {
+    static char buf[8192];
+    static volatile uint32_t busy;
+    if (len == 0) return 1;
+    uintptr_t p0 = (uintptr_t)ptr;
+    uintptr_t p1 = p0 + (uintptr_t)len;
+    if (p1 < p0) return 0;
+    if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return -1;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) { __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE); return -1; }
+    size_t total = 0;
+    while (total < sizeof(buf)) {
+        long n = fp_sc3(FP_NR_read, fd, (long)(buf + total), sizeof(buf) - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    (void)fp_sc1(FP_NR_close, fd);
+    char want = want_write ? 'w' : 'r';
+    int cover0 = 0, cover1 = 0;
+    size_t i = 0;
+    while (i < total) {
+        uintptr_t s = 0, e = 0;
+        int bad = 0;
+        while (i < total && buf[i] != '\n') {
+            char c = buf[i++];
+            if (c >= '0' && c <= '9') s = (s << 4) | (uintptr_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') s = (s << 4) | (uintptr_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') s = (s << 4) | (uintptr_t)(c - 'A' + 10);
+            else if (c == '-') break;
+            else { bad = 1; break; }
+        }
+        if (bad) break;
+        while (i < total && buf[i] != '-') i++;
+        if (i >= total) break;
+        i++;
+        while (i < total) {
+            char c = buf[i++];
+            if (c >= '0' && c <= '9') e = (e << 4) | (uintptr_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') e = (e << 4) | (uintptr_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') e = (e << 4) | (uintptr_t)(c - 'A' + 10);
+            else break;
+        }
+        while (i < total && buf[i] == ' ') i++;
+        if (i + 2 < total && buf[i + (want_write ? 1 : 0)] == want) {
+            if (p0 >= s && p0 < e) cover0 = 1;
+            if (p1 - 1 >= s && p1 - 1 < e) cover1 = 1;
+        }
+        while (i < total && buf[i] != '\n') i++;
+        if (i < total) i++;
+        if (cover0 && cover1) break;
+    }
+    __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
+    return (cover0 && cover1) ? 1 : 0;
+}
+
 /* Copy to guest memory through the kernel: an invalid guest pointer must
  * produce -EFAULT, not a loader SIGSEGV. process_vm_writev on self needs no
  * privilege; if the host denies it, fail closed rather than write blindly. */
 static long copy_to_guest(void *dst, const void *src, size_t len) {
-    /* An installed guest filter may deny process_vm_writev; use the memfd
-     * kernel-copy path first, and fall back to a direct copy only when that
-     * facility itself is denied by the guest filter. */
+    /* An installed guest filter may deny process_vm_writev; validate the
+     * range against /proc/self/maps and copy directly (those gate syscalls
+     * survive kill-on-deny sandboxes that reject memfd_create), falling
+     * back to the memfd kernel-copy path only when maps is unavailable. */
     if (fp_guest_seccomp_active()) {
+        int ok = guest_range_ok(dst, len, 1);
+        if (ok == 0) return -FP_EFAULT;
+        if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
         long r = fp_safe_copy_to_guest(dst, src, len);
         if (r == 0) return 0;
         if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
@@ -1909,6 +1976,9 @@ static long copy_to_guest(void *dst, const void *src, size_t len) {
 
 static long copy_from_guest(void *dst, const void *src, size_t len) {
     if (fp_guest_seccomp_active()) {
+        int ok = guest_range_ok(src, len, 0);
+        if (ok == 0) return -FP_EFAULT;
+        if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
         long r = fp_safe_copy_from_guest(dst, src, len);
         if (r == 0) return 0;
         if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)

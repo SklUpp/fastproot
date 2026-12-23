@@ -104,7 +104,7 @@ for ((b = 0; b < 8; b++)); do
     CACHE_MAGIC="$CACHE_MAGIC$(printf '%02x' $(((magic_val >> (8 * b)) & 0xff))) "
 done
 CACHE_MAGIC=${CACHE_MAGIC% }
-CACHE_FLAGS=769            # fake_id0(1) | version<<8(0x300); fp_guest passes -0
+CACHE_FLAGS=771            # fake_id0(1) | compat_uname(2) | version<<8(0x300); fp_guest passes -0 -k
 
 validate_cache() { # <file>; sets CACHE_ERR
     local f=$1 magic count flags cap gen size

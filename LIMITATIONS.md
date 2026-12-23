@@ -15,10 +15,15 @@ where it exists; `--` options are accepted only as documented.
   block runtime helpers such as `process_vm_*`. The runtime tracks
   successful/failed installation (including a listener fd) and preserves the
   active state across `execve`. With an active filter, pointer copies and
-  argv/envp validation use memfd-mediated kernel copies first (invalid pointers
-  return `EFAULT`); if the guest filter also denies memfd, they fall back to
-  direct host copies and an invalid pointer may fault instead of returning
-  `EFAULT`. `rt_sigprocmask` uses the kernel-mediated fallback; it applies the
+  argv/envp validation first validate the range against `/proc/self/maps`
+  and copy directly (invalid pointers return `EFAULT`); when maps is
+  unavailable they use memfd-mediated kernel copies, and if the guest
+  filter also denies memfd they fall back to direct host copies and an
+  invalid pointer may fault instead of returning `EFAULT`. A kill-on-deny
+  filter that rejects the maps/memfd helpers themselves can still kill
+  the process; that residual risk is inherent to helpers running under a
+  guest-controlled filter.
+  `rt_sigprocmask` uses the kernel-mediated fallback; it applies the
   guest mask once and clears SIGSYS. The guest mask never contains SIGSYS, but a
   pending signal can observe the short internal window when it is blocked.
 - **Android SELinux / proc.** `/proc/uptime`, `/proc/stat`, `/proc/loadavg` and
