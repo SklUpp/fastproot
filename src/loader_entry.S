@@ -81,7 +81,7 @@ fp_svc_entry:
     ldr     x1, [x17, #8]
     bl      fp_svc_dispatch
     str     x0, [sp, #0]
-1:  ldr     x0, [sp, #240]
+    ldr     x0, [sp, #240]
     msr     nzcv, x0
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
@@ -100,11 +100,7 @@ fp_svc_entry:
     ldr     x30, [sp, #224]
     ldr     x16, [sp, #232]
     ldr     x17, [sp, #248]
-    cbz     x17, 2f
-    mov     sp, x17
-    sub     sp, sp, #16
-    br      x16
-2:  add     sp, sp, #256
+    add     sp, sp, #256
     br      x16
 .size fp_svc_entry, .-fp_svc_entry
 

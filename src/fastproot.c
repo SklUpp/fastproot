@@ -823,13 +823,12 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
 #ifdef __NR_copy_file_range
         off_t off_in = 0, off_out = 0;
         for (;;) {
-            if (g_snapshot_signal) { saved = EINTR; break; }
+            if (g_snapshot_signal) { break; }
             ssize_t n = syscall(__NR_copy_file_range, in, &off_in, out, &off_out,
                                 (size_t)64 * 1024, 0);
             if (n > 0) continue;
             if (n == 0) { ok = 1; break; }
             if (errno == EINTR) continue;
-            saved = errno;
             break;
         }
         if (!ok && off_out > 0) {
@@ -837,6 +836,10 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
             (void)lseek(in, 0, SEEK_SET);
         }
 #endif
+            /* The read/write fallback must report its own errno (e.g.
+             * ENOSPC), not the copy_file_range errno that triggered it
+             * (e.g. EXDEV/ENOSYS). */
+            saved = 0;
         if (!ok) {
             char buf[65536];
             for (;;) {
@@ -2322,6 +2325,17 @@ int main(int argc, char **argv) {
         if (errno != EINTR) break;
     }
     g_child_pid = -1;
+    /* The guest (same pid through the loader exec chain) published a
+     * per-pid svc stats file in tmp_dir; remove it now that the process is
+     * reaped so short-lived launches cannot accumulate thousands of files.
+     * --probe aggregates stats of still-running guests and its own
+     * measurement child, whose files this path does not touch. */
+    if (cfg.tmp_dir[0]) {
+        char stats_path[PATH_MAX + 48];
+        snprintf(stats_path, sizeof(stats_path), "%s/.fp-svc-stats-%ld",
+                 cfg.tmp_dir, (long)pid);
+        unlink(stats_path);
+    }
     if (kill_on_exit) kill_adopted_descendants();
     if (!kill_on_exit && adopted_descendants_alive()) {
         /* A background guest descendant still owns runtime state (cwd/fds,

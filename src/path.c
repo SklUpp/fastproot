@@ -297,7 +297,7 @@ void fp_virtual_root_set(const char *root) {
     for (long spins = 0;; spins++) {
         s = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
         if (!(s & 1U)) {
-            uint64_t want = (s & 0xffffffffULL) + 1ULL | owner_bits;
+            uint64_t want = ((s & 0xffffffffULL) + 1ULL) | owner_bits;
             if (__atomic_compare_exchange_n(&g_vroot_word, &s, want, 0,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 locked = 1;
@@ -320,7 +320,7 @@ void fp_virtual_root_set(const char *root) {
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
     {
         uint64_t curw = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
-        uint64_t rel = ((curw & 0xffffffffULL) & ~1ULL) + 2ULL;
+        uint64_t rel = (uint64_t)(uint32_t)(((curw & 0xffffffffULL) & ~1ULL) + 2ULL);
         __atomic_store_n(&g_vroot_word, rel, __ATOMIC_RELEASE);
     }
     fp_dircache_invalidate();
@@ -841,7 +841,10 @@ static void fdcache_reclaim_poisoned(FpFdEntry *e) {
 
 static int fdcache_pin(const char *guest_dir, const char *host_dir, int *slot_out) {
     if (slot_out) *slot_out = -1;
-    if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN || fp_in_vfork_child()) return -1;
+    /* Pinned host fds live at >= FP_FD_CACHE_MIN and there are up to
+     * FP_FD_CACHE_SZ of them: equality with FP_FD_CACHE_MIN would make the
+     * very first F_DUPFD_CLOEXEC fail with EMFILE. */
+    if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ || fp_in_vfork_child()) return -1;
     size_t n = fp_strlen(guest_dir);
     if (n == 0 || n >= FP_PATH_MAX) return -1;
     uint32_t h = fnv1a(guest_dir, n);

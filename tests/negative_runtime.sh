@@ -20,6 +20,12 @@
 #   - sendmmsg/recvmmsg incl. SCM_RIGHTS and abstract AF_UNIX isolation
 #   - launcher: small stack, missing loader, --probe JSON/PPid, env hygiene
 #   - ELF loader: truncated/phnum/phentsize lies rejected cleanly
+#   - overlay link/rename: copy-up before host op, merged-view
+#     NOREPLACE/EXCHANGE, whiteout-skip in tree copy-up, >128 thread churn
+#   - recvmmsg: WAITFORONE/timeout-partial/EFAULT element + timespec
+#   - guest SIGSYS SIG_DFL death is by signal (wait4 WIFSIGNALED)
+#   - openat2 ".." resolves against the symlink-resolved stack
+#   - ELF loader: cache flush per segment, not across PROT_NONE holes
 #
 # Usage: tests/negative_runtime.sh
 # Exit: 0 all cases behave, 1 a case failed, 2 setup problem.
@@ -171,6 +177,82 @@ expect_rc "overlay openat2/whiteout" 0 \
     fail "overlay mutated the lower tree (ovtest hash changed)"
 ok "lower tree untouched by overlay writes"
 
+# ---------------------------------------------------------------- neg_ov2
+# link/rename under --overlay: lower-only source must be copied up before
+# the host operation, creation destinations use mode 10 (whiteout-only
+# name linkable, lower-existing name EEXIST), NOREPLACE/EXCHANGE decide on
+# the merged view, and directory copy-up must skip whiteouted children.
+printf 'L\n' > "$LOWER/etc/lsrc"
+printf 'M\n' > "$LOWER/etc/lsrc2"
+printf 'V\n' > "$LOWER/etc/victim"
+printf 'W\n' > "$LOWER/etc/wdest2"
+mkdir -p "$LOWER/tree"
+printf 'a\n' > "$LOWER/tree/a"
+printf 'b\n' > "$LOWER/tree/b"
+LSRC_HASH_BEFORE=$(hash_of "$LOWER/etc/lsrc")
+TREEA_HASH_BEFORE=$(hash_of "$LOWER/tree/a")
+cat > "$TD/neg_ov2.c" <<EOF
+$PRELUDE
+static long mkfile(const char*p,char c){
+ long fd=sc6(56,-100,(long)p,1|0x40|0x80,0644,0,0);
+ if(fd<0) return fd;
+ long r=sc6(64,fd,(long)&c,1,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ return r==1 ? 0 : -1;
+}
+void _start(void){
+ /* link lower-only source: must copy up, then hardlink in upper */
+ if(sc6(37,-100,(long)"/etc/lsrc",-100,(long)"/etc/ldst",0,0)!=0) ex(10);
+ if(rd1("/etc/ldst")!='L') ex(11);
+ /* link onto a lower-existing name: EEXIST, both trees unchanged */
+ if(sc6(37,-100,(long)"/etc/lsrc",-100,(long)"/etc/lsrc2",0,0)!=-17) ex(12);
+ /* renameat2 NOREPLACE onto lower-only destination: EEXIST */
+ if(mkfile("/etc/newsrc",'N')!=0) ex(13);
+ if(sc6(276,-100,(long)"/etc/newsrc",-100,(long)"/etc/lsrc2",1,0)!=-17) ex(14);
+ if(rd1("/etc/lsrc2")!='M') ex(15);
+ if(rd1("/etc/newsrc")!='N') ex(16);
+ /* link onto a whiteouted name: succeeds and clears the whiteout */
+ if(sc6(35,-100,(long)"/etc/victim",0,0,0,0)!=0) ex(17);
+ if(sc6(37,-100,(long)"/etc/lsrc",-100,(long)"/etc/victim",0,0)!=0) ex(18);
+ if(rd1("/etc/victim")!='L') ex(19);
+ /* NOREPLACE onto a whiteouted name: succeeds */
+ if(sc6(35,-100,(long)"/etc/wdest2",0,0,0,0)!=0) ex(20);
+ if(sc6(276,-100,(long)"/etc/newsrc",-100,(long)"/etc/wdest2",1,0)!=0) ex(21);
+ if(rd1("/etc/wdest2")!='N') ex(22);
+ /* EXCHANGE two lower-only files: contents swap, lower untouched */
+ if(sc6(276,-100,(long)"/etc/lsrc",-100,(long)"/etc/lsrc2",2,0)!=0) ex(23);
+ if(rd1("/etc/lsrc")!='M') ex(24);
+ if(rd1("/etc/lsrc2")!='L') ex(25);
+ /* EXCHANGE onto a nonexistent destination: ENOENT */
+ if(sc6(276,-100,(long)"/etc/lsrc",-100,(long)"/etc/ghost",2,0)!=-2) ex(26);
+ /* plain rename of a lower-only file: source copied up first */
+ if(sc6(38,-100,(long)"/etc/lsrc2",-100,(long)"/etc/moved",0,0)!=0) ex(27);
+ if(rd1("/etc/moved")!='L') ex(28);
+ if(sc6(56,-100,(long)"/etc/lsrc2",0,0,0,0)!=-2) ex(29);
+ /* directory copy-up must not resurrect a whiteouted child */
+ if(sc6(35,-100,(long)"/tree/a",0,0,0,0)!=0) ex(30);
+ if(sc6(38,-100,(long)"/tree",-100,(long)"/tree2",0,0)!=0) ex(31);
+ if(sc6(56,-100,(long)"/tree2/a",0,0,0,0)!=-2) ex(32);
+ if(rd1("/tree2/b")!='b') ex(33);
+ ex(0);
+}
+EOF
+build_probe neg_ov2 "$TD/neg_ov2.c"
+cp "$TD/neg_ov2" "$LOWER/neg_ov2"
+expect_rc "overlay link/rename copy-up" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_ov2
+[ "$(hash_of "$LOWER/etc/lsrc")" = "$LSRC_HASH_BEFORE" ] ||
+    fail "link/rename mutated lower lsrc"
+[ "$(hash_of "$LOWER/tree/a")" = "$TREEA_HASH_BEFORE" ] ||
+    fail "tree copy-up mutated lower tree/a"
+_ldst="$UPPER/etc/ldst"
+if [ -L "$_ldst" ]; then
+    _ldst="$UPPER$(readlink "$_ldst")"
+fi
+[ "$(cat "$_ldst" 2>/dev/null)" = "L" ] ||
+    fail "upper ldst missing/wrong after lower link"
+ok "lower tree untouched by link/rename"
+
 # ---------------------------------------------------------------- neg_thr
 cat > "$TD/neg_thr.c" <<EOF
 $PRELUDE
@@ -267,6 +349,103 @@ else
     done
 fi
 
+# ---------------------------------------------------------------- neg_thr2
+# Sequential thread churn: 200 spawn/join cycles must not exhaust the
+# 128-entry per-thread overlay write-mode table (dead threads' slots are
+# evicted LRU), and a fork after the churn must still write through the
+# overlay in the child (slots are generation-reset on fork).
+cat > "$TD/neg_thr2.c" <<EOF
+$PRELUDE
+static unsigned char stk[65536] __attribute__((aligned(16)));
+static unsigned long tlsbuf[8];
+static volatile long done_v;
+static volatile long err_v;
+static char curpath[64];
+static void done_inc2(void){
+ long old, news, status;
+ __asm__ volatile("1: ldxr %0,[%3]\n\tadd %1,%0,#1\n\tstxr %w2,%1,[%3]\n\tcbnz %w2,1b\n\t"
+   : "=&r"(old),"=&r"(news),"=&r"(status) : "r"(&done_v) : "memory");
+ (void)old; (void)news; (void)status;
+}
+static void thread_main2(void){
+ long fd=sc6(56,-100,(long)curpath,1|0x40|0x80,0644,0,0);
+ if(fd<0){ err_v=fd; done_inc2(); sc6(93,0,0,0,0,0,0); for(;;){} }
+ if(sc6(64,fd,(long)"ok",2,0,0,0)!=2) err_v=-1000;
+ sc6(57,fd,0,0,0,0,0);
+ done_inc2();
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+static long clone_one(void){
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(stk + 65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)tlsbuf, x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+ if(x0==0){ thread_main2(); for(;;){} }
+ return x0;
+}
+static void buildpath(long i){
+ char *p=curpath;
+ p[0]='/'; p[1]='e'; p[2]='t'; p[3]='c'; p[4]='/'; p[5]='s'; p[6]='e'; p[7]='q';
+ p[8]=(char)('0'+(i/100)%10); p[9]=(char)('0'+(i/10)%10); p[10]=(char)('0'+i%10); p[11]=0;
+}
+void _start(void){
+ long ts2[2]; ts2[0]=0; ts2[1]=1000000;
+ for(long i=0;i<200;i++){
+  buildpath(i);
+  done_v=0; err_v=0;
+  if(clone_one()<0) ex(77);
+  long spin=0;
+  while(done_v<1){
+   __asm__ volatile("" ::: "memory");
+   if(++spin>200000L) ex(72);
+   sc6(101,(long)ts2,0,0,0,0,0);
+  }
+  if(err_v) ex(73);
+ }
+ /* fork child inherits the slot table: its writes must still copy up */
+ long pid=sc6(220,17,0,0,0,0,0);
+ if(pid==0){
+  long fd=sc6(56,-100,(long)"/etc/afterfork",1|0x40|0x80,0644,0,0);
+  if(fd<0) sc6(93,80,0,0,0,0,0);
+  if(sc6(64,fd,(long)"fk",2,0,0,0)!=2) sc6(93,81,0,0,0,0,0);
+  sc6(57,fd,0,0,0,0,0);
+  sc6(93,0,0,0,0,0,0); for(;;){}
+ }
+ if(pid<0) ex(74);
+ long st=0;
+ if(sc6(260,pid,(long)&st,0,0,0,0)!=pid) ex(75);
+ if(st!=0) ex(76);
+ ex(0);
+}
+EOF
+build_probe neg_thr2 "$TD/neg_thr2.c"
+cp "$TD/neg_thr2" "$LOWER/neg_thr2"
+set +e
+"$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_thr2 >"$TD/out.txt" 2>"$TD/err.txt"
+rc=$?
+set -e 2>/dev/null || true
+if [ "$rc" -eq 77 ]; then
+    if [ -n "${CI:-}" ]; then
+        fail "sequential thread churn: CLONE_THREAD unavailable (probe rc77) in CI"
+    fi
+    echo "neg: skip thread churn (CLONE_THREAD unavailable, probe rc77; fails in CI)"
+elif [ "$rc" -ne 0 ]; then
+    sed 's/^/  stderr: /' "$TD/err.txt" >&2
+    fail "sequential thread churn: rc=$rc"
+else
+    ok "sequential thread churn + fork overlay write"
+    i=0
+    while [ "$i" -lt 200 ]; do
+        f=$(printf 'seq%03d' "$i")
+        [ "$(cat "$UPPER/etc/$f" 2>/dev/null)" = "ok" ] || fail "$f missing/wrong in upper after churn"
+        i=$((i + 1))
+    done
+    [ "$(cat "$UPPER/etc/afterfork" 2>/dev/null)" = "fk" ] ||
+        fail "afterfork content missing in upper (fork child overlay write lost)"
+    [ ! -e "$LOWER/etc/seq199" ] || fail "seq199 leaked into lower tree"
+fi
+
 # ---------------------------------------------------------------- neg_dir
 cat > "$TD/neg_dir.c" <<EOF
 $PRELUDE
@@ -345,6 +524,59 @@ build_probe neg_dir "$TD/neg_dir.c"
 cp "$TD/neg_dir" "$LOWER/neg_dir"
 expect_rc "getdents SEEK_CUR + openat2 scope" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_dir
+
+# ---------------------------------------------------------------- neg_scope
+# RESOLVE_BENEATH must resolve ".." against the symlink-resolved stack:
+# base/link -> /outside, so link/../secret leaves the base (EXDEV), while
+# the lexical reading base/secret stays inside.  RESOLVE_IN_ROOT clamps
+# ".." at the dirfd base instead.
+mkdir -p "$ROOT/base/sub" "$ROOT/outside"
+printf 'esc\n' > "$ROOT/outside/secret"
+printf 'inb\n' > "$ROOT/base/secret"
+printf 'inr\n' > "$ROOT/base/inroot"
+printf 'R\n' > "$ROOT/base/sub/inroot"
+ln -s /outside "$ROOT/base/link"
+cat > "$TD/neg_scope.c" <<EOF
+$PRELUDE
+struct ohow { unsigned long long flags, mode; unsigned resolve, pad; };
+static long openat2(long dfd, const char *p, unsigned resolve){
+ struct ohow h; h.flags=0; h.mode=0; h.resolve=resolve; h.pad=0;
+ return sc6(437,dfd,(long)p,(long)&h,sizeof h,0,0);
+}
+void _start(void){
+ long base=sc6(56,-100,(long)"/base",0x4000,0,0,0);
+ if(base<0) ex(10);
+ /* link -> /outside; link/../secret resolves to /secret: outside base */
+ long r=openat2(base,"link/../secret",8);   /* RESOLVE_BENEATH */
+ if(r!=-18) ex(11);
+ /* positive control: plain file inside base still opens */
+ long fd=openat2(base,"secret",8);
+ if(fd<0) ex(12);
+ char c=0;
+ if(sc6(63,fd,(long)&c,1,0,0,0)!=1||c!='i') ex(13);
+ sc6(57,fd,0,0,0,0,0);
+ /* sub/../secret: real directory, stays inside */
+ fd=openat2(base,"sub/../secret",8);
+ if(fd<0) ex(14);
+ if(sc6(63,fd,(long)&c,1,0,0,0)!=1||c!='i') ex(15);
+ sc6(57,fd,0,0,0,0,0);
+ /* IN_ROOT: dirfd is the root, ".." clamps there (not at its parent):
+  * ../inroot from /base/sub resolves to /base/sub/inroot ('R'), never
+  * /base/inroot ('B'). */
+ long sub=sc6(56,-100,(long)"/base/sub",0x4000,0,0,0);
+ if(sub<0) ex(16);
+ fd=openat2(sub,"../inroot",16);   /* RESOLVE_IN_ROOT */
+ if(fd<0) ex(17);
+ c=0;
+ if(sc6(63,fd,(long)&c,1,0,0,0)!=1||c!='R') ex(18);
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_scope "$TD/neg_scope.c"
+cp "$TD/neg_scope" "$ROOT/neg_scope"
+expect_rc "openat2 symlink dotdot scope" 0 \
+    "$FP" --clean-env -r "$ROOT" /neg_scope
 
 # ---------------------------------------------------------------- neg_detrans
 cat > "$TD/neg_detrans.c" <<EOF
@@ -631,6 +863,34 @@ ok "guest SIGSYS default kills"
 expect_rc "host trap answers ENOSYS, process lives" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_sig_host
 
+# The SIG_DFL death must be BY SIGSYS (WIFSIGNALED), not exit_group(159):
+# a fork+wait4 parent probe execs the SIG_DFL child and checks the status.
+cat > "$TD/neg_sigparent.c" <<EOF
+$PRELUDE
+static char *child_path = "/neg_sig_dfl";
+static char *child_argv[2];
+static char *child_envp[1];
+void _start(void){
+ child_argv[0]=child_path; child_argv[1]=0; child_envp[0]=0;
+ long pid=sc6(220,17,0,0,0,0,0); /* clone(SIGCHLD): fork-like */
+ if(pid==0){
+  sc6(221,(long)child_path,(long)child_argv,(long)child_envp,0,0,0);
+  sc6(93,90,0,0,0,0,0); for(;;){}
+ }
+ if(pid<0) ex(91);
+ long st=0;
+ if(sc6(260,pid,(long)&st,0,0,0,0)!=pid) ex(92);
+ long sig=st&0x7f;
+ if(sig==0||sig==0x7f) ex(93);   /* exited or stopped, not signalled */
+ if(sig!=31) ex(94);             /* WTERMSIG must be SIGSYS */
+ ex(0);
+}
+EOF
+build_probe neg_sigparent "$TD/neg_sigparent.c"
+cp "$TD/neg_sigparent" "$ROOT/neg_sigparent"
+expect_rc "guest SIGSYS default death is by signal" 0 \
+    "$FP" --clean-env -r "$ROOT" /neg_sigparent
+
 # ---------------------------------------------------------------- neg_mmsg
 cat > "$TD/neg_mmsg.c" <<EOF
 $PRELUDE
@@ -709,6 +969,91 @@ expect_rc "sendmmsg/recvmmsg + SCM_RIGHTS + abstract" 0 \
 expect_rc "mmsg under abstract isolation" 0 \
     "$FP" --clean-env --isolate-abstract-sockets -r "$ROOT" /neg_mmsg
 
+# ---------------------------------------------------------------- neg_mmsg2
+# recvmmsg semantics: MSG_WAITFORONE returns after the first message,
+# without it every element blocks but a timeout bounds the wait and
+# returns the partial count (EAGAIN when nothing arrived), a bad timeout
+# pointer is EFAULT up front, and a bad element pointer mid-array faults
+# cleanly with the count so far instead of crashing the trap.
+cat > "$TD/neg_mmsg2.c" <<EOF
+$PRELUDE
+struct iov { void *base; unsigned long len; };
+struct mh { void *name; int namelen; int pad0; struct iov *iov; unsigned long iovlen;
+            void *control; unsigned long controllen; int flags; int pad1; };
+struct mm { struct mh h; unsigned int len; unsigned int pad2; };
+static void zero_mh(struct mh*m){ char*p=(char*)m; for(int i=0;i<(int)sizeof(*m);i++) p[i]=0; }
+static void init_mm(struct mm*m, struct iov*io){
+ zero_mh(&m->h); m->len=0; m->h.iov=io; m->h.iovlen=1;
+}
+__asm__(".text\n.globl _start\n_start:\n mov x0,sp\n b probe_main\n");
+void probe_main(long *stack);
+void probe_main(long *stack){
+ int sv[2]; sv[0]=sv[1]=-1;
+ if(sc6(199,1,2,0,(long)sv,0,0)!=0) ex(100);
+ char rb[4][8]; struct iov io[4]; struct mm m[4];
+ for(int i=0;i<4;i++){ io[i].base=rb[i]; io[i].len=8; init_mm(&m[i],&io[i]); }
+ /* vlen==0 -> 0 for both calls */
+ if(sc6(243,sv[1],(long)m,0,0,0,0)!=0) ex(101);
+ if(sc6(269,sv[0],(long)m,0,0,0,0)!=0) ex(102);
+ /* one datagram pending, ask for 4 with WAITFORONE: returns 1 at once */
+ if(sc6(64,sv[0],(long)"one",4,0,0,0)!=4) ex(103);
+ long r=sc6(243,sv[1],(long)m,4,0x10000,0,0);
+ if(r!=1) ex(104);
+ if(rb[0][0]!='o'||rb[0][2]!='e') ex(105);
+ /* one pending, ask for 4 without WAITFORONE, 300ms timeout: returns 1
+  * after the timeout instead of hanging or returning -EAGAIN */
+ if(sc6(64,sv[0],(long)"two",4,0,0,0)!=4) ex(106);
+ { long ts[2]; ts[0]=0; ts[1]=300000000L;
+   r=sc6(243,sv[1],(long)m,4,0,(long)ts,0); }
+ if(r!=1) ex(107);
+ /* nothing pending, 200ms timeout: -EAGAIN */
+ { long ts[2]; ts[0]=0; ts[1]=200000000L;
+   r=sc6(243,sv[1],(long)m,4,0,(long)ts,0); }
+ if(r!=-11) ex(108);
+ /* bad timeout pointer: -EFAULT before any receive */
+ if(sc6(64,sv[0],(long)"tre",4,0,0,0)!=4) ex(109);
+ r=sc6(243,sv[1],(long)m,1,0x40,1,0);
+ if(r!=-14) ex(110);
+ /* drain with DONTWAIT+WAITFORONE so later checks start empty */
+ r=sc6(243,sv[1],(long)m,4,0x10040,0,0);
+ if(r!=1) ex(111);
+ /* element 1 straddles into a PROT_NONE page: partial count, no crash.
+  * mmap two pages (nr 222), protect the second (nr 226 PROT_NONE=0).
+  * Page size comes from AT_PAGESZ (auxv type 6; 16 is AT_HWCAP):
+  * arm64 has no getpagesize syscall, and the auxv walk keeps 16K
+  * kernels working too. */
+ long ps=0;
+ { long *p=stack; long argc=p[0]; p+=1+argc+1;
+   while(*p) p++; p++;
+   for(;p[0];p+=2) if(p[0]==6) ps=p[1]; }
+ if(ps<4096||ps>65536) ex(112);
+ long base=sc6(222,0,ps*2,3,0x22,-1,0);
+ if(base<0) ex(112);
+ if(sc6(226,base+ps,ps,0,0x22,-1,0)!=0) ex(113);
+ struct mm *edge=(struct mm *)(base+ps-(long)sizeof(struct mm));
+ /* zero the edge slot via byte writes (page 1 is RW) */
+ { char *p=(char*)edge; for(unsigned long i=0;i<sizeof(struct mm);i++) p[i]=0; }
+ edge->h.iov=&io[0]; edge->h.iovlen=1;
+ if(sc6(64,sv[0],(long)"aaa",4,0,0,0)!=4) ex(114);
+ if(sc6(64,sv[0],(long)"bbb",4,0,0,0)!=4) ex(115);
+ r=sc6(243,sv[1],(long)edge,2,0x10000,0,0);
+ if(r!=1) ex(116);
+ /* sendmmsg with the same straddle: first element sent, then clean stop */
+ struct iov so={rb[0],3};
+ edge->h.iov=&so; edge->h.iovlen=1;
+ r=sc6(269,sv[0],(long)edge,2,0,0,0);
+ if(r!=1) ex(117);
+ /* drain the sendmmsg leftover so nothing dangles */
+ r=sc6(243,sv[1],(long)m,1,0x40,0,0);
+ if(r!=1) ex(118);
+ ex(0);
+}
+EOF
+build_probe neg_mmsg2 "$TD/neg_mmsg2.c"
+cp "$TD/neg_mmsg2" "$ROOT/neg_mmsg2"
+expect_rc "recvmmsg WAITFORONE/timeout/EFAULT" 0 \
+    "$FP" --clean-env -r "$ROOT" /neg_mmsg2
+
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF
 $PRELUDE
@@ -785,6 +1130,46 @@ ok "probe ppid exact"
 expect_rc "inherited __FP_* stripped by launcher" 0 \
     env __FP_ROOT=/nonexistent __FP_SECCOMP=1 __FP_IDS=9999:0:0 \
     "$FP" -r "$ROOT" /neg_env
+
+# ---------------------------------------------------------------- neg_clr
+# A binary whose PT_LOADs share a page (needs_copy path) with a PROT_NONE
+# hole between segments: the loader must flush I/D-cache per segment, not
+# over the whole span (DC CVAC into the hole faults — guaranteed SIGSEGV
+# on needs_copy images e.g. 16K-page kernels with packed layouts).
+cat > "$TD/neg_clr.c" <<EOF
+$PRELUDE
+static volatile int counter;
+__attribute__((section(".farro"), used)) static const char farc='F';
+__attribute__((section(".farro"), used)) static const char farc2='z';
+void _start(void){
+ long fd=sc6(56,-100,(long)"/etc/alpine-release",0,0,0,0);
+ if(fd<0) ex(10);
+ counter++;
+ if(farc!='F'||farc2!='z') ex(11);
+ if(counter!=1) ex(12);
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+cat > "$TD/neg_clr.ld" <<'LDEOF'
+PHDRS { text PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); far PT_LOAD FLAGS(4); }
+SECTIONS {
+ . = 0x200000;
+ .text : { *(.text*) *(.rodata*) } :text
+ .data : { *(.data*) *(.sdata*) } :data
+ .bss : { *(.bss*) *(COMMON) } :data
+ . = 0x300000;
+ .farro : { *(.farro) } :far
+ /DISCARD/ : { *(.comment*) *(.note*) *(.eh_frame*) *(.ARM.exidx*) }
+}
+LDEOF
+"$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+    -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+    -Wl,-e,_start -Wl,-T,"$TD/neg_clr.ld" "$TD/neg_clr.c" -o "$TD/neg_clr" ||
+    fail "cannot build probe neg_clr"
+cp "$TD/neg_clr" "$ROOT/neg_clr"
+expect_rc "ELF shared-page segment + hole flush" 0 \
+    "$FP" --clean-env -r "$ROOT" /neg_clr
 
 # ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do

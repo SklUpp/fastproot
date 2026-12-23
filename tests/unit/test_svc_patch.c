@@ -474,6 +474,10 @@ static void t_cache_reject(void)
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, (3U << 8) | 1U,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
+    /* compat_uname is part of the cache key too: a bit-1 mismatch (cache
+     * written without -k uname compat) must also reject. */
+    EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, (3U << 8) | 2U,
+                             MAX_SVC_SITES, &good, 1, 0, desc) == 0);
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, MAX_SVC_SITES - 1,
                              &good, 1, 0, desc) == 0);
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, 3U << 8, 0, &good, 1, 0,

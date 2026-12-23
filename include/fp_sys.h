@@ -5,6 +5,13 @@
 #error "fastproot targets aarch64 Linux only; this build would produce a non-functional loader"
 #endif
 
+/* Freestanding loader/preload TUs must be built -mgeneral-regs-only: with
+ * FP/NEON codegen the compiler may use FP/SIMD registers that hold live
+ * guest state across a trap.  Hosted includers are exempt. */
+#if (defined(__ARM_FP) || defined(__ARM_NEON)) && defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0
+#error "freestanding loader code requires -mgeneral-regs-only (no FP/NEON)"
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -87,6 +94,7 @@
 #define FP_NR_get_robust_list   100
 #define FP_NR_unshare           97
 #define FP_NR_clock_gettime     113
+#define FP_NR_getpagesize     168
 #define FP_NR_sigaltstack       132
 #define FP_NR_rt_sigaction      134
 #define FP_NR_rt_sigprocmask    135
@@ -201,6 +209,7 @@
 #define FP_ERANGE       34
 #define FP_ENAMETOOLONG 36
 #define FP_ENOSYS       38
+#define FP_EAGAIN       11
 #define FP_EPROTONOSUPPORT 93
 #define FP_ENOTEMPTY    39
 #define FP_ELOOP        40
@@ -242,6 +251,7 @@
 #define FP_MAP_FIXED_NOREPLACE 0x100000
 
 #define FP_SIGSYS       31
+#define FP_SIGKILL      9
 #define FP_SIG_BLOCK    0
 #define FP_SIG_UNBLOCK  1
 #define FP_SIG_SETMASK  2
@@ -417,6 +427,10 @@ struct fp_mmsghdr {
     struct fp_msghdr msg_hdr;
     unsigned int msg_len;
 };
+_Static_assert(sizeof(struct fp_msghdr) == 56, "fp_msghdr layout");
+_Static_assert(offsetof(struct fp_mmsghdr, msg_len) == 56,
+               "fp_mmsghdr.msg_len offset");
+_Static_assert(sizeof(struct fp_mmsghdr) == 64, "fp_mmsghdr layout");
 #define FP_MSG_DONTWAIT 0x40
 #define FP_MSG_WAITFORONE 0x10000
 

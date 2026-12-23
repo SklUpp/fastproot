@@ -10,18 +10,27 @@ extern uint32_t fp_guest_argc;
 extern uint32_t fp_guest_envc;
 extern uint32_t fp_guest_auxv_words;
 
-void __clear_cache(void *start, void *end) {
+static uintptr_t ctr_line(unsigned shift) {
     uint64_t ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t line = 4ULL << ((ctr >> 16) & 0xfULL);
+    uintptr_t line = 4ULL << ((ctr >> shift) & 0xfULL);
     if (!line || (line & (line - 1)) != 0 || line > 4096)
         line = 64;
-    uintptr_t s = (uintptr_t)start & ~(line - 1);
+    return line;
+}
+
+void __clear_cache(void *start, void *end) {
+    /* CTR_EL0: IminLine is bits [3:0], DminLine is bits [19:16] (in words).
+     * They differ on some cores; stepping IC IVAU by DminLine would skip
+     * I-cache lines when IminLine < DminLine. */
+    uintptr_t dline = ctr_line(16);
+    uintptr_t iline = ctr_line(0);
+    uintptr_t s = (uintptr_t)start & ~(dline - 1) & ~(iline - 1);
     uintptr_t e = (uintptr_t)end;
-    for (uintptr_t p = s; p < e; p += line)
+    for (uintptr_t p = s; p < e; p += dline)
         __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
     __asm__ volatile("dsb ish" ::: "memory");
-    for (uintptr_t p = s; p < e; p += line)
+    for (uintptr_t p = s; p < e; p += iline)
         __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
     __asm__ volatile("dsb ish\nisb" ::: "memory");
 }
@@ -61,6 +70,7 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         int is_long = 0;
         if (*fmt == 'l') { is_long = 1; fmt++; if (*fmt == 'l') fmt++; }
         else if (*fmt == 'z') { is_long = 1; fmt++; }
+        if (*fmt == '\0') break;
         if (*fmt == 's') {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
@@ -80,7 +90,7 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                 v = (unsigned long)(uintptr_t)va_arg(ap, void *);
             } else if (*fmt == 'd') {
                 long sv = is_long ? va_arg(ap, long) : (long)va_arg(ap, int);
-                if (sv < 0) { is_neg = 1; v = (unsigned long)(-sv); }
+                if (sv < 0) { is_neg = 1; v = (unsigned long)(-(sv + 1)) + 1ULL; }
                 else v = (unsigned long)sv;
                 prefix_len = is_neg;
             } else {
@@ -1112,7 +1122,16 @@ static int map_elf_fd(long fd, LoadedElf *out) {
                 pg = end;
             }
         }
-        __clear_cache((void *)(bias + min_va), (void *)(bias + max_va));
+        /* Flush per executable segment only: the span between PT_LOADs
+         * contains PROT_NONE holes of the anonymous reservation, and DC
+         * CVAC into a hole faults.  File bytes are mapped and readable at
+         * this point (protections already restored). */
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            if (ph[i].p_type != PT_LOAD || ph[i].p_filesz == 0 ||
+                !(ph[i].p_flags & PF_X)) continue;
+            __clear_cache((void *)(bias + ph[i].p_vaddr),
+                          (void *)(bias + ph[i].p_vaddr + ph[i].p_filesz));
+        }
     } else {
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
             if (ph[i].p_type != PT_LOAD) continue;
@@ -1358,7 +1377,10 @@ static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg, int *bad_magic) 
                         h.size);
             return cfg_reject_fd(msg);
         }
-        fp_memset(cfg, 0, sizeof(*cfg));
+        /* Zero only the payload actually read (fixed part + binds), not the
+         * whole ~1.1 MiB FpConfig: the binds tail beyond nbinds is never
+         * consulted (cfg->nbinds is validated against the header count). */
+        fp_memset(cfg, 0, FP_CFG_FIXED_SIZE + nbinds * sizeof(FpBind));
         rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, FP_CFG_FIXED_SIZE,
                     (long)sizeof(h));
         if (rd != (long)FP_CFG_FIXED_SIZE)

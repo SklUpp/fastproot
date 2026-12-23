@@ -13,40 +13,90 @@
 #define FP_OV_THREAD_SLOTS 128
 struct fp_ov_thread_slot {
     volatile uint64_t key;
+    volatile uint64_t gen;
+    volatile uint64_t stamp;
     volatile int mode;
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
 static volatile int g_ov_mode_fallback;
+/* Slots are generation-tagged: after fork only the calling thread survives,
+ * so the child bumps the generation and every inherited slot (including
+ * dead threads' keys, which otherwise leak permanently) becomes freely
+ * claimable.  When all slots are live in the current generation, the
+ * least-recently-used slot is evicted; a live owner re-registers (and
+ * re-stamps) on its next access, and the just-stamped caller is never the
+ * LRU victim, so an in-flight set_write/translate pair cannot lose its
+ * slot between the two calls in practice. */
+static volatile uint64_t g_ov_gen = 1;
+static volatile uint64_t g_ov_seq;
+
+void fp_overlay_after_fork(void) {
+    (void)__atomic_add_fetch(&g_ov_gen, 1ULL, __ATOMIC_ACQ_REL);
+}
+
 static volatile int *ov_mode_slot(void) {
     uint64_t tp = 0;
     __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
-    size_t h = (size_t)((key ^ (key >> 32) ^ (key >> 16)) &
-                         (FP_OV_THREAD_SLOTS - 1));
-    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
-        size_t idx = (h + i) & (FP_OV_THREAD_SLOTS - 1);
-        uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
-        if (cur == key)
-            return &g_ov_threads[idx].mode;
-        if (!cur) {
-            uint64_t want = key;
-            if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
+    uint64_t gen = __atomic_load_n(&g_ov_gen, __ATOMIC_ACQUIRE);
+    uint64_t h = key ^ (key >> 32) ^ (key >> 16);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t lru_idx = 0;
+        uint64_t lru_stamp = UINT64_MAX, lru_key = 0;
+        for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+            size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
+            uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
+            uint64_t sgen = __atomic_load_n(&g_ov_threads[idx].gen, __ATOMIC_RELAXED);
+            if (cur == key && sgen == gen) {
+                __atomic_store_n(&g_ov_threads[idx].stamp,
+                                 __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
                 return &g_ov_threads[idx].mode;
             }
-            if (cur == key)
-                return &g_ov_threads[idx].mode;
+            if (!cur || sgen != gen) {
+                uint64_t want = key;
+                if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_ov_threads[idx].stamp,
+                                     __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                                     __ATOMIC_RELAXED);
+                    return &g_ov_threads[idx].mode;
+                }
+                if (cur == key) {
+                    __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELAXED);
+                    return &g_ov_threads[idx].mode;
+                }
+                continue;
+            }
+            uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
+            if (st < lru_stamp) { lru_stamp = st; lru_idx = idx; lru_key = cur; }
+        }
+        /* Table full of live slots: evict the LRU entry and retry. */
+        uint64_t want = key;
+        uint64_t cur = lru_key;
+        if (lru_key &&
+            __atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_ov_threads[lru_idx].gen, gen, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[lru_idx].mode, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[lru_idx].stamp,
+                             __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+            return &g_ov_threads[lru_idx].mode;
         }
     }
     return &g_ov_mode_fallback;
 }
-void fp_overlay_set_write(int on) {
-    __atomic_store_n(ov_mode_slot(), on, __ATOMIC_RELAXED);
+
+void fp_overlay_set_write(int mode) {
+    *ov_mode_slot() = mode;
 }
+
 int fp_overlay_mode(void) {
-    return __atomic_load_n(ov_mode_slot(), __ATOMIC_RELAXED);
+    return *ov_mode_slot();
 }
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
@@ -367,7 +417,12 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
     return ok ? 0 : -FP_EIO;
 }
 
-static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth) {
+/* guest/glen track the guest path of the directory being copied (one shared
+ * cursor buffer, append/truncate per entry) so whiteouted children can be
+ * skipped: copying every lower entry would resurrect guest-deleted files
+ * in the upper tree.  glen==0 disables the check (guest path unknown). */
+static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth,
+                                                     char *guest, size_t glen) {
     if (depth > 24) return -FP_ELOOP;
     char buf[256];
     for (;;) {
@@ -384,6 +439,19 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
             const char *nm = d->d_name;
             if (fp_strcmp(nm, ".") == 0 || fp_strcmp(nm, "..") == 0)
                 continue;
+            size_t save_len = glen;
+            if (glen > 0) {
+                size_t nlen = fp_strlen(nm);
+                if (glen + 1 + nlen >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+                guest[glen] = '/';
+                fp_memcpy(guest + glen + 1, nm, nlen + 1);
+                glen = glen + 1 + nlen;
+                if (ov_marker_exists(guest)) {
+                    guest[save_len] = '\0';
+                    glen = save_len;
+                    continue;
+                }
+            }
             struct fp_stat cst;
             long sr = fp_sc4(FP_NR_newfstatat, lfd, (long)nm, (long)&cst,
                              FP_AT_SYMLINK_NOFOLLOW);
@@ -399,7 +467,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 long cu = fp_sc4(FP_NR_openat, ufd, (long)nm,
                                  FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
                 if (cu < 0) { fp_sc1(FP_NR_close, cl); return (int)cu; }
-                r = ov_copy_tree_at((int)cl, (int)cu, depth + 1);
+                r = ov_copy_tree_at((int)cl, (int)cu, depth + 1, guest, glen);
                 if (r == 0)
                     (void)fp_sc2(FP_NR_fchmod, cu, (long)(cst.st_mode & 07777));
                 fp_sc1(FP_NR_close, cu);
@@ -416,6 +484,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                                 (long)cst.st_mode, (long)cst.st_rdev);
                 if (r < 0 && r != -FP_EEXIST) return r;
             }
+            if (save_len > 0) guest[save_len] = '\0';
         }
     }
 }
@@ -430,7 +499,16 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
     long ufd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)upper,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (ufd < 0) { fp_sc1(FP_NR_close, lfd); return (int)ufd; }
-    r = ov_copy_tree_at((int)lfd, (int)ufd, 0);
+    /* Guest path = lower path minus the overlay_lower prefix. */
+    char guest[FP_PATH_MAX];
+    size_t glen = 0;
+    guest[0] = '\0';
+    size_t ll = fp_strlen(g_cfg->overlay_lower);
+    if (fp_memcmp(lower, g_cfg->overlay_lower, ll) == 0 && lower[ll] == '/') {
+        fp_strcpy(guest, lower + ll);
+        glen = fp_strlen(guest);
+    }
+    r = ov_copy_tree_at((int)lfd, (int)ufd, 0, guest, glen);
     if (r == 0) (void)fp_sc2(FP_NR_fchmod, ufd, (long)(st->st_mode & 07777));
     fp_sc1(FP_NR_close, ufd);
     fp_sc1(FP_NR_close, lfd);

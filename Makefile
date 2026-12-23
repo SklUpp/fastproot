@@ -4,7 +4,7 @@ BINDIR = $(DESTDIR)$(PREFIX)/bin
 LIBEXECDIR = $(DESTDIR)$(PREFIX)/libexec/fastproot
 CFLAGS ?= -O2 -Wall -Wextra -Iinclude
 FP_GIT_HASH := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
-LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' 
+LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -mbranch-protection=none
 LAUNCHER_LDFLAGS = -Wl,-z,max-page-size=16384
 LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28 -mbranch-protection=none
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
@@ -25,7 +25,7 @@ ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
 # The CI stub libc.so/libdl.so carry SONAMEs only, so symbol resolution is
 # deferred to bionic at load time; ignore undefined symbols from object
 # files (not from shared libraries) to keep the link scoped.
-LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
+LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -mbranch-protection=none -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
 endif
 ifneq ($(ANDROID_SYSROOT),)
 LOADER_CFLAGS += $(ANDROID_CFLAGS)
@@ -39,7 +39,7 @@ all: $(ALL_BINS)
 bin:
 	mkdir -p bin
 
-bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h include/fp_nr_table.h | bin
+bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h include/fp_nr_table.h include/fp_limits.h | bin
 	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) $(LAUNCHER_LDFLAGS) src/fastproot.c) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 

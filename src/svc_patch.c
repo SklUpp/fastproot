@@ -9,7 +9,7 @@
 #define SVC_CACHE_MAGIC     0x354356535046ULL
 /* Bumped whenever the set of sites or their encoding changes; a cache written
  * by a different algorithm is rejected exactly like a magic mismatch. */
-#define FP_SVC_CACHE_GEN    1U
+#define FP_SVC_CACHE_GEN    2U
 /* Self-describing header: capacity lets a newer build reject an older cache
  * that the magic bump alone would not cover, gen catches algorithm changes
  * within the same format, and count keeps the read to the bytes actually used
@@ -51,6 +51,28 @@ typedef struct {
     char name[96];
 } FpSvcCacheEnt;
 
+/* Oldest-first eviction shared by cache files and per-pid stats files:
+ * sort by mtime ascending, unlink all but the newest `keep`. */
+static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t keep) {
+    if (n <= keep) return;
+    for (size_t i = 1; i < n; i++) {
+        FpSvcCacheEnt v = ents[i];
+        size_t j = i;
+        while (j > 0 && ents[j - 1].mtime > v.mtime) {
+            ents[j] = ents[j - 1];
+            j--;
+        }
+        ents[j] = v;
+    }
+    size_t drop = n - keep;
+    for (size_t i = 0; i < drop; i++) {
+        if (fp_sc3(FP_NR_unlinkat, dfd, (long)ents[i].name, 0) == 0)
+            g_cache_evictions++;
+    }
+}
+
+#define FP_SVC_STATS_KEEP 32U
+
 static void svc_cache_evict(void) {
     static unsigned writes;
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
@@ -60,7 +82,8 @@ static void svc_cache_evict(void) {
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (dfd < 0) return;
     static FpSvcCacheEnt ents[FP_SVC_CACHE_MAX_FILES + 64];
-    size_t nent = 0;
+    static FpSvcCacheEnt sents[256];
+    size_t nent = 0, nstats = 0;
     char dbuf[4096];
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
@@ -72,37 +95,27 @@ static void svc_cache_evict(void) {
                 off + de->d_reclen > (size_t)r)
                 break;
             const char *nm = de->d_name;
-            if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
-                fp_strncmp(nm, ".fp-svc-stats", 13) != 0 && nent < sizeof(ents) / sizeof(ents[0])) {
+            int is_stats = fp_strncmp(nm, ".fp-svc-stats", 13) == 0;
+            if ((fp_strncmp(nm, ".fp-svc-", 8) == 0 && !is_stats &&
+                 nent < sizeof(ents) / sizeof(ents[0])) ||
+                (is_stats && nstats < sizeof(sents) / sizeof(sents[0]))) {
                 char full[FP_PATH_MAX];
                 fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
                 struct fp_stat st;
                 if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
                            (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                    ents[nent].mtime = st.fp_st_mtime;
-                    fp_snprintf(ents[nent].name, sizeof(ents[nent].name), "%s", nm);
-                    nent++;
+                    FpSvcCacheEnt *dst = is_stats ? &sents[nstats++] : &ents[nent++];
+                    dst->mtime = st.fp_st_mtime;
+                    fp_snprintf(dst->name, sizeof(dst->name), "%s", nm);
                 }
             }
             off += de->d_reclen;
         }
     }
-    if (nent <= FP_SVC_CACHE_MAX_FILES) { fp_sc1(FP_NR_close, dfd); return; }
-    /* Oldest-first insertion sort; eviction runs rarely and n stays small. */
-    for (size_t i = 1; i < nent; i++) {
-        FpSvcCacheEnt v = ents[i];
-        size_t j = i;
-        while (j > 0 && ents[j - 1].mtime > v.mtime) {
-            ents[j] = ents[j - 1];
-            j--;
-        }
-        ents[j] = v;
-    }
-    size_t drop = nent - FP_SVC_CACHE_MAX_FILES;
-    for (size_t i = 0; i < drop; i++) {
-        if (fp_sc3(FP_NR_unlinkat, dfd, (long)ents[i].name, 0) == 0)
-            g_cache_evictions++;
-    }
+    svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES);
+    /* Per-pid stats files are also unlinked by the launcher when the guest
+     * exits; this cap only bounds orphans of killed launchers. */
+    svc_evict_oldest(dfd, sents, nstats, FP_SVC_STATS_KEEP);
     fp_sc1(FP_NR_close, dfd);
     svc_stats_write();
 }
@@ -558,7 +571,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     static FpSvcCacheHdr cache_hdr;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     size_t nsites = 0;
-    uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) | (3U << 8);
+    uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) |
+                           (g_cfg->compat_uname ? 2U : 0U) | (3U << 8);
 
     char cache_path[FP_PATH_MAX];
     int has_cache = build_id_cache_path(load_bias, eh, cache_path, sizeof(cache_path));
