@@ -22,7 +22,10 @@ ANDROID_BUILTINS ?=
 ifneq ($(ANDROID_SYSROOT),)
 ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -nostdinc -isystem $(ANDROID_SYSROOT)/include -isystem $(ANDROID_SYSROOT)/include/aarch64-linux-android -isystem $(shell $(CC) -print-resource-dir)/include -fuse-ld=lld
 ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
-LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
+# The CI stub libc.so/libdl.so carry SONAMEs only, so symbol resolution is
+# deferred to bionic at load time; ignore undefined symbols from object
+# files (not from shared libraries) to keep the link scoped.
+LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
 endif
 ifneq ($(ANDROID_SYSROOT),)
 LOADER_CFLAGS += $(ANDROID_CFLAGS)
