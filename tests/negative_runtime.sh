@@ -232,7 +232,13 @@ void _start(void){
  /* directory copy-up must not resurrect a whiteouted child */
  if(sc6(35,-100,(long)"/tree/a",0,0,0,0)!=0) ex(30);
  if(sc6(38,-100,(long)"/tree",-100,(long)"/tree2",0,0)!=0) ex(31);
- if(sc6(56,-100,(long)"/tree2/a",0,0,0,0)!=-2) ex(32);
+ { long rr=sc6(56,-100,(long)"/tree2/a",0,0,0,0);
+   if(rr!=-2){ char nb[24]; int ni=0; unsigned long t=rr<0?(unsigned long)-rr:(unsigned long)rr;
+     if(rr<0) nb[ni++]='-';
+     char nt[24]; int nj=0; if(!t) nt[nj++]='0';
+     while(t){ nt[nj++]='0'+(t%10); t/=10; }
+     while(nj) nb[ni++]=nt[--nj];
+     nb[ni++]='\n'; sc6(64,1,(long)nb,ni,0,0,0); ex(32); } }
  if(rd1("/tree2/b")!='b') ex(33);
  ex(0);
 }
