@@ -179,6 +179,13 @@ static volatile long done_count;
 static volatile long err_slot[4];
 static volatile long hb_slot[4];
 static unsigned long tlsbuf[4];
+static void done_inc(void){
+ /* Hand-rolled CAS: __atomic builtins need compiler-rt, absent -nostdlib. */
+ long old, news, status;
+ __asm__ volatile("1: ldxr %0,[%3]\n\tadd %1,%0,#1\n\tstxr %w2,%1,[%3]\n\tcbnz %w2,1b\n\t"
+   : "=&r"(old),"=&r"(news),"=&r"(status) : "r"(&done_count) : "memory");
+ (void)old; (void)news; (void)status;
+}
 static void wr_dec(long fd,long v){ char b[24]; int i=0; if(v<0){ sc6(64,fd,(long)"-",1,0,0,0); v=-v; } char r2[24]; int n=0; if(!v) r2[n++]='0'; while(v){ r2[n++]=(char)('0'+v%10); v/=10; } while(n) b[i++]=r2[--n]; b[i++]='\n'; sc6(64,fd,(long)b,i,0,0,0); }
 static void thread_main(long tid){
  for(long it=0; it<500; it++){
@@ -201,7 +208,7 @@ static void thread_main(long tid){
   sc6(57,fd,0,0,0,0,0);
   if(rd1("/etc/alpine-release")!='b'){ err_slot[tid]=300000+it; break; }
  }
- __atomic_add_fetch(&done_count,1,__ATOMIC_SEQ_CST);
+ done_inc();
  sc6(93,0,0,0,0,0,0); for(;;){}
 }
 static long clone_thread(long tid){
@@ -223,8 +230,9 @@ void _start(void){
   if(clone_thread(t)<0) ex(77);
  long spin=0;
  { long ts2[2]; ts2[0]=0; ts2[1]=1000000;
-   while(__atomic_load_n(&done_count,__ATOMIC_SEQ_CST)<4){
-     if(++spin>120000L){ wr_dec(2,__atomic_load_n(&done_count,__ATOMIC_SEQ_CST)); for(int q=0;q<4;q++) wr_dec(2,hb_slot[q]); ex(44); }
+   while(done_count<4){
+     __asm__ volatile("" ::: "memory");
+     if(++spin>120000L){ wr_dec(2,done_count); for(int q=0;q<4;q++) wr_dec(2,hb_slot[q]); ex(44); }
      sc6(101,(long)ts2,0,0,0,0,0);
    } }
  for(long t=0; t<4; t++)
