@@ -17,6 +17,11 @@ uint64_t g_page_size = 4096;
  * unguarded packed pool. */
 static FpScratch *g_scratch_pool = NULL;
 static size_t g_scratch_stride = sizeof(FpScratch);
+/* Reservation bounds [lo, hi): loader-internal VMAs inside the scratch
+ * pool are filtered out of the synthesized guest /proc/self/maps (the
+ * guarded layout would otherwise emit ~2 lines per slot and swamp
+ * guests that read maps with a small buffer). */
+static uintptr_t g_scratch_lo, g_scratch_hi;
 
 static FpScratch *scratch_slot(int i) {
     return (FpScratch *)((char *)g_scratch_pool + (size_t)i * g_scratch_stride);
@@ -49,6 +54,8 @@ int fp_scratch_init(void) {
     long p = fp_sc6(FP_NR_mmap, 0, (long)sz, FP_PROT_NONE,
                     FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
     if (p < 0) return (int)p;
+    g_scratch_lo = (uintptr_t)p;
+    g_scratch_hi = (uintptr_t)p + sz;
     int guarded = 1;
     for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
         char *base = (char *)p + (size_t)i * stride;
@@ -2386,6 +2393,30 @@ static long proc_write_status(long out, FpScratch *s) {
     return 0;
 }
 
+/* True when a maps line's [start, end) range lies inside the scratch
+ * pool reservation: those VMAs are loader-internal and must not leak
+ * into the guest's synthesized maps. */
+static int maps_line_in_scratch(const char *line) {
+    if (!g_scratch_lo) return 0;
+    uintptr_t a = 0, b = 0;
+    const char *p = line;
+    while (*p >= '0' && *p <= '9' || *p >= 'a' && *p <= 'f' ||
+           *p >= 'A' && *p <= 'F') {
+        char c = *p++;
+        a = (a << 4) | (uintptr_t)(c <= '9' ? c - '0'
+                                  : (c | 32) - 'a' + 10);
+    }
+    if (*p != '-') return 0;
+    p++;
+    while (*p >= '0' && *p <= '9' || *p >= 'a' && *p <= 'f' ||
+           *p >= 'A' && *p <= 'F') {
+        char c = *p++;
+        b = (b << 4) | (uintptr_t)(c <= '9' ? c - '0'
+                                  : (c | 32) - 'a' + 10);
+    }
+    return a >= g_scratch_lo && b <= g_scratch_hi && a < b;
+}
+
 static long proc_write_maps(long out, FpScratch *s) {
     long hfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                       FP_O_RDONLY | FP_O_CLOEXEC, 0);
@@ -2410,8 +2441,8 @@ static long proc_write_maps(long out, FpScratch *s) {
                     slash = (int)k;
                     break;
                 }
-            int wrote = 0;
-            if (slash > 0) {
+            int wrote = maps_line_in_scratch(line) ? 1 : 0;
+            if (!wrote && slash > 0) {
                 size_t pend = llen;
                 int deleted = 0;
                 if (pend >= 10 && fp_strcmp(line + pend - 10, " (deleted)") == 0) {
@@ -2447,8 +2478,10 @@ static long proc_write_maps(long out, FpScratch *s) {
     }
     if (llen > 0) {
         line[llen] = '\0';
-        write_full(out, line, llen);
-        write_lit(out, "\n");
+        if (!maps_line_in_scratch(line)) {
+            write_full(out, line, llen);
+            write_lit(out, "\n");
+        }
     }
     fp_sc1(FP_NR_close, hfd);
     return 0;
