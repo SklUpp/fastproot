@@ -4591,11 +4591,14 @@ static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
 static void guest_sigsys_default_kill(void) {
     struct fp_k_sigaction dfl;
     fp_memset(&dfl, 0, sizeof(dfl));
-    (void)fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&dfl, 0, 8);
-    long pid = fp_sc0(FP_NR_getpid);
-    if (pid > 0)
-        (void)fp_sc2(FP_NR_kill, pid, FP_SIGSYS);
-    (void)fp_sc1(FP_NR_exit_group, 128 + FP_SIGSYS);
+    /* Raw svc, not the gate stub: this runs inside fp_sigsys_handler, and
+     * gate-mediated calls from here re-trap into this handler (the kill
+     * path looped forever on its own rt_sigaction). Cached pid: getpid may
+     * be the very syscall the guest filter trapped. */
+    (void)fp_raw_sc6(FP_NR_rt_sigaction, FP_SIGSYS, (long)&dfl, 0, 8, 0, 0);
+    if (g_proc_pid > 0)
+        (void)fp_raw_sc6(FP_NR_kill, g_proc_pid, FP_SIGSYS, 0, 0, 0, 0);
+    (void)fp_raw_sc6(FP_NR_exit_group, 128 + FP_SIGSYS, 0, 0, 0, 0, 0);
     for (;;) { }
 }
 
