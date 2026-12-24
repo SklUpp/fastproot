@@ -294,10 +294,14 @@ void fp_diag_debug(const char *key, const char *detail) {
 static int guest_read_mem(void *dst, uintptr_t src, size_t len) {
     /* With an active guest seccomp filter, process_vm_readv may be blocked
      * (even with KILL), which would abort execve() before the kernel ever sees
-     * argv/envp.  Use the memfd kernel-copy path first; only if the guest
-     * filter also denies that facility do a direct copy (an unmapped pointer
-     * can then fault instead of returning EFAULT). */
+     * argv/envp.  Validate against /proc/self/maps and copy directly first
+     * (gate open/read/close survive kill-on-deny filters); memfd kernel-copy
+     * only when maps is unavailable; direct copy as last resort (an
+     * unmapped pointer can then fault instead of returning EFAULT). */
     if (fp_guest_seccomp_active()) {
+        int ok = fp_guest_range_ok((const void *)src, len, 0);
+        if (ok == 0) return -FP_EFAULT;
+        if (ok > 0) { fp_memcpy(dst, (const void *)src, len); return 0; }
         long r = fp_safe_copy_from_guest(dst, (const void *)src, len);
         if (r == 0) return 0;
         if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)

@@ -197,6 +197,10 @@ mkdir -p "$LOWER/donly" "$LOWER/dfull" "$LOWER/dempty"
 printf 'f\n' > "$LOWER/donly/f"
 printf 'x\n' > "$LOWER/dfull/x"
 printf 'F\n' > "$LOWER/fonly"
+mkdir -p "$LOWER/mode1" "$UPPER/mode1"
+printf 'F\n' > "$LOWER/mode1/f"
+printf 'G\n' > "$UPPER/mode1/g"
+chmod 0500 "$UPPER/mode1"
 _deep="$LOWER/deep"; for _i in $(seq 1 20); do _deep="$_deep/d$_i"; done
 mkdir -p "$_deep"
 printf 'z\n' > "$_deep/leaf"
@@ -260,6 +264,17 @@ void _start(void){
  /* deep tree rename: copy recursion under the altstack guard page */
  if(sc6(38,-100,(long)"/deep",-100,(long)"/deep2",0,0)!=0) ex(42);
  if(rd1("/deep2/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/leaf")!='z') ex(43);
+ /* self-rename of a non-empty directory is a no-op success (not
+  * ENOTEMPTY from the merged-view destination check) */
+ if(sc6(38,-100,(long)"/dfull",-100,(long)"/dfull",0,0)!=0) ex(44);
+ if(sc6(38,-100,(long)"/mix2",-100,(long)"/mix2",0,0)!=0) ex(45);
+ if(rd1("/mix2/a")!='A') ex(46);
+ /* mixed rename where the pre-existing upper dir is read-only (0500):
+  * merge-copy of the lower-only child must succeed (temporary +w)
+  * and the upper dir mode must survive (harness checks %a). */
+ if(sc6(38,-100,(long)"/mode1",-100,(long)"/mode2",0,0)!=0) ex(47);
+ if(rd1("/mode2/f")!='F') ex(48);
+ if(rd1("/mode2/g")!='G') ex(49);
  ex(0);
 }
 EOF
@@ -267,6 +282,9 @@ build_probe neg_ov2 "$TD/neg_ov2.c"
 cp "$TD/neg_ov2" "$LOWER/neg_ov2"
 expect_rc "overlay link/rename copy-up" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_ov2
+[ "$(stat -c %a "$UPPER/mode2" 2>/dev/null)" = "500" ] ||
+    fail "upper dir mode overwritten by lower mode on merge rename (mode2)"
+chmod 0755 "$UPPER/mode2" 2>/dev/null || true
 [ "$(hash_of "$LOWER/etc/lsrc")" = "$LSRC_HASH_BEFORE" ] ||
     fail "link/rename mutated lower lsrc"
 [ "$(hash_of "$LOWER/tree/a")" = "$TREEA_HASH_BEFORE" ] ||
@@ -1093,6 +1111,64 @@ build_probe neg_mmsg2 "$TD/neg_mmsg2.c"
 cp "$TD/neg_mmsg2" "$ROOT/neg_mmsg2"
 expect_rc "recvmmsg WAITFORONE/timeout/EFAULT" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_mmsg2
+
+# ---------------------------------------------------------------- neg_range
+# Guest-range validation under an active guest seccomp filter: a statx
+# copy-out whose destination straddles a mapped->PROT_NONE boundary, or
+# sits inside the hole, must return -EFAULT (not crash the trap with a
+# direct memcpy into the hole).  Positive control: fully mapped
+# destination succeeds.  Layout: 3 pages RW, middle munmap'd.
+cat > "$TD/neg_range.c" <<EOF
+$PRELUDE
+struct sf { u16 code; u8 jt; u8 jf; unsigned int k; };
+struct sprog { u16 len; struct sf *filter; };
+static struct sf filt[4];
+static void install_trap_getpid(void){
+ filt[0].code=0x20; filt[0].jt=0; filt[0].jf=0; filt[0].k=0;
+ filt[1].code=0x15; filt[1].jt=0; filt[1].jf=1; filt[1].k=172;
+ filt[2].code=0x06; filt[2].jt=0; filt[2].jf=0; filt[2].k=0x00030000;
+ filt[3].code=0x06; filt[3].jt=0; filt[3].jf=0; filt[3].k=0x7fff0000;
+ struct sprog pr; pr.len=4; pr.filter=filt;
+ if(sc6(277,1,0,(long)&pr,0,0,0)<0) ex(95);
+}
+struct k_sa { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
+__attribute__((naked)) static void sig_restorer(void){
+ __asm__ volatile("mov x8, #139\n\tsvc #0\n\tret\n");
+}
+static void on_sigsys(int sig, const void *info, void *uc){
+ (void)sig; (void)info; (void)uc;
+}
+__asm__(".text\n.globl _start\n_start:\n mov x0,sp\n b probe_main\n");
+void probe_main(long *stack);
+void probe_main(long *stack){
+ long ps=0;
+ { long *p=stack; long argc=p[0]; p+=1+argc+1;
+   while(*p) p++; p++;
+   for(;p[0];p+=2) if(p[0]==6) ps=p[1]; }
+ if(ps<4096||ps>65536) ex(60);
+ struct k_sa sa; sa.handler=(void*)on_sigsys; sa.flags=0x4UL;
+ sa.restorer=(void*)sig_restorer; sa.mask=0;
+ if(sc6(134,31,(long)&sa,0,8,0,0)!=0) ex(61);
+ install_trap_getpid();
+ /* statx(291): dirfd=-100 path=/neg_range flags=0 mask=0x7ff buf */
+ long base=sc6(222,0,ps*3,3,0x22,-1,0);   /* mmap RW anon private */
+ if(base<0) ex(62);
+ if(sc6(215,base+ps,ps,0,0,0,0)!=0) ex(63);  /* munmap middle page */
+ /* positive control: destination fully inside the last page */
+ if(sc6(291,-100,(long)"/neg_range",0,0x7ff,base+2*ps,0)!=0) ex(64);
+ /* destination straddling mapped -> hole boundary: -EFAULT, no crash */
+ if(sc6(291,-100,(long)"/neg_range",0,0x7ff,base+ps-64,0)!=-14) ex(65);
+ /* destination fully inside the hole: -EFAULT */
+ if(sc6(291,-100,(long)"/neg_range",0,0x7ff,base+ps,0)!=-14) ex(66);
+ /* destination straddling hole -> mapped boundary: -EFAULT */
+ if(sc6(291,-100,(long)"/neg_range",0,0x7ff,base+2*ps-64,0)!=-14) ex(67);
+ ex(0);
+}
+EOF
+build_probe neg_range "$TD/neg_range.c"
+cp "$TD/neg_range" "$ROOT/neg_range"
+expect_rc "guest range hole EFAULT under seccomp" 0 \
+    "$FP" --clean-env -r "$ROOT" /neg_range
 
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF

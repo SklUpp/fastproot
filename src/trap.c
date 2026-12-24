@@ -46,6 +46,17 @@ static void runtime_altstack_install(void *sp, size_t size) {
     fp_sc2(FP_NR_sigaltstack, (long)&alt, 0);
 }
 
+/* Per-slot state lives in BSS, not in the slot structs: guarded slots are
+ * PROT_NONE until first acquire (lazy mprotect below), so the acquire scan
+ * must never dereference them.  `mapped` tracks which slots have been
+ * mprotect'd RW; it survives fork (protections are inherited). */
+static struct {
+    uint32_t in_use;
+    uint32_t mapped;
+} g_scratch_state[FP_SCRATCH_SLOTS];
+static size_t g_scratch_slotbytes;
+static int g_scratch_guarded;
+
 int fp_scratch_init(void) {
     size_t page = g_page_size ? (size_t)g_page_size : 4096U;
     size_t slot = (sizeof(FpScratch) + page - 1) & ~(page - 1);
@@ -56,33 +67,44 @@ int fp_scratch_init(void) {
     if (p < 0) return (int)p;
     g_scratch_lo = (uintptr_t)p;
     g_scratch_hi = (uintptr_t)p + sz;
-    int guarded = 1;
-    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
-        char *base = (char *)p + (size_t)i * stride;
-        if (fp_sc3(FP_NR_mprotect, (long)(base + page), (long)slot,
-                   FP_PROT_READ | FP_PROT_WRITE) < 0) {
-            guarded = 0;
-            break;
-        }
-    }
-    if (!guarded) {
-        /* Page-size mismatch: make the whole reservation usable, unpacked
-         * layout.  Slots still fit FP_SCRATCH_SLOTS times (sz is larger). */
-        (void)fp_sc3(FP_NR_mprotect, p, (long)sz, FP_PROT_READ | FP_PROT_WRITE);
-        g_scratch_stride = sizeof(FpScratch);
-        g_scratch_pool = (FpScratch *)p;
+    /* Canary only: slot 0's RW span.  Remaining slots stay PROT_NONE (one
+     * merged VMA) and are mprotect'd lazily on first acquire, so startup
+     * costs one mprotect and idle pools cost one VMA, not 128+256. */
+    if (fp_sc3(FP_NR_mprotect, (long)((char *)p + page), (long)slot,
+               FP_PROT_READ | FP_PROT_WRITE) == 0) {
+        g_scratch_guarded = 1;
+        g_scratch_slotbytes = slot;
+        g_scratch_stride = stride;
+        g_scratch_pool = (FpScratch *)((char *)p + page);
+        g_scratch_state[0].mapped = 1;
         return 0;
     }
-    g_scratch_stride = stride;
-    g_scratch_pool = (FpScratch *)((char *)p + page);
+    /* Page-size mismatch: make the whole reservation usable, unpacked
+     * layout.  Slots still fit FP_SCRATCH_SLOTS times (sz is larger). */
+    (void)fp_sc3(FP_NR_mprotect, p, (long)sz, FP_PROT_READ | FP_PROT_WRITE);
+    g_scratch_stride = sizeof(FpScratch);
+    g_scratch_pool = (FpScratch *)p;
     return 0;
 }
 
 FpScratch *fp_scratch_acquire(void) {
     if (!g_scratch_pool) return NULL;
     for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
-        FpScratch *slot = scratch_slot(i);
-        if (__atomic_exchange_n(&slot->in_use, 1U, __ATOMIC_ACQUIRE) == 0) {
+        if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U,
+                                __ATOMIC_ACQUIRE) == 0) {
+            if (g_scratch_guarded &&
+                !__atomic_exchange_n(&g_scratch_state[i].mapped, 1U,
+                                     __ATOMIC_ACQUIRE)) {
+                FpScratch *slot = scratch_slot(i);
+                if (fp_sc3(FP_NR_mprotect, (long)slot,
+                           (long)g_scratch_slotbytes,
+                           FP_PROT_READ | FP_PROT_WRITE) < 0) {
+                    __atomic_store_n(&g_scratch_state[i].in_use, 0U,
+                                     __ATOMIC_RELEASE);
+                    continue;
+                }
+            }
+            FpScratch *slot = scratch_slot(i);
             fp_overlay_bind_scratch(slot);
             return slot;
         }
@@ -94,7 +116,11 @@ void fp_scratch_release(FpScratch *s) {
     if (s) {
         if (fp_overlay_bound_scratch() == s)
             fp_overlay_bind_scratch(NULL);
-        __atomic_store_n(&s->in_use, 0U, __ATOMIC_RELEASE);
+        long idx = (long)(((char *)s - (char *)g_scratch_pool) /
+                          (long)g_scratch_stride);
+        if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+            __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
+                             __ATOMIC_RELEASE);
     }
 }
 
@@ -765,10 +791,12 @@ static int process_has_other_threads(void) {
  * race-free; multithreaded callers are demoted to a fork-like clone above).
  * The snapshot lives in the vfork scratch slot's string fields; the child's
  * alternate stack is the separate stack_pad span above them. */
+static volatile uint32_t g_sigsys_kill_active;
 struct fp_vfork_hdr {
     uint32_t id[8];
     uint8_t dumpable;
     uint8_t pad[3];
+    uint32_t sigsys_kill_active;   /* shared-mm flag: see vfork_snapshot */
 };
 _Static_assert(FP_SCRATCH_SLOTS > 2, "vfork needs dispatch, Tier B and vfork slots");
 _Static_assert(sizeof(((FpScratch *)0)->guest2) >= sizeof(struct fp_vfork_hdr),
@@ -788,6 +816,12 @@ static void vfork_snapshot(FpScratch *vs) {
     h->id[4] = g_state.gid;   h->id[5] = g_state.egid;
     h->id[6] = g_state.sgid;  h->id[7] = g_state.fsgid;
     h->dumpable = g_state.dumpable;
+    /* The vfork child shares this mm: if it dies via the guest-seccomp
+     * SIGSYS kill path it sets g_sigsys_kill_active=1 in shared memory.
+     * Without restore, the parent would keep answering later foreign
+     * SIGSYS traps with silent success. */
+    h->sigsys_kill_active =
+        __atomic_load_n(&g_sigsys_kill_active, __ATOMIC_RELAXED);
     fp_virtual_root_get(vs->host1, FP_PATH_MAX);
     fp_cwd_get(vs->guest1, FP_PATH_MAX);
     fp_memcpy(vs->scratch, g_dirfd_safe, sizeof(g_dirfd_safe));
@@ -800,6 +834,8 @@ static void vfork_restore(const FpScratch *vs) {
     g_state.gid = h->id[4];   g_state.egid = h->id[5];
     g_state.sgid = h->id[6];  g_state.fsgid = h->id[7];
     g_state.dumpable = h->dumpable;
+    __atomic_store_n(&g_sigsys_kill_active, h->sigsys_kill_active,
+                     __ATOMIC_RELAXED);
     fp_virtual_root_set(vs->host1);
     fp_cwd_set(vs->guest1);
     fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
@@ -1936,8 +1972,10 @@ static long fchmod_fd_fallback(int fd, long mode, int flags) {
  * unlike memfd_create/process_vm_* which kill-on-deny profiles (file(1)'s
  * libseccomp sandbox) reject with SECCOMP_RET_KILL_PROCESS: a kernel-copy
  * helper syscall there kills the process before it can fall back.
- * Returns 1 when both endpoints lie in VMAs with the wanted permission,
- * 0 when unmapped, -1 when unavailable (memfd fallback). */
+ * Returns 1 when [ptr, ptr+len) is fully covered by VMAs with the wanted
+ * permission (contiguously — a PROT_NONE/unmapped hole in the middle is a
+ * failure, not just bad endpoints), 0 when not fully covered, -1 when
+ * unavailable (memfd fallback). */
 static char g_range_chunk[4096];
 static char g_range_line[256];
 static volatile uint32_t g_range_busy;
@@ -1948,23 +1986,40 @@ void fp_guest_range_reset_after_fork(void) {
     __atomic_store_n(&g_range_busy, 0U, __ATOMIC_RELEASE);
 }
 
-static int guest_range_ok(const void *ptr, size_t len, int want_write) {
+int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
     if (len == 0) return 1;
     uintptr_t p0 = (uintptr_t)ptr;
     uintptr_t p1 = p0 + (uintptr_t)len;
     if (p1 < p0) return 0;
-    if (__atomic_exchange_n(&g_range_busy, 1U, __ATOMIC_ACQUIRE)) return -1;
+    /* Serialize on the shared chunk/line buffers, but spin briefly
+     * first: contending threads are the common case and falling back
+     * to memfd_create under a kill-on-deny guest filter is fatal,
+     * whereas the holder only needs microseconds. */
+    int got = 0;
+    for (int spin = 0; spin < 8192; spin++) {
+        if (!__atomic_exchange_n(&g_range_busy, 1U, __ATOMIC_ACQUIRE)) {
+            got = 1;
+            break;
+        }
+        __asm__ __volatile__("yield" ::: "memory");
+    }
+    if (!got) return -1;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    while (fd == -FP_EINTR)
+        fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (fd < 0) { __atomic_store_n(&g_range_busy, 0U, __ATOMIC_RELEASE); return -1; }
     char want = want_write ? 'w' : 'r';
     int wi = want_write ? 1 : 0;
-    int cover0 = 0, cover1 = 0;
+    uintptr_t next = p0;   /* coverage frontier: [p0, next) validated */
+    int stop = 0;          /* covered, gap, or past-range: terminal */
     size_t llen = 0;
-    for (;;) {
+    while (!stop) {
         long n = fp_sc3(FP_NR_read, fd, (long)g_range_chunk, sizeof(g_range_chunk));
+        if (n == -FP_EINTR) continue;
         if (n <= 0) break;
-        for (long k = 0; k < n; k++) {
+        for (long k = 0; k < n && !stop; k++) {
             char c = g_range_chunk[k];
             if (c != '\n') {
                 if (llen < sizeof(g_range_line)) g_range_line[llen++] = c;
@@ -1977,7 +2032,7 @@ static int guest_range_ok(const void *ptr, size_t len, int want_write) {
                 char ch = g_range_line[i++];
                 if (ch >= '0' && ch <= '9') s = (s << 4) | (uintptr_t)(ch - '0');
                 else if (ch >= 'a' && ch <= 'f') s = (s << 4) | (uintptr_t)(ch - 'a' + 10);
-                else if (ch >= 'A' && ch <= 'F') s = (s << 4) | (uintptr_t)(ch - 'A' + 10);
+                else if (ch >= 'A' && ch <= 'F') s = (s << 4) | (uintptr_t)(ch - 'a' + 10);
                 else if (ch == '-') break;
                 else { bad = 1; break; }
             }
@@ -1986,23 +2041,27 @@ static int guest_range_ok(const void *ptr, size_t len, int want_write) {
                     char ch = g_range_line[i++];
                     if (ch >= '0' && ch <= '9') e = (e << 4) | (uintptr_t)(ch - '0');
                     else if (ch >= 'a' && ch <= 'f') e = (e << 4) | (uintptr_t)(ch - 'a' + 10);
-                    else if (ch >= 'A' && ch <= 'F') e = (e << 4) | (uintptr_t)(ch - 'A' + 10);
+                    else if (ch >= 'A' && ch <= 'F') e = (e << 4) | (uintptr_t)(ch - 'a' + 10);
                     else break;
                 }
                 while (i < llen && g_range_line[i] == ' ') i++;
-                if (i + wi < llen && g_range_line[i + wi] == want) {
-                    if (p0 >= s && p0 < e) cover0 = 1;
-                    if (p1 - 1 >= s && p1 - 1 < e) cover1 = 1;
+                if (i + wi < llen && g_range_line[i + wi] == want && e > s) {
+                    if (s <= next) {
+                        if (e > next) next = e < p1 ? e : p1;
+                        if (next >= p1) stop = 1;
+                    } else {
+                        /* s > next: a hole (or past the range).  Maps are
+                         * sorted, so no later VMA can extend coverage. */
+                        stop = 1;
+                    }
                 }
             }
             llen = 0;
-            if (cover0 && cover1) break;
         }
-        if (cover0 && cover1) break;
     }
     (void)fp_sc1(FP_NR_close, fd);
     __atomic_store_n(&g_range_busy, 0U, __ATOMIC_RELEASE);
-    return (cover0 && cover1) ? 1 : 0;
+    return next >= p1 ? 1 : 0;
 }
 
 /* Copy to guest memory through the kernel: an invalid guest pointer must
@@ -2014,7 +2073,7 @@ static long copy_to_guest(void *dst, const void *src, size_t len) {
      * survive kill-on-deny sandboxes that reject memfd_create), falling
      * back to the memfd kernel-copy path only when maps is unavailable. */
     if (fp_guest_seccomp_active()) {
-        int ok = guest_range_ok(dst, len, 1);
+        int ok = fp_guest_range_ok(dst, len, 1);
         if (ok == 0) return -FP_EFAULT;
         if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
         long r = fp_safe_copy_to_guest(dst, src, len);
@@ -2035,7 +2094,7 @@ static long copy_to_guest(void *dst, const void *src, size_t len) {
 
 static long copy_from_guest(void *dst, const void *src, size_t len) {
     if (fp_guest_seccomp_active()) {
-        int ok = guest_range_ok(src, len, 0);
+        int ok = fp_guest_range_ok(src, len, 0);
         if (ok == 0) return -FP_EFAULT;
         if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
         long r = fp_safe_copy_from_guest(dst, src, len);
@@ -2076,7 +2135,11 @@ static long host_statx(int dirfd, const char *path, int flags, uint32_t mask,
     if (r < 0) return r;
     struct fp_statx tmp;
     stat_to_statx(&st, &tmp);
-    return copy_to_guest(stx, &tmp, sizeof(tmp));
+    /* Every caller passes a handler-local buffer (the statx handlers
+     * publish with their own single copy_to_guest): write directly
+     * instead of a second copy_to_guest into a local. */
+    fp_memcpy(stx, &tmp, sizeof(tmp));
+    return 0;
 }
 
 /* --- fake_id0 credentials -----------------------------------------------
@@ -2287,6 +2350,12 @@ static long write_full(long fd, const void *buf, size_t n) {
 
 static long copy_in(void *dst, const void *src, size_t len) {
     if (fp_guest_seccomp_active()) {
+        /* Same order as copy_from_guest: maps validation + direct copy
+         * first (survives kill-on-deny filters), memfd kernel-copy only
+         * when maps is unavailable. */
+        int ok = fp_guest_range_ok(src, len, 0);
+        if (ok == 0) return -FP_EFAULT;
+        if (ok > 0) { fp_memcpy(dst, src, len); return (long)len; }
         long r = fp_safe_copy_from_guest(dst, src, len);
         if (r == 0) return (long)len;
         if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
@@ -2400,16 +2469,16 @@ static int maps_line_in_scratch(const char *line) {
     if (!g_scratch_lo) return 0;
     uintptr_t a = 0, b = 0;
     const char *p = line;
-    while (*p >= '0' && *p <= '9' || *p >= 'a' && *p <= 'f' ||
-           *p >= 'A' && *p <= 'F') {
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+           (*p >= 'A' && *p <= 'F')) {
         char c = *p++;
         a = (a << 4) | (uintptr_t)(c <= '9' ? c - '0'
                                   : (c | 32) - 'a' + 10);
     }
     if (*p != '-') return 0;
     p++;
-    while (*p >= '0' && *p <= '9' || *p >= 'a' && *p <= 'f' ||
-           *p >= 'A' && *p <= 'F') {
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+           (*p >= 'A' && *p <= 'F')) {
         char c = *p++;
         b = (b << 4) | (uintptr_t)(c <= '9' ? c - '0'
                                   : (c | 32) - 'a' + 10);
@@ -3507,7 +3576,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     fp_overlay_after_fork();
                 if (g_scratch_pool) {
                     for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
-                        __atomic_store_n(&scratch_slot(i)->in_use, 0U, __ATOMIC_RELEASE);
+                        __atomic_store_n(&g_scratch_state[i].in_use, 0U, __ATOMIC_RELEASE);
                 }
             }
         } else {
@@ -3775,7 +3844,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         fill_virtual_dir_stat(&tmp);
                         res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
                     } else {
-                        res = 0;
+                        res = -FP_EFAULT;   /* kernel copy-out to NULL */
                     }
                     break;
                 }
@@ -3869,7 +3938,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 if (android_compat_host_override(s->guest1, s->host2)) {
                     res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
                                      (uint32_t)a3, &lstx);
-                } else if (fp_is_virtual_bind_parent(s->guest1) && a4) {
+                } else if (fp_is_virtual_bind_parent(s->guest1)) {
+                    if (!a4) { res = -FP_EFAULT; break; }
                     struct fp_statx tmp;
                     fp_memset(&tmp, 0, sizeof(tmp));
                     tmp.stx_mask = 0x1f;   /* TYPE|MODE|NLINK|UID|GID */
@@ -4146,7 +4216,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if ((rflags & 2U) && !dst_visible) { res = -FP_ENOENT; break; }
         }
         if (g_cfg->overlay_lower[0] && (rflags & 3U) == 0 &&
+            fp_strcmp(s->guest1, s->guest2) != 0 &&
             !fp_overlay_gone(s->guest2)) {
+            /* (Self-rename excluded: rename(dir, dir) is a no-op success
+             * natively, even for a non-empty directory.) */
             /* Plain rename onto a lower-only (or mixed) destination: mode
              * 11 hands the kernel the upper path, which is missing there,
              * so type/emptiness conflicts against the lower object would
@@ -4173,11 +4246,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
                                           FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
                         if (dfd >= 0) {
-                            char dbuf[512];
+                            /* Scratch buffers, not stack: these arrays
+                             * inflated every dispatch frame by ~4.5 KiB. */
+                            char *dbuf = s->ov_data;
                             long rn;
                             while (!nonempty &&
                                    (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
-                                                (long)sizeof(dbuf))) > 0) {
+                                                (long)FP_PATH_MAX)) > 0) {
                                 for (long off = 0;
                                      off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
                                     struct fp_linux_dirent64 *de =
@@ -4205,12 +4280,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                             long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->scratch,
                                               FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
                             if (dfd >= 0) {
-                                char dbuf[512];
-                                char child[FP_PATH_MAX];
+                                char *dbuf = s->ov_data;
+                                char *child = s->ov_tmp1;
                                 long rn;
                                 while (!nonempty &&
                                        (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
-                                                    (long)sizeof(dbuf))) > 0) {
+                                                    (long)FP_PATH_MAX)) > 0) {
                                     for (long off = 0;
                                          off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
                                         struct fp_linux_dirent64 *de =
@@ -4221,7 +4296,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                         const char *nm = de->d_name;
                                         if (fp_strcmp(nm, ".") != 0 &&
                                             fp_strcmp(nm, "..") != 0 &&
-                                            fp_snprintf(child, sizeof(child), "%s/%s",
+                                            fp_snprintf(child, FP_PATH_MAX, "%s/%s",
                                                         s->guest2, nm) < FP_PATH_MAX &&
                                             !fp_overlay_gone(child)) {
                                             nonempty = 1;
@@ -4811,26 +4886,32 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             /* MSG_WAITFORONE: only the first receive blocks, later ones are
              * nonblocking.  Without it every element blocks (bounded by the
              * deadline when a timeout was given). */
-            long fl = a3;
-            if (i > 0 && (a3 & FP_MSG_WAITFORONE)) fl = a3 | FP_MSG_DONTWAIT;
+            long fl = a3 & ~(long)FP_MSG_WAITFORONE;
+            if (i > 0 && (a3 & FP_MSG_WAITFORONE)) fl |= FP_MSG_DONTWAIT;
             int dontwait_eff = (fl & FP_MSG_DONTWAIT) || sock_nonblock;
             long r;
             if (!dontwait_eff && have_deadline) {
                 /* Try a ready datagram first (a {0,0} timeout must still
                  * drain what is already queued), then wait out the
-                 * remaining budget; expiry returns the count so far. */
+                 * remaining budget; expiry returns the count so far.
+                 * A ppoll wakeup that finds no datagram (spurious, or a
+                 * racing consumer took it) loops back into ppoll with
+                 * the recomputed budget instead of failing EAGAIN. */
+                int done = 0;
                 r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
-                if (r == -FP_EAGAIN) {
+                while (r == -FP_EAGAIN && !done) {
                     struct { int fd; short events; short revents; } pfd;
                     struct fp_timespec now;
                     if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now, 0) < 0) {
                         res = i ? (long)i : -FP_EAGAIN;
+                        done = 1;
                         break;
                     }
                     uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL +
                                       (uint64_t)now.tv_nsec;
                     if (now_ns >= deadline_ns) {
                         res = (long)i;
+                        done = 1;
                         break;
                     }
                     /* arm64 has no poll(2); ppoll(73) with the remaining
@@ -4843,14 +4924,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     pfd.events = 1;   /* POLLIN */
                     pfd.revents = 0;
                     long pr = fp_sc5(FP_NR_ppoll, (long)&pfd, 1, (long)&rem, 0, 0);
-                    if (pr == 0) { res = (long)i; break; }
-                    if (pr < 0) { res = i ? (long)i : pr; break; }
+                    if (pr == 0) { res = (long)i; done = 1; break; }
+                    if (pr < 0) {
+                        if (pr == -FP_EINTR) continue;
+                        res = i ? (long)i : pr;
+                        done = 1;
+                        break;
+                    }
                     r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
-                    if (r < 0) { res = i ? (long)i : r; break; }
-                } else if (r < 0) {
-                    res = i ? (long)i : r;
-                    break;
                 }
+                if (done) break;
+                if (r < 0) { res = i ? (long)i : r; break; }
             } else {
                 r = sock_recvmsg_one(a0, (long)&lh, fl, s, 1);
                 if (r < 0) { res = i ? (long)i : r; break; }
@@ -5022,7 +5106,6 @@ static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
  * call_ip outside the gate and no trap tag.  Without the guard this handler
  * recursed into the kill path forever.  The trapped internal call is
  * answered as a no-op success; the exit_group fallback still terminates. */
-static volatile uint32_t g_sigsys_kill_active;
 
 static void guest_sigsys_default_kill(void) {
     struct fp_k_sigaction dfl;

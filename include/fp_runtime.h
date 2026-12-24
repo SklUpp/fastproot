@@ -23,7 +23,6 @@ typedef struct {
      * dispatch path, not just FP_ALTSTACK_FRAME_MIN.  Deep overlay copy
      * recursion keeps its large buffers in the ov_* fields, not here. */
     __attribute__((aligned(16))) char stack_pad[128 * 1024];
-    volatile uint32_t in_use;
     uint32_t pad;
     uint64_t pad2;
     char host1[FP_PATH_MAX];
@@ -50,8 +49,9 @@ typedef struct {
 } FpScratch;
 _Static_assert(offsetof(FpScratch, stack_pad) % 16 == 0,
                "stack_pad (altstack ss_sp) must be 16-byte aligned");
-_Static_assert(sizeof(((FpScratch *)0)->stack_pad) >= 32 * 1024,
-               "stack_pad must hold the shebang arg pool and dispatch frame");
+_Static_assert(sizeof(((FpScratch *)0)->stack_pad) == 128 * 1024,
+               "stack_pad must match FP_RUNTIME_ALTSTACK_SIZE (128 KiB): "
+               "the vfork-child execve trap re-enters the loader on it");
 
 extern FpConfig *g_cfg;
 extern FpProcState g_state;
@@ -152,6 +152,7 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
 void fp_guest_range_reset_after_fork(void);
+int fp_guest_range_ok(const void *ptr, size_t len, int want_write);
 int fp_in_vfork_child(void);
 /* --- Syscall policy (nr_policy.c) ---------------------------------------
  * Pure decision logic used by the dispatcher: no syscalls, no signal context,

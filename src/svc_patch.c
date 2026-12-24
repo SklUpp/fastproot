@@ -89,8 +89,7 @@ static void svc_cache_evict(void) {
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (dfd < 0) return;
     static FpSvcCacheEnt ents[FP_SVC_CACHE_MAX_FILES + 64];
-    static FpSvcCacheEnt sents[256];
-    size_t nent = 0, nstats = 0;
+    size_t nent = 0;
     char dbuf[4096];
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
@@ -102,27 +101,27 @@ static void svc_cache_evict(void) {
                 off + de->d_reclen > (size_t)r)
                 break;
             const char *nm = de->d_name;
-            int is_stats = fp_strncmp(nm, ".fp-svc-stats", 13) == 0;
-            if ((fp_strncmp(nm, ".fp-svc-", 8) == 0 && !is_stats &&
-                 nent < sizeof(ents) / sizeof(ents[0])) ||
-                (is_stats && nstats < sizeof(sents) / sizeof(sents[0]))) {
+            /* Cache files only: per-pid stats are trimmed on the
+             * svc_stats_write path (count-first scan).  Scanning and
+             * stat'ing them here too made every miss pay two full
+             * tmp_dir walks. */
+            if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
+                fp_strncmp(nm, ".fp-svc-stats", 13) != 0 &&
+                nent < sizeof(ents) / sizeof(ents[0])) {
                 char full[FP_PATH_MAX];
                 fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
                 struct fp_stat st;
                 if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
                            (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                    FpSvcCacheEnt *dst = is_stats ? &sents[nstats++] : &ents[nent++];
-                    dst->mtime = st.fp_st_mtime;
-                    fp_snprintf(dst->name, sizeof(dst->name), "%s", nm);
+                    ents[nent].mtime = st.fp_st_mtime;
+                    fp_snprintf(ents[nent].name, sizeof(ents[nent].name), "%s", nm);
+                    nent++;
                 }
             }
             off += de->d_reclen;
         }
     }
     svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES, 1);
-    /* Per-pid stats files are also unlinked by the launcher when the guest
-     * exits; this cap only bounds orphans of killed launchers. */
-    svc_evict_oldest(dfd, sents, nstats, FP_SVC_STATS_KEEP, 0);
     fp_sc1(FP_NR_close, dfd);
     svc_stats_write();
 }
@@ -131,7 +130,11 @@ static void svc_cache_evict(void) {
 /* Trim per-pid stats files to the newest FP_SVC_STATS_KEEP.  Runs on every
  * svc_stats_write so warm-cache subprocesses cannot accumulate files when
  * svc_cache_evict (miss path only) never runs.  Listing is bounded by the
- * trim itself: after the first pass at most KEEP+1 entries exist. */
+ * trim itself: after the first pass at most KEEP+1 entries exist.
+ * Count first (names only, no fstatat): the common ≤KEEP case costs one
+ * getdents pass and zero stats.  Note: eviction is by mtime, so a
+ * long-lived guest's file may be dropped while it runs; its next write
+ * recreates it (only --probe aggregation loses the stale counters). */
 static void svc_stats_evict(void) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
@@ -152,20 +155,35 @@ static void svc_stats_evict(void) {
             const char *nm = de->d_name;
             if (fp_strncmp(nm, ".fp-svc-stats-", 14) == 0 &&
                 nstats < sizeof(sents) / sizeof(sents[0])) {
-                char full[FP_PATH_MAX];
-                fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
-                struct fp_stat st;
-                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
-                           (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                    sents[nstats].mtime = st.fp_st_mtime;
-                    fp_snprintf(sents[nstats].name, sizeof(sents[nstats].name), "%s", nm);
-                    nstats++;
-                }
+                fp_snprintf(sents[nstats].name, sizeof(sents[nstats].name),
+                            "%s", nm);
+                sents[nstats].mtime = 0;
+                nstats++;
             }
             off += de->d_reclen;
         }
     }
-    svc_evict_oldest(dfd, sents, nstats, FP_SVC_STATS_KEEP, 0);
+    if (nstats <= FP_SVC_STATS_KEEP) {
+        fp_sc1(FP_NR_close, dfd);
+        return;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < nstats; i++) {
+        char full[FP_PATH_MAX];
+        fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir,
+                    sents[i].name);
+        struct fp_stat st;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
+                   (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+            if (kept != i) {
+                fp_memcpy(sents[kept].name, sents[i].name,
+                          sizeof(sents[kept].name));
+            }
+            sents[kept].mtime = st.fp_st_mtime;
+            kept++;
+        }
+    }
+    svc_evict_oldest(dfd, sents, kept, FP_SVC_STATS_KEEP, 0);
     fp_sc1(FP_NR_close, dfd);
 }
 int fp_svc_is_supported_nr(int nr) {

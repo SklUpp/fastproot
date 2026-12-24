@@ -49,26 +49,32 @@ static volatile int *ov_mode_slot(void) {
             size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
             uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
             uint64_t sgen = __atomic_load_n(&g_ov_threads[idx].gen, __ATOMIC_RELAXED);
-            if (cur == key && sgen == gen) {
-                __atomic_store_n(&g_ov_threads[idx].stamp,
-                                 __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                                 __ATOMIC_RELAXED);
-                return &g_ov_threads[idx].mode;
-            }
-            if (!cur || sgen != gen) {
-                uint64_t want = key;
-                if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
-                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                    __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
-                    g_ov_threads[idx].scratch = NULL;
+            if (cur == key) {
+                uint64_t sg = __atomic_load_n(&g_ov_threads[idx].gen,
+                                              __ATOMIC_ACQUIRE);
+                /* Re-check key after gen: a concurrent claim/Eviction may
+                 * have republished this slot between the two loads. */
+                if (sg == gen &&
+                    __atomic_load_n(&g_ov_threads[idx].key,
+                                    __ATOMIC_RELAXED) == key) {
                     __atomic_store_n(&g_ov_threads[idx].stamp,
                                      __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                                      __ATOMIC_RELAXED);
                     return &g_ov_threads[idx].mode;
                 }
-                if (cur == key) {
-                    __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELAXED);
+            }
+            if (!cur || sgen != gen) {
+                uint64_t want = key;
+                if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    /* gen published last (RELEASE): finders that see the
+                     * current gen know mode/scratch/stamp are initialized. */
+                    __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
+                    g_ov_threads[idx].scratch = NULL;
+                    __atomic_store_n(&g_ov_threads[idx].stamp,
+                                     __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                                     __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELEASE);
                     return &g_ov_threads[idx].mode;
                 }
                 continue;
@@ -82,23 +88,32 @@ static volatile int *ov_mode_slot(void) {
         if (lru_key &&
             __atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&g_ov_threads[lru_idx].gen, gen, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[lru_idx].mode, 0, __ATOMIC_RELAXED);
             g_ov_threads[lru_idx].scratch = NULL;
             __atomic_store_n(&g_ov_threads[lru_idx].stamp,
                              __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                              __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[lru_idx].gen, gen, __ATOMIC_RELEASE);
             return &g_ov_threads[lru_idx].mode;
         }
     }
     return &g_ov_mode_fallback;
 }
 
+/* Without --overlay the thread-slot table is pure overhead on every
+ * dispatch (acquire/release bind+bound probes): short-circuit before any
+ * table scan.  g_cfg is set before the loader ever dispatches. */
+static int ov_active(void) {
+    return g_cfg && g_cfg->overlay_lower[0];
+}
+
 void fp_overlay_set_write(int mode) {
+    if (!ov_active()) return;
     *ov_mode_slot() = mode;
 }
 
 int fp_overlay_mode(void) {
+    if (!ov_active()) return 0;
     return *ov_mode_slot();
 }
 
@@ -108,10 +123,14 @@ static struct fp_ov_thread_slot *ov_find_my_slot(void) {
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
     uint64_t gen = __atomic_load_n(&g_ov_gen, __ATOMIC_ACQUIRE);
+    uint64_t h = key ^ (key >> 32) ^ (key >> 16);
+    /* Same hash probe order ov_mode_slot claims in: typically 1 probe. */
     for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
-        if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_RELAXED) == key &&
-            __atomic_load_n(&g_ov_threads[i].gen, __ATOMIC_RELAXED) == gen)
-            return &g_ov_threads[i];
+        size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
+        if (__atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED) == key &&
+            __atomic_load_n(&g_ov_threads[idx].gen, __ATOMIC_ACQUIRE) == gen &&
+            __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED) == key)
+            return &g_ov_threads[idx];
     }
     return NULL;
 }
@@ -119,11 +138,13 @@ static struct fp_ov_thread_slot *ov_find_my_slot(void) {
 /* The dispatch scratch slot already bound to this thread, so overlay path
  * mapping can borrow its ov_* buffers without a second pool acquire. */
 FpScratch *fp_overlay_bound_scratch(void) {
+    if (!ov_active()) return NULL;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     return sl ? sl->scratch : NULL;
 }
 
 void fp_overlay_bind_scratch(FpScratch *s) {
+    if (!ov_active()) return;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     if (!sl) {
         (void)ov_mode_slot();   /* materialize this thread's slot */
@@ -380,12 +401,15 @@ static int ov_copy_up(const char *lower, const char *upper,
     }
     if ((st->st_mode & 0170000U) == 0040000U) {
         long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)upper, 0700);
-        if (r == 0 || r == -FP_EEXIST) {
+        if (r == 0) {
             (void)fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
                          (long)(st->st_mode & 07777) | 0700);
             return 0;
         }
-        return (int)r;
+        /* EEXIST: a pre-existing upper dir keeps its own mode — the
+         * lower mode must not overwrite it (guest set it deliberately,
+         * e.g. 0500; tree copy-up handles writability separately). */
+        return r == -FP_EEXIST ? 0 : (int)r;
     }
     if ((st->st_mode & 0170000U) == 0100000U)
         return ov_copy_up_file(lower, upper, st, s);
@@ -494,15 +518,13 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
             /* Merge copy-up (mixed upper/lower directory): a child that
              * already exists in the upper tree wins and is not overwritten
              * with lower content; an upper directory recurses below. */
-            {
-                struct fp_stat ust;
-                int uex = fp_sc4(FP_NR_newfstatat, ufd, (long)nm, (long)&ust,
-                                 FP_AT_SYMLINK_NOFOLLOW) == 0;
-                if (uex && ((ust.st_mode & 0170000U) != 0040000U ||
-                            type != 0040000U)) {
-                    if (save_len > 0) { guest[save_len] = '\0'; glen = save_len; }
-                    continue;
-                }
+            struct fp_stat ust;
+            int uex = fp_sc4(FP_NR_newfstatat, ufd, (long)nm, (long)&ust,
+                             FP_AT_SYMLINK_NOFOLLOW) == 0;
+            if (uex && ((ust.st_mode & 0170000U) != 0040000U ||
+                        type != 0040000U)) {
+                if (save_len > 0) { guest[save_len] = '\0'; glen = save_len; }
+                continue;
             }
             int r;
             if (type == 0040000U) {
@@ -514,8 +536,20 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 long cu = fp_sc4(FP_NR_openat, ufd, (long)nm,
                                  FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
                 if (cu < 0) { fp_sc1(FP_NR_close, cl); return (int)cu; }
+                /* A pre-existing upper dir keeps its guest-set mode.  If
+                 * it is read-only (0500), temporarily add owner-write so
+                 * children can be created, then restore the mode.  A
+                 * freshly created dir instead receives the lower mode. */
+                uint32_t save_mode = 0;
+                if (uex) {
+                    save_mode = ust.st_mode & 07777;
+                    if (!(save_mode & 0200))
+                        (void)fp_sc2(FP_NR_fchmod, cu, (long)(save_mode | 0200));
+                }
                 r = ov_copy_tree_at((int)cl, (int)cu, depth + 1, guest, glen, s);
-                if (r == 0)
+                if (uex)
+                    (void)fp_sc2(FP_NR_fchmod, cu, (long)save_mode);
+                else if (r == 0)
                     (void)fp_sc2(FP_NR_fchmod, cu, (long)(cst.st_mode & 07777));
                 fp_sc1(FP_NR_close, cu);
                 fp_sc1(FP_NR_close, cl);
@@ -538,6 +572,9 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
 
 static int ov_copy_up_dir_tree(const char *lower, const char *upper,
                                const struct fp_stat *st, FpScratch *s) {
+    struct fp_stat pre;
+    int existed = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)upper,
+                         (long)&pre, FP_AT_SYMLINK_NOFOLLOW) == 0;
     int r = ov_copy_up(lower, upper, st, s);
     if (r < 0) return r;
     long lfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
@@ -557,8 +594,27 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
         fp_strcpy(guest, lower + ll);
         glen = fp_strlen(guest);
     }
+    /* A pre-existing upper tree root keeps its guest-set mode; if it is
+     * read-only, add owner-write for the copy and restore afterwards.
+     * A freshly created root receives the lower mode instead. */
+    uint32_t save_mode = 0;
+    int restore = 0;
+    if (existed) {
+        struct fp_stat cur;
+        if (fp_sc4(FP_NR_newfstatat, (int)ufd, (long)"", (long)&cur,
+                   FP_AT_EMPTY_PATH) == 0) {
+            save_mode = cur.st_mode & 07777;
+            if (!(save_mode & 0200)) {
+                (void)fp_sc2(FP_NR_fchmod, ufd, (long)(save_mode | 0200));
+                restore = 1;
+            }
+        }
+    }
     r = ov_copy_tree_at((int)lfd, (int)ufd, 0, guest, glen, s);
-    if (r == 0) (void)fp_sc2(FP_NR_fchmod, ufd, (long)(st->st_mode & 07777));
+    if (r == 0 && !existed)
+        (void)fp_sc2(FP_NR_fchmod, ufd, (long)(st->st_mode & 07777));
+    if (restore)
+        (void)fp_sc2(FP_NR_fchmod, ufd, (long)save_mode);
     fp_sc1(FP_NR_close, ufd);
     fp_sc1(FP_NR_close, lfd);
     return r;
