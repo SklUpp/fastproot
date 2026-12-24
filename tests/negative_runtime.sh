@@ -1202,7 +1202,7 @@ $PRELUDE
 void _start(void){
  unsigned char st[256];
  long fd=sc6(56,-100,(long)"/dd",0x10000,0,0,0);  /* openat O_DIRECTORY */
- if(fd<0) ex(70);
+ if(fd<0) ex(170-fd);   /* errno encoded: 170+errno */
  if(sc6(79,fd,(long)"f",(long)st,0,0,0)!=0) ex(71);        /* fstatat lower-only */
  if(sc6(291,fd,(long)"f",0,0x7ff,(long)st,0)!=0) ex(72);   /* statx lower-only */
  if(sc6(35,-100,(long)"/dd/g",0,0,0,0)!=0) ex(73);         /* unlink -> whiteout */
