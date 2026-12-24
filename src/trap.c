@@ -733,9 +733,8 @@ int fp_in_vfork_child(void) {
  * detected with gettid != getpid. */
 static int process_has_other_threads(void) {
     char buf[512];
-    /* No O_DIRECTORY: Android proc rejects it (EINVAL) under /proc/self. */
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/task",
-                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (dfd >= 0) {
         int count = 0, bad = 0;
         for (;;) {
@@ -3195,9 +3194,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             uint32_t first = (uint32_t)a0;
             uint32_t last = (uint32_t)a1;
             if (first > last) return -FP_EINVAL;
-            /* No O_DIRECTORY: Android proc rejects it (EINVAL) on /proc/self/fd. */
             long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/fd",
-                              FP_O_RDONLY | FP_O_CLOEXEC, 0);
+                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
             if (dfd < 0) return -FP_ENOSYS;
             char dbuf[2048];
             long err = 0;

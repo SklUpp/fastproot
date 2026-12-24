@@ -223,10 +223,10 @@
 #define FP_O_TRUNC      01000
 #define FP_O_APPEND     02000
 #define FP_O_NONBLOCK   04000
-#define FP_O_DIRECTORY  0200000
+#define FP_O_DIRECTORY  040000
 #define FP_O_NOFOLLOW   0100000
 #define FP_O_CLOEXEC    02000000
-#define FP_O_TMPFILE    020200000
+#define FP_O_TMPFILE    020040000
 #define FP_O_PATH       010000000
 
 #define FP_AT_FDCWD             (-100)

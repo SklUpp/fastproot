@@ -152,12 +152,7 @@ void _start(void){
  if(sc6(35,-100,(long)"/etc",0,0,0,0)!=-21) ex(22);
  if(rd1("/etc/alpine-release")!='b') ex(23);
  /* ENOTEMPTY rmdir of merged dir */
- { long diag=0, tfd;
-   tfd=sc6(56,-100,(long)"/etc",0,0,0,0); if(tfd<0){ if(!diag) diag=100+tfd; } else sc6(57,tfd,0,0,0,0,0);
-   tfd=sc6(56,-100,(long)"/etc",0x10000,0,0,0); if(tfd<0){ if(!diag) diag=170+tfd; } else sc6(57,tfd,0,0,0,0,0);
-   tfd=sc6(56,-100,(long)"/etc/sub",0x10000,0,0,0); if(tfd<0){ if(!diag) diag=50+tfd; } else sc6(57,tfd,0,0,0,0,0);
-   tfd=sc6(56,-100,(long)"/etc/ov2",0x10000,0,0,0); if(tfd>=0){ if(!diag) diag=201; sc6(57,tfd,0,0,0,0,0); } else if(tfd!=-20){ if(!diag) diag=220+tfd; }
-   { long rr=sc6(35,-100,(long)"/etc",0x200,0,0,0); if(diag) ex(diag); if(rr!=-39) ex(200-rr); } }
+ if(sc6(35,-100,(long)"/etc",0x200,0,0,0)!=-39) ex(24);
  /* rename whiteouted source -> ENOENT */
  if(sc6(35,-100,(long)"/etc/wsrc",0,0,0,0)!=0) ex(25);
  if(sc6(38,-100,(long)"/etc/wsrc",-100,(long)"/etc/wsrc2",0,0)!=-2) ex(26);
@@ -1206,8 +1201,8 @@ cat > "$TD/neg_dirfd.c" <<EOF
 $PRELUDE
 void _start(void){
  unsigned char st[256];
- long fd=sc6(56,-100,(long)"/dd",0x10000,0,0,0);  /* openat O_DIRECTORY */
- if(fd<0) ex(170-fd);   /* errno encoded: 170+errno */
+ long fd=sc6(56,-100,(long)"/dd",0x4000,0,0,0);  /* openat O_DIRECTORY (aarch64 asm-generic) */
+ if(fd<0) ex(70);
  if(sc6(79,fd,(long)"f",(long)st,0,0,0)!=0) ex(71);        /* fstatat lower-only */
  if(sc6(291,fd,(long)"f",0,0x7ff,(long)st,0)!=0) ex(72);   /* statx lower-only */
  if(sc6(35,-100,(long)"/dd/g",0,0,0,0)!=0) ex(73);         /* unlink -> whiteout */

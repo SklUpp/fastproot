@@ -707,7 +707,7 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
     int result = 0;
     for (;;) {
         long n = fp_sc3(FP_NR_getdents64, fd, (long)buf, sizeof(buf));
-        if (n < 0) { result = (int)n - 1000; break; } /* DIAG: getdents fail */
+        if (n < 0) { result = (int)n; break; }
         if (n == 0) break;
         size_t off = 0;
         while (off + 20 <= (size_t)n) {

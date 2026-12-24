@@ -100,7 +100,7 @@ void _start(void) {
     if (sc6(46, fd, 1, 0, 0, 0, 0) != -30) fail(6);
     sc6(57, fd, 0, 0, 0, 0, 0);
     /* openat2 scoping */
-    long d = sc6(56, -100, (long)"/work", 0x200000 | 0x10000, 0, 0, 0);
+    long d = sc6(56, -100, (long)"/work", 0x100000 | 0x4000, 0, 0, 0); /* O_PATH|O_DIRECTORY (aarch64) */
     if (d < 0) fail(7);
     hb.flags = 0; hb.mode = 0; hb.resolve = 0x08;
     long f1 = sc6(437, d, (long)"sub/file", (long)&hb, sizeof(hb), 0, 0);
@@ -154,7 +154,7 @@ void _start(void) {
     long xbind = sc6(437, -100, (long)"/work/bind/file", (long)&hx, sizeof(hx), 0, 0);
     if (xbind >= 0) { sc6(57, xbind, 0, 0, 0, 0, 0); fail(28); }
     if (xbind != -18) fail(29);
-    long bfd = sc6(56, -100, (long)"/work/bind", 0x200000 | 0x10000, 0, 0, 0);
+    long bfd = sc6(56, -100, (long)"/work/bind", 0x100000 | 0x4000, 0, 0, 0); /* O_PATH|O_DIRECTORY */
     if (bfd < 0) fail(30);
     long xok_bind = sc6(437, bfd, (long)"file", (long)&hx, sizeof(hx), 0, 0);
     if (xok_bind < 0) fail(31);
