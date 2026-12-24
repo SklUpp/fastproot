@@ -152,6 +152,7 @@ void _start(void){
  if(sc6(35,-100,(long)"/etc",0,0,0,0)!=-21) ex(22);
  if(rd1("/etc/alpine-release")!='b') ex(23);
  /* ENOTEMPTY rmdir of merged dir */
+ { long gfd=sc6(56,-100,(long)"/etc",0x10000,0,0,0); if(gfd<0) ex(170+gfd); sc6(57,gfd,0,0,0,0,0); }
  { long rr=sc6(35,-100,(long)"/etc",0x200,0,0,0); if(rr!=-39) ex(200-rr); } /* ENOTEMPTY diag: 200-rr */
  /* rename whiteouted source -> ENOENT */
  if(sc6(35,-100,(long)"/etc/wsrc",0,0,0,0)!=0) ex(25);
