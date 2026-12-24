@@ -13,26 +13,32 @@
 #define FP_OV_THREAD_SLOTS 128
 struct fp_ov_thread_slot {
     volatile uint64_t key;
-    volatile uint64_t gen;
     volatile uint64_t stamp;
     volatile int mode;
     FpScratch *scratch;   /* slot bound by fp_scratch_acquire (trap.c) */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
 static volatile int g_ov_mode_fallback;
-/* Slots are generation-tagged: after fork only the calling thread survives,
- * so the child bumps the generation and every inherited slot (including
- * dead threads' keys, which otherwise leak permanently) becomes freely
- * claimable.  When all slots are live in the current generation, the
- * least-recently-used slot is evicted; a live owner re-registers (and
- * re-stamps) on its next access, and the just-stamped caller is never the
- * LRU victim, so an in-flight set_write/translate pair cannot lose its
- * slot between the two calls in practice. */
-static volatile uint64_t g_ov_gen = 1;
+/* Key-only slots, no generation tag: a slot is claimed exclusively by
+ * CAS 0 -> key in the probe loop, so two threads can never both win the
+ * same slot (the old stale-generation steal let a second thread CAS a
+ * just-claimed slot away).  After fork the child is single-threaded and
+ * memsets the whole table, so inherited/dead keys never leak.  Only when
+ * every slot is occupied does the LRU entry get evicted by CAS; a live
+ * owner re-registers on next access. */
 static volatile uint64_t g_ov_seq;
 
 void fp_overlay_after_fork(void) {
-    (void)__atomic_add_fetch(&g_ov_gen, 1ULL, __ATOMIC_ACQ_REL);
+    fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
+}
+
+static volatile int *ov_claim_slot(size_t idx) {
+    __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
+    g_ov_threads[idx].scratch = NULL;
+    __atomic_store_n(&g_ov_threads[idx].stamp,
+                     __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                     __ATOMIC_RELAXED);
+    return &g_ov_threads[idx].mode;
 }
 
 static volatile int *ov_mode_slot(void) {
@@ -40,7 +46,6 @@ static volatile int *ov_mode_slot(void) {
     __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
-    uint64_t gen = __atomic_load_n(&g_ov_gen, __ATOMIC_ACQUIRE);
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
     for (int attempt = 0; attempt < 4; attempt++) {
         size_t lru_idx = 0;
@@ -48,54 +53,29 @@ static volatile int *ov_mode_slot(void) {
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
             size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
             uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
-            uint64_t sgen = __atomic_load_n(&g_ov_threads[idx].gen, __ATOMIC_RELAXED);
             if (cur == key) {
-                uint64_t sg = __atomic_load_n(&g_ov_threads[idx].gen,
-                                              __ATOMIC_ACQUIRE);
-                /* Re-check key after gen: a concurrent claim/Eviction may
-                 * have republished this slot between the two loads. */
-                if (sg == gen &&
-                    __atomic_load_n(&g_ov_threads[idx].key,
-                                    __ATOMIC_RELAXED) == key) {
-                    __atomic_store_n(&g_ov_threads[idx].stamp,
-                                     __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                                     __ATOMIC_RELAXED);
-                    return &g_ov_threads[idx].mode;
-                }
+                __atomic_store_n(&g_ov_threads[idx].stamp,
+                                 __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
+                return &g_ov_threads[idx].mode;
             }
-            if (!cur || sgen != gen) {
+            if (!cur) {
                 uint64_t want = key;
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
-                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                    /* gen published last (RELEASE): finders that see the
-                     * current gen know mode/scratch/stamp are initialized. */
-                    __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
-                    g_ov_threads[idx].scratch = NULL;
-                    __atomic_store_n(&g_ov_threads[idx].stamp,
-                                     __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                                     __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_ov_threads[idx].gen, gen, __ATOMIC_RELEASE);
-                    return &g_ov_threads[idx].mode;
-                }
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    return ov_claim_slot(idx);
                 continue;
             }
             uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
             if (st < lru_stamp) { lru_stamp = st; lru_idx = idx; lru_key = cur; }
         }
-        /* Table full of live slots: evict the LRU entry and retry. */
+        /* Table full: evict the LRU entry and retry. */
         uint64_t want = key;
         uint64_t cur = lru_key;
         if (lru_key &&
             __atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&g_ov_threads[lru_idx].mode, 0, __ATOMIC_RELAXED);
-            g_ov_threads[lru_idx].scratch = NULL;
-            __atomic_store_n(&g_ov_threads[lru_idx].stamp,
-                             __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                             __ATOMIC_RELAXED);
-            __atomic_store_n(&g_ov_threads[lru_idx].gen, gen, __ATOMIC_RELEASE);
-            return &g_ov_threads[lru_idx].mode;
-        }
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return ov_claim_slot(lru_idx);
     }
     return &g_ov_mode_fallback;
 }
@@ -122,14 +102,11 @@ static struct fp_ov_thread_slot *ov_find_my_slot(void) {
     __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
-    uint64_t gen = __atomic_load_n(&g_ov_gen, __ATOMIC_ACQUIRE);
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
     /* Same hash probe order ov_mode_slot claims in: typically 1 probe. */
     for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
         size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
-        if (__atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED) == key &&
-            __atomic_load_n(&g_ov_threads[idx].gen, __ATOMIC_ACQUIRE) == gen &&
-            __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED) == key)
+        if (__atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED) == key)
             return &g_ov_threads[idx];
     }
     return NULL;
@@ -192,7 +169,8 @@ static int ov_enc_component(char *out, size_t cap, size_t *len,
     return 1;
 }
 
-static int ov_whiteout_path(const char *guest, char *out, size_t cap) {
+static int ov_marker_path(const char *guest, char *out, size_t cap,
+                          const char *suffix) {
     if (!guest || guest[0] != '/' || guest[1] == '\0') return 0;
     size_t ul = fp_strlen(g_cfg->rootfs);
     if (ul + 7 + 1 > cap) return 0;
@@ -213,10 +191,10 @@ static int ov_whiteout_path(const char *guest, char *out, size_t cap) {
         out[len++] = '/';
         if (!ov_enc_component(out, cap, &len, p, n)) return 0;
         if (last) {
-            if (len + 3 >= cap) return 0;
-            out[len++] = '.';
-            out[len++] = 'w';
-            out[len++] = 'h';
+            size_t sl = fp_strlen(suffix);
+            if (len + sl >= cap) return 0;
+            fp_memcpy(out + len, suffix, sl);
+            len += sl;
         }
         p = e;
     }
@@ -224,17 +202,29 @@ static int ov_whiteout_path(const char *guest, char *out, size_t cap) {
     return len > ul + 7;
 }
 
-static int ov_marker_exists(const char *guest) {
+static int ov_marker_is_file(const char *guest, const char *suffix) {
     char p[FP_PATH_MAX];
     struct fp_stat st;
-    if (!ov_whiteout_path(guest, p, sizeof(p))) return 0;
+    if (!ov_marker_path(guest, p, sizeof(p), suffix)) return 0;
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
                FP_AT_SYMLINK_NOFOLLOW) != 0)
         return 0;
     return (st.st_mode & 0170000U) == 0100000U;
 }
 
-static int ov_has_whiteout_ancestor(const char *guest) {
+static int ov_marker_exists(const char *guest) {
+    return ov_marker_is_file(guest, ".wh");
+}
+
+/* Opaque marker: guest dir was removed, then recreated.  Its lower
+ * children must stay deleted (overlayfs opaque-dir semantics), unlike
+ * a plain recreated dir where the whiteout was simply cleared. */
+static int ov_is_opaque(const char *guest) {
+    return ov_marker_is_file(guest, ".opaque");
+}
+
+
+static int ov_has_ancestor_marker(const char *guest, int opaque) {
     char prefix[FP_PATH_MAX];
     size_t pl = 1;
     prefix[0] = '/';
@@ -256,14 +246,25 @@ static int ov_has_whiteout_ancestor(const char *guest) {
         fp_memcpy(prefix + pl, p, n);
         pl += n;
         prefix[pl] = '\0';
-        if (!last && ov_marker_exists(prefix)) return 1;
+        if (!last && (opaque ? ov_is_opaque(prefix)
+                              : ov_marker_exists(prefix)))
+            return 1;
         p = q;
     }
     return 0;
 }
 
+static int ov_has_whiteout_ancestor(const char *guest) {
+    return ov_has_ancestor_marker(guest, 0);
+}
+
+static int ov_has_opaque_ancestor(const char *guest) {
+    return ov_has_ancestor_marker(guest, 1);
+}
+
 static int ov_is_whiteout(const char *guest) {
-    return ov_has_whiteout_ancestor(guest) || ov_marker_exists(guest);
+    return ov_has_whiteout_ancestor(guest) || ov_has_opaque_ancestor(guest) ||
+           ov_marker_exists(guest);
 }
 
 
@@ -296,7 +297,7 @@ int fp_overlay_whiteout(const char *guest) {
         return -FP_ENAMETOOLONG;
     if (!ov_stat(lo, &lst, 0)) return 0;
     char p[FP_PATH_MAX];
-    if (!ov_whiteout_path(guest, p, sizeof(p))) return -FP_ENAMETOOLONG;
+    if (!ov_marker_path(guest, p, sizeof(p), ".wh")) return -FP_ENAMETOOLONG;
     char whroot[FP_PATH_MAX];
     size_t ul = fp_strlen(g_cfg->rootfs);
     if (ul + 8 >= sizeof(whroot)) return -FP_ENAMETOOLONG;
@@ -321,7 +322,7 @@ int fp_overlay_whiteout(const char *guest) {
 
 static int ov_remove_whiteout(const char *guest) {
     char p[FP_PATH_MAX];
-    if (!ov_whiteout_path(guest, p, sizeof(p))) return 0;
+    if (!ov_marker_path(guest, p, sizeof(p), ".wh")) return 0;
     long r = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
     return (r == 0 || r == -FP_ENOENT) ? 0 : (int)r;
 }
@@ -331,9 +332,57 @@ int fp_overlay_clear_whiteout(const char *guest) {
     return ov_remove_whiteout(guest);
 }
 
+int fp_overlay_mark_opaque(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
+        fp_strcmp(guest, "/") == 0)
+        return 0;
+    char p[FP_PATH_MAX];
+    if (!ov_marker_path(guest, p, sizeof(p), ".opaque"))
+        return -FP_ENAMETOOLONG;
+    char whroot[FP_PATH_MAX];
+    size_t ul = fp_strlen(g_cfg->rootfs);
+    if (ul + 8 >= sizeof(whroot)) return -FP_ENAMETOOLONG;
+    fp_memcpy(whroot, g_cfg->rootfs, ul);
+    fp_strcpy(whroot + ul, "/.fp-wh");
+    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)whroot, 0700);
+    if (r < 0 && r != -FP_EEXIST) return (int)r;
+    size_t base = ul + 7;  /* end of "/.fp-wh" */
+    for (size_t i = base; p[i]; i++) {
+        if (p[i] == '/' && i > base) {
+            p[i] = '\0';
+            r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)p, 0700);
+            p[i] = '/';
+            if (r < 0 && r != -FP_EEXIST) return (int)r;
+        }
+    }
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)p,
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
+    if (fd >= 0) { fp_sc1(FP_NR_close, fd); return 0; }
+    return fd == -FP_EEXIST ? 0 : (int)fd;
+}
+
+int fp_overlay_clear_opaque(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
+    char p[FP_PATH_MAX];
+    if (!ov_marker_path(guest, p, sizeof(p), ".opaque")) return 0;
+    long r = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
+    return (r == 0 || r == -FP_ENOENT) ? 0 : (int)r;
+}
+
 int fp_overlay_gone(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
-    return ov_is_whiteout(guest);
+    if (ov_has_opaque_ancestor(guest)) return 1;
+    if (!ov_marker_exists(guest))
+        return ov_has_whiteout_ancestor(guest) ? 1 : 0;
+    /* Stale marker vs an existing upper object (e.g. /a renamed over /b
+     * whose child /b/f was whiteouted earlier: the marker for /b/f
+     * survives in the destination's parent but the moved upper file
+     * must win). */
+    char up[FP_PATH_MAX];
+    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest)) return 1;
+    struct fp_stat st;
+    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
+                  FP_AT_SYMLINK_NOFOLLOW) != 0;
 }
 
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
@@ -538,21 +587,37 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 if (cu < 0) { fp_sc1(FP_NR_close, cl); return (int)cu; }
                 /* A pre-existing upper dir keeps its guest-set mode.  If
                  * it is read-only (0500), temporarily add owner-write so
-                 * children can be created, then restore the mode.  A
-                 * freshly created dir instead receives the lower mode. */
+                 * children can be created, then restore the mode (only
+                 * when actually changed).  A freshly created dir instead
+                 * receives the lower mode.  An opaque pre-existing dir
+                 * keeps its lower children deleted: skip the recursion. */
                 uint32_t save_mode = 0;
-                if (uex) {
-                    save_mode = ust.st_mode & 07777;
-                    if (!(save_mode & 0200))
-                        (void)fp_sc2(FP_NR_fchmod, cu, (long)(save_mode | 0200));
+                int restore_mode = 0;
+                if (uex && ov_is_opaque(guest)) {
+                    fp_sc1(FP_NR_close, cu);
+                    fp_sc1(FP_NR_close, cl);
+                    r = 0;
+                } else {
+                    if (uex) {
+                        save_mode = ust.st_mode & 07777;
+                        if (!(save_mode & 0200)) {
+                            (void)fp_sc2(FP_NR_fchmod, cu,
+                                         (long)(save_mode | 0200));
+                            restore_mode = 1;
+                        }
+                    }
+                    r = ov_copy_tree_at((int)cl, (int)cu, depth + 1,
+                                        guest, glen, s);
+                    if (restore_mode)
+                        (void)fp_sc2(FP_NR_fchmod, cu, (long)save_mode);
+                    else if (!uex && r == 0) {
+                        (void)fp_sc2(FP_NR_fchmod, cu,
+                                     (long)(cst.st_mode & 07777));
+                        (void)fp_overlay_clear_opaque(guest);
+                    }
+                    fp_sc1(FP_NR_close, cu);
+                    fp_sc1(FP_NR_close, cl);
                 }
-                r = ov_copy_tree_at((int)cl, (int)cu, depth + 1, guest, glen, s);
-                if (uex)
-                    (void)fp_sc2(FP_NR_fchmod, cu, (long)save_mode);
-                else if (r == 0)
-                    (void)fp_sc2(FP_NR_fchmod, cu, (long)(cst.st_mode & 07777));
-                fp_sc1(FP_NR_close, cu);
-                fp_sc1(FP_NR_close, cl);
                 if (r < 0) return r;
             } else if (type == 0100000U) {
                 r = ov_copy_file_at(lfd, ufd, nm, &cst, s);
@@ -593,6 +658,17 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
     if (fp_memcmp(lower, g_cfg->overlay_lower, ll) == 0 && lower[ll] == '/') {
         fp_strcpy(guest, lower + ll);
         glen = fp_strlen(guest);
+    }
+    if (guest[0]) {
+        if (existed && ov_is_opaque(guest)) {
+            /* Recreated opaque dir: lower children stay deleted in the
+             * merged view, so there is nothing to copy up. */
+            fp_sc1(FP_NR_close, ufd);
+            fp_sc1(FP_NR_close, lfd);
+            return 0;
+        }
+        if (!existed)
+            (void)fp_overlay_clear_opaque(guest);
     }
     /* A pre-existing upper tree root keeps its guest-set mode; if it is
      * read-only, add owner-write for the copy and restore afterwards.
@@ -759,10 +835,15 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (ov_has_whiteout_ancestor(guest))
+    /* An existing upper object wins over a stale whiteout marker (e.g.
+     * /a renamed over /b leaves .fp-wh/b/f.wh behind while upper/b/f
+     * is the moved file): markers only hide lower-only objects. */
+    if (!ue && (ov_has_whiteout_ancestor(guest) ||
+                ov_has_opaque_ancestor(guest)))
         return -FP_ENOENT;
+    int le = ov_stat(lo, &sl, 0);
     int had_wh = 0;
-    if (ov_marker_exists(guest)) {
+    if (!ue && ov_marker_exists(guest)) {
         /* Never drop a whiteout during translation: a later failing syscall
          * would resurrect the lower object.  Creation modes keep the marker
          * until the creating syscall succeeds (handlers clear it then). */
@@ -771,7 +852,6 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
             return -FP_ENOENT;
         had_wh = 1;
     }
-    int le = ov_stat(lo, &sl, 0);
     int r;
     if (mode == 7) {  /* rmdir: lower children are part of the merged view */
         if (le && !((sl.st_mode & 0170000U) == 0040000U)) {

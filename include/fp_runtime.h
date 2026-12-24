@@ -23,8 +23,6 @@ typedef struct {
      * dispatch path, not just FP_ALTSTACK_FRAME_MIN.  Deep overlay copy
      * recursion keeps its large buffers in the ov_* fields, not here. */
     __attribute__((aligned(16))) char stack_pad[128 * 1024];
-    uint32_t pad;
-    uint64_t pad2;
     char host1[FP_PATH_MAX];
     char guest1[FP_PATH_MAX];
     char host2[FP_PATH_MAX];
@@ -151,7 +149,6 @@ int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
-void fp_guest_range_reset_after_fork(void);
 int fp_guest_range_ok(const void *ptr, size_t len, int want_write);
 int fp_in_vfork_child(void);
 /* --- Syscall policy (nr_policy.c) ---------------------------------------
@@ -217,6 +214,8 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s);
 int fp_overlay_hidden(const char *dir_guest, const char *name);
 int fp_overlay_clear_whiteout(const char *guest);
 int fp_overlay_gone(const char *guest);
+int fp_overlay_mark_opaque(const char *guest);
+int fp_overlay_clear_opaque(const char *guest);
 int fp_overlay_delete_lower(const char *guest, int flags);
 void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);

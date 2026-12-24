@@ -92,9 +92,14 @@ FpScratch *fp_scratch_acquire(void) {
     for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
         if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U,
                                 __ATOMIC_ACQUIRE) == 0) {
+            /* Slot is exclusively ours (in_use just flipped), so no
+             * exchange on mapped is needed: load it, mprotect, and only
+             * then publish mapped=1.  Publishing first would strand
+             * mapped=1 on a PROT_NONE slot if mprotect failed, or if a
+             * concurrent fork copied the flag into a child whose page
+             * was not yet mprotect'd. */
             if (g_scratch_guarded &&
-                !__atomic_exchange_n(&g_scratch_state[i].mapped, 1U,
-                                     __ATOMIC_ACQUIRE)) {
+                !__atomic_load_n(&g_scratch_state[i].mapped, __ATOMIC_RELAXED)) {
                 FpScratch *slot = scratch_slot(i);
                 if (fp_sc3(FP_NR_mprotect, (long)slot,
                            (long)g_scratch_slotbytes,
@@ -103,6 +108,8 @@ FpScratch *fp_scratch_acquire(void) {
                                      __ATOMIC_RELEASE);
                     continue;
                 }
+                __atomic_store_n(&g_scratch_state[i].mapped, 1U,
+                                 __ATOMIC_RELEASE);
             }
             FpScratch *slot = scratch_slot(i);
             fp_overlay_bind_scratch(slot);
@@ -850,6 +857,11 @@ static int is_clean_single_component(const char *s) {
 }
 
 static int dirfd_is_safe_guest(const char *guest_dir) {
+    if (!g_cfg) return 0;
+    /* Under --overlay a pinned guest dirfd would bypass the merged view
+     * in fstatat/statx fast paths (lower-only files invisible through an
+     * upper dirfd, whiteouts visible through a lower dirfd). */
+    if (g_cfg->overlay_lower[0]) return 0;
     if (!guest_dir || guest_dir[0] != '/') return 0;
     if (fp_strcmp(guest_dir, "/") == 0) return 0;
     if (fp_strncmp(guest_dir, "/proc", 5) == 0 && (guest_dir[5] == '\0' || guest_dir[5] == '/'))
@@ -1976,60 +1988,46 @@ static long fchmod_fd_fallback(int fd, long mode, int flags) {
  * permission (contiguously — a PROT_NONE/unmapped hole in the middle is a
  * failure, not just bad endpoints), 0 when not fully covered, -1 when
  * unavailable (memfd fallback). */
-static char g_range_chunk[4096];
-static char g_range_line[256];
-static volatile uint32_t g_range_busy;
-
-/* A fork from another thread strands busy=1 forever in the child (only
- * the forking thread survives); fp_locks_reset_after_fork clears it. */
-void fp_guest_range_reset_after_fork(void) {
-    __atomic_store_n(&g_range_busy, 0U, __ATOMIC_RELEASE);
-}
-
+/* Stack-local buffers: this leaf runs on the 128 KiB handler stack, so
+ * per-call chunk/line arrays make the function fully reentrant — no
+ * global busy flag for a signal-interrupted holder to strand (which
+ * forced nested copies onto the memfd path), and no fork reset.  Only
+ * the address-range + permission prefix of each maps line (<40 bytes)
+ * is parsed, so a 128-byte line buffer suffices regardless of path
+ * length. */
 int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
     if (len == 0) return 1;
     uintptr_t p0 = (uintptr_t)ptr;
     uintptr_t p1 = p0 + (uintptr_t)len;
     if (p1 < p0) return 0;
-    /* Serialize on the shared chunk/line buffers, but spin briefly
-     * first: contending threads are the common case and falling back
-     * to memfd_create under a kill-on-deny guest filter is fatal,
-     * whereas the holder only needs microseconds. */
-    int got = 0;
-    for (int spin = 0; spin < 8192; spin++) {
-        if (!__atomic_exchange_n(&g_range_busy, 1U, __ATOMIC_ACQUIRE)) {
-            got = 1;
-            break;
-        }
-        __asm__ __volatile__("yield" ::: "memory");
-    }
-    if (!got) return -1;
+    char chunk[1024];
+    char line[128];
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
     while (fd == -FP_EINTR)
         fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) { __atomic_store_n(&g_range_busy, 0U, __ATOMIC_RELEASE); return -1; }
+    if (fd < 0) return -1;
     char want = want_write ? 'w' : 'r';
     int wi = want_write ? 1 : 0;
     uintptr_t next = p0;   /* coverage frontier: [p0, next) validated */
     int stop = 0;          /* covered, gap, or past-range: terminal */
     size_t llen = 0;
     while (!stop) {
-        long n = fp_sc3(FP_NR_read, fd, (long)g_range_chunk, sizeof(g_range_chunk));
+        long n = fp_sc3(FP_NR_read, fd, (long)chunk, (long)sizeof(chunk));
         if (n == -FP_EINTR) continue;
         if (n <= 0) break;
         for (long k = 0; k < n && !stop; k++) {
-            char c = g_range_chunk[k];
+            char c = chunk[k];
             if (c != '\n') {
-                if (llen < sizeof(g_range_line)) g_range_line[llen++] = c;
+                if (llen < sizeof(line)) line[llen++] = c;
                 continue;
             }
             size_t i = 0;
             uintptr_t s = 0, e = 0;
             int bad = 0;
             while (i < llen) {
-                char ch = g_range_line[i++];
+                char ch = line[i++];
                 if (ch >= '0' && ch <= '9') s = (s << 4) | (uintptr_t)(ch - '0');
                 else if (ch >= 'a' && ch <= 'f') s = (s << 4) | (uintptr_t)(ch - 'a' + 10);
                 else if (ch >= 'A' && ch <= 'F') s = (s << 4) | (uintptr_t)(ch - 'a' + 10);
@@ -2038,14 +2036,14 @@ int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
             }
             if (!bad) {
                 while (i < llen) {
-                    char ch = g_range_line[i++];
+                    char ch = line[i++];
                     if (ch >= '0' && ch <= '9') e = (e << 4) | (uintptr_t)(ch - '0');
                     else if (ch >= 'a' && ch <= 'f') e = (e << 4) | (uintptr_t)(ch - 'a' + 10);
                     else if (ch >= 'A' && ch <= 'F') e = (e << 4) | (uintptr_t)(ch - 'a' + 10);
                     else break;
                 }
-                while (i < llen && g_range_line[i] == ' ') i++;
-                if (i + wi < llen && g_range_line[i + wi] == want && e > s) {
+                while (i < llen && line[i] == ' ') i++;
+                if (i + wi < llen && line[i + wi] == want && e > s) {
                     if (s <= next) {
                         if (e > next) next = e < p1 ? e : p1;
                         if (next >= p1) stop = 1;
@@ -2060,7 +2058,6 @@ int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
         }
     }
     (void)fp_sc1(FP_NR_close, fd);
-    __atomic_store_n(&g_range_busy, 0U, __ATOMIC_RELEASE);
     return next >= p1 ? 1 : 0;
 }
 
@@ -4095,8 +4092,19 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (rc < 0) { res = rc; break; }
         long ro = ro_deny(s->guest1);
         if (ro) { res = ro; break; }
+        /* Capture the pre-mkdir whiteout state: after a successful mkdir
+         * the new upper dir exists, so gone() (upper wins) can no longer
+         * report it.  A recreated dir over a whiteout is opaque: its
+         * former lower children must stay deleted. */
+        int had_wh = g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1);
         res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
-        if (res == 0) { fp_dircache_invalidate(); if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1); }
+        if (res == 0) {
+            fp_dircache_invalidate();
+            if (g_cfg->overlay_lower[0]) {
+                (void)fp_overlay_clear_whiteout(s->guest1);
+                if (had_wh) (void)fp_overlay_mark_opaque(s->guest1);
+            }
+        }
         break;
     }
 
@@ -4328,6 +4336,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             fp_dircache_invalidate();
             if (g_cfg->overlay_lower[0]) {
                 (void)fp_overlay_clear_whiteout(s->guest2);
+                /* The destination's previous incarnation is gone: a
+                 * stale opaque marker would hide the moved-in lower
+                 * children.  EXCHANGE also installs the old destination
+                 * at the source path, so clear there too. */
+                (void)fp_overlay_clear_opaque(s->guest2);
+                if (rflags & 2U) (void)fp_overlay_clear_opaque(s->guest1);
                 /* EXCHANGE leaves a real object at the source path (the
                  * destination's old one); whiteouting it would hide the
                  * swapped-in file.  Plain rename must whiteout the source. */
@@ -4926,7 +4940,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     long pr = fp_sc5(FP_NR_ppoll, (long)&pfd, 1, (long)&rem, 0, 0);
                     if (pr == 0) { res = (long)i; done = 1; break; }
                     if (pr < 0) {
-                        if (pr == -FP_EINTR) continue;
+                        /* recvmmsg with a timeout is not restarted by signals (signal(7)): report -EINTR (or partial count) instead of swallowing it and sleeping to the deadline. */
                         res = i ? (long)i : pr;
                         done = 1;
                         break;

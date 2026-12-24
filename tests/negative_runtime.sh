@@ -200,6 +200,11 @@ printf 'F\n' > "$LOWER/fonly"
 mkdir -p "$LOWER/mode1" "$UPPER/mode1"
 printf 'F\n' > "$LOWER/mode1/f"
 printf 'G\n' > "$UPPER/mode1/g"
+mkdir -p "$LOWER/od" "$LOWER/ra" "$LOWER/rb"
+printf 'A\n' > "$LOWER/od/a"
+printf 'B\n' > "$LOWER/od/b"
+printf 'NEW\n' > "$LOWER/ra/f"
+printf 'OLD\n' > "$LOWER/rb/f"
 chmod 0500 "$UPPER/mode1"
 _deep="$LOWER/deep"; for _i in $(seq 1 20); do _deep="$_deep/d$_i"; done
 mkdir -p "$_deep"
@@ -275,6 +280,19 @@ void _start(void){
  if(sc6(38,-100,(long)"/mode1",-100,(long)"/mode2",0,0)!=0) ex(47);
  if(rd1("/mode2/f")!='F') ex(48);
  if(rd1("/mode2/g")!='G') ex(49);
+ /* rename a dir away + mkdir the same path: the recreated dir is
+  * opaque, its former lower children must not resurrect (no per-child
+  * whiteouts exist in this sequence to mask a missing opaque marker) */
+ if(sc6(38,-100,(long)"/od",-100,(long)"/odx",0,0)!=0) ex(50);
+ if(rd1("/odx/a")!='A') ex(51);
+ if(sc6(34,-100,(long)"/od",0755,0,0,0)!=0) ex(52);
+ if(rd1("/od/a")>=0) ex(53);
+ if(rd1("/od/b")>=0) ex(54);
+ /* rename over a dir whose child was whiteouted: the moved upper
+  * child wins over the stale destination whiteout marker */
+ if(sc6(35,-100,(long)"/rb/f",0,0,0,0)!=0) ex(56);
+ if(sc6(38,-100,(long)"/ra",-100,(long)"/rb",0,0)!=0) ex(57);
+ if(rd1("/rb/f")!='N') ex(58);
  ex(0);
 }
 EOF
@@ -285,6 +303,7 @@ expect_rc "overlay link/rename copy-up" 0 \
 [ "$(stat -c %a "$UPPER/mode2" 2>/dev/null)" = "500" ] ||
     fail "upper dir mode overwritten by lower mode on merge rename (mode2)"
 chmod 0755 "$UPPER/mode2" 2>/dev/null || true
+chmod 0755 "$UPPER/mode1" 2>/dev/null || true
 [ "$(hash_of "$LOWER/etc/lsrc")" = "$LSRC_HASH_BEFORE" ] ||
     fail "link/rename mutated lower lsrc"
 [ "$(hash_of "$LOWER/tree/a")" = "$TREEA_HASH_BEFORE" ] ||
@@ -1169,6 +1188,33 @@ build_probe neg_range "$TD/neg_range.c"
 cp "$TD/neg_range" "$ROOT/neg_range"
 expect_rc "guest range hole EFAULT under seccomp" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_range
+
+# ---------------------------------------------------------------- neg_dirfd
+# dirfd-relative fstatat/statx under --overlay must see the merged view:
+# lower-only files through an upper dirfd, and whiteouted files as gone
+# through a lower dirfd.  (The g_dirfd_safe fast path must stay off
+# under overlay; with it on, the first stat returns -ENOENT.)
+mkdir -p "$LOWER/dd" "$UPPER/dd"
+printf 'F\n' > "$LOWER/dd/f"
+printf 'G\n' > "$LOWER/dd/g"
+cat > "$TD/neg_dirfd.c" <<EOF
+$PRELUDE
+void _start(void){
+ unsigned char st[256];
+ long fd=sc6(56,-100,(long)"/dd",0x10000,0,0,0);  /* openat O_DIRECTORY */
+ if(fd<0) ex(70);
+ if(sc6(79,fd,(long)"f",(long)st,0,0,0)!=0) ex(71);        /* fstatat lower-only */
+ if(sc6(291,fd,(long)"f",0,0x7ff,(long)st,0)!=0) ex(72);   /* statx lower-only */
+ if(sc6(35,-100,(long)"/dd/g",0,0,0,0)!=0) ex(73);         /* unlink -> whiteout */
+ if(sc6(79,fd,(long)"g",(long)st,0,0,0)!=-2) ex(74);       /* must stay gone */
+ if(sc6(291,fd,(long)"g",0,0x7ff,(long)st,0)!=-2) ex(75);
+ ex(0);
+}
+EOF
+build_probe neg_dirfd "$TD/neg_dirfd.c"
+cp "$TD/neg_dirfd" "$LOWER/neg_dirfd"
+expect_rc "dirfd-relative stat merged view under overlay" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_dirfd
 
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF

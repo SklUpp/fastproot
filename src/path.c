@@ -127,7 +127,6 @@ void fp_dircache_invalidate(void) {
 }
 
 void fp_locks_reset_after_fork(void) {
-    fp_guest_range_reset_after_fork();
     for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
         /* Pins held by other threads die with the parent: a stale refs > 0 would
          * make the slot permanently un-evictable in the child. */

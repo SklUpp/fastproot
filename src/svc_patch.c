@@ -108,10 +108,8 @@ static void svc_cache_evict(void) {
             if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
                 fp_strncmp(nm, ".fp-svc-stats", 13) != 0 &&
                 nent < sizeof(ents) / sizeof(ents[0])) {
-                char full[FP_PATH_MAX];
-                fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir, nm);
                 struct fp_stat st;
-                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
+                if (fp_sc4(FP_NR_newfstatat, dfd, (long)nm,
                            (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
                     ents[nent].mtime = st.fp_st_mtime;
                     fp_snprintf(ents[nent].name, sizeof(ents[nent].name), "%s", nm);
@@ -123,7 +121,6 @@ static void svc_cache_evict(void) {
     }
     svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES, 1);
     fp_sc1(FP_NR_close, dfd);
-    svc_stats_write();
 }
 
 
@@ -169,11 +166,8 @@ static void svc_stats_evict(void) {
     }
     size_t kept = 0;
     for (size_t i = 0; i < nstats; i++) {
-        char full[FP_PATH_MAX];
-        fp_snprintf(full, sizeof(full), "%s/%s", g_cfg->tmp_dir,
-                    sents[i].name);
         struct fp_stat st;
-        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)full,
+        if (fp_sc4(FP_NR_newfstatat, dfd, (long)sents[i].name,
                    (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
             if (kept != i) {
                 fp_memcpy(sents[kept].name, sents[i].name,
