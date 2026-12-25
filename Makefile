@@ -43,9 +43,9 @@ bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h include/fp_n
 	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) $(LAUNCHER_LDFLAGS) src/fastproot.c) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
-bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/overlay.c src/trap.c src/nr_policy.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h include/fp_nr_table.h include/fp_limits.h include/fp_diag.h | bin
+bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/overlay.c src/trap.c src/scratch.c src/vdir.c src/sock_unix.c src/fake_proc.c src/ro_bind.c src/cred.c src/nr_policy.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h include/fp_nr_table.h include/fp_limits.h include/fp_diag.h include/fp_trap_internal.h | bin
 	$(CC) $(LOADER_CFLAGS) $(LOADER_LDFLAGS) \
-		src/loader_entry.S src/loader.c src/path.c src/overlay.c src/trap.c src/nr_policy.c src/svc_patch.c src/features.c -o $@
+		src/loader_entry.S src/loader.c src/path.c src/overlay.c src/trap.c src/scratch.c src/vdir.c src/sock_unix.c src/fake_proc.c src/ro_bind.c src/cred.c src/nr_policy.c src/svc_patch.c src/features.c -o $@
 
 bin/libfp_preload.so: src/preload.c include/fp_config.h include/fp_sys.h include/fp_nr_table.h include/fp_limits.h include/fp_diag.h | bin
 	$(CC) $(PRELOAD_CFLAGS) $(PRELOAD_LDFLAGS) src/preload.c -o $@

@@ -302,9 +302,16 @@ this table before merge.
 - `include/fp_limits.h`: `FP_EXEC_BLOCK_MAX < FP_ALTSTACK_FRAME_MIN`,
   `FP_SHEBANG_POOL_MAX >= FP_EXEC_BLOCK_MAX`.
 - `src/features.c`: feature table count equals `FP_FEAT_COUNT`.
-- `src/trap.c`: vfork header fits `FpScratch.guest2`; `g_dirfd_safe` snapshot
-  fits `scratch`; `stack_pad >= FP_ALTSTACK_FRAME_MIN` and is trailing;
-  `FP_SCRATCH_SLOTS > 2`.
+- `src/trap.c`: vfork header fits `FpScratch.guest2`; `stack_pad >=
+  FP_ALTSTACK_FRAME_MIN` and is trailing; `FP_SCRATCH_SLOTS > 2`.
+- `src/vdir.c`: `g_dirfd_safe` snapshot fits `scratch`.
+- Module split (Wave 4, behavior-preserving): `src/scratch.c` owns the slot
+  pool + tid locks; `src/vdir.c` owns `(dev,ino)` dirfd slots and
+  `g_dirfd_safe`/`g_vdir_probed`; `src/sock_unix.c` owns abstract-namespace
+  aliasing; `src/fake_proc.c` owns `/proc` synthesis, gated by
+  `proc_resolves_to_host`; `src/ro_bind.c` owns the `:ro` `(dev,ino)`
+  registry; `src/cred.c` owns fake-id setters. Cross-file declarations:
+  `include/fp_trap_internal.h`.
 - `src/svc_patch.c`: cache header layout size.
 - No `FP_STRICT` runtime assertions are implemented; behavioral suites are
   listed in [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).

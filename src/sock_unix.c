@@ -1,0 +1,527 @@
+/* sock_unix -- split from trap.c (Wave 4, behavior-preserving).
+ * Unix socket address translation, abstract-namespace aliasing, fd passing.
+ * Cross-file declarations live in fp_trap_internal.h. */
+#include "fp_runtime.h"
+#include "fp_limits.h"
+#include "fp_diag.h"
+#include "fp_nr_table.h"
+#include "fp_trap_internal.h"
+
+static const char unix_hex[] = "0123456789abcdef";
+
+static int unix_alias_prefix(char *out, size_t out_sz) {
+    if (!g_cfg->unix_dir[0]) return -FP_ENOENT;
+    int n = fp_snprintf(out, out_sz, "%s/.fp-ux-", g_cfg->unix_dir);
+    if (n < 0 || (size_t)n >= out_sz) return -FP_ENAMETOOLONG;
+    return n;
+}
+
+static uint64_t unix_parent_hash(const char *parent) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *q = parent; *q; q++) {
+        h ^= (unsigned char)*q;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Ensure unix_dir/.fp-ux-<hash> is a symlink to parent; put its path in s->scratch. */
+static int unix_parent_alias(const char *parent, FpScratch *s) {
+    int pn = unix_alias_prefix(s->scratch, FP_PATH_MAX);
+    if (pn < 0) return pn;
+    if ((size_t)pn + 16 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    uint64_t h = unix_parent_hash(parent);
+    for (int i = 0; i < 16; i++)
+        s->scratch[pn + i] = unix_hex[(h >> (60 - 4 * i)) & 15ULL];
+    s->scratch[pn + 16] = '\0';
+    struct fp_stat st;
+    long lr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                     (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+    if (lr == 0) {
+        if (!FP_S_ISLNK(st.st_mode)) return -FP_EEXIST;
+        long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->scratch,
+                         (long)s->scratch2, FP_PATH_MAX - 1);
+        if (rl < 0) return (int)rl;
+        if ((size_t)rl != fp_strlen(parent) ||
+            fp_memcmp(s->scratch2, parent, (size_t)rl) != 0)
+            return -FP_EEXIST;
+        return 0;
+    }
+    if (lr != -FP_ENOENT) return (int)lr;
+    long sr = fp_sc3(FP_NR_symlinkat, (long)parent, FP_AT_FDCWD, (long)s->scratch);
+    if (sr == 0) return 0;
+    if (sr != -FP_EEXIST) return (int)sr;
+    /* Another process won the symlink/create race: recheck its target. */
+    lr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+    if (lr != 0 || !FP_S_ISLNK(st.st_mode)) return -FP_EEXIST;
+    long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->scratch,
+                     (long)s->scratch2, FP_PATH_MAX - 1);
+    if (rl < 0) return (int)rl;
+    return ((size_t)rl == fp_strlen(parent) &&
+            fp_memcmp(s->scratch2, parent, (size_t)rl) == 0) ? 0 : -FP_EEXIST;
+}
+
+/* Map a bound alias path back to the long host path; returns 0 on success. */
+static int unix_alias_to_host(const char *path, FpScratch *s) {
+    int pn = unix_alias_prefix(s->scratch, FP_PATH_MAX);
+    if (pn < 0) return -1;
+    if (fp_strncmp(path, s->scratch, (size_t)pn) != 0) return -1;
+    const char *q = path + pn;
+    const char *slash = q;
+    while (*slash && *slash != '/') slash++;
+    if (*slash != '/' || (size_t)(slash - q) != 16) return -1;
+    for (int i = 0; i < 16; i++) {
+        char c = q[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -1;
+    }
+    size_t alen = (size_t)(slash - path);
+    if (alen >= FP_PATH_MAX) return -1;
+    fp_memcpy(s->scratch, path, alen);
+    s->scratch[alen] = '\0';
+    long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->scratch,
+                     (long)s->host2, FP_PATH_MAX - 1);
+    if (rl <= 0) return -1;
+    s->host2[rl] = '\0';
+    /* Never trust an alias symlink that does not match the hash encoded in
+     * its name; the alias directory is private, but a damaged or replaced
+     * symlink must fail closed rather than redirect bind/connect. */
+    if (s->host2[0] != '/') return -1;
+    uint64_t want = unix_parent_hash(s->host2);
+    for (int i = 0; i < 16; i++)
+        if (q[i] != unix_hex[(want >> (60 - 4 * i)) & 15ULL]) return -1;
+    size_t blen = (size_t)rl;
+    size_t rest = fp_strlen(slash);
+    if (blen + rest >= FP_PATH_MAX) return -1;
+    if (blen == 1 && s->host2[0] == '/' && slash[1]) {
+        fp_memcpy(s->host2, slash, rest + 1);
+    } else {
+        fp_memcpy(s->host2 + blen, slash, rest + 1);
+    }
+    return 0;
+}
+
+static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_len,
+                                  struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
+                                  int *pin_fd_out, FpScratch *s) {
+    *pin_fd_out = -1;
+    /* Local copy: fp_translate_path() may use s->scratch for its own cwd
+     * lookup on a dircache miss, and user_path must survive that. */
+    char sun_copy[sizeof(addr->sun_path)];
+    size_t maxp = (size_t)path_len;
+    fp_memcpy(sun_copy, addr->sun_path, maxp);
+    sun_copy[maxp] = '\0';
+
+    int rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 1, s->host1, s->guest1, NULL, s);
+    if (rc < 0) return rc;
+
+    fp_memset(kaddr, 0, sizeof(*kaddr));
+    kaddr->sun_family = FP_AF_UNIX;
+    size_t hlen = fp_strlen(s->host1);
+    if (fp_sockaddr_host_path_fits(hlen)) {
+        fp_memcpy(kaddr->sun_path, s->host1, hlen + 1);
+    } else {
+        const char *sl = fp_strrchr(s->host1, '/');
+        if (!sl || !sl[1]) return -FP_ENAMETOOLONG;
+        size_t plen = (size_t)(sl - s->host1);
+        fp_memcpy(s->host2, s->host1, plen ? plen : 1);
+        s->host2[plen ? plen : 1] = '\0';
+        /* Prefer a persistent symlink alias so the bound name resolves in
+         * another process too.  Fall back to an O_PATH pin only when the
+         * private unix_dir alias cannot be represented inside sun_path. */
+        int ar = unix_parent_alias(s->host2, s);
+        if (ar == 0) {
+            int n = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
+                                "%s/%s", s->scratch, sl + 1);
+            if (n > 0 && (size_t)n < sizeof(kaddr->sun_path)) {
+                *klen_out = (uint32_t)(2 + (size_t)n + 1);
+                return 0;
+            }
+        }
+        int pfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
+                              FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+        if (pfd < 0) return ar < 0 ? ar : pfd;
+        int n = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
+                            "/proc/self/fd/%d/%s", pfd, sl + 1);
+        if (n < 0 || (size_t)n >= sizeof(kaddr->sun_path)) {
+            fp_sc1(FP_NR_close, pfd);
+            return -FP_ENAMETOOLONG;
+        }
+        *pin_fd_out = pfd;
+    }
+    *klen_out = (uint32_t)(2 + fp_strlen(kaddr->sun_path) + 1);
+    return 0;
+}
+
+/* Abstract AF_UNIX names have no filesystem node, so path translation cannot
+ * scope them.  In opt-in isolation mode the host name is
+ *   NUL + ".fp-abs-" + 8-hex-config-hash + ":" + guest-name
+ * which gives same-rootfs processes a rendezvous point while keeping the host
+ * and other rootfs/config views separate.  The guest spelling is restored on
+ * readback.  The tag costs 17 bytes of the 107-byte abstract-name budget. */
+#define FP_ABS_PREFIX_LEN 17U
+#define FP_ABS_MAX_NAME   (sizeof(((struct fp_sockaddr_un *)0)->sun_path) - 1U - FP_ABS_PREFIX_LEN)
+
+static void abstract_prefix(char out[FP_ABS_PREFIX_LEN + 1]) {
+    uint64_t h = 1469598103934665603ULL;
+    const char *r = g_cfg->rootfs;
+    for (size_t i = 0; r[i]; i++) {
+        h ^= (unsigned char)r[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xff;
+    h *= 1099511628211ULL;
+    for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        const char *parts[3] = { b->guest, b->host, b->ro ? "1" : "0" };
+        for (int k = 0; k < 3; k++) {
+            for (size_t j = 0; parts[k][j]; j++) {
+                h ^= (unsigned char)parts[k][j];
+                h *= 1099511628211ULL;
+            }
+            h ^= 0x1f;
+            h *= 1099511628211ULL;
+        }
+    }
+    static const char hex[] = "0123456789abcdef";
+    fp_memcpy(out, ".fp-abs-", 8);
+    for (int i = 0; i < 8; i++)
+        out[8 + i] = hex[(h >> (uint32_t)(28 - 4 * i)) & 0xfU];
+    out[16] = ':';
+    out[17] = '\0';
+}
+
+/* 1 when addr names an abstract AF_UNIX socket; *name_len receives the bytes
+ * after the leading NUL (bounded by sun_path). */
+static int guest_abstract_name(const struct fp_sockaddr_un *addr, long addrlen,
+                               size_t *name_len) {
+    if (!addr || addrlen <= 3 || addr->sun_family != FP_AF_UNIX ||
+        addr->sun_path[0] != '\0')
+        return 0;
+    size_t n = (size_t)addrlen - 3;
+    if (n > sizeof(addr->sun_path) - 1U) n = sizeof(addr->sun_path) - 1U;
+    *name_len = n;
+    return 1;
+}
+
+static long prepare_abstract_addr(const struct fp_sockaddr_un *addr, long addrlen,
+                                  struct fp_sockaddr_un *kaddr, uint32_t *klen) {
+    size_t n = 0;
+    if (!g_cfg->isolate_abstract ||
+        !guest_abstract_name(addr, addrlen, &n))
+        return 0; /* not isolated abstract: pass through or handled as path */
+    if (n > FP_ABS_MAX_NAME) return -FP_ENAMETOOLONG;
+    char pref[FP_ABS_PREFIX_LEN + 1];
+    abstract_prefix(pref);
+    fp_memset(kaddr, 0, sizeof(*kaddr));
+    kaddr->sun_family = FP_AF_UNIX;
+    kaddr->sun_path[0] = '\0';
+    fp_memcpy(kaddr->sun_path + 1, pref, FP_ABS_PREFIX_LEN);
+    fp_memcpy(kaddr->sun_path + 1 + FP_ABS_PREFIX_LEN, addr->sun_path + 1, n);
+    *klen = (uint32_t)(2 + 1 + FP_ABS_PREFIX_LEN + n);
+    return 1;
+}
+
+static uint32_t g_abs_autobind_seq;
+
+/* Linux autobinds an unbound AF_UNIX datagram socket to an untagged abstract
+ * host name on its first send/connect.  In isolate mode that name is visible to
+ * the host and cannot be reconstructed by a guest reply, so bind a tagged
+ * guest-visible "auto-<pid>-<seq>" name before the operation.  Sockets already
+ * bound to a pathname or abstract name are left untouched. */
+long abstract_autobind(long sockfd) {
+    if (!g_cfg->isolate_abstract) return 0;
+    struct fp_sockaddr_storage sa;
+    uint32_t sl = (uint32_t)sizeof(sa);
+    fp_memset(&sa, 0, sizeof(sa));
+    long gr = fp_sc3(FP_NR_getsockname, sockfd, (long)&sa, (long)&sl);
+    if (gr < 0) return gr;
+    if (sl < 2 || sa.ss_family != FP_AF_UNIX) return 0;
+    if (sl > 2) return 0; /* already bound (pathname or abstract) */
+    char pref[FP_ABS_PREFIX_LEN + 1];
+    abstract_prefix(pref);
+    long pid = fp_sc1(FP_NR_getpid, 0);
+    if (pid <= 0) pid = 1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint32_t seq = __atomic_fetch_add(&g_abs_autobind_seq, 1U, __ATOMIC_RELAXED);
+        char gname[48];
+        int n = fp_snprintf(gname, sizeof(gname), "auto-%ld-%u", pid, (unsigned)seq);
+        if (n <= 0 || (size_t)n > FP_ABS_MAX_NAME) return -FP_ENAMETOOLONG;
+        struct fp_sockaddr_un k;
+        fp_memset(&k, 0, sizeof(k));
+        k.sun_family = FP_AF_UNIX;
+        k.sun_path[0] = '\0';
+        fp_memcpy(k.sun_path + 1, pref, FP_ABS_PREFIX_LEN);
+        fp_memcpy(k.sun_path + 1 + FP_ABS_PREFIX_LEN, gname, (size_t)n);
+        uint32_t klen = (uint32_t)(2 + 1 + FP_ABS_PREFIX_LEN + (size_t)n);
+        long br = fp_sc3(FP_NR_bind, sockfd, (long)&k, (long)klen);
+        if (br == 0) return 0;
+        if (br != -98 /* EADDRINUSE */) return br;
+    }
+    return -98;
+}
+
+/* Explicit bind(fd, {AF_UNIX}, sizeof(sa_family_t)) asks the kernel to
+ * autobind.  Do the same in guest-isolated space so the socket never gets a
+ * raw host abstract name.  A repeated family-only bind on an already-bound
+ * socket is accepted by Linux; keep that behavior while retaining our tag. */
+static long explicit_abstract_bind(long sockfd) {
+    struct fp_sockaddr_storage sa;
+    uint32_t sl = (uint32_t)sizeof(sa);
+    fp_memset(&sa, 0, sizeof(sa));
+    long gr = fp_sc3(FP_NR_getsockname, sockfd, (long)&sa, (long)&sl);
+    if (gr < 0) return gr;
+    if (sl >= 2 && sa.ss_family != FP_AF_UNIX) return -FP_EINVAL;
+    if (sl > 2) return 0;
+    return abstract_autobind(sockfd);
+}
+
+/* Translate any guest AF_UNIX address we own.  Returns 1 and fills kaddr on
+ * success, 0 when the syscall must pass the original address through, or a
+ * negative errno for a fail-closed refusal (oversized isolated abstract name). */
+long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
+                                       struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
+                                       int *pin_fd_out, FpScratch *s) {
+    *pin_fd_out = -1;
+    if (!addr || addrlen <= 2) return 0;
+    if (addr->sun_family == FP_AF_UNIX && addr->sun_path[0] == '\0') {
+        return prepare_abstract_addr(addr, addrlen, kaddr, klen_out);
+    }
+    long path_len = fp_sockaddr_guest_name_len(addr, addrlen);
+    if (path_len < 0) return 0;
+    int rc = prepare_unix_sock_addr(addr, path_len, kaddr, klen_out, pin_fd_out, s);
+    return rc < 0 ? rc : 1;
+}
+
+long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
+                                  long addrlen, FpScratch *s) {
+    if (nr == FP_NR_bind && g_cfg->isolate_abstract && addr && addrlen == 2 &&
+        addr->sun_family == FP_AF_UNIX)
+        return explicit_abstract_bind(sockfd);
+    struct fp_sockaddr_un kaddr;
+    uint32_t klen = 0;
+    int pin_fd = -1;
+    long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s);
+    if (tr < 0) return tr;
+    if (tr == 0)
+        return fp_sc3(nr, sockfd, (long)addr, addrlen);
+    if (nr == FP_NR_connect) {
+        long ab = abstract_autobind(sockfd);
+        if (ab < 0) return ab;
+    }
+    long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
+    if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+    return r;
+}
+
+/* Rewrite a kernel non-abstract AF_UNIX address back into guest space.  Shared
+ * by accept/recvmsg/getsockname/getpeername so they cannot drift. */
+static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen, FpScratch *s) {
+    /* Strip our abstract-name tag so getsockname/getpeername/accept/recvmsg
+     * hand the guest back exactly the name it bound. */
+    if (g_cfg->isolate_abstract && *klen > 2 && kaddr->sun_family == FP_AF_UNIX &&
+        kaddr->sun_path[0] == '\0' && *klen > 2 + 1 + FP_ABS_PREFIX_LEN) {
+        char pref[FP_ABS_PREFIX_LEN + 1];
+        abstract_prefix(pref);
+        if (fp_memcmp(kaddr->sun_path + 1, pref, FP_ABS_PREFIX_LEN) == 0) {
+            size_t n = (size_t)(*klen - 2) - 1U - FP_ABS_PREFIX_LEN;
+            if (n > sizeof(kaddr->sun_path) - 1U) n = sizeof(kaddr->sun_path) - 1U;
+            for (size_t i = 0; i < n; i++)
+                kaddr->sun_path[1 + i] =
+                    kaddr->sun_path[1 + FP_ABS_PREFIX_LEN + i];
+            if (n < sizeof(kaddr->sun_path)) kaddr->sun_path[1 + n] = '\0';
+            *klen = (uint32_t)(2 + 1 + n);
+            return;
+        }
+    }
+    long sl = fp_sockaddr_host_name_len(kaddr, *klen);
+    if (sl < 0) return;
+    size_t slen = (size_t)sl;
+    fp_memcpy(s->host1, kaddr->sun_path, slen);
+    s->host1[slen] = '\0';
+    if (unix_alias_to_host(s->host1, s) == 0)
+        fp_strcpy(s->host1, s->host2);
+    if (fp_detranslate_path(s->host1, s->guest1) == 0) {
+        size_t glen = fp_strlen(s->guest1);
+        if (fp_sockaddr_guest_path_fits(glen)) {
+            fp_memcpy(kaddr->sun_path, s->guest1, glen + 1);
+            *klen = (uint32_t)(2 + glen + 1);
+        }
+    }
+}
+
+/* Detranslate the kernel address (if AF_UNIX) and copy at most the guest
+ * buffer capacity back, reporting the kernel's real length either way. */
+static void copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
+                               struct fp_sockaddr_storage *kaddr, uint32_t klen, FpScratch *s) {
+    if (klen >= 2 && kaddr->ss_family == FP_AF_UNIX)
+        unix_sock_addr_to_guest((struct fp_sockaddr_un *)kaddr, &klen, s);
+    uint32_t cpy = fp_sockaddr_copy_len(klen, orig_len);
+    fp_memcpy(uaddr, kaddr, cpy);
+    *uaddrlen_out = klen;
+}
+
+long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
+                                 uint32_t *addrlen, FpScratch *s) {
+    if (!addr || !addrlen) return -FP_EFAULT;
+    uint32_t orig_len = *addrlen;
+    struct fp_sockaddr_storage kaddr;
+    kaddr.ss_family = 0;
+    uint32_t klen = sizeof(kaddr);
+    long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
+    if (r < 0) return r;
+    copy_out_sock_addr(addr, orig_len, addrlen, &kaddr, klen, s);
+    return 0;
+}
+
+long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, FpScratch *s) {
+    struct fp_sockaddr_storage kaddr;
+    kaddr.ss_family = 0;
+    uint32_t klen = sizeof(kaddr);
+    long r;
+    if (uaddr && !uaddrlen) return -FP_EFAULT;
+    if (!uaddr)
+        r = (nr == FP_NR_accept4) ? fp_sc4(nr, sockfd, 0, 0, flags)
+                                  : fp_sc3(nr, sockfd, 0, 0);
+    else if (nr == FP_NR_accept4)
+        r = fp_sc4(nr, sockfd, (long)&kaddr, (long)&klen, flags);
+    else
+        r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
+    if (r < 0) return r;
+    guest_fd_forget((int)r);
+    if (uaddr)
+        copy_out_sock_addr((void *)uaddr, *(uint32_t *)uaddrlen, (uint32_t *)uaddrlen,
+                           &kaddr, klen, s);
+    return r;
+}
+
+/* recvfrom: the kernel fills the source sockaddr with a host AF_UNIX path;
+ * detranslate it before the guest sees it. */
+long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
+                            long uaddrlen, FpScratch *s) {
+    if (!uaddr)
+        return fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, 0, 0);
+    if (!uaddrlen) return -FP_EFAULT;
+    struct fp_sockaddr_storage kaddr;
+    kaddr.ss_family = 0;
+    uint32_t klen = sizeof(kaddr);
+    long r = fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, (long)&kaddr, (long)&klen);
+    if (r >= 0)
+        copy_out_sock_addr((void *)uaddr, *(uint32_t *)uaddrlen, (uint32_t *)uaddrlen,
+                           &kaddr, klen, s);
+    return r;
+}
+
+/* SCM_RIGHTS descriptors arrived from a socket: none of them may inherit a
+ * guest identity, and a stale pin must not survive the number's reuse. */
+void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
+    if (!msg->msg_control || msg->msg_controllen == 0) return;
+    size_t off = 0;
+    while (off + sizeof(struct fp_cmsghdr) <= msg->msg_controllen) {
+        const struct fp_cmsghdr *c =
+            (const struct fp_cmsghdr *)((const char *)msg->msg_control + off);
+        if (c->cmsg_len < sizeof(struct fp_cmsghdr)) break;
+        if (c->cmsg_len > msg->msg_controllen - off) break;
+        if (c->cmsg_level == FP_SOL_SOCKET && c->cmsg_type == FP_SCM_RIGHTS) {
+            size_t n = (c->cmsg_len - sizeof(struct fp_cmsghdr)) / sizeof(int);
+            const int *fds = (const int *)((const char *)c + sizeof(struct fp_cmsghdr));
+            for (size_t i = 0; i < n; i++) {
+                guest_fd_forget(fds[i]);
+                /* A descriptor received from another process still names the
+                 * same inode; if its current guest path is under a read-only
+                 * bind, pin that identity for ftruncate/fchown checks. */
+                if (fds[i] >= 0 && fd_guest_ro(fds[i], s))
+                    ro_ino_add(fds[i]);
+            }
+        }
+        off += (c->cmsg_len + 7UL) & ~7UL;
+    }
+}
+
+/* Hide internal .fp.l2s.* backing files from directory listings when -L is
+ * active (prevents tools like git gc/fsck from tripping over backing files). */
+long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s) {
+    const struct fp_msghdr *umsg = (const struct fp_msghdr *)umsg_ptr;
+    if (umsg && umsg->msg_name) {
+        const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)umsg->msg_name;
+        struct fp_sockaddr_un kaddr;
+        uint32_t klen = 0;
+        int pin_fd = -1;
+        long tr = prepare_unix_sock_addr_any(ua, (long)umsg->msg_namelen,
+                                             &kaddr, &klen, &pin_fd, s);
+        if (tr < 0) return tr;
+        if (tr > 0) {
+            struct fp_msghdr kmsg = *umsg;
+            kmsg.msg_name = &kaddr;
+            kmsg.msg_namelen = klen;
+            long ab = abstract_autobind(fd);
+            if (ab < 0) {
+                if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+                return ab;
+            }
+            long r = fp_sc3(FP_NR_sendmsg, fd, (long)&kmsg, flags);
+            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+            return r;
+        }
+    }
+    return fp_sc3(FP_NR_sendmsg, fd, umsg_ptr, flags);
+}
+
+long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
+                             int umsg_local) {
+    struct fp_msghdr *umsg = (struct fp_msghdr *)umsg_ptr;
+    if (!umsg)
+        return fp_sc3(FP_NR_recvmsg, fd, umsg_ptr, flags);
+    uint32_t orig_ncap = umsg->msg_name ? umsg->msg_namelen : 0;
+    int local_name = (umsg->msg_name != NULL && orig_ncap > 0);
+    struct fp_msghdr kmsg = *umsg;
+    struct fp_sockaddr_storage kaddr;
+    if (local_name) {
+        fp_memset(&kaddr, 0, sizeof(kaddr));
+        kmsg.msg_name = &kaddr;
+        kmsg.msg_namelen = (uint32_t)sizeof(kaddr);
+    }
+    long r = fp_sc3(FP_NR_recvmsg, fd, local_name ? (long)&kmsg : umsg_ptr, flags);
+    if (r >= 0) {
+        if (local_name) {
+            struct fp_msghdr cm = *umsg;
+            cm.msg_controllen = kmsg.msg_controllen;
+            sock_rights_forget(&cm, s);
+            uint32_t new_namelen = kmsg.msg_namelen;
+            if (kmsg.msg_namelen > 0) {
+                if (kaddr.ss_family == FP_AF_UNIX) {
+                    unix_sock_addr_to_guest((struct fp_sockaddr_un *)&kaddr,
+                                            &new_namelen, s);
+                    uint32_t cpy = fp_sockaddr_copy_len(new_namelen, orig_ncap);
+                    if (cpy > 0) {
+                        long cw = copy_to_guest(umsg->msg_name, &kaddr, cpy);
+                        if (cw < 0) return cw;
+                    }
+                } else {
+                    uint32_t cpy = kmsg.msg_namelen < orig_ncap
+                                       ? kmsg.msg_namelen : orig_ncap;
+                    if (cpy > 0) {
+                        long cw = copy_to_guest(umsg->msg_name, &kaddr, cpy);
+                        if (cw < 0) return cw;
+                    }
+                }
+            }
+            if (umsg_local) {
+                /* umsg is a handler-local struct (recvmmsg): write fields
+                 * directly instead of three copy_to_guest round trips. */
+                umsg->msg_namelen = new_namelen;
+                umsg->msg_controllen = kmsg.msg_controllen;
+                umsg->msg_flags = kmsg.msg_flags;
+            } else if (copy_to_guest(&umsg->msg_namelen, &new_namelen,
+                              sizeof(new_namelen)) < 0 ||
+                copy_to_guest(&umsg->msg_controllen, &kmsg.msg_controllen,
+                              sizeof(kmsg.msg_controllen)) < 0 ||
+                copy_to_guest(&umsg->msg_flags, &kmsg.msg_flags,
+                              sizeof(kmsg.msg_flags)) < 0)
+                return -FP_EFAULT;
+        } else {
+            sock_rights_forget(umsg, s);
+        }
+    }
+    return r;
+}

@@ -1,0 +1,230 @@
+/* ro_bind -- split from trap.c (Wave 4, behavior-preserving).
+ * Read-only bind registry (dev,ino) plus ro_deny gating and fd->upper resolution.
+ * Cross-file declarations live in fp_trap_internal.h. */
+#include "fp_runtime.h"
+#include "fp_limits.h"
+#include "fp_diag.h"
+#include "fp_nr_table.h"
+#include "fp_trap_internal.h"
+
+long ro_deny(const char *guest) {
+    return fp_guest_is_ro_bind(guest) ? -FP_EROFS : 0;
+}
+long ro_deny_open(const char *guest, int flags) {
+    if ((flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC)) == 0)
+        return 0;
+    return ro_deny(guest);
+}
+
+/* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
+ * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
+#define FP_RO_INO_MAX 1024
+/* Renaming or unlinking an fd does not change its inode, so identity is kept
+ * by (dev, ino) rather than by fd number or current pathname. */
+static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
+static uint32_t g_ro_ino_n;
+volatile uint64_t g_ro_lock;
+
+/* Cross-process read-only inode registry.  A descriptor can cross process
+ * boundaries (SCM_RIGHTS) or change its pathname after a read-only open; the
+ * per-process table alone cannot see that identity.  A small append-only file
+ * in tmp_dir keyed by the rootfs + bind configuration is shared by every
+ * process of the same runtime instance.  Each record is {dev, ino}; the
+ * all-ones record is an overflow sentinel that denies metadata writes
+ * fail-closed. */
+#define FP_RO_GLOBAL_REC 16UL
+#define FP_RO_GLOBAL_MAX 65536UL
+static char g_ro_file[FP_PATH_MAX + 80];
+static int g_ro_file_on;
+
+void fp_ro_registry_init(void) {
+    g_ro_file[0] = '\0';
+    g_ro_file_on = 0;
+    if (!g_cfg || !g_cfg->tmp_dir[0] || !g_cfg->rootfs[0])
+        return;
+    uint64_t h = 1469598103934665603ULL;
+#define FP_RO_MIX_BYTE(c) do { h ^= (uint8_t)(c); h *= 1099511628211ULL; } while (0)
+    for (const char *q = g_cfg->rootfs; *q; q++) FP_RO_MIX_BYTE(*q);
+    FP_RO_MIX_BYTE(0);
+    uint32_t nb = g_cfg->nbinds;
+    int any_ro = 0;
+    for (uint32_t i = 0; i < nb && i < FP_MAX_BINDS; i++) {
+        const FpBind *b = &g_cfg->binds[i];
+        if (b->ro) any_ro = 1;
+        for (const char *q = b->host; *q; q++) FP_RO_MIX_BYTE(*q);
+        FP_RO_MIX_BYTE(1);
+        for (const char *q = b->guest; *q; q++) FP_RO_MIX_BYTE(*q);
+        FP_RO_MIX_BYTE(b->ro ? 2 : 3);
+    }
+#undef FP_RO_MIX_BYTE
+    const char *ro_rt = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
+    fp_snprintf(g_ro_file, sizeof(g_ro_file), "%s/.fp-ro-%016lx",
+                ro_rt, (unsigned long)h);
+    /* Without any RO bind no inode can ever enter the registry, so the
+     * per-mutation file scan in fd_guest_ro is pure overhead: keep the
+     * registry completely off in that configuration. */
+    g_ro_file_on = any_ro;
+}
+
+static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return 0;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    int found = 0;
+    /* Buffered scan in 512-byte blocks (records are appended with single
+     * 16-byte writes, so whole records fill each block except at EOF). */
+    char buf[512];
+    uint64_t off = 0;
+    for (;;) {
+        long n = fp_sc4(FP_NR_pread64, fd, (long)buf, (long)sizeof(buf), (long)off);
+        if (n <= 0) break;
+        off += (uint64_t)n;
+        size_t recs = (size_t)n / FP_RO_GLOBAL_REC;
+        for (size_t i = 0; i < recs && !found; i++) {
+            uint64_t rec[2];
+            fp_memcpy(rec, buf + i * FP_RO_GLOBAL_REC, sizeof(rec));
+            if ((rec[0] == ~(uint64_t)0 && rec[1] == ~(uint64_t)0) ||
+                (rec[0] == dev && rec[1] == ino))
+                found = 1;
+        }
+        if (found || n < (long)sizeof(buf)) break;
+    }
+    fp_sc1(FP_NR_close, fd);
+    return found;
+}
+
+static void ro_global_write_rec(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_APPEND | FP_O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    uint64_t rec[2] = { dev, ino };
+    fp_sc3(FP_NR_write, fd, (long)rec, (long)sizeof(rec));
+    fp_sc1(FP_NR_close, fd);
+}
+
+static void ro_global_add_stat(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return;
+    if (ro_global_has_stat(dev, ino)) return;
+    /* Bound growth; once full, publish the all-ones sentinel and fail closed. */
+    struct fp_stat st;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    uint64_t sz = 0;
+    if (fd >= 0) {
+        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0)
+            fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
+        fp_sc1(FP_NR_close, fd);
+    }
+    if (sz >= FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC)
+        ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
+    else
+        ro_global_write_rec(dev, ino);
+}
+
+int ro_ino_has(long fd) {
+    struct fp_stat st;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
+        return 0;
+    if (!tid_lock_acquire(&g_ro_lock, fp_thread_token()))
+        return 1; /* fail closed on self re-entry/contention */
+    int found = 0;
+    for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
+        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
+            found = 1;
+            break;
+        }
+    tid_lock_release(&g_ro_lock);
+    return found;
+}
+
+void ro_ino_add(long fd) {
+    struct fp_stat st;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
+        return;
+    int added = 0;
+    if (!tid_lock_acquire(&g_ro_lock, fp_thread_token())) {
+        ro_global_add_stat(st.st_dev, st.st_ino);
+        return;
+    }
+    for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
+        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
+            /* repeated opens of one inode must not evict others */
+            tid_lock_release(&g_ro_lock);
+            return;
+        }
+    if (g_ro_ino_n < FP_RO_INO_MAX) {
+        g_ro_ino[g_ro_ino_n].dev = st.st_dev;
+        g_ro_ino[g_ro_ino_n].ino = st.st_ino;
+        g_ro_ino_n++;
+        added = 1;
+    } else {
+        added = 1;
+    }
+    tid_lock_release(&g_ro_lock);
+    if (added)
+        ro_global_add_stat(st.st_dev, st.st_ino);
+}
+
+/* fd-based mutations must never touch overlay_lower through a plain
+ * O_RDONLY descriptor: resolve the fd, and when it names a lower object
+ * copy it up (mode 1) and hand the caller the upper host path in
+ * s->host1.  Returns 1 on a copy-up hit, 0 when the fd is not a lower
+ * object (caller proceeds on the fd itself), <0 errno (fail closed:
+ * do not fall through to the raw fd).  Callers run fd_guest_ro first
+ * with the same scratch, so a NULL scratch needs no extra guard here. */
+int fd_overlay_upper_path(long fd, FpScratch *s) {
+    if (!g_cfg->overlay_lower[0] || fd < 0 || !s) return 0;
+    char link[64];
+    fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
+    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
+                    (long)s->host1, FP_PATH_MAX - 1);
+    if (n <= 0 || n >= FP_PATH_MAX) return 0;
+    s->host1[n] = '\0';
+    /* "path (deleted)": mutating an unlinked inode cannot hurt the
+     * lower tree, and linkat may legitimately resurrect it. */
+    if (n > 10 && fp_strcmp(s->host1 + n - 10, " (deleted)") == 0) return 0;
+    size_t llen = fp_strlen(g_cfg->overlay_lower);
+    if (fp_strncmp(s->host1, g_cfg->overlay_lower, llen) != 0) return 0;
+    if (s->host1[llen] != '\0' && s->host1[llen] != '/') return 0;
+    if (s->host1[llen] == '\0') {
+        /* The lower root itself: mutations apply to the upper root. */
+        fp_strcpy(s->host1, g_cfg->rootfs);
+        return 1;
+    }
+    fp_memcpy(s->guest1, s->host1 + llen, (size_t)n - llen + 1);
+    int saved = fp_overlay_mode();
+    fp_overlay_set_write(1);
+    int rc = fp_overlay_map_guest(s->guest1, s->host1, s);
+    fp_overlay_set_write(saved);
+    if (rc < 0) return rc;
+    return rc == 1 ? 1 : 0;
+}
+
+int fd_guest_ro(long fd, FpScratch *s) {
+    if (fd < 0)
+        return 0;
+    if (!s)
+        return 1; /* fail closed: never mutate when scratch is exhausted */
+    if (ro_ino_has(fd))
+        return 1;
+    if (g_ro_file_on) {
+        struct fp_stat st;
+        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0 &&
+            ro_global_has_stat(st.st_dev, st.st_ino))
+            return 1;
+    }
+    char link[64];
+    fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
+    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
+                    (long)s->host1, FP_PATH_MAX - 1);
+    if (n <= 0 || n >= FP_PATH_MAX)
+        return 0;
+    s->host1[n] = '\0';
+    if (fp_host_is_ro_prefix(s->host1))
+        return 1;
+    if (fp_detranslate_path(s->host1, s->guest1) < 0)
+        return 0;
+    return fp_guest_is_ro_bind(s->guest1);
+}

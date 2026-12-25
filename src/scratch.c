@@ -1,0 +1,221 @@
+/* scratch -- split from trap.c (Wave 4, behavior-preserving).
+ * Scratch slot pool: bound-or-acquire slots on guard-paged altstacks.
+ * Cross-file declarations live in fp_trap_internal.h. */
+#include "fp_runtime.h"
+#include "fp_limits.h"
+#include "fp_diag.h"
+#include "fp_nr_table.h"
+#include "fp_trap_internal.h"
+
+/* Scratch slot pool (mmap'd once, async-signal-safe).  Layout per slot:
+ * [guard page PROT_NONE][FpScratch padded to a page].  stack_pad is the
+ * first struct member, so downward altstack growth past its base faults
+ * on the guard instead of silently corrupting neighbouring fields.  If a
+ * guard cannot be installed (page-size mismatch), fall back to an
+ * unguarded packed pool. */
+static FpScratch *g_scratch_pool = NULL;
+static size_t g_scratch_stride = sizeof(FpScratch);
+/* Reservation bounds [lo, hi): loader-internal VMAs inside the scratch
+ * pool are filtered out of the synthesized guest /proc/self/maps (the
+ * guarded layout would otherwise emit ~2 lines per slot and swamp
+ * guests that read maps with a small buffer). */
+uintptr_t g_scratch_lo, g_scratch_hi;
+
+static FpScratch *scratch_slot(int i) {
+    return (FpScratch *)((char *)g_scratch_pool + (size_t)i * g_scratch_stride);
+}
+
+/* Kernel requires ss_sp aligned; keep it in the loader's BSS so it stays
+ * mapped for the lifetime of the guest image and every exec installs a fresh
+ * one (the old image's address is not valid after exec). */
+struct fp_runtime_altstack {
+    void *ss_sp;
+    int ss_flags;
+    size_t ss_size;
+};
+unsigned char g_runtime_altstack[FP_RUNTIME_ALTSTACK_SIZE]
+    __attribute__((aligned(16)));
+
+void runtime_altstack_install(void *sp, size_t size) {
+    struct fp_runtime_altstack alt;
+    alt.ss_sp = sp;
+    alt.ss_flags = 0;
+    alt.ss_size = size;
+    fp_sc2(FP_NR_sigaltstack, (long)&alt, 0);
+}
+
+/* Per-slot state lives in BSS, not in the slot structs: guarded slots are
+ * PROT_NONE until first acquire (lazy mprotect below), so the acquire scan
+ * must never dereference them.  `mapped` tracks which slots have been
+ * mprotect'd RW; it survives fork (protections are inherited). */
+static struct {
+    uint32_t in_use;
+    uint32_t mapped;
+} g_scratch_state[FP_SCRATCH_SLOTS];
+static size_t g_scratch_slotbytes;
+static int g_scratch_guarded;
+
+int fp_scratch_init(void) {
+    size_t page = g_page_size ? (size_t)g_page_size : 4096U;
+    size_t slot = (sizeof(FpScratch) + page - 1) & ~(page - 1);
+    size_t stride = slot + page;   /* trailing guard for the NEXT slot */
+    size_t sz = (size_t)FP_SCRATCH_SLOTS * stride;
+    long p = fp_sc6(FP_NR_mmap, 0, (long)sz, FP_PROT_NONE,
+                    FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    if (p < 0) return (int)p;
+    g_scratch_lo = (uintptr_t)p;
+    g_scratch_hi = (uintptr_t)p + sz;
+    /* Canary only: slot 0's RW span.  Remaining slots stay PROT_NONE (one
+     * merged VMA) and are mprotect'd lazily on first acquire, so startup
+     * costs one mprotect and idle pools cost one VMA, not 128+256. */
+    if (fp_sc3(FP_NR_mprotect, (long)((char *)p + page), (long)slot,
+               FP_PROT_READ | FP_PROT_WRITE) == 0) {
+        g_scratch_guarded = 1;
+        g_scratch_slotbytes = slot;
+        g_scratch_stride = stride;
+        g_scratch_pool = (FpScratch *)((char *)p + page);
+        g_scratch_state[0].mapped = 1;
+        return 0;
+    }
+    /* Page-size mismatch: make the whole reservation usable, unpacked
+     * layout.  Slots still fit FP_SCRATCH_SLOTS times (sz is larger). */
+    (void)fp_sc3(FP_NR_mprotect, p, (long)sz, FP_PROT_READ | FP_PROT_WRITE);
+    g_scratch_stride = sizeof(FpScratch);
+    g_scratch_pool = (FpScratch *)p;
+    return 0;
+}
+
+FpScratch *fp_scratch_acquire(void) {
+    if (!g_scratch_pool) return NULL;
+    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
+        if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U,
+                                __ATOMIC_ACQUIRE) == 0) {
+            /* Slot is exclusively ours (in_use just flipped), so no
+             * exchange on mapped is needed: load it, mprotect, and only
+             * then publish mapped=1.  Publishing first would strand
+             * mapped=1 on a PROT_NONE slot if mprotect failed, or if a
+             * concurrent fork copied the flag into a child whose page
+             * was not yet mprotect'd. */
+            if (g_scratch_guarded &&
+                !__atomic_load_n(&g_scratch_state[i].mapped, __ATOMIC_RELAXED)) {
+                FpScratch *slot = scratch_slot(i);
+                if (fp_sc3(FP_NR_mprotect, (long)slot,
+                           (long)g_scratch_slotbytes,
+                           FP_PROT_READ | FP_PROT_WRITE) < 0) {
+                    __atomic_store_n(&g_scratch_state[i].in_use, 0U,
+                                     __ATOMIC_RELEASE);
+                    continue;
+                }
+                __atomic_store_n(&g_scratch_state[i].mapped, 1U,
+                                 __ATOMIC_RELEASE);
+            }
+            FpScratch *slot = scratch_slot(i);
+            fp_overlay_bind_scratch(slot);
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+void fp_scratch_release(FpScratch *s) {
+    if (s) {
+        if (fp_overlay_bound_scratch() == s)
+            fp_overlay_bind_scratch(NULL);
+        long idx = (long)(((char *)s - (char *)g_scratch_pool) /
+                          (long)g_scratch_stride);
+        if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+            __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
+                             __ATOMIC_RELEASE);
+    }
+}
+
+/* Nested acquire: save the caller's binding so release can restore it.
+ * Plain acquire() rebinds the thread slot unconditionally; a nested
+ * acquire inside dispatch therefore strands the dispatcher's slot when
+ * the inner one is released (bound becomes NULL, later map_guest calls
+ * take a different slot and its buffers alias). */
+FpScratch *fp_scratch_acquire_save(FpScratch **prev_out) {
+    FpScratch *prev = fp_overlay_bound_scratch();
+    if (prev_out) *prev_out = prev;
+    return fp_scratch_acquire();
+}
+
+void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
+    /* Rebind first: a signal in the window must never observe the
+     * still-bound slot after in_use was cleared for reuse. */
+    fp_overlay_bind_scratch(prev);
+    if (s) {
+        long idx = (long)(((char *)s - (char *)g_scratch_pool) /
+                          (long)g_scratch_stride);
+        if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+            __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
+                             __ATOMIC_RELEASE);
+    }
+}
+int g_proc_pid;
+volatile uint32_t g_vfork_active;
+
+int fp_in_vfork_child(void) {
+    if (__atomic_load_n(&g_vfork_active, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    return (int)fp_sc0(FP_NR_getpid) != g_proc_pid;
+}
+
+/* Bound-or-acquire scratch for trap helpers that historically used 4 KiB
+ * stack buffers (loader builds with -Wframe-larger-than=2048).  Mirrors
+ * the overlay guard in src/overlay.c. */
+FpScratch *trap_scratch_get(FpScratch **prev_out, int *owned_out) {
+    *prev_out = NULL;
+    *owned_out = 0;
+    FpScratch *s = fp_overlay_bound_scratch();
+    if (s) return s;
+    s = fp_scratch_acquire_save(prev_out);
+    if (s) *owned_out = 1;
+    return s;
+}
+void trap_scratch_put(FpScratch *s, FpScratch *prev, int owned) {
+    if (owned) fp_scratch_release_restore(s, prev);
+}
+
+/* Thread-token lock primitives (moved from trap.c; shared by
+ * vdir/ro_bind/trap brk lock). One CAS publishes owner+held bit. */
+uint32_t fp_thread_token(void) {
+    uint64_t tp = 0;
+    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
+    uint32_t v = (uint32_t)(tp ^ (tp >> 32));
+    return v ? v : 1U;
+}
+
+int tid_lock_acquire(volatile uint64_t *word, uint32_t tid) {
+    /* The critical sections can be interrupted by a guest handler that calls
+     * the same syscall again.  Never spin forever on our own lock: self
+     * re-entry (or a dead peer past the bound) fails without touching shared
+     * state.  One CAS publishes the owner and the held bit together, closing
+     * the exchange-then-owner-store self-detection window. */
+    for (long spins = 0;; spins++) {
+        uint64_t s = __atomic_load_n(word, __ATOMIC_RELAXED);
+        if (!(s & 1U)) {
+            uint64_t want = ((uint64_t)tid << 32) |
+                            (uint64_t)((uint32_t)s + 1U);
+            if (__atomic_compare_exchange_n(word, &s, want, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 1;
+            continue;
+        }
+        if ((uint32_t)(s >> 32) == tid || spins > (1L << 22))
+            return 0;
+        __asm__ __volatile__("yield" ::: "memory");
+    }
+}
+
+void tid_lock_release(volatile uint64_t *word) {
+    uint64_t s = __atomic_load_n(word, __ATOMIC_RELAXED);
+    __atomic_store_n(word, (uint64_t)(((uint32_t)s + 1U) & ~1U),
+                     __ATOMIC_RELEASE);
+}
+
+void fp_scratch_reset_all(void) {
+    if (!g_scratch_pool) return;
+    for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
+        __atomic_store_n(&g_scratch_state[i].in_use, 0U, __ATOMIC_RELEASE);
+}

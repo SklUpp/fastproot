@@ -116,7 +116,7 @@ ABI отвергается загрузчиком; `--probe` экспортир�
 |---|---|---|
 | Лаунчер | `src/fastproot.c` | CLI, bind-сортировка, snapshot, `FpConfig`, seccomp BPF, fork/exec, сигналы, временные каталоги, `--probe`, `--doctor` |
 | Загрузчик | `src/loader.c`, `src/loader_entry.S` | static PIE relocation, `FP_GATE_ADDR`, ELF/`PT_INTERP`/BSS, стек/auxv, `SIGSYS`, `svc`-патч |
-| Trap runtime | `src/trap.c` | диспетчеризация `SIGSYS`, path/syscall policy, `/proc`, `/dev`, identity, vfork/altstack, scratch |
+| Trap runtime | `src/trap.c`, `src/scratch.c`, `src/vdir.c`, `src/sock_unix.c`, `src/fake_proc.c`, `src/ro_bind.c`, `src/cred.c` | диспетчеризация `SIGSYS`, path/syscall policy, `/dev`, vfork; scratch-пул, dirfd-identity, unix-сокеты, синтез `/proc`, `:ro`-реестр, fake-id |
 | Path engine | `src/path.c` | `guest↔host`, bind-ы, кэши, `compat_fallback_host`, l2s-развёртка |
 | SVC patcher | `src/svc_patch.c` | скан `PT_LOAD/PF_X`, relay, Build-ID-кэш |
 | Preload | `src/preload.c` | freestanding `libfp_preload.so` |
