@@ -50,7 +50,7 @@ long ro_deny(const char *guest);
 long ro_deny_open(const char *guest, int flags);
 int ro_ino_has(long fd);
 void ro_ino_add(long fd);
-int fd_overlay_upper_path(long fd, FpScratch *s);
+int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path);
 int fd_guest_ro(long fd, FpScratch *s);
 
 /* cred.c */

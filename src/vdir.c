@@ -67,6 +67,7 @@ static void vdir_clear_slot_unlocked(int i) {
     g_vdirs[i].guest[0] = '\0';
     __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
     if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
+    else if (fd >= 0) __atomic_and_fetch(&g_vdir_mask, ~(1ULL << fd), __ATOMIC_RELEASE);
 }
 
 static void vdir_clear_unlocked(int fd) {
@@ -156,7 +157,11 @@ int vdir_register(int fd, const char *guest_dir, int synthetic) {
     if (glen >= FP_PATH_MAX) return 0;
     uint64_t dev = 0, ino = 0;
     int is_dir = 0;
-    if (vdir_fd_identity(fd, &dev, &ino, &is_dir) != 0 || !is_dir) return 0;
+    if (vdir_fd_identity(fd, &dev, &ino, &is_dir) != 0 || !is_dir) {
+        /* A reused fd must not keep the previous directory's slot. */
+        vdir_clear(fd);
+        return 0;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!vdir_lock_acquire()) return 0;
         vdir_clear_unlocked(fd);

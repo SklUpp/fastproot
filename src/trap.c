@@ -1095,7 +1095,12 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
             int may_reg = want && ((fl & FP_O_ACCMODE) == FP_O_RDONLY) &&
                           !(fl & FP_O_CREAT) && !(fl & FP_O_TRUNC);
             int reg = 0;
-            if (may_reg)
+            /* Lazy registration: a plain O_RDONLY file open under
+             * --overlay would otherwise pay an fstat per open just to
+             * learn it is not a directory.  Dir-capable opens stay
+             * unprobed (below) and the first getdents64 probes and
+             * registers; only synthetic fallback dirs register here. */
+            if (may_reg && syn)
                 reg = vdir_register((int)res, s->guest1, syn);
             else
                 vdir_clear((int)res);
@@ -1403,11 +1408,32 @@ static long host_statx(int dirfd, const char *path, int flags, uint32_t mask,
     if (r < 0) return r;
     struct fp_statx tmp;
     stat_to_statx(&st, &tmp);
-    /* Every caller passes a handler-local buffer (the statx handlers
-     * publish with their own single copy_to_guest): write directly
-     * instead of a second copy_to_guest into a local. */
+    /* Contract: `stx` MUST be a handler-local buffer.  The native
+     * branch may write it from the kernel and the fallback memcpy
+     * writes it directly; a raw guest pointer here would fault the
+     * loader on the fallback path instead of returning -EFAULT.
+     * Guest-buffer callers go through host_statx_guest(). */
     fp_memcpy(stx, &tmp, sizeof(tmp));
     return 0;
+}
+
+/* Statx into a raw guest buffer: native kernel write only (it returns
+ * -EFAULT itself for a bad pointer, and only called when the feature
+ * probe passed); any fallback synthesizes into a local and publishes
+ * via copy_to_guest, so a bad guest pointer yields -EFAULT, never a
+ * loader fault from the fallback memcpy. */
+static long host_statx_guest(int dirfd, const char *path, int flags, uint32_t mask,
+                             struct fp_statx *gstx) {
+    if (fp_have(FP_FEAT_STATX)) {
+        long r = fp_sc5(FP_NR_statx, dirfd, (long)path, flags, mask,
+                        (long)gstx);
+        if (r != -FP_ENOSYS) return r;
+        /* Post-probe denial: fall through to the local synthesis. */
+    }
+    struct fp_statx tmp;
+    long r = host_statx(dirfd, path, flags, mask, &tmp);
+    if (r < 0) return r;
+    return copy_to_guest(gstx, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
 }
 
 /* --- fake_id0 credentials -----------------------------------------------
@@ -1839,17 +1865,18 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         FpScratch *fprev = NULL;
         FpScratch *fs = fp_scratch_acquire_save(&fprev);
         int ro = fd_guest_ro(a0, fs);
-        int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs) : 0;
+        int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, nr == FP_NR_fchown) : 0;
         if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
         if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
-        if (ov == 1) {
+        if (ov >= 1) {
             long r;
             if (nr == FP_NR_fchmod)
                 r = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
             else if (g_cfg->fake_id0)
                 r = fake_fchown(a0);
             else
-                r = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)fs->host1, a1, a2, 0);
+                r = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)fs->host1, a1, a2,
+                           ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0);
             fp_scratch_release_restore(fs, fprev);
             return r;
         }
@@ -1906,12 +1933,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         int dfd = (int)a0;
         const char *upath = (const char *)a1;
         int fl = (int)a2;
-        if (a4 && dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
+        if (a4 && fp_have(FP_FEAT_STATX) && dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath)) {
-            struct fp_statx *gp = (struct fp_statx *)a4;
-            long r = host_statx(dfd, (const char *)a1, fl | FP_AT_SYMLINK_NOFOLLOW,
+            /* Local buffer: a fallthrough to the slow path must not
+             * leave lstat data in the guest buffer when the slow path
+             * then fails (the kernel writes nothing on error). */
+            struct fp_statx gstx;
+            struct fp_statx *gp = &gstx;
+            long r = host_statx(dfd, (const char *)a1,
+                                fl | FP_AT_SYMLINK_NOFOLLOW,
                                 (uint32_t)a3, gp);
             int l2s_skip = (g_cfg->link2symlink && r == 0 && (fl & FP_AT_SYMLINK_NOFOLLOW) &&
                             FP_S_ISLNK(gp->stx_mode));
@@ -1922,6 +1954,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 if (r == 0) {
                     gp->stx_uid = guest_owner_uid(gp->stx_uid);
                     gp->stx_gid = guest_owner_gid(gp->stx_gid);
+                    if (copy_to_guest((void *)a4, gp, sizeof(*gp)) < 0)
+                        return -FP_EFAULT;
                 }
                 return r;
             }
@@ -2279,7 +2313,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             int cached_rc = 0;
             int rc = fp_translate_path_stat((int)a0, upath, follow,
                                             s->host1, s->guest1, &special,
-                                            a2 ? &cached_st : NULL, &cached_ok, &cached_rc, s);
+                                            direct ? (struct fp_stat *)a2
+                                                   : (a2 ? &cached_st : NULL),
+                                            &cached_ok, &cached_rc, s);
             if (rc < 0) { res = rc; break; }
             if (a2 && fake_proc_meta(s->guest1)) {
                 struct fp_stat tmp;
@@ -2302,7 +2338,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (resolv_hit) {
                 res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
             } else if (cached_ok) {
-                fp_memcpy(&lst, &cached_st, sizeof(lst));
+                if (direct && special == FP_SPECIAL_NONE) {
+                    /* try_fast_clean already statted straight into the
+                     * guest buffer (kernel copy-out, -EFAULT safe);
+                     * resolv_hit is excluded by the else-if chain. */
+                    sp = (struct fp_stat *)a2;
+                } else {
+                    fp_memcpy(&lst, &cached_st, sizeof(lst));
+                }
                 res = cached_rc;
             } else {
                 res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)sp, a3);
@@ -2367,13 +2410,16 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * buffer + single copy_to_guest (see newfstatat). */
         struct fp_statx lstx;
         struct fp_statx *spx = &lstx;
-        int direct = a4 && !(g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW));
+        int direct = a4 && fp_have(FP_FEAT_STATX) &&
+                     !(g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW));
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
                              (uint32_t)a3, &lstx);
         } else if ((a2 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
-            res = host_statx((int)a0, (const char *)a1, (int)a2,
-                             (uint32_t)a3, direct ? (struct fp_statx *)a4 : &lstx);
+            res = direct ? host_statx_guest((int)a0, (const char *)a1, (int)a2,
+                                            (uint32_t)a3, (struct fp_statx *)a4)
+                         : host_statx((int)a0, (const char *)a1, (int)a2,
+                                      (uint32_t)a3, &lstx);
             if (direct && res == 0) spx = (struct fp_statx *)a4;
         } else {
             int follow = !(a2 & FP_AT_SYMLINK_NOFOLLOW);
@@ -2412,13 +2458,19 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
                                  (uint32_t)a3, &lstx);
             } else {
-                res = host_statx(FP_AT_FDCWD, s->host1, (int)a2,
-                                 (uint32_t)a3, spx);
+                res = spx == (struct fp_statx *)a4
+                          ? host_statx_guest(FP_AT_FDCWD, s->host1, (int)a2,
+                                             (uint32_t)a3, spx)
+                          : host_statx(FP_AT_FDCWD, s->host1, (int)a2,
+                                       (uint32_t)a3, spx);
             }
             if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
                 if (android_compat_host_override(s->guest1, s->host2)) {
-                    res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
-                                     (uint32_t)a3, spx);
+                    res = spx == (struct fp_statx *)a4
+                              ? host_statx_guest(FP_AT_FDCWD, s->host2, (int)a2,
+                                                 (uint32_t)a3, spx)
+                              : host_statx(FP_AT_FDCWD, s->host2, (int)a2,
+                                           (uint32_t)a3, spx);
                 } else if (fp_is_virtual_bind_parent(s->guest1)) {
                     if (!a4) { res = -FP_EFAULT; break; }
                     struct fp_statx tmp;
@@ -2727,21 +2779,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         {
             /* Kernel resolves both parents (filename_parent) before
              * looking up the source: a non-directory newdirfd answers
-             * ENOTDIR even when the source is missing. */
-            if ((int)a2 != FP_AT_FDCWD) {
+             * ENOTDIR even when the source is missing.  An absolute
+             * newpath ignores newdirfd entirely (renameat(AT_FDCWD,
+             * "/a", -1, "/b") must succeed), so validate it only for a
+             * relative newpath; an O_PATH symlink fd is not a directory
+             * parent and must not be followed. */
+            char nc0 = 0;
+            if (copy_from_guest(&nc0, (void *)a3, 1) != 0) {
+                res = -FP_EFAULT;
+                break;
+            }
+            if (nc0 != '/' && (int)a2 != FP_AT_FDCWD) {
                 struct fp_stat pst;
                 long prc = fp_sc2(FP_NR_fstat, a2, (long)&pst);
                 if (prc != 0) { res = prc; break; }
-                if (!FP_S_ISDIR(pst.st_mode)) {
-                    if (FP_S_ISLNK(pst.st_mode)) {
-                        char fdlink[64];
-                        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%ld", a2);
-                        prc = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                     (long)fdlink, (long)&pst, 0);
-                        if (prc != 0) { res = prc; break; }
-                    }
-                    if (!FP_S_ISDIR(pst.st_mode)) { res = -FP_ENOTDIR; break; }
-                }
+                if (!FP_S_ISDIR(pst.st_mode)) { res = -FP_ENOTDIR; break; }
             }
         }
         /* Overlay rename source must be copied up first (mode 8): a
@@ -3000,9 +3052,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if ((a4 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                int ov = fd_overlay_upper_path(a0, s);
+                int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
-                if (ov == 1) {
+                if (ov >= 1) {
                     /* Link the upper copy, never the lower inode.  The
                      * destination translate clobbers host1, so park the
                      * source path in xhost1 across it (same pattern as
@@ -3204,7 +3256,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (a0 < 0) { res = -FP_EBADF; break; }
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                int ov = fd_overlay_upper_path(a0, s);
+                int ov = fd_overlay_upper_path(a0, s, 0);
                 if (ov < 0) { res = ov; break; }
                 if (ov == 1) {
                     if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
@@ -3250,13 +3302,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if ((a4 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                int ov = fd_overlay_upper_path(a0, s);
+                int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
-                if (ov == 1) {
+                if (ov >= 1) {
                     res = g_cfg->fake_id0
                               ? fake_fchown(a0)
                               : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
-                                       a2, a3, a4 & FP_AT_SYMLINK_NOFOLLOW);
+                                       a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
+                                               (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
                     break;
                 }
             }
@@ -3284,11 +3337,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (!upath || ((a3 & FP_AT_EMPTY_PATH) && upath[0] == '\0')) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                int ov = fd_overlay_upper_path(a0, s);
+                int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
-                if (ov == 1) {
+                if (ov >= 1) {
                     res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
-                                 a3 & ~FP_AT_EMPTY_PATH);
+                                 (a3 & ~FP_AT_EMPTY_PATH) |
+                                 (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
                     break;
                 }
             }
@@ -3391,7 +3445,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_fsetxattr: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
         {
-            int ov = fd_overlay_upper_path(a0, s);
+            int ov = fd_overlay_upper_path(a0, s, 0);
             if (ov < 0) { res = ov; break; }
             if (ov == 1) {
                 res = fp_sc5(FP_NR_setxattr, (long)s->host1, a1, a2, a3, a4);
@@ -3404,7 +3458,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_fremovexattr: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
         {
-            int ov = fd_overlay_upper_path(a0, s);
+            int ov = fd_overlay_upper_path(a0, s, 0);
             if (ov < 0) { res = ov; break; }
             if (ov == 1) {
                 res = fp_sc2(FP_NR_removexattr, (long)s->host1, a1);

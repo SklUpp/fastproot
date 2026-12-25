@@ -170,12 +170,30 @@ void ro_ino_add(long fd) {
 /* fd-based mutations must never touch overlay_lower through a plain
  * O_RDONLY descriptor: resolve the fd, and when it names a lower object
  * copy it up (mode 1) and hand the caller the upper host path in
- * s->host1.  Returns 1 on a copy-up hit, 0 when the fd is not a lower
- * object (caller proceeds on the fd itself), <0 errno (fail closed:
+ * s->host1.  Returns 1 on a copy-up hit, 2 when the copied-up object is
+ * a symlink (host1 names the upper symlink; callers must not follow),
+ * 0 when the fd is not a lower object (caller proceeds on the fd
+ * itself), <0 errno (fail closed:
  * do not fall through to the raw fd).  Callers run fd_guest_ro first
  * with the same scratch, so a NULL scratch needs no extra guard here. */
-int fd_overlay_upper_path(long fd, FpScratch *s) {
+int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
     if (!g_cfg->overlay_lower[0] || fd < 0 || !s) return 0;
+    /* O_PATH descriptors: the native fd syscalls have their own kernel
+     * semantics (EBADF for fchmod/fsetxattr, EOPNOTSUPP for fchmodat2)
+     * that a path translation would silently bypass, so fd-only callers
+     * (allow_path=0) stay native.  Path-translating callers
+     * (fchownat/utimensat/linkat) still need copy-up protection; an
+     * O_PATH symlink must come back as 2 so the caller applies its
+     * operation to the upper symlink itself (AT_SYMLINK_NOFOLLOW),
+     * never to the readlink target. */
+    int is_link = 0;
+    long fl = fp_sc3(FP_NR_fcntl, fd, FP_F_GETFL, 0);
+    if (fl >= 0 && (fl & FP_O_PATH)) {
+        if (!allow_path) return 0;
+        struct fp_stat fst;
+        if (fp_sc2(FP_NR_fstat, fd, (long)&fst) == 0 && FP_S_ISLNK(fst.st_mode))
+            is_link = 1;
+    }
     char link[64];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
@@ -191,6 +209,8 @@ int fd_overlay_upper_path(long fd, FpScratch *s) {
     if (s->host1[llen] == '\0') {
         /* The lower root itself: mutations apply to the upper root. */
         fp_strcpy(s->host1, g_cfg->rootfs);
+        s->guest1[0] = '/';
+        s->guest1[1] = '\0';
         return 1;
     }
     fp_memcpy(s->guest1, s->host1 + llen, (size_t)n - llen + 1);
@@ -199,7 +219,7 @@ int fd_overlay_upper_path(long fd, FpScratch *s) {
     int rc = fp_overlay_map_guest(s->guest1, s->host1, s);
     fp_overlay_set_write(saved);
     if (rc < 0) return rc;
-    return rc == 1 ? 1 : 0;
+    return rc == 1 ? (is_link ? 2 : 1) : 0;
 }
 
 int fd_guest_ro(long fd, FpScratch *s) {
