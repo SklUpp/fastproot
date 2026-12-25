@@ -148,6 +148,16 @@ static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
     return al + bl;
 }
 
+static size_t ov_join_n(char *out, size_t cap, const char *a, const char *b,
+                        size_t bl) {
+    size_t al = fp_strlen(a);
+    if (al + bl + 1 > cap) return 0;
+    fp_memcpy(out, a, al);
+    fp_memcpy(out + al, b, bl);
+    out[al + bl] = '\0';
+    return al + bl;
+}
+
 static int ov_stat(const char *p, struct fp_stat *st, int follow) {
     return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)st,
                   follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0;
@@ -179,24 +189,25 @@ static int ov_enc_component(char *out, size_t cap, size_t *len,
     return 1;
 }
 
-static int ov_marker_path(const char *guest, char *out, size_t cap,
-                          const char *suffix) {
-    if (!guest || guest[0] != '/' || guest[1] == '\0') return 0;
+static int ov_marker_path_n(const char *guest, size_t glen, char *out,
+                            size_t cap, const char *suffix) {
+    if (!guest || guest[0] != '/' || glen <= 1) return 0;
+    const char *end = guest + glen;
     size_t ul = fp_strlen(g_cfg->rootfs);
     if (ul + 7 + 1 > cap) return 0;
     fp_memcpy(out, g_cfg->rootfs, ul);
     fp_memcpy(out + ul, "/.fp-wh", 7);
     size_t len = ul + 7;
     const char *p = guest + 1;
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
+    while (p < end) {
+        while (p < end && *p == '/') p++;
+        if (p >= end) break;
         const char *e = p;
-        while (*e && *e != '/') e++;
+        while (e < end && *e != '/') e++;
         size_t n = (size_t)(e - p);
         const char *q = e;
-        while (*q == '/') q++;
-        int last = (*q == '\0');
+        while (q < end && *q == '/') q++;
+        int last = (q >= end);
         if (len + 1 >= cap) return 0;
         out[len++] = '/';
         if (!ov_enc_component(out, cap, &len, p, n)) return 0;
@@ -212,13 +223,21 @@ static int ov_marker_path(const char *guest, char *out, size_t cap,
     return len > ul + 7;
 }
 
+static int ov_marker_path(const char *guest, char *out, size_t cap,
+                          const char *suffix) {
+    return ov_marker_path_n(guest, fp_strlen(guest), out, cap, suffix);
+}
+
 /* Scratch guard for overlay entry points that historically used 4 KiB
  * stack path buffers (the loader builds with
  * -Wframe-larger-than=2048): reuse the dispatcher's bound slot when
  * present, else acquire a nested one for the call duration.  Field
- * discipline: ov_tmp1 = marker/join path, ov_tmp2 = ancestor prefix or
- * second path, ov_data/ov_guest = cursors that must survive helper
- * calls.  Pool exhaustion (128 slots, dispatch depth a handful) falls
+ * discipline: ov_tmp1 = marker/join path, ov_tmp2 = second path
+ * (fp_overlay_hidden's full), ov_data/ov_guest = cursors that must
+ * survive helper calls.  The ancestor classifier references prefixes
+ * as (guest,len) and never copies them, so an input buffer in ANY
+ * field is safe from it.  Pool exhaustion (128 slots, dispatch depth
+ * a handful) falls
  * back to the hiding side for marker queries. */
 typedef struct { FpScratch *prev; int owned; } OvScratchGuard;
 static FpScratch *ov_guard_acquire(OvScratchGuard *g) {
@@ -234,14 +253,19 @@ static void ov_guard_release(OvScratchGuard *g, FpScratch *s) {
     if (g->owned) fp_scratch_release_restore(s, g->prev);
 }
 
-static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch *s) {
+static int ov_marker_is_file_s_n(const char *guest, size_t glen,
+                                 const char *suffix, FpScratch *s) {
     char *p = s->ov_tmp1;
     struct fp_stat st;
-    if (!ov_marker_path(guest, p, FP_PATH_MAX, suffix)) return 0;
+    if (!ov_marker_path_n(guest, glen, p, FP_PATH_MAX, suffix)) return 0;
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
                FP_AT_SYMLINK_NOFOLLOW) != 0)
         return 0;
     return (st.st_mode & 0170000U) == 0100000U;
+}
+
+static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch *s) {
+    return ov_marker_is_file_s_n(guest, fp_strlen(guest), suffix, s);
 }
 
 static int ov_marker_is_file(const char *guest, const char *suffix) {
@@ -265,6 +289,8 @@ static int ov_is_opaque(const char *guest) {
 }
 static int ov_marker_shadowed(const char *prefix);
 static int ov_upper_exists_guest(const char *guest_prefix);
+static int ov_upper_exists_guest_n(const char *guest_prefix,
+                                       size_t len);
 
 
 enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
@@ -289,33 +315,25 @@ static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
                    FP_AT_SYMLINK_NOFOLLOW) != 0)
             return ANC_NONE;
     }
-    char *prefix = s->ov_tmp2;
-    size_t pl = 1;
-    int shadowed = 0;
-    prefix[0] = '/';
-    prefix[1] = '\0';
+    /* Prefixes are referenced as (guest, pl) slices, never copied:
+     * the input buffer may live in any scratch field of a caller
+     * (ov_tmp2 in fp_overlay_hidden, ov_guest as getdents dir_guest,
+     * ov_data as merge dent buffer) and must survive the walk. */
     const char *p = guest;
     while (*p == '/') p++;
+    int shadowed = 0;
     while (*p) {
         const char *e = p;
         while (*e && *e != '/') e++;
-        size_t n = (size_t)(e - p);
+        size_t pl = (size_t)(e - guest);
         const char *q = e;
         while (*q == '/') q++;
         int last = (*q == '\0');
-        if (pl > 1) {
-            if (pl + 1 >= FP_PATH_MAX) break;
-            prefix[pl++] = '/';
-        }
-        if (pl + n >= FP_PATH_MAX) break;
-        fp_memcpy(prefix + pl, p, n);
-        pl += n;
-        prefix[pl] = '\0';
-        if (!last) {
-            if (ov_marker_is_file_s(prefix, ".opaque", s))
+        if (!last && pl < FP_PATH_MAX) {
+            if (ov_marker_is_file_s_n(guest, pl, ".opaque", s))
                 return ANC_OPAQUE;
-            if (ov_marker_is_file_s(prefix, ".wh", s)) {
-                if (ov_upper_exists_guest(prefix))
+            if (ov_marker_is_file_s_n(guest, pl, ".wh", s)) {
+                if (ov_upper_exists_guest_n(guest, pl))
                     shadowed = 1;
                 else
                     return ANC_WHITEOUT;
@@ -338,17 +356,21 @@ static int ov_ancestor_state(const char *guest) {
 /* A .wh on prefix is shadowed when upper/<prefix> exists: the marker
  * hides only lower children of that prefix, never the upper object
  * itself or paths beneath it. */
-static int ov_upper_exists_guest(const char *guest_prefix) {
+static int ov_upper_exists_guest_n(const char *guest_prefix, size_t len) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
     if (!s) return 0;
     char *up = s->ov_tmp1;
     struct fp_stat st;
-    int r = ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest_prefix) &&
+    int r = ov_join_n(up, FP_PATH_MAX, g_cfg->rootfs, guest_prefix, len) &&
             fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
                    FP_AT_SYMLINK_NOFOLLOW) == 0;
     ov_guard_release(&g, s);
     return r;
+}
+
+static int ov_upper_exists_guest(const char *guest_prefix) {
+    return ov_upper_exists_guest_n(guest_prefix, fp_strlen(guest_prefix));
 }
 
 static int ov_marker_shadowed(const char *prefix) {
@@ -372,6 +394,10 @@ int fp_overlay_hidden(const char *dir_guest, const char *name) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
     if (!s) return 1;
+    /* ov_tmp2 is safe here: the whiteout chain writes only ov_tmp1
+     * (ov_ancestor_state_s references (guest,len) slices without
+     * copying), while ov_guest holds the caller's dir_guest and
+     * ov_data the merge dent buffer of this same slot. */
     char *full = s->ov_tmp2;
     size_t dl = fp_strlen(dir_guest), nl = fp_strlen(name);
     int r = 0;
@@ -546,9 +572,11 @@ int fp_overlay_gone(const char *guest) {
 }
 
 /* Publish a fully written tmp file at dst without clobbering a concurrent
- * winner: renameat2(RENAME_NOREPLACE), with linkat+unlinkat on -ENOSYS
- * (old kernels).  Returns 0 when dst now exists (ours or a competitor's;
- * tmp consumed), or the real negative errno (tmp left for the caller). */
+ * winner: renameat2(RENAME_NOREPLACE), linkat+unlinkat where that is
+ * unsupported (old kernels, FUSE), and plain renameat only where neither
+ * NOREPLACE nor hardlinks exist (Android storage).  Returns 0 when dst
+ * now exists (ours or a competitor's; tmp consumed), or the real
+ * negative errno (tmp left for the caller). */
 static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
                                 const char *dst) {
     long r = fp_sc5(FP_NR_renameat2, dfd1, (long)tmp, dfd2, (long)dst, 1);
@@ -557,12 +585,21 @@ static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
         fp_sc3(FP_NR_unlinkat, dfd1, (long)tmp, 0);
         return 0;
     }
-    if (r != -FP_ENOSYS) return (int)r;
+    if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP)
+        return (int)r;
+    /* Filesystems without RENAME_NOREPLACE (Android FUSE): linkat. */
     r = fp_sc5(FP_NR_linkat, dfd1, (long)tmp, dfd2, (long)dst, 0);
     if (r == 0 || r == -FP_EEXIST) {
         fp_sc3(FP_NR_unlinkat, dfd1, (long)tmp, 0);
         return 0;
     }
+    if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV &&
+        r != -FP_EINVAL && r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
+        return (int)r;
+    /* No hardlinks either (Android storage): plain rename, accepting
+     * dst replacement where NOREPLACE cannot be honoured at all. */
+    r = fp_sc4(FP_NR_renameat, dfd1, (long)tmp, dfd2, (long)dst);
+    if (r == 0) return 0;
     return (int)r;
 }
 
@@ -572,7 +609,9 @@ static void ov_apply_times(int fd, const struct fp_stat *st) {
     ts[0].tv_nsec = (long)st->fp_st_atime_nsec;
     ts[1].tv_sec = st->fp_st_mtime;
     ts[1].tv_nsec = (long)st->fp_st_mtime_nsec;
-    (void)fp_sc4(FP_NR_utimensat, fd, (long)"", (long)ts, FP_AT_EMPTY_PATH);
+    /* NULL pathname + flags 0 (futimens form): the empty-string +
+     * AT_EMPTY_PATH form is rejected with EINVAL by the kernel. */
+    (void)fp_sc4(FP_NR_utimensat, fd, 0, (long)ts, 0);
 }
 
 /* Copy a regular file's data between two fresh fds: reflink clone,
@@ -586,6 +625,7 @@ static int ov_copy_fd_data(long in, long out, FpScratch *s) {
     (void)fp_sc2(FP_NR_ftruncate, out, 0);
     int64_t ioff = 0, ooff = 0;
     for (;;) {
+        /* copy_file_range advances its in/out offsets itself; never add r. */
         r = fp_sc6(FP_NR_copy_file_range, in, (long)&ioff, out, (long)&ooff,
                    0x1000000L, 0);
         if (r == 0) return 0;
@@ -597,8 +637,6 @@ static int ov_copy_fd_data(long in, long out, FpScratch *s) {
                 break; /* unsupported: read/write fallback below */
             return (int)r;
         }
-        ioff += r;
-        ooff += r;
     }
     char *buf = s->ov_data;
     int err = 0;
