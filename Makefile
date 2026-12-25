@@ -6,7 +6,7 @@ CFLAGS ?= -O2 -Wall -Wextra -Iinclude
 FP_GIT_HASH := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -mbranch-protection=none
 LAUNCHER_LDFLAGS = -Wl,-z,max-page-size=16384
-LOADER_CFLAGS = -O2 -Wall -Wextra -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28 -mbranch-protection=none
+LOADER_CFLAGS = -O2 -Wall -Wextra -Wframe-larger-than=2048 -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28 -mbranch-protection=none
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so

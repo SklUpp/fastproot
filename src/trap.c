@@ -750,6 +750,22 @@ int fp_in_vfork_child(void) {
     return (int)fp_sc0(FP_NR_getpid) != g_proc_pid;
 }
 
+/* Bound-or-acquire scratch for trap helpers that historically used 4 KiB
+ * stack buffers (loader builds with -Wframe-larger-than=2048).  Mirrors
+ * the overlay guard in src/overlay.c. */
+static FpScratch *trap_scratch_get(FpScratch **prev_out, int *owned_out) {
+    *prev_out = NULL;
+    *owned_out = 0;
+    FpScratch *s = fp_overlay_bound_scratch();
+    if (s) return s;
+    s = fp_scratch_acquire_save(prev_out);
+    if (s) *owned_out = 1;
+    return s;
+}
+static void trap_scratch_put(FpScratch *s, FpScratch *prev, int owned) {
+    if (owned) fp_scratch_release_restore(s, prev);
+}
+
 /* CLONE_VFORK suspends only the calling task; sibling threads keep running and
  * can race the vfork snapshot/restore.  Demote vfork to a fork-like clone
  * whenever the thread group has more than one task.  /proc/self/task is the
@@ -792,21 +808,36 @@ static int process_has_other_threads(void) {
         long sfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/status",
                           FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (sfd >= 0) {
-            char st[4096];
-            long n = fp_sc3(FP_NR_read, sfd, (long)st, sizeof(st) - 1);
-            fp_sc1(FP_NR_close, sfd);
-            if (n > 0) {
-                st[n] = '\0';
-                const char *p = fp_strstr(st, "Threads:");
+            /* Chunked scan for "Threads:" with a 15-byte carry so the
+             * marker cannot hide across a 512-byte read boundary. */
+            char buf[512];
+            char scan[512 + 16];
+            size_t carry = 0;
+            for (;;) {
+                long n = fp_sc3(FP_NR_read, sfd, (long)buf, sizeof(buf));
+                if (n <= 0) break;
+                size_t sl = carry;
+                fp_memcpy(scan + sl, buf, (size_t)n);
+                sl += (size_t)n;
+                scan[sl] = '\0';
+                const char *p = fp_strstr(scan, "Threads:");
                 if (p) {
                     p += 8;
                     while (*p == ' ' || *p == '\t') p++;
-                    long threads = 0;
-                    while (*p >= '0' && *p <= '9')
-                        threads = threads * 10 + (*p++ - '0');
-                    if (threads > 0) return threads > 1;
+                    if (*p >= '0' && *p <= '9') {
+                        long threads = 0;
+                        while (*p >= '0' && *p <= '9')
+                            threads = threads * 10 + (*p++ - '0');
+                        fp_sc1(FP_NR_close, sfd);
+                        return threads > 1;
+                    }
+                    /* Marker at the very end: carry from it and continue. */
                 }
+                size_t keep = sl < 15 ? sl : 15;
+                fp_memcpy(scan, scan + sl - keep, keep);
+                carry = keep;
             }
+            fp_sc1(FP_NR_close, sfd);
         }
     }
     long tid = fp_sc0(FP_NR_gettid);
@@ -1108,9 +1139,12 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz) {
 
 static void vdir_alias(int oldfd, int newfd) {
     if (fp_in_vfork_child()) return;
-    char guest[FP_PATH_MAX];
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *ss = trap_scratch_get(&prev, &owned);
+    char *guest = ss ? ss->ov_tmp1 : NULL;
     int syn = 0, found = 0;
-    guest[0] = '\0';
+    if (guest) guest[0] = '\0';
     uint64_t old_dev = 0, old_ino = 0, new_dev = 0, new_ino = 0;
     int old_ok = 0, new_ok = 0;
     if (oldfd >= 0 &&
@@ -1119,8 +1153,11 @@ static void vdir_alias(int oldfd, int newfd) {
         old_ok = (vdir_fd_identity(oldfd, &old_dev, &old_ino, NULL) == 0);
     }
     new_ok = (vdir_fd_identity(newfd, &new_dev, &new_ino, NULL) == 0);
-    if (!vdir_lock_acquire()) return;
-    if (old_ok) {
+    if (!vdir_lock_acquire()) {
+        trap_scratch_put(ss, prev, owned);
+        return;
+    }
+    if (old_ok && guest) {
         for (int i = 0; i < FP_MAX_VDIRS; i++) {
             if (!g_vdirs[i].used || g_vdirs[i].fd != oldfd) continue;
             if (old_dev == g_vdirs[i].dev && old_ino == g_vdirs[i].ino) {
@@ -1132,9 +1169,10 @@ static void vdir_alias(int oldfd, int newfd) {
         }
     }
     vdir_clear_unlocked(newfd);
-    if (found && new_ok)
+    if (found && new_ok && guest)
         vdir_register_unlocked(newfd, guest, syn, new_dev, new_ino);
     vdir_lock_release();
+    trap_scratch_put(ss, prev, owned);
 }
 
 /* Forget all guest bookkeeping for an fd number that now names a different
@@ -1491,8 +1529,7 @@ static void vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
     fp_scratch_release_restore(ds, dprev);
 }
 
-static long handle_getdents64(int fd, void *buf, size_t sz) {
-    char dir_guest[FP_PATH_MAX];
+static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest) {
     int is_syn = 0;
     int already_done = 0;
     int kernel_eof = 0;
@@ -1502,11 +1539,11 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     uint64_t slot_dev = 0, slot_ino = 0;
     dir_guest[0] = 0;
 
-    (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
+    (void)vdir_snapshot(fd, dir_guest, FP_PATH_MAX, &is_syn,
                         &already_done, &kernel_eof, &emitted, &eof_pos,
                         &ov_off, &slot_dev, &slot_ino);
     if (!dir_guest[0] && fd >= 0 && !fp_in_vfork_child())
-        vdir_reprobe(fd, dir_guest, sizeof(dir_guest), &is_syn, &already_done,
+        vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn, &already_done,
                      &kernel_eof, &emitted, &eof_pos, &ov_off,
                      &slot_dev, &slot_ino);
     if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
@@ -1531,7 +1568,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
              * merged view for this listing. */
             dir_guest[0] = '\0'; /* reprobe must not inherit the stale identity */
             if (!fp_in_vfork_child())
-                vdir_reprobe(fd, dir_guest, sizeof(dir_guest), &is_syn,
+                vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn,
                              &already_done, &kernel_eof, &emitted, &eof_pos,
                              &ov_off, &slot_dev, &slot_ino);
             if (!dir_guest[0])
@@ -1605,7 +1642,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
-    struct fp_seen_ent seen[FP_MAX_BINDS + FP_DEV_WHITELIST_N + 1];
+    struct fp_seen_ent *seen = NULL;  /* bound to s->guest1 after acquire below */
     int nseen = 0;
     struct fp_stat st;
 
@@ -1635,6 +1672,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     if (!s) return -FP_ENOMEM;
     char *cand_guest = s->scratch;
     char *cand_rootfs = s->host2;
+    seen = (struct fp_seen_ent *)s->guest1;
 
     uint32_t total_items = g_cfg->nbinds + (g_cfg->android_compat ? 1U : 0U);
     for (uint32_t i = 0; i < total_items && !truncated; i++) {
@@ -1712,11 +1750,11 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
      * EOF.  Names already present in the rootfs are skipped below. */
     if (!truncated && g_cfg->android_compat && dlen == 4 &&
         fp_memcmp(dir_guest, "/dev", 4) == 0 && !dev_has_explicit_bind()) {
-        char hostbuf[FP_PATH_MAX];
+        char *hostbuf = s->ov_tmp1;
         for (size_t di = 0; di < FP_DEV_WHITELIST_N && !truncated; di++) {
             const char *name = g_dev_whitelist[di];
             size_t nlen = fp_strlen(name);
-            const char *hostp = dev_whitelist_host(name, hostbuf, sizeof(hostbuf));
+            const char *hostp = dev_whitelist_host(name, hostbuf, FP_PATH_MAX);
             if (!hostp) continue;
             if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)hostp,
                        (long)&st, FP_AT_SYMLINK_NOFOLLOW) != 0)
@@ -1790,6 +1828,16 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     fp_scratch_release_restore(s, sprev);
     if (out_off == 0 && truncated) return -FP_EINVAL;
     return (long)out_off;
+}
+
+static long handle_getdents64(int fd, void *buf, size_t sz) {
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *ss = trap_scratch_get(&prev, &owned);
+    if (!ss) return -FP_ENOMEM;
+    long r = handle_getdents64_buf(fd, buf, sz, ss->ov_guest);
+    trap_scratch_put(ss, prev, owned);
+    return r;
 }
 
 /* Guest-visible owner of a host file: our real id is presented as the
@@ -2481,7 +2529,10 @@ static int proc_resolves_to_host(const char *upath) {
         if (!root_bind && upath[glen] && upath[glen] != '/') continue;
         if (!best || glen > fp_strlen(best->guest)) best = b;
     }
-    char resolved[FP_PATH_MAX];
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *ss = trap_scratch_get(&prev, &owned);
+    char *resolved = ss ? ss->ov_data : NULL;
     const char *host = NULL;
     const char *suffix = upath;
     if (best) {
@@ -2491,17 +2542,25 @@ static int proc_resolves_to_host(const char *upath) {
     } else if (fp_strcmp(g_cfg->rootfs, "/") != 0) {
         host = g_cfg->rootfs;
     } else {
+        trap_scratch_put(ss, prev, owned);
         return 1;
     }
     size_t hlen = fp_strlen(host);
     if (hlen && host[hlen - 1] == '/' && suffix[0] == '/') suffix++;
-    fp_snprintf(resolved, sizeof(resolved), "%s%s", host, suffix);
-    if (fp_strcmp(resolved, upath) == 0) return 1;
-    if (best || !g_cfg->android_compat) return 0;
-    /* The compat fallback redirects /proc to the host when the rootfs copy is
-     * absent or unreadable, which is the Android case this bridge exists for.
-     * A stat is not enough: a file can exist yet fail to open. */
-    return fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)resolved, 4) < 0;
+    int out = 0;
+    if (resolved) {
+        fp_snprintf(resolved, FP_PATH_MAX, "%s%s", host, suffix);
+        if (fp_strcmp(resolved, upath) == 0)
+            out = 1;
+        else if (!best && g_cfg->android_compat)
+            /* The compat fallback redirects /proc to the host when the rootfs
+             * copy is absent or unreadable, which is the Android case this
+             * bridge exists for.  A stat is not enough: a file can exist yet
+             * fail to open. */
+            out = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)resolved, 4) < 0;
+    }
+    trap_scratch_put(ss, prev, owned);
+    return out;
 }
 
 static int is_proc_leaf(const char *p) {
@@ -2770,8 +2829,7 @@ static const char *proc_self_spelling(const char *upath, char *out, size_t cap) 
 
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!upath || upath[0] != '/') return -1;
-    char norm[FP_PATH_MAX];
-    upath = proc_self_spelling(upath, norm, sizeof(norm));
+    upath = proc_self_spelling(upath, s->ov_tmp1, FP_PATH_MAX);
     int kind = 0;
     if (fp_strcmp(upath, "/proc/self/cmdline") == 0) kind = 4;
     else if (fp_strcmp(upath, "/proc/self/environ") == 0) kind = 5;
@@ -2827,14 +2885,14 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
      * gives an exact O_RDONLY descriptor, honours O_CLOEXEC, and is unlinked
      * immediately after the reopen (the fd keeps it alive). */
     int cloexec = (fl & FP_O_CLOEXEC) ? FP_O_CLOEXEC : 0;
-    char tmp[FP_PATH_MAX];
+    char *tmp = s->ov_tmp1;  /* norm path is dead once kind is chosen */
     long pid = fp_sc0(FP_NR_getpid);
     struct fp_timespec m = {0, 0};
     fp_sc3(FP_NR_clock_gettime, 1, (long)&m, 0);
     static volatile uint32_t g_proc_tmp_seq;
     uint32_t seq = __atomic_add_fetch(&g_proc_tmp_seq, 1U, __ATOMIC_RELAXED);
     const char *rt = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
-    fp_snprintf(tmp, sizeof(tmp), "%s/.fp-proc-%ld-%ld-%ld-%u",
+    fp_snprintf(tmp, FP_PATH_MAX, "%s/.fp-proc-%ld-%ld-%ld-%u",
                 rt, pid, m.tv_sec, m.tv_nsec, seq);
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0600);
@@ -2896,10 +2954,8 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
 
 /* Metadata for the same three paths: stat/statx/access must not expose the
  * host EACCES when open is synthesized.  Read-only regular file, 0444. */
-static int fake_proc_meta(const char *upath) {
+static int fake_proc_meta_norm(const char *upath) {
     if (!upath) return 0;
-    char norm[FP_PATH_MAX];
-    upath = proc_self_spelling(upath, norm, sizeof(norm));
     if (fp_strcmp(upath, "/proc/self/cmdline") == 0 ||
         fp_strcmp(upath, "/proc/self/environ") == 0 ||
         fp_strcmp(upath, "/proc/self/auxv") == 0 ||
@@ -2913,6 +2969,18 @@ static int fake_proc_meta(const char *upath) {
         fp_strcmp(upath, "/proc/loadavg") != 0 &&
         fp_strcmp(upath, "/proc/stat") != 0) return 0;
     return upath[0] == '/' ? proc_resolves_to_host(upath) : 1;
+}
+
+static int fake_proc_meta(const char *upath) {
+    if (!upath) return 0;
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *ss = trap_scratch_get(&prev, &owned);
+    const char *npath = ss ? proc_self_spelling(upath, ss->ov_tmp2, FP_PATH_MAX)
+                           : upath;
+    int r = fake_proc_meta_norm(npath);
+    trap_scratch_put(ss, prev, owned);
+    return r;
 }
 
 static void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
@@ -3131,9 +3199,9 @@ static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (fd < 0) return 0;
     int found = 0;
-    /* Buffered scan in 4 KiB blocks (records are appended with single
+    /* Buffered scan in 512-byte blocks (records are appended with single
      * 16-byte writes, so whole records fill each block except at EOF). */
-    char buf[4096];
+    char buf[512];
     uint64_t off = 0;
     for (;;) {
         long n = fp_sc4(FP_NR_pread64, fd, (long)buf, (long)sizeof(buf), (long)off);
@@ -3461,7 +3529,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/fd",
                               FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
             if (dfd < 0) return -FP_ENOSYS;
-            char dbuf[2048];
+            char dbuf[512];
             long err = 0;
             for (;;) {
                 long n = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
@@ -4700,7 +4768,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                               FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
                             if (dfd >= 0) {
                                 char *dbuf = s->ov_data;
-                                char *child = s->ov_tmp1;
+                                char *child = s->xguest1;  /* fp_overlay_gone uses ov_tmp1/ov_tmp2 internally */
                                 long rn;
                                 while (!nonempty &&
                                        (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
@@ -4754,7 +4822,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                  * applies the same rule to the source side. */
                 {
                     struct fp_stat rst;
-                    char lop[FP_PATH_MAX];
+                    char *lop = s->ov_tmp1;
                     int dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
                                          (long)&rst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
                                   (rst.st_mode & 0170000U) == 0040000U;

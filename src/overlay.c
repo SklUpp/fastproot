@@ -212,14 +212,45 @@ static int ov_marker_path(const char *guest, char *out, size_t cap,
     return len > ul + 7;
 }
 
-static int ov_marker_is_file(const char *guest, const char *suffix) {
-    char p[FP_PATH_MAX];
+/* Scratch guard for overlay entry points that historically used 4 KiB
+ * stack path buffers (the loader builds with
+ * -Wframe-larger-than=2048): reuse the dispatcher's bound slot when
+ * present, else acquire a nested one for the call duration.  Field
+ * discipline: ov_tmp1 = marker/join path, ov_tmp2 = ancestor prefix or
+ * second path, ov_data/ov_guest = cursors that must survive helper
+ * calls.  Pool exhaustion (128 slots, dispatch depth a handful) falls
+ * back to the hiding side for marker queries. */
+typedef struct { FpScratch *prev; int owned; } OvScratchGuard;
+static FpScratch *ov_guard_acquire(OvScratchGuard *g) {
+    g->prev = NULL;
+    g->owned = 0;
+    FpScratch *s = fp_overlay_bound_scratch();
+    if (s) return s;
+    s = fp_scratch_acquire_save(&g->prev);
+    if (s) g->owned = 1;
+    return s;
+}
+static void ov_guard_release(OvScratchGuard *g, FpScratch *s) {
+    if (g->owned) fp_scratch_release_restore(s, g->prev);
+}
+
+static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch *s) {
+    char *p = s->ov_tmp1;
     struct fp_stat st;
-    if (!ov_marker_path(guest, p, sizeof(p), suffix)) return 0;
+    if (!ov_marker_path(guest, p, FP_PATH_MAX, suffix)) return 0;
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
                FP_AT_SYMLINK_NOFOLLOW) != 0)
         return 0;
     return (st.st_mode & 0170000U) == 0100000U;
+}
+
+static int ov_marker_is_file(const char *guest, const char *suffix) {
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return 1;
+    int r = ov_marker_is_file_s(guest, suffix, s);
+    ov_guard_release(&g, s);
+    return r;
 }
 
 static int ov_marker_exists(const char *guest) {
@@ -243,7 +274,7 @@ enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
  * opaque ancestor, never the upper object itself.  Unshadowed .wh and
  * .opaque are mutually exclusive in practice (an opaque marker implies
  * the upper prefix exists), so the shallowest strong marker wins. */
-static int ov_ancestor_state(const char *guest) {
+static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
     /* Fast path: every marker lives under upper/.fp-wh/, so when that
      * directory is absent no ancestor can carry a marker -- one stat
      * replaces the 2*depth marker stats of the walk below (and makes
@@ -251,14 +282,14 @@ static int ov_ancestor_state(const char *guest) {
      * never cached, so guest/host marker creation is always seen. */
     if (!g_cfg->overlay_lower[0]) return ANC_NONE;
     {
-        char whdir[FP_PATH_MAX];
+        char *whdir = s->ov_tmp1;
         struct fp_stat wst;
-        if (ov_join(whdir, sizeof(whdir), g_cfg->rootfs, "/.fp-wh") &&
+        if (ov_join(whdir, FP_PATH_MAX, g_cfg->rootfs, "/.fp-wh") &&
             fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)whdir, (long)&wst,
                    FP_AT_SYMLINK_NOFOLLOW) != 0)
             return ANC_NONE;
     }
-    char prefix[FP_PATH_MAX];
+    char *prefix = s->ov_tmp2;
     size_t pl = 1;
     int shadowed = 0;
     prefix[0] = '/';
@@ -273,17 +304,17 @@ static int ov_ancestor_state(const char *guest) {
         while (*q == '/') q++;
         int last = (*q == '\0');
         if (pl > 1) {
-            if (pl + 1 >= sizeof(prefix)) break;
+            if (pl + 1 >= FP_PATH_MAX) break;
             prefix[pl++] = '/';
         }
-        if (pl + n >= sizeof(prefix)) break;
+        if (pl + n >= FP_PATH_MAX) break;
         fp_memcpy(prefix + pl, p, n);
         pl += n;
         prefix[pl] = '\0';
         if (!last) {
-            if (ov_is_opaque(prefix))
+            if (ov_marker_is_file_s(prefix, ".opaque", s))
                 return ANC_OPAQUE;
-            if (ov_marker_exists(prefix)) {
+            if (ov_marker_is_file_s(prefix, ".wh", s)) {
                 if (ov_upper_exists_guest(prefix))
                     shadowed = 1;
                 else
@@ -295,15 +326,29 @@ static int ov_ancestor_state(const char *guest) {
     return shadowed ? ANC_SHADOWED : ANC_NONE;
 }
 
+static int ov_ancestor_state(const char *guest) {
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return ANC_SHADOWED;
+    int r = ov_ancestor_state_s(guest, s);
+    ov_guard_release(&g, s);
+    return r;
+}
+
 /* A .wh on prefix is shadowed when upper/<prefix> exists: the marker
  * hides only lower children of that prefix, never the upper object
  * itself or paths beneath it. */
 static int ov_upper_exists_guest(const char *guest_prefix) {
-    char up[FP_PATH_MAX];
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return 0;
+    char *up = s->ov_tmp1;
     struct fp_stat st;
-    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest_prefix)) return 0;
-    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
-                  FP_AT_SYMLINK_NOFOLLOW) == 0;
+    int r = ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest_prefix) &&
+            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
+                   FP_AT_SYMLINK_NOFOLLOW) == 0;
+    ov_guard_release(&g, s);
+    return r;
 }
 
 static int ov_marker_shadowed(const char *prefix) {
@@ -324,18 +369,25 @@ static int ov_is_whiteout(const char *guest) {
 
 int fp_overlay_hidden(const char *dir_guest, const char *name) {
     if (!g_cfg->overlay_lower[0] || !dir_guest || !name) return 0;
-    char full[FP_PATH_MAX];
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return 1;
+    char *full = s->ov_tmp2;
     size_t dl = fp_strlen(dir_guest), nl = fp_strlen(name);
-    if (dl + nl + 2 >= sizeof(full)) return 0;
-    if (dl == 1 && dir_guest[0] == '/') {
-        full[0] = '/';
-        fp_memcpy(full + 1, name, nl + 1);
-    } else {
-        fp_memcpy(full, dir_guest, dl);
-        full[dl] = '/';
-        fp_memcpy(full + dl + 1, name, nl + 1);
+    int r = 0;
+    if (dl + nl + 2 < FP_PATH_MAX) {
+        if (dl == 1 && dir_guest[0] == '/') {
+            full[0] = '/';
+            fp_memcpy(full + 1, name, nl + 1);
+        } else {
+            fp_memcpy(full, dir_guest, dl);
+            full[dl] = '/';
+            fp_memcpy(full + dl + 1, name, nl + 1);
+        }
+        r = ov_is_whiteout(full);
     }
-    return ov_is_whiteout(full);
+    ov_guard_release(&g, s);
+    return r;
 }
 
 int fp_overlay_is_opaque(const char *guest) {
@@ -345,64 +397,20 @@ int fp_overlay_is_opaque(const char *guest) {
     return anc == ANC_OPAQUE || anc == ANC_SHADOWED;
 }
 
-int fp_overlay_whiteout(const char *guest) {
-    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
-        fp_strcmp(guest, "/") == 0)
-        return 0;
+static int fp_overlay_whiteout_s(const char *guest, FpScratch *s) {
     /* A marker is only needed when the lower tree actually has the object.
      * Deleting an upper-only file (git lock files, temp files) must not leave
      * stale whiteouts or parent directories behind. */
-    char lo[FP_PATH_MAX];
+    char *lo = s->ov_tmp2;
     struct fp_stat lst;
-    if (!ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
+    if (!ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest))
         return -FP_ENAMETOOLONG;
     if (!ov_stat(lo, &lst, 0)) return 0;
-    char p[FP_PATH_MAX];
-    if (!ov_marker_path(guest, p, sizeof(p), ".wh")) return -FP_ENAMETOOLONG;
-    char whroot[FP_PATH_MAX];
+    char *p = s->ov_tmp1;
+    if (!ov_marker_path(guest, p, FP_PATH_MAX, ".wh")) return -FP_ENAMETOOLONG;
+    char *whroot = s->ov_tmp2;  /* lo is dead past the stat above */
     size_t ul = fp_strlen(g_cfg->rootfs);
-    if (ul + 8 >= sizeof(whroot)) return -FP_ENAMETOOLONG;
-    fp_memcpy(whroot, g_cfg->rootfs, ul);
-    fp_strcpy(whroot + ul, "/.fp-wh");
-    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)whroot, 0700);
-    if (r < 0 && r != -FP_EEXIST) return r;
-    size_t base = ul + 7;  /* end of "/.fp-wh" */
-    for (size_t i = base; p[i]; i++) {
-        if (p[i] == '/' && i > base) {
-            p[i] = '\0';
-            r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)p, 0700);
-            p[i] = '/';
-            if (r < 0 && r != -FP_EEXIST) return r;
-        }
-    }
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)p,
-                     FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
-    if (fd >= 0) { fp_sc1(FP_NR_close, fd); return 0; }
-    return fd == -FP_EEXIST ? 0 : fd;
-}
-
-static int ov_remove_whiteout(const char *guest) {
-    char p[FP_PATH_MAX];
-    if (!ov_marker_path(guest, p, sizeof(p), ".wh")) return 0;
-    long r = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
-    return (r == 0 || r == -FP_ENOENT) ? 0 : (int)r;
-}
-
-int fp_overlay_clear_whiteout(const char *guest) {
-    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
-    return ov_remove_whiteout(guest);
-}
-
-int fp_overlay_mark_opaque(const char *guest) {
-    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
-        fp_strcmp(guest, "/") == 0)
-        return 0;
-    char p[FP_PATH_MAX];
-    if (!ov_marker_path(guest, p, sizeof(p), ".opaque"))
-        return -FP_ENAMETOOLONG;
-    char whroot[FP_PATH_MAX];
-    size_t ul = fp_strlen(g_cfg->rootfs);
-    if (ul + 8 >= sizeof(whroot)) return -FP_ENAMETOOLONG;
+    if (ul + 8 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
     fp_memcpy(whroot, g_cfg->rootfs, ul);
     fp_strcpy(whroot + ul, "/.fp-wh");
     long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)whroot, 0700);
@@ -422,12 +430,88 @@ int fp_overlay_mark_opaque(const char *guest) {
     return fd == -FP_EEXIST ? 0 : (int)fd;
 }
 
+int fp_overlay_whiteout(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
+        fp_strcmp(guest, "/") == 0)
+        return 0;
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return -FP_ENOMEM;
+    int r = fp_overlay_whiteout_s(guest, s);
+    ov_guard_release(&g, s);
+    return r;
+}
+
+static int ov_remove_whiteout(const char *guest) {
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return -FP_ENOMEM;
+    char *p = s->ov_tmp1;
+    int r = 0;
+    if (ov_marker_path(guest, p, FP_PATH_MAX, ".wh")) {
+        long wr = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
+        r = (wr == 0 || wr == -FP_ENOENT) ? 0 : (int)wr;
+    }
+    ov_guard_release(&g, s);
+    return r;
+}
+
+int fp_overlay_clear_whiteout(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
+    return ov_remove_whiteout(guest);
+}
+
+static int fp_overlay_mark_opaque_s(const char *guest, FpScratch *s) {
+    char *p = s->ov_tmp1;
+    if (!ov_marker_path(guest, p, FP_PATH_MAX, ".opaque"))
+        return -FP_ENAMETOOLONG;
+    char *whroot = s->ov_tmp2;
+    size_t ul = fp_strlen(g_cfg->rootfs);
+    if (ul + 8 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    fp_memcpy(whroot, g_cfg->rootfs, ul);
+    fp_strcpy(whroot + ul, "/.fp-wh");
+    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)whroot, 0700);
+    if (r < 0 && r != -FP_EEXIST) return (int)r;
+    size_t base = ul + 7;  /* end of "/.fp-wh" */
+    for (size_t i = base; p[i]; i++) {
+        if (p[i] == '/' && i > base) {
+            p[i] = '\0';
+            r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)p, 0700);
+            p[i] = '/';
+            if (r < 0 && r != -FP_EEXIST) return (int)r;
+        }
+    }
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)p,
+                     FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
+    if (fd >= 0) { fp_sc1(FP_NR_close, fd); return 0; }
+    return fd == -FP_EEXIST ? 0 : (int)fd;
+}
+
+int fp_overlay_mark_opaque(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
+        fp_strcmp(guest, "/") == 0)
+        return 0;
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return -FP_ENOMEM;
+    int r = fp_overlay_mark_opaque_s(guest, s);
+    ov_guard_release(&g, s);
+    return r;
+}
+
 int fp_overlay_clear_opaque(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
-    char p[FP_PATH_MAX];
-    if (!ov_marker_path(guest, p, sizeof(p), ".opaque")) return 0;
-    long r = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
-    return (r == 0 || r == -FP_ENOENT) ? 0 : (int)r;
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return -FP_ENOMEM;
+    char *p = s->ov_tmp1;
+    int r = 0;
+    if (ov_marker_path(guest, p, FP_PATH_MAX, ".opaque")) {
+        long wr = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)p, 0);
+        r = (wr == 0 || wr == -FP_ENOENT) ? 0 : (int)wr;
+    }
+    ov_guard_release(&g, s);
+    return r;
 }
 
 /* Overlay invariant: an existing upper object always wins over markers and
@@ -435,17 +519,30 @@ int fp_overlay_clear_opaque(const char *guest) {
  * test upper existence before consulting markers. */
 int fp_overlay_gone(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
-    char up[FP_PATH_MAX];
-    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest)) return 1;
-    struct fp_stat st;
-    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
-               FP_AT_SYMLINK_NOFOLLOW) == 0)
-        return 0;
-    int anc = ov_ancestor_state(guest);
-    if (anc == ANC_OPAQUE || anc == ANC_SHADOWED) return 1;
-    if (!ov_marker_exists(guest))
-        return anc == ANC_WHITEOUT ? 1 : 0;
-    return 1;
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return 1;
+    char *up = s->ov_tmp1;
+    int r;
+    if (!ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest)) {
+        r = 1;
+    } else {
+        struct fp_stat st;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
+                   FP_AT_SYMLINK_NOFOLLOW) == 0) {
+            r = 0;
+        } else {
+            int anc = ov_ancestor_state(guest);
+            if (anc == ANC_OPAQUE || anc == ANC_SHADOWED)
+                r = 1;
+            else if (!ov_marker_exists(guest))
+                r = anc == ANC_WHITEOUT ? 1 : 0;
+            else
+                r = 1;
+        }
+    }
+    ov_guard_release(&g, s);
+    return r;
 }
 
 /* Publish a fully written tmp file at dst without clobbering a concurrent
@@ -813,8 +910,8 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
 
 /* Returns 1 if the lower directory still has a guest-visible child (one not
  * hidden by a whiteout), 0 if empty/hidden, or negative errno. */
-static int ov_lower_dir_has_visible_entries(const char *dir_guest,
-                                            const char *lower_dir) {
+static int ov_lower_dir_visible_s(const char *dir_guest, const char *lower_dir,
+                                  FpScratch *s) {
     /* An opaque dir hides every lower child: none are guest-visible. */
     if (ov_is_opaque(dir_guest) || ov_marker_shadowed(dir_guest) ||
         ov_lower_hidden_ancestor(dir_guest)) return 0;
@@ -840,14 +937,14 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
             const char *nm = d->d_name;
             if (fp_strcmp(nm, ".") == 0 || fp_strcmp(nm, "..") == 0)
                 continue;
-            char child[FP_PATH_MAX];
+            char *child = s->ov_tmp2;
             int cn;
             if (dir_guest[0] == '/' && dir_guest[1] == '\0')
-                cn = fp_snprintf(child, sizeof(child), "/%s", nm);
+                cn = fp_snprintf(child, FP_PATH_MAX, "/%s", nm);
             else
-                cn = fp_snprintf(child, sizeof(child), "%s/%s",
+                cn = fp_snprintf(child, FP_PATH_MAX, "%s/%s",
                                  dir_guest, nm);
-            if (cn >= (int)sizeof(child) || !ov_marker_exists(child) ||
+            if (cn >= FP_PATH_MAX || !ov_marker_exists(child) ||
                 ov_marker_shadowed(child)) {
                 result = 1;
                 break;
@@ -858,6 +955,16 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
     fp_sc1(FP_NR_close, fd);
     return result;
 }
+
+static int ov_lower_dir_has_visible_entries(const char *dir_guest,
+                                            const char *lower_dir) {
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return 1;  /* assume visible: rmdir fails ENOTEMPTY, safe side */
+    int r = ov_lower_dir_visible_s(dir_guest, lower_dir, s);
+    ov_guard_release(&g, s);
+    return r;
+}
 /* Delete a lower-only object without copying it up first: the whiteout is
  * the deletion.  Returns 1 when handled, 0 to let the host syscall on the
  * upper path proceed (upper exists or object is simply missing). */
@@ -865,26 +972,55 @@ int fp_overlay_delete_lower(const char *guest, int flags) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
         fp_strcmp(guest, "/") == 0)
         return 0;
-    char up[FP_PATH_MAX], lo[FP_PATH_MAX];
-    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest) ||
-        !ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return 0;
+    char *up = s->ov_tmp1, *lo = s->ov_data;
+    if (!ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest) ||
+        !ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest)) {
+        ov_guard_release(&g, s);
         return -FP_ENAMETOOLONG;
-    struct fp_stat su, sl;
-    if (ov_stat(up, &su, 0)) return 0;
-    if (ov_lower_hidden_ancestor(guest) || ov_marker_exists(guest))
-        return -FP_ENOENT;
-    if (!ov_stat(lo, &sl, 0)) return 0;
-    int isdir = (sl.st_mode & 0170000U) == 0040000U;
-    if (flags & FP_AT_REMOVEDIR) {
-        if (!isdir) return -FP_ENOTDIR;
-        int vis = ov_lower_dir_has_visible_entries(guest, lo);
-        if (vis < 0) return vis;
-        if (vis) return -FP_ENOTEMPTY;
-    } else if (isdir) {
-        return -FP_EISDIR;
     }
-    int r = fp_overlay_whiteout(guest);
-    return r < 0 ? r : 1;
+    struct fp_stat su, sl;
+    if (ov_stat(up, &su, 0)) {
+        ov_guard_release(&g, s);
+        return 0;
+    }
+    if (ov_lower_hidden_ancestor(guest) || ov_marker_exists(guest)) {
+        ov_guard_release(&g, s);
+        return -FP_ENOENT;
+    }
+    if (!ov_stat(lo, &sl, 0)) {
+        ov_guard_release(&g, s);
+        return 0;
+    }
+    int isdir = (sl.st_mode & 0170000U) == 0040000U;
+    int handled = 0;
+    if (flags & FP_AT_REMOVEDIR) {
+        if (!isdir) {
+            ov_guard_release(&g, s);
+            return -FP_ENOTDIR;
+        }
+        int vis = ov_lower_dir_has_visible_entries(guest, lo);
+        if (vis < 0) {
+            ov_guard_release(&g, s);
+            return vis;
+        }
+        if (vis) {
+            ov_guard_release(&g, s);
+            return -FP_ENOTEMPTY;
+        }
+        handled = 1;
+    } else if (isdir) {
+        ov_guard_release(&g, s);
+        return -FP_EISDIR;
+    } else {
+        handled = 1;
+    }
+    (void)handled;
+    int wr = fp_overlay_whiteout(guest);
+    ov_guard_release(&g, s);
+    return wr < 0 ? wr : 1;
 }
 
 /* Ensure the guest-visible parent directory exists and that the upper
@@ -892,46 +1028,73 @@ int fp_overlay_delete_lower(const char *guest, int flags) {
  * parent may live only in lower, in which case we materialize its directory
  * chain in upper; a missing parent stays ENOENT (never conjure directories). */
 static int ov_ensure_upper_parents(const char *guest, const char *up) {
+    OvScratchGuard g;
+    FpScratch *s = ov_guard_acquire(&g);
+    if (!s) return -FP_ENOMEM;
     const char *slash = fp_strrchr(guest, '/');
-    if (!slash) return -FP_EINVAL;
+    int r;
+    if (!slash) {
+        ov_guard_release(&g, s);
+        return -FP_EINVAL;
+    }
     size_t plen = (size_t)(slash - guest);
     size_t base = fp_strlen(g_cfg->rootfs);
-    long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)g_cfg->rootfs, 0700);
-    if (r < 0 && r != -FP_EEXIST) return (int)r;
-    if (plen == 0) return 0;
-    char par[FP_PATH_MAX];
-    if (plen >= sizeof(par)) return -FP_ENAMETOOLONG;
-    fp_memcpy(par, guest, plen);
-    par[plen] = '\0';
-    char upar[FP_PATH_MAX], lpar[FP_PATH_MAX];
-    if (!ov_join(upar, sizeof(upar), g_cfg->rootfs, par) ||
-        !ov_join(lpar, sizeof(lpar), g_cfg->overlay_lower, par))
-        return -FP_ENAMETOOLONG;
-    struct fp_stat st;
-    if (ov_stat(upar, &st, 0)) {
-        if ((st.st_mode & 0170000U) != 0040000U) return -FP_ENOTDIR;
+    long mr = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)g_cfg->rootfs, 0700);
+    if (mr < 0 && mr != -FP_EEXIST) {
+        ov_guard_release(&g, s);
+        return (int)mr;
+    }
+    if (plen == 0) {
+        ov_guard_release(&g, s);
         return 0;
     }
-    /* Upper parent is missing: a marker-hidden lower parent must not be
-     * resurrected by materializing the chain from lower. */
-    if (ov_is_whiteout(par)) return -FP_ENOENT;
-    if (!ov_stat(lpar, &st, 1)) return -FP_ENOENT;
-    if ((st.st_mode & 0170000U) != 0040000U) return -FP_ENOTDIR;
-    size_t total = base + plen;
-    if (total >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
-    char tmp[FP_PATH_MAX];
-    fp_memcpy(tmp, up, total);
-    tmp[total] = '\0';
-    for (size_t i = base + 1; i <= total; i++) {
-        if (tmp[i] != '/' && tmp[i] != '\0') continue;
-        char save = tmp[i];
-        tmp[i] = '\0';
-        r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)tmp, 0700);
-        tmp[i] = save;
-        if (r < 0 && r != -FP_EEXIST) return (int)r;
+    char *par = s->ov_guest;
+    if (plen >= FP_PATH_MAX) {
+        ov_guard_release(&g, s);
+        return -FP_ENAMETOOLONG;
     }
-    return 0;
+    fp_memcpy(par, guest, plen);
+    par[plen] = '\0';
+    char *upar = s->ov_tmp1, *lpar = s->ov_data;
+    struct fp_stat st;
+    if (!ov_join(upar, FP_PATH_MAX, g_cfg->rootfs, par) ||
+        !ov_join(lpar, FP_PATH_MAX, g_cfg->overlay_lower, par)) {
+        ov_guard_release(&g, s);
+        return -FP_ENAMETOOLONG;
+    }
+    r = 0;
+    if (ov_stat(upar, &st, 0)) {
+        if ((st.st_mode & 0170000U) != 0040000U) r = -FP_ENOTDIR;
+    } else if (ov_is_whiteout(par)) {
+        /* Upper parent is missing: a marker-hidden lower parent must not be
+         * resurrected by materializing the chain from lower. */
+        r = -FP_ENOENT;
+    } else if (!ov_stat(lpar, &st, 1)) {
+        r = -FP_ENOENT;
+    } else if ((st.st_mode & 0170000U) != 0040000U) {
+        r = -FP_ENOTDIR;
+    } else {
+        size_t total = base + plen;
+        if (total >= FP_PATH_MAX) {
+            r = -FP_ENAMETOOLONG;
+        } else {
+            char *tmp = s->ov_tmp2;
+            fp_memcpy(tmp, up, total);
+            tmp[total] = '\0';
+            for (size_t i = base + 1; i <= total && r == 0; i++) {
+                if (tmp[i] != '/' && tmp[i] != '\0') continue;
+                char save = tmp[i];
+                tmp[i] = '\0';
+                mr = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)tmp, 0700);
+                tmp[i] = save;
+                if (mr < 0 && mr != -FP_EEXIST) r = (int)mr;
+            }
+        }
+    }
+    ov_guard_release(&g, s);
+    return r;
 }
+
 
 /* Returns 1 when it replaced *host_out, 0 for default, negative errno. */
 int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {

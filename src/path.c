@@ -282,10 +282,10 @@ void fp_virtual_root_get(char *out, size_t out_sz) {
 }
 
 void fp_virtual_root_set(const char *root) {
-    char norm[FP_PATH_MAX];
-    fp_strcpy(norm, (root && root[0]) ? root : "/");
-    size_t nl = fp_strlen(norm);
-    while (nl > 1 && norm[nl - 1] == '/') norm[--nl] = '\0';
+    const char *src = (root && root[0]) ? root : "/";
+    size_t nl = fp_strlen(src);
+    while (nl > 1 && src[nl - 1] == '/') nl--;
+    if (nl >= FP_PATH_MAX) nl = FP_PATH_MAX - 1;
     /* Serialise writers: two chroots must not fill the same inactive slot or
      * publish a value interleaved with the other's copy.  Only provable
      * self-re-entry (a guest signal handler that interrupted this thread's own
@@ -316,7 +316,8 @@ void fp_virtual_root_set(const char *root) {
         return;
     fp_dircache_invalidate();
     uint32_t cur = __atomic_load_n(&g_vroot_cur, __ATOMIC_ACQUIRE) & 1U;
-    fp_strcpy(g_vroot_slot[cur ^ 1U], norm);
+    fp_memcpy(g_vroot_slot[cur ^ 1U], src, nl);
+    g_vroot_slot[cur ^ 1U][nl] = '\0';
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_vroot_cur, cur ^ 1U, __ATOMIC_RELEASE);
     {

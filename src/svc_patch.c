@@ -33,18 +33,39 @@ typedef struct {
 static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 
 static void svc_stats_evict(void);
-static void svc_stats_write(void) {
+/* Bound-or-acquire scratch for path buffers (loader frame limit). */
+static FpScratch *svc_scratch_get(FpScratch **prev_out, int *owned_out) {
+    *prev_out = NULL;
+    *owned_out = 0;
+    FpScratch *s = fp_overlay_bound_scratch();
+    if (s) return s;
+    s = fp_scratch_acquire_save(prev_out);
+    if (s) *owned_out = 1;
+    return s;
+}
+static void svc_scratch_put(FpScratch *s, FpScratch *prev, int owned) {
+    if (owned) fp_scratch_release_restore(s, prev);
+}
+
+static void __attribute__((noinline)) svc_stats_write(void) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
-    char path[FP_PATH_MAX], buf[48];
-    fp_snprintf(path, sizeof(path), "%s/.fp-svc-stats-%ld", g_cfg->tmp_dir, fp_sc0(FP_NR_getpid));
+    char buf[48];
     int n = fp_snprintf(buf, sizeof(buf), "%u %u %u\n",
                         g_cache_hits, g_cache_misses, g_cache_evictions);
     if (n <= 0) return;
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *ss = svc_scratch_get(&prev, &owned);
+    if (!ss) return;
+    char *path = ss->ov_data;
+    fp_snprintf(path, FP_PATH_MAX, "%s/.fp-svc-stats-%ld", g_cfg->tmp_dir, fp_sc0(FP_NR_getpid));
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)path,
                      FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0644);
-    if (fd < 0) return;
-    fp_sc3(FP_NR_write, fd, (long)buf, n);
-    fp_sc1(FP_NR_close, fd);
+    if (fd >= 0) {
+        fp_sc3(FP_NR_write, fd, (long)buf, n);
+        fp_sc1(FP_NR_close, fd);
+    }
+    svc_scratch_put(ss, prev, owned);
     /* Bound cumulative stats files here, on the write path itself: on a
      * warm cache hit svc_cache_evict never runs, and subprocess pids are
      * unknown to the launcher's reap-time unlink, so without this every
@@ -93,7 +114,7 @@ static void svc_cache_evict(void) {
     if (dfd < 0) return;
     static FpSvcCacheEnt ents[FP_SVC_CACHE_MAX_FILES + 64];
     size_t nent = 0;
-    char dbuf[4096];
+    char dbuf[512];
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
         if (r <= 0) break;
@@ -142,7 +163,7 @@ static void svc_stats_evict(void) {
     if (dfd < 0) return;
     static FpSvcCacheEnt sents[256];
     size_t nstats = 0;
-    char dbuf[4096];
+    char dbuf[512];
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
         if (r <= 0) break;
@@ -373,7 +394,7 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
     long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                       FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (mfd >= 0) {
-        char mbuf[4096];
+        char mbuf[512];  /* carry logic below handles short reads; a maps line over 511 bytes just ends the scan (brute-force fallback after) */
         size_t len = 0;
         uintptr_t prev_end = 0x100000ULL;
         int done = 0;
@@ -488,7 +509,7 @@ static uint32_t page_restore_prot(const Elf64_Phdr *ph, uint16_t phnum,
     return prot ? prot : (FP_PROT_READ | FP_PROT_EXEC);
 }
 
-static void publish_sites(FpSvcSite *sites, size_t n, uintptr_t relay_hint,
+static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, uintptr_t relay_hint,
                           const Elf64_Phdr *ph, uint16_t phnum,
                           uintptr_t load_bias) {
     if (n == 0) return;
@@ -627,6 +648,10 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
 
 void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint) {
     if (!g_cfg || !g_cfg->svc_patch) return;
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *ss = svc_scratch_get(&prev, &owned);
+    char *cache_path = ss ? ss->ov_tmp1 : NULL;
 
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
     static FpSvcSite sites[MAX_SVC_SITES];
@@ -637,8 +662,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) |
                            (g_cfg->compat_uname ? 2U : 0U) | (3U << 8);
 
-    char cache_path[FP_PATH_MAX];
-    int has_cache = build_id_cache_path(load_bias, eh, cache_path, sizeof(cache_path));
+    int has_cache = cache_path &&
+        build_id_cache_path(load_bias, eh, cache_path, FP_PATH_MAX);
     if (has_cache) {
         long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)cache_path,
                           FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
@@ -677,6 +702,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
                 g_cache_hits++;
                 svc_stats_write();
                 publish_sites(sites, cache_hdr.count, relay_hint, ph, eh->e_phnum, load_bias);
+                svc_scratch_put(ss, prev, owned);
                 return;
             }
         }
@@ -703,12 +729,14 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
          * with guest paths. Loud once, because the failure is silent later. */
         static int warned = 0;
         if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
-            char msg[FP_PATH_MAX + 96];
+            char msg[256];
             int n = fp_snprintf(msg, sizeof(msg),
                                 "fastproot: warning: svc patch limit (%d) reached in '%s'; "
                                 "some syscalls may bypass path translation\n",
                                 MAX_SVC_SITES, path_hint ? path_hint : "?");
-            if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
+            if (n > 0)
+                fp_sc3(FP_NR_write, 2, (long)msg,
+                       n < (int)sizeof(msg) ? (long)n : (long)sizeof(msg) - 1);
         }
     }
     if (nsites > 0 && has_cache) {
@@ -720,8 +748,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         cache_hdr.gen = FP_SVC_CACHE_GEN;
         for (size_t i = 0; i < nsites; i++)
             svc_offsets[i] = (uint64_t)((uintptr_t)sites[i].site - load_bias);
-        char tmp[FP_PATH_MAX];
-        fp_snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cache_path, fp_sc0(FP_NR_getpid));
+        char *tmp = ss ? ss->ov_tmp2 : NULL;
+        fp_snprintf(tmp, FP_PATH_MAX, "%s.tmp.%ld", cache_path, fp_sc0(FP_NR_getpid));
         long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                           FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0600);
         if (cfd >= 0) {
@@ -742,6 +770,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     }
     /* Write stats once, after eviction, so g_cache_evictions is current. */
     if (has_cache) svc_stats_write();
+    svc_scratch_put(ss, prev, owned);
 
     publish_sites(sites, nsites, relay_hint, ph, eh->e_phnum, load_bias);
 }
