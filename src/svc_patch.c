@@ -49,12 +49,10 @@ static void svc_stats_write(void) {
      * warm cache hit svc_cache_evict never runs, and subprocess pids are
      * unknown to the launcher's reap-time unlink, so without this every
      * short-lived guest (make/dpkg/sh) would strand one file forever.
-     * Thinned: a full tmp_dir scan per publish dominated patch cost on
-     * dlopen-heavy processes; every 16th publish (and each process's
-     * first) still bounds the directory. */
-    static unsigned publishes;
-    if ((publishes++ & 15U) == 0U)
-        svc_stats_evict();
+     * Runs on every publish: an evicted still-running process recreates
+     * its file on the next publish, so thinning would let the count
+     * drift past FP_SVC_STATS_KEEP between scans (CI stats-bounded). */
+    svc_stats_evict();
 }
 
 typedef struct {
