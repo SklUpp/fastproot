@@ -284,6 +284,19 @@ static int install_seccomp(const FpConfig *cfg) {
                 traced[n_traced++] = d->nr;
                 continue;
             }
+            /* Conditional fast-allow rows (identity handlers when the
+             * condition is off) stay native only while it is off; with
+             * fake_id0/compat_uname on they must trap like before.  The
+             * swap keeps after_fast_to_allow + n_fast_allow invariant. */
+            if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
+                ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname)) {
+                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
+                    fprintf(stderr, "fastproot: traced syscall table overflow\n");
+                    return -1;
+                }
+                traced[n_traced++] = d->nr;
+                continue;
+            }
             if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
                 fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
                 return -1;

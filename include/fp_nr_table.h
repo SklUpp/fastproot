@@ -219,27 +219,30 @@ typedef struct {
     /* Seccomp filter installation: allowed, but observed so trap helpers can
      * pick process_vm_* only when the guest has not installed its own filter. */ \
     X(FP_NR_seccomp, "seccomp", FP_TIER_BPF_TRACED, 0)                       \
-    /* Conditional traps: only present when the matching feature is on. */   \
+    /* Conditional rows: FAST_ALLOW (identity handler) while the
+     * condition is off -- the builder forwards such rows to BPF_TRACED
+     * when the matching feature is on; non-FAST rows are traced only
+     * when the feature is on. */                                          \
     X(FP_NR_uname, "uname",                                                  \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_UNAME | FP_TIER_SVC_UNAME, 0) \
     X(FP_NR_fstat, "fstat",                                                  \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_fchown, "fchown",                                                \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_SVC_FAKE_ID0, 0)          \
     X(FP_NR_getuid, "getuid",                                                \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_geteuid, "geteuid",                                              \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getgid, "getgid",                                                \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getegid, "getegid",                                              \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getresuid, "getresuid",                                          \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getresgid, "getresgid",                                          \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_getgroups, "getgroups",                                          \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_setuid, "setuid",                                                \
       FP_TIER_BPF_TRACED | FP_TIER_COND_FAKE_ID0, 0)                      \
     X(FP_NR_setgid, "setgid",                                                \

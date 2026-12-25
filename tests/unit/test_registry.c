@@ -31,6 +31,13 @@ static const FpNrDesc *lookup(int nr)
 /* Count rows that make it into the seccomp traced array for a config. */
 static int traced_active(const FpNrDesc *d, int uname, int fake)
 {
+    /* Mirror install_seccomp(): conditional FAST_ALLOW rows are native
+     * while their condition is off and forwarded to traced when on. */
+    if (d->tiers & FP_TIER_FAST_ALLOW) {
+        if ((d->tiers & FP_TIER_COND_FAKE_ID0) && fake) return 1;
+        if ((d->tiers & FP_TIER_COND_UNAME) && uname) return 1;
+        return 0;
+    }
     if (!(d->tiers & FP_TIER_BPF_TRACED)) return 0;
     if ((d->tiers & FP_TIER_COND_UNAME) && !uname) return 0;
     if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !fake) return 0;
@@ -91,7 +98,9 @@ static void t_fast(void)
         FP_NR_read, FP_NR_write, FP_NR_futex, FP_NR_close, FP_NR_lseek,
         FP_NR_pread64, FP_NR_pwrite64, FP_NR_ppoll, FP_NR_epoll_pwait,
         FP_NR_clock_gettime, FP_NR_rt_sigreturn, FP_NR_getpid, FP_NR_gettid,
-        FP_NR_ioctl,
+        FP_NR_ioctl, FP_NR_fstat, FP_NR_getuid, FP_NR_geteuid,
+        FP_NR_getgid, FP_NR_getegid, FP_NR_getresuid, FP_NR_getresgid,
+        FP_NR_getgroups,
     };
     check_plain_set("fast-allow", exp, sizeof(exp) / sizeof(exp[0]),
                     FP_TIER_FAST_ALLOW);
@@ -128,9 +137,8 @@ static void t_traced(void)
         FP_NR_setns, FP_NR_fanotify_mark, FP_NR_landlock_create_ruleset,
         FP_NR_landlock_add_rule, FP_NR_landlock_restrict_self,
         FP_NR_memfd_secret, FP_NR_map_shadow_stack, FP_NR_statmount,
-        FP_NR_listmount, FP_NR_seccomp, FP_NR_uname, FP_NR_fstat, FP_NR_fchown,
-        FP_NR_getuid, FP_NR_geteuid, FP_NR_getgid, FP_NR_getegid,
-        FP_NR_getresuid, FP_NR_getresgid, FP_NR_getgroups, FP_NR_setuid,
+        FP_NR_listmount, FP_NR_seccomp, FP_NR_uname, FP_NR_fchown,
+        FP_NR_setuid,
         FP_NR_setgid, FP_NR_setreuid, FP_NR_setregid, FP_NR_setresuid,
         FP_NR_setresgid, FP_NR_setfsuid, FP_NR_setfsgid, FP_NR_setgroups,
     };

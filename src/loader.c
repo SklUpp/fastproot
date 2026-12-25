@@ -321,11 +321,13 @@ static int guest_string_check(uintptr_t ptr, size_t *len_out) {
     size_t total = 0;
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
     while (total < (1U << 20)) {
-        char chunk[256];
+        /* Static buffer: full-page reads without a 4 KiB stack frame
+         * (the loader runs under -Wframe-larger-than=2048); checks are
+         * sequential and never nested, so sharing is safe. */
+        static char chunk[4096];
         size_t off = (ptr + total) & (pagesz - 1);
         size_t page_rem = pagesz - off;
-        size_t want = sizeof(chunk) < page_rem ? sizeof(chunk) : page_rem;
-        if (want == 0) want = pagesz < sizeof(chunk) ? pagesz : sizeof(chunk);
+        size_t want = page_rem < sizeof(chunk) ? page_rem : sizeof(chunk);
         if (guest_read_mem(chunk, ptr + total, want) != 0)
             return -FP_EFAULT;
         for (size_t i = 0; i < want; i++)

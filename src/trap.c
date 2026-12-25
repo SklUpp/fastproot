@@ -1565,16 +1565,42 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     }
 
     /* Synthetic entries are written straight to the guest buffer, so first
-     * fault-check that range through the kernel.  /dev/zero avoids both user
-     * pointer dereferences and process_vm_*, which guest seccomp may block. */
+     * fault-check that range through the kernel.  Without a guest seccomp
+     * filter one multi-iovec process_vm_writev of a static zero page
+     * validates the whole probe range (any unmapped page EFAULTs the
+     * single call) -- no /dev/zero open/read/close per call.  With a
+     * guest filter process_vm_* may be blocked, so keep the /dev/zero
+     * read probe there. */
     if (sz > 0) {
         size_t probe = sz < 65536 ? sz : 65536;
-        int zfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/dev/zero",
-                              FP_O_RDONLY | FP_O_CLOEXEC, 0);
-        if (zfd < 0) return zfd;
-        long zr = fp_sc3(FP_NR_read, zfd, (long)buf, (long)probe);
-        (void)fp_sc1(FP_NR_close, zfd);
-        if (zr != (long)probe) return zr < 0 ? zr : -FP_EFAULT;
+        if (!fp_guest_seccomp_active()) {
+            static const char zeros[4096];
+            struct { void *base; size_t len; } liov[16], riov[16];
+            size_t left = probe, off = 0;
+            int nio = 0;
+            while (left && nio < 16) {
+                size_t c = left < sizeof(zeros) ? left : sizeof(zeros);
+                liov[nio].base = (void *)zeros;
+                liov[nio].len = c;
+                riov[nio].base = (char *)buf + off;
+                riov[nio].len = c;
+                left -= c;
+                off += c;
+                nio++;
+            }
+            long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
+            if (pid == 0) pid = fp_sc0(FP_NR_getpid);
+            long zr = fp_sc6(FP_NR_process_vm_writev, pid, (long)liov, nio,
+                             (long)riov, nio, 0);
+            if (zr != (long)probe) return zr < 0 ? zr : -FP_EFAULT;
+        } else {
+            int zfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/dev/zero",
+                                  FP_O_RDONLY | FP_O_CLOEXEC, 0);
+            if (zfd < 0) return zfd;
+            long zr = fp_sc3(FP_NR_read, zfd, (long)buf, (long)probe);
+            (void)fp_sc1(FP_NR_close, zfd);
+            if (zr != (long)probe) return zr < 0 ? zr : -FP_EFAULT;
+        }
     }
 
     size_t dlen = fp_strlen(dir_guest);
@@ -2229,7 +2255,10 @@ static long copy_to_guest(void *dst, const void *src, size_t len) {
     }
     struct { void *base; size_t len; } local = { (void *)src, len };
     struct { void *base; size_t len; } remote = { dst, len };
-    long pid = fp_sc0(FP_NR_getpid);   /* vfork children differ from g_proc_pid */
+    /* vfork children differ from g_proc_pid; fp_in_vfork_child is
+     * syscall-free unless a vfork is actually active. */
+    long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
+    if (pid == 0) pid = fp_sc0(FP_NR_getpid);
     long r = fp_sc6(FP_NR_process_vm_writev, pid, (long)&local, 1,
                     (long)&remote, 1, 0);
     if (r == (long)len) return 0;
@@ -2250,7 +2279,8 @@ static long copy_from_guest(void *dst, const void *src, size_t len) {
     }
     struct { void *base; size_t len; } local = { (void *)src, len };
     struct { void *base; size_t len; } remote = { dst, len };
-    long pid = fp_sc0(FP_NR_getpid);
+    long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
+    if (pid == 0) pid = fp_sc0(FP_NR_getpid);
     long r = fp_sc6(FP_NR_process_vm_writev, pid, (long)&local, 1,
                     (long)&remote, 1, 0);
     if (r == (long)len) return 0;
@@ -2509,7 +2539,8 @@ static long copy_in(void *dst, const void *src, size_t len) {
     }
     struct { void *base; size_t len; } local = { dst, len };
     struct { void *base; size_t len; } remote = { (void *)src, len };
-    long pid = fp_sc0(FP_NR_getpid);
+    long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
+    if (pid == 0) pid = fp_sc0(FP_NR_getpid);
     return fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
                   (long)&remote, 1, 0);
 }
@@ -3610,19 +3641,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath) && !is_proc_leaf(upath)) {
-            struct fp_stat lst;
-            long r = fp_sc4(FP_NR_newfstatat, dfd, a1, (long)&lst, a3 | FP_AT_SYMLINK_NOFOLLOW);
+            /* Native branch: stat straight into the guest buffer (the
+             * kernel answers EFAULT itself) and patch ids in place;
+             * the link2symlink NOFOLLOW swap still falls through. */
+            struct fp_stat *gp = (struct fp_stat *)a2;
+            long r = fp_sc4(FP_NR_newfstatat, dfd, a1, (long)gp, a3 | FP_AT_SYMLINK_NOFOLLOW);
             int l2s_skip = (g_cfg->link2symlink && r == 0 && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
-                            FP_S_ISLNK(lst.st_mode));
+                            FP_S_ISLNK(gp->st_mode));
             if (!l2s_skip &&
                 ((a3 & FP_AT_SYMLINK_NOFOLLOW) ||
                  r == -FP_ENOENT || r == -FP_ENOTDIR ||
-                 (r == 0 && !FP_S_ISLNK(lst.st_mode)))) {
+                 (r == 0 && !FP_S_ISLNK(gp->st_mode)))) {
                 if (r == 0) {
-                    lst.st_uid = guest_owner_uid(lst.st_uid);
-                    lst.st_gid = guest_owner_gid(lst.st_gid);
-                    if (copy_to_guest((void *)a2, &lst, sizeof(lst)) < 0)
-                        return -FP_EFAULT;
+                    gp->st_uid = guest_owner_uid(gp->st_uid);
+                    gp->st_gid = guest_owner_gid(gp->st_gid);
                 }
                 return r;
             }
@@ -3643,20 +3675,18 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath)) {
-            struct fp_statx lstx;
+            struct fp_statx *gp = (struct fp_statx *)a4;
             long r = host_statx(dfd, (const char *)a1, fl | FP_AT_SYMLINK_NOFOLLOW,
-                                (uint32_t)a3, &lstx);
+                                (uint32_t)a3, gp);
             int l2s_skip = (g_cfg->link2symlink && r == 0 && (fl & FP_AT_SYMLINK_NOFOLLOW) &&
-                            FP_S_ISLNK(lstx.stx_mode));
+                            FP_S_ISLNK(gp->stx_mode));
             if (!l2s_skip &&
                 ((fl & FP_AT_SYMLINK_NOFOLLOW) ||
                  r == -FP_ENOENT || r == -FP_ENOTDIR ||
-                 (r == 0 && !FP_S_ISLNK(lstx.stx_mode)))) {
+                 (r == 0 && !FP_S_ISLNK(gp->stx_mode)))) {
                 if (r == 0) {
-                    lstx.stx_uid = guest_owner_uid(lstx.stx_uid);
-                    lstx.stx_gid = guest_owner_gid(lstx.stx_gid);
-                    if (copy_to_guest((void *)a4, &lstx, sizeof(lstx)) < 0)
-                        return -FP_EFAULT;
+                    gp->stx_uid = guest_owner_uid(gp->stx_uid);
+                    gp->stx_gid = guest_owner_gid(gp->stx_gid);
                 }
                 return r;
             }
@@ -3996,14 +4026,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
             break;
         }
-        /* One local stat buffer for every path: adjustments run on it and
-         * a single copy_to_guest publishes the result (no syscall into the
-         * guest buffer plus copy_from/copy_to round trips). */
+        /* Native branches stat straight into the guest buffer (the kernel
+         * answers EFAULT itself) and patch uid/gid/nlink in place;
+         * branches needing a whole-struct swap (link2symlink NOFOLLOW
+         * target, cached stat, synthetic fills) keep the local buffer
+         * and the single copy_to_guest publish. */
         struct fp_stat lst;
+        struct fp_stat *sp = &lst;
+        int direct = a2 && !(g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW));
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, (long)&lst, a3);
         } else if ((a3 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
-            res = fp_sc4(FP_NR_newfstatat, a0, a1, (long)&lst, a3);
+            res = fp_sc4(FP_NR_newfstatat, a0, a1,
+                         (long)(direct ? (struct fp_stat *)a2 : &lst), a3);
+            if (direct && res == 0) sp = (struct fp_stat *)a2;
         } else {
             int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
             struct fp_stat cached_st;
@@ -4026,18 +4062,22 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     break;
                 }
             }
-            if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
-                android_compat_host_override(s->guest1, s->host2)) {
+            int resolv_hit = g_cfg->resolv_override &&
+                             fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+                             android_compat_host_override(s->guest1, s->host2);
+            if (direct && special == FP_SPECIAL_NONE && !cached_ok && !resolv_hit)
+                sp = (struct fp_stat *)a2;
+            if (resolv_hit) {
                 res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
             } else if (cached_ok) {
                 fp_memcpy(&lst, &cached_st, sizeof(lst));
                 res = cached_rc;
             } else {
-                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&lst, a3);
+                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)sp, a3);
             }
             if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
                 if (android_compat_host_override(s->guest1, s->host2)) {
-                    res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
+                    res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)sp, a3);
                 } else if (fp_is_virtual_bind_parent(s->guest1)) {
                     if (a2) {
                         struct fp_stat tmp;
@@ -4052,7 +4092,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         if (res == 0) {
             if (g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
-                FP_S_ISLNK(lst.st_mode) && special == FP_SPECIAL_NONE) {
+                FP_S_ISLNK(sp->st_mode) && special == FP_SPECIAL_NONE) {
                 long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
                                 (long)s->scratch, FP_PATH_MAX - 1);
                 if (n > 0) {
@@ -4063,26 +4103,26 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         long rr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
                                          (long)&tgt, 0);
                         if (rr == 0) {
-                            fp_memcpy(&lst, &tgt, sizeof(lst));
-                            if (lst.st_nlink < 2) lst.st_nlink = 2;
+                            fp_memcpy(sp, &tgt, sizeof(*sp));
+                            if (sp->st_nlink < 2) sp->st_nlink = 2;
                         }
                     }
                 }
             } else if (g_cfg->link2symlink && s->l2s_hit &&
-                       lst.st_nlink < 2 && FP_S_ISREG(lst.st_mode) &&
+                       sp->st_nlink < 2 && FP_S_ISREG(sp->st_mode) &&
                        special == FP_SPECIAL_NONE) {
                 /* A followed stat through a link2symlink backing file must look
                  * like a real hardlink: shadow's useradd checks
                  * stat(lock).st_nlink == 2 and aborts("lock file already used")
                  * otherwise, which breaks every dpkg maintainer script that
                  * creates a system user. */
-                lst.st_nlink = 2;
+                sp->st_nlink = 2;
             }
-            lst.st_uid = guest_owner_uid(lst.st_uid);
-            lst.st_gid = guest_owner_gid(lst.st_gid);
+            sp->st_uid = guest_owner_uid(sp->st_uid);
+            sp->st_gid = guest_owner_gid(sp->st_gid);
             if (!a2)
                 res = -FP_EFAULT;   /* kernel copy-out to NULL */
-            else if (copy_to_guest((void *)a2, &lst, sizeof(lst)) < 0)
+            else if (sp == &lst && copy_to_guest((void *)a2, &lst, sizeof(lst)) < 0)
                 res = -FP_EFAULT;
         }
         break;
@@ -4090,14 +4130,19 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_statx: {
         const char *upath = (const char *)a1;
-        /* One local statx buffer: adjustments run on it, one copy out. */
+        /* Native branches statx straight into the guest buffer and patch
+         * uid/gid/nlink in place; swap/synthetic branches keep the local
+         * buffer + single copy_to_guest (see newfstatat). */
         struct fp_statx lstx;
+        struct fp_statx *spx = &lstx;
+        int direct = a4 && !(g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW));
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
                              (uint32_t)a3, &lstx);
         } else if ((a2 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
             res = host_statx((int)a0, (const char *)a1, (int)a2,
-                             (uint32_t)a3, &lstx);
+                             (uint32_t)a3, direct ? (struct fp_statx *)a4 : &lstx);
+            if (direct && res == 0) spx = (struct fp_statx *)a4;
         } else {
             int follow = !(a2 & FP_AT_SYMLINK_NOFOLLOW);
             int rc = fp_translate_path((int)a0, upath, follow,
@@ -4126,18 +4171,22 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     break;
                 }
             }
-            if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
-                android_compat_host_override(s->guest1, s->host2)) {
+            int resolv_hit = g_cfg->resolv_override &&
+                             fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+                             android_compat_host_override(s->guest1, s->host2);
+            if (direct && special == FP_SPECIAL_NONE && !resolv_hit)
+                spx = (struct fp_statx *)a4;
+            if (resolv_hit) {
                 res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
                                  (uint32_t)a3, &lstx);
             } else {
                 res = host_statx(FP_AT_FDCWD, s->host1, (int)a2,
-                                 (uint32_t)a3, &lstx);
+                                 (uint32_t)a3, spx);
             }
             if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
                 if (android_compat_host_override(s->guest1, s->host2)) {
                     res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
-                                     (uint32_t)a3, &lstx);
+                                     (uint32_t)a3, spx);
                 } else if (fp_is_virtual_bind_parent(s->guest1)) {
                     if (!a4) { res = -FP_EFAULT; break; }
                     struct fp_statx tmp;
@@ -4155,7 +4204,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         if (res == 0) {
             if (g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW) &&
-                FP_S_ISLNK(lstx.stx_mode) && special == FP_SPECIAL_NONE) {
+                FP_S_ISLNK(spx->stx_mode) && special == FP_SPECIAL_NONE) {
                 long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
                                 (long)s->scratch, FP_PATH_MAX - 1);
                 if (n > 0) {
@@ -4166,21 +4215,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         long rr = host_statx(FP_AT_FDCWD, s->host2, 0,
                                              (uint32_t)a3, &tgtx);
                         if (rr == 0) {
-                            fp_memcpy(&lstx, &tgtx, sizeof(lstx));
-                            if (lstx.stx_nlink < 2) lstx.stx_nlink = 2;
+                            fp_memcpy(spx, &tgtx, sizeof(*spx));
+                            if (spx->stx_nlink < 2) spx->stx_nlink = 2;
                         }
                     }
                 }
             } else if (g_cfg->link2symlink && s->l2s_hit &&
-                       lstx.stx_nlink < 2 && FP_S_ISREG(lstx.stx_mode) &&
+                       spx->stx_nlink < 2 && FP_S_ISREG(spx->stx_mode) &&
                        special == FP_SPECIAL_NONE) {
-                lstx.stx_nlink = 2;
+                spx->stx_nlink = 2;
             }
-            lstx.stx_uid = guest_owner_uid(lstx.stx_uid);
-            lstx.stx_gid = guest_owner_gid(lstx.stx_gid);
+            spx->stx_uid = guest_owner_uid(spx->stx_uid);
+            spx->stx_gid = guest_owner_gid(spx->stx_gid);
             if (!a4)
                 res = -FP_EFAULT;   /* kernel copy-out to NULL */
-            else if (copy_to_guest((void *)a4, &lstx, sizeof(lstx)) < 0)
+            else if (spx == &lstx && copy_to_guest((void *)a4, &lstx, sizeof(lstx)) < 0)
                 res = -FP_EFAULT;
         }
         break;

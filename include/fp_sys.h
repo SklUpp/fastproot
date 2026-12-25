@@ -153,6 +153,7 @@
 #define FP_NR_renameat2         276
 #define FP_NR_execveat          281
 #define FP_NR_statx             291
+#define FP_NR_copy_file_range   285
 #define FP_NR_rseq              293
 #define FP_NR_open_tree         428
 #define FP_NR_io_uring_setup    425

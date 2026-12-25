@@ -244,6 +244,20 @@ enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
  * .opaque are mutually exclusive in practice (an opaque marker implies
  * the upper prefix exists), so the shallowest strong marker wins. */
 static int ov_ancestor_state(const char *guest) {
+    /* Fast path: every marker lives under upper/.fp-wh/, so when that
+     * directory is absent no ancestor can carry a marker -- one stat
+     * replaces the 2*depth marker stats of the walk below (and makes
+     * the per-component walker checks O(1) each).  Statted per call,
+     * never cached, so guest/host marker creation is always seen. */
+    if (!g_cfg->overlay_lower[0]) return ANC_NONE;
+    {
+        char whdir[FP_PATH_MAX];
+        struct fp_stat wst;
+        if (ov_join(whdir, sizeof(whdir), g_cfg->rootfs, "/.fp-wh") &&
+            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)whdir, (long)&wst,
+                   FP_AT_SYMLINK_NOFOLLOW) != 0)
+            return ANC_NONE;
+    }
     char prefix[FP_PATH_MAX];
     size_t pl = 1;
     int shadowed = 0;
@@ -464,6 +478,48 @@ static void ov_apply_times(int fd, const struct fp_stat *st) {
     (void)fp_sc4(FP_NR_utimensat, fd, (long)"", (long)ts, FP_AT_EMPTY_PATH);
 }
 
+/* Copy a regular file's data between two fresh fds: reflink clone,
+ * then copy_file_range, then the portable read/write loop.  Both fast
+ * paths fall back on any unsupported error before the first byte is
+ * copied (clone failure truncates the fresh dest back to empty), so
+ * sparse/odd files still copy byte-identically (ov fuzz checks). */
+static int ov_copy_fd_data(long in, long out, FpScratch *s) {
+    long r = fp_sc3(FP_NR_ioctl, out, 0x40049409L /* FICLONE */, in);
+    if (r == 0) return 0;
+    (void)fp_sc2(FP_NR_ftruncate, out, 0);
+    int64_t ioff = 0, ooff = 0;
+    for (;;) {
+        r = fp_sc6(FP_NR_copy_file_range, in, (long)&ioff, out, (long)&ooff,
+                   0x1000000L, 0);
+        if (r == 0) return 0;
+        if (r == -FP_EINTR) continue;
+        if (r < 0) {
+            if (ooff == 0 && (r == -FP_ENOSYS || r == -FP_EPERM ||
+                              r == -FP_EINVAL || r == -FP_EXDEV ||
+                              r == -FP_EOPNOTSUPP))
+                break; /* unsupported: read/write fallback below */
+            return (int)r;
+        }
+        ioff += r;
+        ooff += r;
+    }
+    char *buf = s->ov_data;
+    int err = 0;
+    for (;;) {
+        r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
+        if (r == 0) break;
+        if (r < 0) { if (r == -FP_EINTR) continue; err = (int)r; break; }
+        long off = 0;
+        while (off < r) {
+            long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
+            if (w < 0) { if (w == -FP_EINTR) continue; err = (int)w; break; }
+            off += w;
+        }
+        if (err) break;
+    }
+    return err;
+}
+
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
                            FpScratch *s) {
     static uint32_t seq;
@@ -478,20 +534,7 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
     long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
-    char *buf = s->ov_data;
-    int err = 0;
-    for (;;) {
-        long r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
-        if (r == 0) break;
-        if (r < 0) { if (r == -FP_EINTR) continue; err = (int)r; break; }
-        long off = 0;
-        while (off < r) {
-            long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
-            if (w < 0) { if (w == -FP_EINTR) continue; err = (int)w; break; }
-            off += w;
-        }
-        if (err) break;
-    }
+    int err = ov_copy_fd_data(in, out, s);
     fp_sc1(FP_NR_close, in);
     if (!err) {
         long rc = fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777));
@@ -581,20 +624,7 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
     long out = fp_sc4(FP_NR_openat, ufd, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
-    char *buf = s->ov_data;
-    int err = 0;
-    for (;;) {
-        long r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
-        if (r == 0) break;
-        if (r < 0) { if (r == -FP_EINTR) continue; err = (int)r; break; }
-        long off = 0;
-        while (off < r) {
-            long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
-            if (w < 0) { if (w == -FP_EINTR) continue; err = (int)w; break; }
-            off += w;
-        }
-        if (err) break;
-    }
+    int err = ov_copy_fd_data(in, out, s);
     fp_sc1(FP_NR_close, in);
     if (!err) {
         long rc = fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777));

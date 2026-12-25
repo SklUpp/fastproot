@@ -48,8 +48,13 @@ static void svc_stats_write(void) {
     /* Bound cumulative stats files here, on the write path itself: on a
      * warm cache hit svc_cache_evict never runs, and subprocess pids are
      * unknown to the launcher's reap-time unlink, so without this every
-     * short-lived guest (make/dpkg/sh) would strand one file forever. */
-    svc_stats_evict();
+     * short-lived guest (make/dpkg/sh) would strand one file forever.
+     * Thinned: a full tmp_dir scan per publish dominated patch cost on
+     * dlopen-heavy processes; every 16th publish (and each process's
+     * first) still bounds the directory. */
+    static unsigned publishes;
+    if ((publishes++ & 15U) == 0U)
+        svc_stats_evict();
 }
 
 typedef struct {
