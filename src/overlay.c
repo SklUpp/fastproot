@@ -77,14 +77,15 @@ static volatile int *ov_mode_slot(void) {
         /* Table full: evict the LRU entry and retry. */
         uint64_t want = key;
         uint64_t cur = lru_key;
-        /* Stamp the victim before CAS steals it (see empty-slot case). */
-        __atomic_store_n(&g_ov_threads[lru_idx].stamp,
-                         __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                         __ATOMIC_RELAXED);
-        if (lru_key &&
-            __atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            return ov_claim_slot(lru_idx);
+        if (lru_key) {
+            /* Stamp the victim before CAS steals it (see empty-slot case). */
+            __atomic_store_n(&g_ov_threads[lru_idx].stamp,
+                             __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+            if (__atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return ov_claim_slot(lru_idx);
+        }
     }
     return &g_ov_mode_fallback;
 }
@@ -231,6 +232,7 @@ static int ov_marker_exists(const char *guest) {
 static int ov_is_opaque(const char *guest) {
     return ov_marker_is_file(guest, ".opaque");
 }
+static int ov_marker_shadowed(const char *prefix);
 
 
 static int ov_has_ancestor_marker(const char *guest, int opaque) {
@@ -256,15 +258,61 @@ static int ov_has_ancestor_marker(const char *guest, int opaque) {
         pl += n;
         prefix[pl] = '\0';
         if (!last && (opaque ? ov_is_opaque(prefix)
-                              : ov_marker_exists(prefix)))
+                              : (ov_marker_exists(prefix) &&
+                                 !ov_marker_shadowed(prefix))))
             return 1;
         p = q;
     }
     return 0;
 }
 
+/* A .wh on prefix is shadowed when upper/<prefix> exists: the marker
+ * hides only lower children of that prefix, never the upper object
+ * itself or paths beneath it. */
+static int ov_upper_exists_guest(const char *guest_prefix) {
+    char up[FP_PATH_MAX];
+    struct fp_stat st;
+    if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest_prefix)) return 0;
+    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
+                  FP_AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+static int ov_marker_shadowed(const char *prefix) {
+    return ov_marker_exists(prefix) && ov_upper_exists_guest(prefix);
+}
+
 static int ov_has_whiteout_ancestor(const char *guest) {
     return ov_has_ancestor_marker(guest, 0);
+}
+
+/* True when a .wh ancestor exists but its prefix has an upper object:
+ * lower children stay hidden (like .opaque), the upper path does not. */
+static int ov_whiteout_shadowed_ancestor(const char *guest) {
+    char prefix[FP_PATH_MAX];
+    size_t pl = 1;
+    prefix[0] = '/';
+    prefix[1] = '\0';
+    const char *p = guest;
+    while (*p == '/') p++;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t n = (size_t)(e - p);
+        const char *q = e;
+        while (*q == '/') q++;
+        int last = (*q == '\0');
+        if (pl > 1) {
+            if (pl + 1 >= sizeof(prefix)) break;
+            prefix[pl++] = '/';
+        }
+        if (pl + n >= sizeof(prefix)) break;
+        fp_memcpy(prefix + pl, p, n);
+        pl += n;
+        prefix[pl] = '\0';
+        if (!last && ov_marker_shadowed(prefix)) return 1;
+        p = q;
+    }
+    return 0;
 }
 
 static int ov_has_opaque_ancestor(const char *guest) {
@@ -395,6 +443,7 @@ int fp_overlay_gone(const char *guest) {
                FP_AT_SYMLINK_NOFOLLOW) == 0)
         return 0;
     if (ov_has_opaque_ancestor(guest)) return 1;
+    if (ov_whiteout_shadowed_ancestor(guest)) return 1;
     if (!ov_marker_exists(guest))
         return ov_has_whiteout_ancestor(guest) ? 1 : 0;
     return 1;
@@ -770,7 +819,7 @@ int fp_overlay_delete_lower(const char *guest, int flags) {
     struct fp_stat su, sl;
     if (ov_stat(up, &su, 0)) return 0;
     if (ov_has_whiteout_ancestor(guest) || ov_has_opaque_ancestor(guest) ||
-        ov_marker_exists(guest))
+        ov_whiteout_shadowed_ancestor(guest) || ov_marker_exists(guest))
         return -FP_ENOENT;
     if (!ov_stat(lo, &sl, 0)) return 0;
     int isdir = (sl.st_mode & 0170000U) == 0040000U;
@@ -862,9 +911,11 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     if (!ue && ov_has_whiteout_ancestor(guest))
         return -FP_ENOENT;
     int le = ov_stat(lo, &sl, 0);
-    /* An opaque ancestor hides the whole lower subtree, but the upper
-     * parent may exist (recreated dir): creations proceed in upper. */
-    if (ov_has_opaque_ancestor(guest)) le = 0;
+    /* An opaque or whiteout-shadowed ancestor hides the whole lower
+     * subtree, but the upper parent may exist (recreated/moved dir):
+     * creations proceed in upper. */
+    if (ov_has_opaque_ancestor(guest) ||
+        ov_whiteout_shadowed_ancestor(guest)) le = 0;
     int had_wh = 0;
     if (!ue && ov_marker_exists(guest)) {
         /* Never drop a whiteout during translation: a later failing syscall

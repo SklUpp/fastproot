@@ -143,6 +143,9 @@ FpScratch *fp_scratch_acquire_save(FpScratch **prev_out) {
 }
 
 void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
+    /* Rebind first: a signal in the window must never observe the
+     * still-bound slot after in_use was cleared for reuse. */
+    fp_overlay_bind_scratch(prev);
     if (s) {
         long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                           (long)g_scratch_stride);
@@ -150,7 +153,6 @@ void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
             __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
                              __ATOMIC_RELEASE);
     }
-    fp_overlay_bind_scratch(prev);
 }
 
 /* Virtualized SIGSYS action for guest */
@@ -1167,14 +1169,22 @@ static long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_gu
      * comparing the fd identity with the upper dir path. */
     int own_is_lower = 1;
     if (g_cfg->overlay_lower[0] && dir_guest && dir_guest[0]) {
-        struct fp_stat fst, ust;
-        char up[FP_PATH_MAX];
-        if (fp_sc2(FP_NR_fstat, fd, (long)&fst) == 0 &&
-            fp_snprintf(up, FP_PATH_MAX, "%s%s", g_cfg->rootfs, dir_guest) < FP_PATH_MAX &&
-            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&ust,
-                   FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-            fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino)
-            own_is_lower = 0;
+        /* Identity probe uses the bound scratch, not a 4 KiB stack path:
+         * this runs inside dispatch on the altstack. */
+        FpScratch *bs = fp_overlay_bound_scratch();
+        int bacq = 0;
+        if (!bs) { bs = fp_scratch_acquire(); bacq = bs != NULL; }
+        if (bs) {
+            struct fp_stat fst, ust;
+            char *up = bs->ov_up;
+            if (fp_sc2(FP_NR_fstat, fd, (long)&fst) == 0 &&
+                fp_snprintf(up, FP_PATH_MAX, "%s%s", g_cfg->rootfs, dir_guest) < FP_PATH_MAX &&
+                fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&ust,
+                       FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino)
+                own_is_lower = 0;
+            if (bacq) fp_scratch_release(bs);
+        }
     }
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
@@ -1367,8 +1377,13 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
                        (long)cr, (long)&st,
                        FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                next_off = cur_off;
-                continue;
+                /* other == up: skip only a visible own entry.  A hidden
+                 * own name (whiteout/opaque over lower) must not suppress
+                 * the upper file being merged. */
+                if (other != up || !fp_overlay_hidden(dir_guest, nm)) {
+                    next_off = cur_off;
+                    continue;
+                }
             }
             if (!use_off) {
                 if ((*idx)++ < emitted) {
@@ -1445,7 +1460,9 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         uint64_t dev = 0, ino = 0;
         if (vdir_fd_identity(fd, &dev, &ino) != 0 || dev != slot_dev || ino != slot_ino) {
             vdir_clear(fd);
-            return read_dents_filtered(fd, buf, sz, dir_guest);
+            if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ && g_cfg->overlay_lower[0])
+                __atomic_store_n(&g_vdir_probed[fd], 0, __ATOMIC_RELAXED);
+            return read_dents_filtered(fd, buf, sz, NULL);
         }
     }
     if (!is_syn && (kernel_eof || already_done)) {
@@ -2070,7 +2087,7 @@ int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
                 char ch = line[i++];
                 if (ch >= '0' && ch <= '9') s = (s << 4) | (uintptr_t)(ch - '0');
                 else if (ch >= 'a' && ch <= 'f') s = (s << 4) | (uintptr_t)(ch - 'a' + 10);
-                else if (ch >= 'A' && ch <= 'F') s = (s << 4) | (uintptr_t)(ch - 'a' + 10);
+                else if (ch >= 'A' && ch <= 'F') s = (s << 4) | (uintptr_t)(ch - 'A' + 10);
                 else if (ch == '-') break;
                 else { bad = 1; break; }
             }
@@ -2079,7 +2096,7 @@ int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
                     char ch = line[i++];
                     if (ch >= '0' && ch <= '9') e = (e << 4) | (uintptr_t)(ch - '0');
                     else if (ch >= 'a' && ch <= 'f') e = (e << 4) | (uintptr_t)(ch - 'a' + 10);
-                    else if (ch >= 'A' && ch <= 'F') e = (e << 4) | (uintptr_t)(ch - 'a' + 10);
+                    else if (ch >= 'A' && ch <= 'F') e = (e << 4) | (uintptr_t)(ch - 'A' + 10);
                     else break;
                 }
                 while (i < llen && line[i] == ' ') i++;

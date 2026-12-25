@@ -1227,6 +1227,11 @@ mkdir -p "$LOWER/odest" "$LOWER/osrc" "$LOWER/osrc2"
 printf 'O\n' > "$LOWER/odest/old"
 printf 'N\n' > "$LOWER/osrc/f"
 ln -s /etc/passwd "$LOWER/ocdir/olnkl" 2>/dev/null || true
+mkdir -p "$LOWER/hdir" "$LOWER/qdst/sub" "$LOWER/qsrc/sub"
+printf 'TGT\n' > "$LOWER/target.txt"
+ln -s /target.txt "$LOWER/hdir/hlnk" 2>/dev/null || true
+printf 'OSUB\n' > "$LOWER/qdst/sub/old"
+printf 'ASUB\n' > "$LOWER/qsrc/sub/keep"
 cat > "$TD/neg_opaque.c" <<EOF
 $PRELUDE
 struct de { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
@@ -1305,6 +1310,33 @@ void _start(void){
  if(sc6(35,-100,(long)"/odest/old",0,0,0,0)!=-2) ex(47);
  if(sc6(38,-100,(long)"/osrc2",-100,(long)"/odest",0,0)!=0) ex(48);
  if(sc6(79,-100,(long)"/odest/s",(long)st,0,0,0)!=0) ex(50);
+ /* P0-1: a deleted/opaque-hidden lower symlink must not be followed on
+  * the final component: reads/stat fail ENOENT, create lands in upper
+  * and never touches the link target. */
+ if(sc6(35,-100,(long)"/hdir/hlnk",0,0,0,0)!=0) ex(60);
+ if(rd1("/hdir/hlnk")>=0) ex(61);
+ if(sc6(79,-100,(long)"/hdir/hlnk",(long)st,0,0,0)<0){} else ex(62);
+ if(mkfile("/hdir/hlnk",'X')!=0) ex(63);
+ if(rd1("/hdir/hlnk")!='X') ex(64);
+ if(rd1("/target.txt")!='T') ex(65);
+ if(sc6(35,-100,(long)"/hdir/hlnk",0,0,0,0)!=0) ex(66);
+ /* opaque-covered lower symlink: recreate /hdir opaque, same rule */
+ if(sc6(35,-100,(long)"/hdir",0x200,0,0,0)!=0) ex(67);
+ if(sc6(34,-100,(long)"/hdir",0755,0,0,0)!=0) ex(68);
+ if(rd1("/hdir/hlnk")>=0) ex(69);
+ if(mkfile("/hdir/hlnk",'Y')!=0) ex(70);
+ if(rd1("/target.txt")!='T') ex(71);
+ /* P0-2: creation inside a subdir moved by rename over a stale .wh:
+  * upper/qdst/sub exists, so the stale marker must not hide children. */
+ if(sc6(35,-100,(long)"/qdst/sub/old",0,0,0,0)!=0) ex(80);
+ if(sc6(35,-100,(long)"/qdst/sub",0x200,0,0,0)!=0) ex(81);
+ if(sc6(35,-100,(long)"/qdst",0x200,0,0,0)!=0) ex(82);
+ if(sc6(38,-100,(long)"/qsrc",-100,(long)"/qdst",0,0)!=0) ex(83);
+ if(mkfile("/qdst/sub/new",'Z')!=0) ex(84);
+ if(rd1("/qdst/sub/new")!='Z') ex(85);
+ if(sc6(79,-100,(long)"/qdst/sub/new",(long)st,0,0,0)!=0) ex(86);
+ if(rd1("/qdst/sub/old")>=0) ex(87);
+ if(sc6(35,-100,(long)"/qdst/sub/new",0,0,0,0)!=0) ex(88);
  ex(0);
 }
 EOF

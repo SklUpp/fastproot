@@ -247,6 +247,32 @@ garbage-collected. `rt_dir` removal follows §1; `prune_stale_runtime_dirs()`
 removes unreferenced `.fp-rt-*` older than 5 s by scanning `/proc/*/environ` for
 `FP_CFG_FILE=<dir>/`.
 
+**Overlay priority invariant** (single rule, every consumer): an existing
+upper object always wins over `.wh`/`.opaque` markers and over lower.
+Markers hide lower objects only — never an existing upper object and
+never a path beneath an existing upper directory. A whiteout whose
+prefix exists in upper (shadowed marker) behaves like `.opaque` for
+lower children: lower is invisible below the prefix, creations proceed
+in upper. `fp_overlay_gone` and `fp_overlay_delete_lower` test upper
+existence before markers; `read_dents_filtered` applies the hidden
+filter only to lower descriptors; merges skip only visible own entries.
+
+**Fast-path registry under `--overlay`.** Every bypass must either be
+disabled or prove it cannot observe a marker-hidden object:
+
+| Bypass | Overlay rule |
+|--------|--------------|
+| `try_fast_clean` | disabled when overlay active |
+| `fp_translate_clean_fd` | disabled (delegates to the above) |
+| `g_dirfd_safe` / `dirfd_is_safe_guest` | off under overlay |
+| `g_dircache` | invalidated on remove/rename/create; never holds lower-hidden paths |
+| `g_fdcache` pins | resolve through marker-aware mapping only |
+| `g_vdir_probed` snapshots | reset on fd identity mismatch; foreign dirs unfiltered |
+| preload + svc_patch fast dispatch | route through mode-aware `fp_guest_to_host` |
+
+Any new mode (overlay/chroot/vfork/`:ro` bind) must be checked against
+this table before merge.
+
 ## 6. Compile-time invariants
 
 - `include/fp_limits.h`: `FP_EXEC_BLOCK_MAX < FP_ALTSTACK_FRAME_MIN`,

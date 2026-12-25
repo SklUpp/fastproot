@@ -120,6 +120,16 @@ void fp_scratch_release(FpScratch *s)
             scratch_used[i] = 0;
     }
 }
+FpScratch *fp_scratch_acquire_save(FpScratch **prev_out)
+{
+    if (prev_out) *prev_out = 0;
+    return fp_scratch_acquire();
+}
+void fp_scratch_release_restore(FpScratch *s, FpScratch *prev)
+{
+    (void)prev;
+    fp_scratch_release(s);
+}
 
 /* ---- in-memory filesystem ----
  * Host-keyed nodes. Missing paths -> -ENOENT, mid-path files -> -ENOTDIR. */

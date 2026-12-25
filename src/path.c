@@ -184,7 +184,8 @@ void fp_locks_reset_after_fork(void) {
 
 __attribute__((noinline))
 static int vfork_cwd_get(char *out, size_t out_sz) {
-    FpScratch *s = fp_scratch_acquire();
+    FpScratch *prev = NULL;
+    FpScratch *s = fp_scratch_acquire_save(&prev);
     if (!s) return 0;
     long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/cwd",
                     (long)s->host1, FP_PATH_MAX - 1);
@@ -198,7 +199,7 @@ static int vfork_cwd_get(char *out, size_t out_sz) {
             ok = 1;
         }
     }
-    fp_scratch_release(s);
+    fp_scratch_release_restore(s, prev);
     return ok;
 }
 
@@ -1608,12 +1609,16 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                 break; /* Missing final component (O_CREAT, ENOENT by kernel) */
             return (int)sr;
         }
-        /* A marker-hidden intermediate component (deleted or opaque-
-         * covered lower ancestor, no upper object) must not be walked
-         * through, including its lower symlinks. */
-        if (g_cfg->overlay_lower[0] && (!is_final || trailing_slash) &&
-            fp_overlay_gone(cur_guest))
-            return -FP_ENOENT;
+        /* A marker-hidden component (deleted or opaque-covered lower,
+         * no upper object) must not be walked through, including its
+         * lower symlinks.  Non-final (or trailing-slash) fails ENOENT;
+         * a final component breaks so the mode-specific mapping in
+         * fp_guest_to_host decides (ENOENT for reads, upper create). */
+        if (g_cfg->overlay_lower[0] && fp_overlay_gone(cur_guest)) {
+            if (!is_final || trailing_slash)
+                return -FP_ENOENT;
+            break;
+        }
         if (FP_S_ISLNK(st.st_mode)) {
             if (flags & FP_XLATE_NO_SYMLINKS)
                 return -FP_ELOOP;
