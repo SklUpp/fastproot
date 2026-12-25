@@ -8,8 +8,10 @@ where it exists; `--` options are accepted only as documented.
 
 - **Android app seccomp.** The platform filter blocks or kills `rseq`,
   `set_robust_list`, `get_robust_list`, `futex_waitv`, `clone3`, `open_tree`,
-  `*_mount`, `io_uring_*` and real `setuid`/`setgid`. fastproot returns
-  `ENOSYS`/`EPERM` fail-closed so guests take legacy paths; fake-id0 owns
+  `*_mount`, `io_uring_*` and real `setuid`/`setgid`. `rseq` and the robust
+  list calls forward natively only when the host feature probe says the
+  kernel answers (`fp_have` gate); everything else returns `ENOSYS`/`EPERM`
+  fail-closed so guests take legacy paths; fake-id0 owns
   `setuid`/`setgid`. Go/glibc work through Tier A/C.
 - **Guest-installed seccomp.** A guest may install its own filter, which can
   block runtime helpers such as `process_vm_*`. The runtime tracks

@@ -312,6 +312,8 @@ this table before merge.
   `proc_resolves_to_host`; `src/ro_bind.c` owns the `:ro` `(dev,ino)`
   registry; `src/cred.c` owns fake-id setters. Cross-file declarations:
   `include/fp_trap_internal.h`.
+- `Makefile`: `LOADER_CFLAGS` carries `-Wframe-larger-than=2048` (build
+  error over budget; large buffers live in `FpScratch`).
 - `src/svc_patch.c`: cache header layout size.
 - No `FP_STRICT` runtime assertions are implemented; behavioral suites are
   listed in [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).

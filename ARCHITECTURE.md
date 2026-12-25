@@ -108,7 +108,10 @@ ABI отвергается загрузчиком; `--probe` экспортир�
   при `EACCES`/`EPERM`; включён по умолчанию, `--no-link2symlink` отключает.
 - **Слои:** `--ephemeral`/`--upper` — полные userspace-копии с ускорением
   `FICLONE`/`copy_file_range`; `--overlay=DIR` — ленивый copy-up с whiteout в
-  `DIR/.fp-wh` и слиянием каталогов в `getdents64`. Это не kernel overlay.
+  `DIR/.fp-wh` и слиянием каталогов в `getdents64`; голый `--overlay` —
+  временный upper в приватном runtime-каталоге (как `--ephemeral`). Это не
+  kernel overlay. `--diff` после `--ephemeral`/`--upper`/`--overlay` печатает
+  `A`/`M`/`D` по эффективному дереву против исходного rootfs.
 
 ## 5. Компоненты
 

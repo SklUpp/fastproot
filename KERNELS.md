@@ -17,9 +17,10 @@ Android, 4 KiB страницы, uid приложения.
 zygote/app.** Нативные вызовы `openat2`, `faccessat2`, `fchmodat2`, `clone3`,
 `futex_waitv`, `rseq`, `io_uring_setup`, `landlock_create_ruleset` и
 `map_shadow_stack` получают `SIGSYS`, даже если ядро 5.4 их реализует. Внутри
-fastproot они либо эмулируются, либо возвращают `ENOSYS`, потому что обработчик
-`SIGSYS` превращает untagged trap Android в `-ENOSYS`, а `svc`-патчер
-понижает pathname-вызовы к legacy-вариантам.
+fastproot они эмулируются, пробрасываются нативно при подтверждённой
+feature-probe поддержке ядра (`rseq`, robust list) или возвращают `ENOSYS`,
+потому что обработчик `SIGSYS` превращает untagged trap Android в `-ENOSYS`, а
+`svc`-патчер понижает pathname-вызовы к legacy-вариантам.
 
 `bash tests/kernel_probe.sh` занимает около 10 секунд на холодном устройстве
 (2–3 секунды с прогретым кэшем). Меняйте его под конкретное устройство и

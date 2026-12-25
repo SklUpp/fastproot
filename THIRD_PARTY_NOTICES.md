@@ -41,7 +41,7 @@
 |---|---|---|
 | `src/fastproot.c` | CLI и совместимость с PRoot/proot-distro; `--sysvipc`, `--ashmem-memfd`, `--shared-tmp`, `-p` приняты как no-op; `--kill-on-exit` реализует управление adopted-потомками | собственный лаунчер и seccomp BPF |
 | `src/path.c` | модель трансляции путей PRoot, `BENEATH`/`IN_ROOT`/`NO_XDEV`/magic links | собственная реализация |
-| `src/trap.c` | идеи `fake_id0`, `link2symlink`/скрытых backing-файлов, `termios2`, `TIOCGSID`, `NETLINK_AUDIT`, синтеза `/proc`/`/dev` из fake-chroot-ng/PRoot/proot-distro | собственная реализация; код не копировался |
+| `src/trap.c`, `src/cred.c`, `src/fake_proc.c` | идеи `fake_id0`, `link2symlink`/скрытых backing-файлов, `termios2`, `TIOCGSID`, `NETLINK_AUDIT`, синтеза `/proc`/`/dev` из fake-chroot-ng/PRoot/proot-distro | собственная реализация; код не копировался |
 | `src/preload.c` | идея `LD_PRELOAD` из termux-exec и как независимый ориентир DroidDeck | собственный freestanding preload |
 | `src/svc_patch.c` | идея предстартового `svc #0`-relay (fake-chroot-ng, DroidDeck/`proroot`-анализ) | собственный патчер с Build-ID-кэшем |
 | `src/overlay.c` | идеи userspace snapshot/overlay из uProot (`--ephemeral`, `--upper`, `--diff`) | собственная реализация с `.fp-wh`-маркерами |
