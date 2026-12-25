@@ -4385,16 +4385,18 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_renameat2: {
         uint32_t rflags = (nr == FP_NR_renameat2) ? (uint32_t)a4 : 0;
         /* Kernel do_renameat2 validates flags before any lookup:
-         * unknown bits and NOREPLACE|EXCHANGE together are EINVAL. */
-        if (nr == FP_NR_renameat2 && ((rflags & ~7U) != 0 || (rflags & 3U) == 3U)) {
+         * unknown bits, and EXCHANGE combined with NOREPLACE or
+         * WHITEOUT, are EINVAL. */
+        if (nr == FP_NR_renameat2 &&
+            ((rflags & ~7U) != 0 || ((rflags & 2U) != 0 && (rflags & 5U) != 0))) {
             res = -FP_EINVAL;
             break;
         }
         if ((rflags & 4U) != 0) {
-            /* RENAME_WHITEOUT needs CAP_SYS_ADMIN; the kernel checks
-             * before any lookup.  capget is not in the syscall registry
-             * and traps under guest seccomp, so read our own CapEff
-             * from /proc/self/status instead. */
+            /* RENAME_WHITEOUT needs CAP_MKNOD (it creates a device
+             * node); the kernel checks before any lookup.  capget is
+             * not in the syscall registry and traps under guest
+             * seccomp, so read our own CapEff from /proc/self/status. */
             unsigned long long eff = 0;
             long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
                               (long)"/proc/self/status", FP_O_RDONLY, 0);
@@ -4425,7 +4427,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     }
                 }
             }
-            if (!(eff & (1ULL << 21))) { res = -FP_EPERM; break; }
+            if (!(eff & (1ULL << 27))) { res = -FP_EPERM; break; }
         }
         {
             /* Kernel resolves both parents (filename_parent) before
