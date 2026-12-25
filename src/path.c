@@ -1608,6 +1608,12 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                 break; /* Missing final component (O_CREAT, ENOENT by kernel) */
             return (int)sr;
         }
+        /* A marker-hidden intermediate component (deleted or opaque-
+         * covered lower ancestor, no upper object) must not be walked
+         * through, including its lower symlinks. */
+        if (g_cfg->overlay_lower[0] && (!is_final || trailing_slash) &&
+            fp_overlay_gone(cur_guest))
+            return -FP_ENOENT;
         if (FP_S_ISLNK(st.st_mode)) {
             if (flags & FP_XLATE_NO_SYMLINKS)
                 return -FP_ELOOP;

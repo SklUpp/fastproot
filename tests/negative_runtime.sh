@@ -1216,6 +1216,105 @@ cp "$TD/neg_dirfd" "$LOWER/neg_dirfd"
 expect_rc "dirfd-relative stat merged view under overlay" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_dirfd
 
+# ---------------------------------------------------------------- neg_opaque
+# Full lifecycle inside a recreated (rmdir+mkdir) opaque dir and after a
+# rename over a stale child whiteout: create/write/list/stat/rename/
+# unlink/rmdir must all work on upper objects; markers hide lower only.
+mkdir -p "$LOWER/ocdir/sub"
+printf 'OLD\n' > "$LOWER/ocdir/old"
+printf 'SUB\n' > "$LOWER/ocdir/sub/oldsub"
+mkdir -p "$LOWER/odest" "$LOWER/osrc" "$LOWER/osrc2"
+printf 'O\n' > "$LOWER/odest/old"
+printf 'N\n' > "$LOWER/osrc/f"
+ln -s /etc/passwd "$LOWER/ocdir/olnkl" 2>/dev/null || true
+cat > "$TD/neg_opaque.c" <<EOF
+$PRELUDE
+struct de { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
+static unsigned char g_st[256];
+static char g_dbuf[512];
+static int has_name(const char*p,int want){
+ long fd=sc6(56,-100,(long)p,0x84000,0,0,0); /* O_RDONLY|O_DIRECTORY|O_CLOEXEC (aarch64) */
+ if(fd<0) return -1;
+ char *b=g_dbuf; long n;
+ while((n=sc6(61,fd,(long)b,512,0,0,0))>0){
+  long off=0;
+  while(off+19<=n){
+   struct de*d=(struct de*)(b+off);
+   if(d->reclen<19||off+d->reclen>n) break;
+   if(want<0){ if(d->name[0]&&d->name[0]!='.'){ sc6(57,fd,0,0,0,0,0); return 1; } }
+   else if(d->name[0]==want) { sc6(57,fd,0,0,0,0,0); return 1; }
+   off+=d->reclen;
+  }
+ }
+ sc6(57,fd,0,0,0,0,0);
+ return 0;
+}
+static long mkfile(const char*p,char c){
+ long fd=sc6(56,-100,(long)p,0x241,0644,0,0); /* O_WRONLY|O_CREAT|O_TRUNC */
+ if(fd<0) return fd;
+ if(sc6(64,fd,(long)&c,1,0,0,0)!=1){ sc6(57,fd,0,0,0,0,0); return -1; }
+ sc6(57,fd,0,0,0,0,0);
+ return 0;
+}
+void _start(void){
+#define st g_st
+ /* rmdir+mkdir a lower dir: recreated dir is opaque */
+ if(sc6(35,-100,(long)"/ocdir/sub/oldsub",0,0,0,0)!=0) ex(10);
+ if(sc6(35,-100,(long)"/ocdir/old",0,0,0,0)!=0) ex(11);
+ if(sc6(35,-100,(long)"/ocdir/olnkl",0,0,0,0)!=0) ex(15);
+ if(sc6(35,-100,(long)"/ocdir/sub",0x200,0,0,0)!=0) ex(12);
+ if(sc6(35,-100,(long)"/ocdir",0x200,0,0,0)!=0) ex(13);
+ if(sc6(34,-100,(long)"/ocdir",0755,0,0,0)!=0) ex(14);
+ /* P0-1: creation inside the recreated dir must succeed */
+ if(mkfile("/ocdir/new",'N')!=0) ex(15);
+ if(sc6(34,-100,(long)"/ocdir/sub2",0755,0,0,0)!=0) ex(16);
+ if(mkfile("/ocdir/sub2/deep",'D')!=0) ex(17);
+ if(rd1("/ocdir/new")!='N') ex(18);
+ /* P0-2: upper files are listed; lower children stay hidden */
+ if(has_name("/ocdir",'n')!=1) ex(19);
+ if(has_name("/ocdir",'o')!=0) ex(20);
+ if(has_name("/ocdir/sub2",'d')!=1) ex(21);
+ /* hidden lower symlink must not be walked through */
+ if(rd1("/ocdir/olnkl")>=0) ex(22);
+ /* P0-3a: rename of an upper file inside opaque dir */
+ if(sc6(79,-100,(long)"/ocdir/new",(long)st,0,0,0)!=0) ex(23);
+ if(sc6(38,-100,(long)"/ocdir/new",-100,(long)"/ocdir/moved",0,0)!=0) ex(24);
+ if(rd1("/ocdir/moved")!='N') ex(25);
+ /* NOREPLACE must fail with EEXIST on existing upper file */
+ if(sc6(276,-100,(long)"/ocdir/sub2/deep",-100,(long)"/ocdir/moved",1,0)!=-17) ex(26);
+ /* EXCHANGE with upper file must succeed */
+ if(sc6(276,-100,(long)"/ocdir/sub2/deep",-100,(long)"/ocdir/moved",2,0)!=0) ex(27);
+ if(rd1("/ocdir/moved")!='D') ex(28);
+ /* EXCHANGE swapped contents: sub2/deep now holds the other file */
+ if(sc6(35,-100,(long)"/ocdir/sub2/deep",0,0,0,0)!=0) ex(29);
+ if(sc6(35,-100,(long)"/ocdir/moved",0,0,0,0)!=0) ex(30);
+ if(sc6(35,-100,(long)"/ocdir/old",0,0,0,0)!=-2) ex(33);
+ /* rmdir of empty opaque dir works: all lower children are hidden */
+ if(sc6(35,-100,(long)"/ocdir/sub2",0x200,0,0,0)!=0) ex(31);
+ if(sc6(35,-100,(long)"/ocdir",0x200,0,0,0)!=0) ex(32);
+ /* rename over a stale child whiteout: moved file wins everywhere;
+  * first whiteout the lower /odest/old so its marker survives the rename */
+ if(sc6(35,-100,(long)"/odest/old",0,0,0,0)!=0) ex(40);
+ if(sc6(38,-100,(long)"/osrc",-100,(long)"/odest",0,0)!=0) ex(41);
+ if(rd1("/odest/f")!='N') ex(42);
+ if(has_name("/odest",'f')!=1) ex(43);
+ if(rd1("/odest/old")>=0) ex(44);
+ if(sc6(79,-100,(long)"/odest/f",(long)st,0,0,0)!=0) ex(45);
+ if(sc6(35,-100,(long)"/odest/f",0,0,0,0)!=0) ex(46);
+ /* the lower /odest/old stays deleted; second rename moves osrc2 in */
+ if(sc6(35,-100,(long)"/odest/old",0,0,0,0)!=-2) ex(47);
+ if(sc6(38,-100,(long)"/osrc2",-100,(long)"/odest",0,0)!=0) ex(48);
+ if(sc6(79,-100,(long)"/odest/s",(long)st,0,0,0)!=0) ex(50);
+ ex(0);
+}
+EOF
+mkdir -p "$LOWER/osrc2"
+printf 'S\n' > "$LOWER/osrc2/s"
+build_probe neg_opaque "$TD/neg_opaque.c"
+cp "$TD/neg_opaque" "$LOWER/neg_opaque"
+expect_rc "opaque dir full lifecycle under overlay" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_opaque
+
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF
 $PRELUDE

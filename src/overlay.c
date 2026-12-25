@@ -60,6 +60,11 @@ static volatile int *ov_mode_slot(void) {
                 return &g_ov_threads[idx].mode;
             }
             if (!cur) {
+                /* Stamp before publishing the key: an unstamped slot would
+                 * look like the LRU victim to a concurrent scanner. */
+                __atomic_store_n(&g_ov_threads[idx].stamp,
+                                 __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
                 uint64_t want = key;
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -72,6 +77,10 @@ static volatile int *ov_mode_slot(void) {
         /* Table full: evict the LRU entry and retry. */
         uint64_t want = key;
         uint64_t cur = lru_key;
+        /* Stamp the victim before CAS steals it (see empty-slot case). */
+        __atomic_store_n(&g_ov_threads[lru_idx].stamp,
+                         __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                         __ATOMIC_RELAXED);
         if (lru_key &&
             __atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -284,6 +293,11 @@ int fp_overlay_hidden(const char *dir_guest, const char *name) {
     return ov_is_whiteout(full);
 }
 
+int fp_overlay_is_opaque(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest) return 0;
+    return ov_is_opaque(guest) || ov_has_opaque_ancestor(guest);
+}
+
 int fp_overlay_whiteout(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
         fp_strcmp(guest, "/") == 0)
@@ -369,20 +383,21 @@ int fp_overlay_clear_opaque(const char *guest) {
     return (r == 0 || r == -FP_ENOENT) ? 0 : (int)r;
 }
 
+/* Overlay invariant: an existing upper object always wins over markers and
+ * lower; .wh/.opaque markers hide lower objects only.  Every consumer must
+ * test upper existence before consulting markers. */
 int fp_overlay_gone(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
-    if (ov_has_opaque_ancestor(guest)) return 1;
-    if (!ov_marker_exists(guest))
-        return ov_has_whiteout_ancestor(guest) ? 1 : 0;
-    /* Stale marker vs an existing upper object (e.g. /a renamed over /b
-     * whose child /b/f was whiteouted earlier: the marker for /b/f
-     * survives in the destination's parent but the moved upper file
-     * must win). */
     char up[FP_PATH_MAX];
     if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest)) return 1;
     struct fp_stat st;
-    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
-                  FP_AT_SYMLINK_NOFOLLOW) != 0;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
+               FP_AT_SYMLINK_NOFOLLOW) == 0)
+        return 0;
+    if (ov_has_opaque_ancestor(guest)) return 1;
+    if (!ov_marker_exists(guest))
+        return ov_has_whiteout_ancestor(guest) ? 1 : 0;
+    return 1;
 }
 
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
@@ -700,6 +715,8 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
  * hidden by a whiteout), 0 if empty/hidden, or negative errno. */
 static int ov_lower_dir_has_visible_entries(const char *dir_guest,
                                             const char *lower_dir) {
+    /* An opaque dir hides every lower child: none are guest-visible. */
+    if (ov_is_opaque(dir_guest) || ov_has_opaque_ancestor(dir_guest)) return 0;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower_dir,
                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (fd < 0) return (int)fd;
@@ -746,14 +763,15 @@ int fp_overlay_delete_lower(const char *guest, int flags) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
         fp_strcmp(guest, "/") == 0)
         return 0;
-    if (ov_has_whiteout_ancestor(guest) || ov_marker_exists(guest))
-        return -FP_ENOENT;
     char up[FP_PATH_MAX], lo[FP_PATH_MAX];
     if (!ov_join(up, sizeof(up), g_cfg->rootfs, guest) ||
         !ov_join(lo, sizeof(lo), g_cfg->overlay_lower, guest))
         return -FP_ENAMETOOLONG;
     struct fp_stat su, sl;
     if (ov_stat(up, &su, 0)) return 0;
+    if (ov_has_whiteout_ancestor(guest) || ov_has_opaque_ancestor(guest) ||
+        ov_marker_exists(guest))
+        return -FP_ENOENT;
     if (!ov_stat(lo, &sl, 0)) return 0;
     int isdir = (sl.st_mode & 0170000U) == 0040000U;
     if (flags & FP_AT_REMOVEDIR) {
@@ -793,6 +811,9 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
         if ((st.st_mode & 0170000U) != 0040000U) return -FP_ENOTDIR;
         return 0;
     }
+    /* Upper parent is missing: a marker-hidden lower parent must not be
+     * resurrected by materializing the chain from lower. */
+    if (ov_is_whiteout(par)) return -FP_ENOENT;
     if (!ov_stat(lpar, &st, 1)) return -FP_ENOENT;
     if ((st.st_mode & 0170000U) != 0040000U) return -FP_ENOTDIR;
     size_t total = base + plen;
@@ -838,10 +859,12 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     /* An existing upper object wins over a stale whiteout marker (e.g.
      * /a renamed over /b leaves .fp-wh/b/f.wh behind while upper/b/f
      * is the moved file): markers only hide lower-only objects. */
-    if (!ue && (ov_has_whiteout_ancestor(guest) ||
-                ov_has_opaque_ancestor(guest)))
+    if (!ue && ov_has_whiteout_ancestor(guest))
         return -FP_ENOENT;
     int le = ov_stat(lo, &sl, 0);
+    /* An opaque ancestor hides the whole lower subtree, but the upper
+     * parent may exist (recreated dir): creations proceed in upper. */
+    if (ov_has_opaque_ancestor(guest)) le = 0;
     int had_wh = 0;
     if (!ue && ov_marker_exists(guest)) {
         /* Never drop a whiteout during translation: a later failing syscall

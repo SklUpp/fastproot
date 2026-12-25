@@ -694,7 +694,6 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
 
     if (has_cache) {
         g_cache_misses++;
-        svc_stats_write();
     }
     if (nsites >= MAX_SVC_SITES) {
         /* Trailing svc sites stay unpatched: their syscalls reach the kernel
@@ -738,6 +737,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
                 fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
         }
     }
+    /* Write stats once, after eviction, so g_cache_evictions is current. */
+    if (has_cache) svc_stats_write();
 
     publish_sites(sites, nsites, relay_hint, ph, eh->e_phnum, load_bias);
 }

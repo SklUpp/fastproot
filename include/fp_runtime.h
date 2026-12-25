@@ -94,6 +94,8 @@ int fp_features_format(char *buf, size_t size);
 int fp_scratch_init(void);
 FpScratch *fp_scratch_acquire(void);
 void fp_scratch_release(FpScratch *s);
+FpScratch *fp_scratch_acquire_save(FpScratch **prev_out);
+void fp_scratch_release_restore(FpScratch *s, FpScratch *prev);
 
 /* Path translation (path.c) */
 #define FP_XLATE_NO_SYMLINKS 0x1U
@@ -216,6 +218,7 @@ int fp_overlay_clear_whiteout(const char *guest);
 int fp_overlay_gone(const char *guest);
 int fp_overlay_mark_opaque(const char *guest);
 int fp_overlay_clear_opaque(const char *guest);
+int fp_overlay_is_opaque(const char *guest);
 int fp_overlay_delete_lower(const char *guest, int flags);
 void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);

@@ -131,6 +131,28 @@ void fp_scratch_release(FpScratch *s) {
     }
 }
 
+/* Nested acquire: save the caller's binding so release can restore it.
+ * Plain acquire() rebinds the thread slot unconditionally; a nested
+ * acquire inside dispatch therefore strands the dispatcher's slot when
+ * the inner one is released (bound becomes NULL, later map_guest calls
+ * take a different slot and its buffers alias). */
+FpScratch *fp_scratch_acquire_save(FpScratch **prev_out) {
+    FpScratch *prev = fp_overlay_bound_scratch();
+    if (prev_out) *prev_out = prev;
+    return fp_scratch_acquire();
+}
+
+void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
+    if (s) {
+        long idx = (long)(((char *)s - (char *)g_scratch_pool) /
+                          (long)g_scratch_stride);
+        if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+            __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
+                             __ATOMIC_RELEASE);
+    }
+    fp_overlay_bind_scratch(prev);
+}
+
 /* Virtualized SIGSYS action for guest */
 static struct fp_k_sigaction g_guest_sigsys_act;
 /* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
@@ -1140,6 +1162,20 @@ static void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
 /* Hide internal .fp.l2s.* backing files from directory listings when -L is
  * active (prevents tools like git gc/fsck from tripping over backing files). */
 static long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
+    /* Markers hide lower entries only: an upper descriptor lists its real
+     * files even when stale markers name them.  Identify the side by
+     * comparing the fd identity with the upper dir path. */
+    int own_is_lower = 1;
+    if (g_cfg->overlay_lower[0] && dir_guest && dir_guest[0]) {
+        struct fp_stat fst, ust;
+        char up[FP_PATH_MAX];
+        if (fp_sc2(FP_NR_fstat, fd, (long)&fst) == 0 &&
+            fp_snprintf(up, FP_PATH_MAX, "%s%s", g_cfg->rootfs, dir_guest) < FP_PATH_MAX &&
+            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&ust,
+                   FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+            fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino)
+            own_is_lower = 0;
+    }
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
         if (r <= 0 || (!g_cfg->link2symlink && !g_cfg->overlay_lower[0])) return r;
@@ -1151,7 +1187,7 @@ static long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_gu
             if (rl < 20 || off + rl > (size_t)r) break;
             int hide = (g_cfg->link2symlink && rl >= 28 && de->d_name[0] == '.' &&
                         fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) ||
-                       (g_cfg->overlay_lower[0] && dir_guest &&
+                       (g_cfg->overlay_lower[0] && own_is_lower && dir_guest &&
                         fp_overlay_hidden(dir_guest, de->d_name)) ||
                        (dir_guest && fp_strcmp(dir_guest, "/") == 0 &&
                         fp_strcmp(de->d_name, ".fp-wh") == 0);
@@ -1267,6 +1303,8 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         other = up; own = lo;
     }
     if (!other) return 0;
+    /* Opaque dir: the lower side contributes nothing (all hidden). */
+    if (other == lo && fp_overlay_is_opaque(dir_guest)) return 0;
     long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)other,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (ofd < 0) return 0;
@@ -1296,7 +1334,7 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             if (nlen == 0 || nlen >= 256 || fp_strcmp(nm, ".") == 0 ||
                 fp_strcmp(nm, "..") == 0 ||
                 (fp_strcmp(dir_guest, "/") == 0 && fp_strcmp(nm, ".fp-wh") == 0) ||
-                fp_overlay_hidden(dir_guest, nm)) {
+                (other == lo && fp_overlay_hidden(dir_guest, nm))) {
                 next_off = cur_off;
                 continue;
             }
@@ -1377,7 +1415,8 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         /* vdir slots are process-image state; an inherited directory fd
          * across exec must still synthesize bind children and /dev entries.
          * Reconstruct it from the fd's guest path on first getdents. */
-        FpScratch *ds = fp_scratch_acquire();
+        FpScratch *dprev = NULL;
+        FpScratch *ds = fp_scratch_acquire_save(&dprev);
         if (ds) {
             if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
                 (has_bind_children(ds->guest1) ||
@@ -1388,7 +1427,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                                     &already_done, &kernel_eof, &emitted, &eof_pos,
                                     &ov_off, &slot_dev, &slot_ino);
             }
-            fp_scratch_release(ds);
+            fp_scratch_release_restore(ds, dprev);
         }
     }
     if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
@@ -1473,7 +1512,8 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
 
     /* The synthetic pass needs two FP_PATH_MAX paths; pay for them only here,
      * after a real kernel listing came back empty. */
-    FpScratch *s = fp_scratch_acquire();
+    FpScratch *sprev = NULL;
+    FpScratch *s = fp_scratch_acquire_save(&sprev);
     if (!s) return -FP_ENOMEM;
     char *cand_guest = s->scratch;
     char *cand_rootfs = s->host2;
@@ -1534,7 +1574,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
         long er = emit_guest_dirent((char *)buf, out_off, 0x46500000ULL + i,
                                     (int64_t)(FP_SYNTH_BASE + i + 1),
                                     (uint16_t)reclen, 4, sub, nlen);
-        if (er < 0) { fp_scratch_release(s); return er; }
+        if (er < 0) { fp_scratch_release_restore(s, sprev); return er; }
         out_off += reclen;
         cursor++;
     }
@@ -1545,7 +1585,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                                          seen, nseen, &idx, emitted,
                                          &out_off, &cursor, &truncated,
                                          cand_guest, cand_rootfs, &ov_off, s);
-        if (oer < 0) { fp_scratch_release(s); return oer; }
+        if (oer < 0) { fp_scratch_release_restore(s, sprev); return oer; }
     }
 
     /* /dev is a whitelist zone unless an explicit -b SRC:/dev was supplied:
@@ -1622,14 +1662,14 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
                                         (uint16_t)reclen,
                                         dirent_type_from_mode((unsigned)st.st_mode),
                                         name, nlen);
-            if (er < 0) { fp_scratch_release(s); return er; }
+            if (er < 0) { fp_scratch_release_restore(s, sprev); return er; }
             out_off += reclen;
             cursor++;
         }
     }
 
     vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos, ov_off);
-    fp_scratch_release(s);
+    fp_scratch_release_restore(s, sprev);
     if (out_off == 0 && truncated) return -FP_EINVAL;
     return (long)out_off;
 }
@@ -3388,9 +3428,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return g_cfg->fake_id0 ? fake_setgroups() : fp_sc2(nr, a0, a1);
     case FP_NR_fchmod:
     case FP_NR_fchown: {
-        FpScratch *fs = fp_scratch_acquire();
+        FpScratch *fprev = NULL;
+        FpScratch *fs = fp_scratch_acquire_save(&fprev);
         int ro = fd_guest_ro(a0, fs);
-        if (fs) fp_scratch_release(fs);
+        if (fs) fp_scratch_release_restore(fs, fprev);
         if (ro) return -FP_EROFS;
         return nr == FP_NR_fchmod
                    ? fp_sc3(nr, a0, a1, a2)
@@ -4336,12 +4377,49 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             fp_dircache_invalidate();
             if (g_cfg->overlay_lower[0]) {
                 (void)fp_overlay_clear_whiteout(s->guest2);
-                /* The destination's previous incarnation is gone: a
-                 * stale opaque marker would hide the moved-in lower
-                 * children.  EXCHANGE also installs the old destination
-                 * at the source path, so clear there too. */
-                (void)fp_overlay_clear_opaque(s->guest2);
-                if (rflags & 2U) (void)fp_overlay_clear_opaque(s->guest1);
+                /* Destination dir: children of the old lower destination
+                 * must stay hidden under the moved-in tree.  When
+                 * lower/<dst> is a directory, mark dst opaque instead of
+                 * clearing; otherwise drop stale markers.  EXCHANGE
+                 * applies the same rule to the source side. */
+                {
+                    struct fp_stat rst;
+                    char lop[FP_PATH_MAX];
+                    int dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                         (long)&rst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                  (rst.st_mode & 0170000U) == 0040000U;
+                    int lo_dst_dir = 0;
+                    if (dst_dir &&
+                        fp_snprintf(lop, FP_PATH_MAX, "%s%s",
+                                    g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX)
+                        lo_dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                            (long)lop, (long)&rst,
+                                            FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                     (rst.st_mode & 0170000U) == 0040000U;
+                    if (lo_dst_dir)
+                        (void)fp_overlay_mark_opaque(s->guest2);
+                    else
+                        (void)fp_overlay_clear_opaque(s->guest2);
+                    if (rflags & 2U) {
+                        int src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                             (long)s->host1, (long)&rst,
+                                             FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                      (rst.st_mode & 0170000U) == 0040000U;
+                        int lo_src_dir = 0;
+                        if (src_dir &&
+                            fp_snprintf(lop, FP_PATH_MAX, "%s%s",
+                                        g_cfg->overlay_lower,
+                                        s->guest1) < FP_PATH_MAX)
+                            lo_src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                                (long)lop, (long)&rst,
+                                                FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                         (rst.st_mode & 0170000U) == 0040000U;
+                        if (lo_src_dir)
+                            (void)fp_overlay_mark_opaque(s->guest1);
+                        else
+                            (void)fp_overlay_clear_opaque(s->guest1);
+                    }
+                }
                 /* EXCHANGE leaves a real object at the source path (the
                  * destination's old one); whiteouting it would hide the
                  * swapped-in file.  Plain rename must whiteout the source. */

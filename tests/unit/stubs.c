@@ -635,6 +635,8 @@ long stub_unexpected(void)
 void fp_overlay_set_write(int on) { (void)on; }
 int fp_overlay_mode(void) { return 0; }
 int fp_overlay_hidden(const char *dir_guest, const char *name) { (void)dir_guest; (void)name; return 0; }
+int fp_overlay_gone(const char *guest) { (void)guest; return 0; }
+int fp_overlay_is_opaque(const char *guest) { (void)guest; return 0; }
 int fp_overlay_whiteout(const char *guest) { (void)guest; return 0; }
 int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) { (void)guest; (void)host_out; (void)s; return 0; }
 FpScratch *fp_overlay_bound_scratch(void) { return NULL; }
