@@ -14,7 +14,7 @@ set -u
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 FP=${FP:-$REPO/bin/fastproot}
 SRC=$REPO/tests/envs/features_probe.c
-FEATURES="openat2 faccessat2 fchmodat2 statx clone3 futex_waitv rseq
+FEATURES="openat2 faccessat2 fchmodat2 statx clone3 futex_waitv rseq set_robust_list
 io_uring_setup memfd_create pidfd_open memfd_secret statmount listmount
 landlock_create_ruleset landlock_add_rule landlock_restrict_self map_shadow_stack"
 
@@ -478,4 +478,4 @@ cp "$TD/ovprobe2" "$TD/accessroot/ovprobe2"
     -r "$TD/accessroot" /ovprobe2 2>"$TD/ov2.err" ||
     fail "track-close/dev-whitelist/mmsg probe failed: $(cat "$TD/ov2.err")"
 
-echo "features_test: PASS (17 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"
+echo "features_test: PASS (18 features match native probe; 8 policy nrs ENOSYS; statx/access/chmod fallbacks)"

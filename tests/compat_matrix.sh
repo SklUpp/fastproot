@@ -512,6 +512,38 @@ void _start(void) {
 }
 EOF
 
+cat > "$TD/ovprobe.c" <<'EOF'
+static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+static void die(void) { sc6(94, 1, 0, 0, 0, 0, 0); }
+static void put(const char *p, const char *data, long flags) {
+    long f = sc6(56, -100, (long)p, flags, 0644, 0, 0);
+    if (f < 0) die();
+    long n = 0; while (data[n]) n++;
+    if (sc6(64, f, (long)data, n, 0, 0, 0) != n) die();
+    sc6(57, f, 0, 0, 0, 0, 0);
+}
+void _start(void) {
+    put("/work/newfile", "n\n", 0x241);              /* A */
+    put("/work/sub/file", "x", 0x201);               /* M (copy-up) */
+    if (sc6(35, -100, (long)"/work/todelete", 0, 0, 0, 0) < 0) die(); /* D */
+    if (sc6(35, -100, (long)"/od/child", 0, 0, 0, 0) < 0) die();
+    if (sc6(35, -100, (long)"/od", 0x200, 0, 0, 0) < 0) die();         /* rmdir */
+    if (sc6(34, -100, (long)"/od", 0755, 0, 0, 0) < 0) die();         /* mkdirat */
+    put("/od/newchild", "c\n", 0x241);               /* A under opaque */
+    sc6(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+
 cat > "$TD/longsock.c" <<'EOF'
 static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = n;
@@ -598,6 +630,7 @@ $CC $CFLAGS "$TD/scm.c" -o "$TD/root/work/scm" || exit 2
 $CC $CFLAGS "$TD/devprobe.c" -o "$TD/root/work/devprobe" || exit 2
 $CC $CFLAGS "$TD/absprobe.c" -o "$TD/root/work/absprobe" || exit 2
 $CC $CFLAGS "$TD/snapprobe.c" -o "$TD/root/work/snapprobe" || exit 2
+$CC $CFLAGS "$TD/ovprobe.c" -o "$TD/root/work/ovprobe" || exit 2
 $CC $CFLAGS "$TD/shmprobe.c" -o "$TD/root/work/shmprobe" || exit 2
 $CC $CFLAGS "$TD/longsock.c" -o "$TD/root/work/longsock" || exit 2
 $CC $CFLAGS "$TD/rawclone.c" -o "$TD/root/work/rawclone" || exit 2
@@ -648,6 +681,38 @@ upper_rc=0
 if [ "$upper_rc" -ne 0 ] || [ ! -f "$TD/upper/work/snapfile" ]; then
     cat "$TD/upper.err" >&2
     echo "compat_matrix: upper snapshot probe failed (rc=$upper_rc)" >&2
+    exit 1
+fi
+mkdir -p "$TD/root/od"
+printf 'gone\n' > "$TD/root/work/todelete"
+printf 'child\n' > "$TD/root/od/child"
+ov_out=$("$FP" --overlay --ephemeral --diff -r "$TD/root" -w /work /work/ovprobe 2>"$TD/ovprobe.err")
+ov_rc=$?
+ov_ok=1
+for want in "A work/newfile" "M work/sub/file" "D work/todelete" "D od/child" "A od/newchild"; do
+    printf '%s\n' "$ov_out" | grep -Fxq "$want" || ov_ok=0
+done
+case "$ov_out" in *".fp-wh"*) ov_ok=0 ;; esac
+if printf '%s\n' "$ov_out" | grep -Fxq "D locked"; then ov_ok=0; fi
+if printf '%s\n' "$ov_out" | grep -Fxq "D work/sub/file"; then ov_ok=0; fi
+if printf '%s\n' "$ov_out" | grep -Fxq "M locked"; then ov_ok=0; fi
+if [ "$ov_rc" -ne 0 ] || [ "$ov_ok" != 1 ] ||
+   [ ! -f "$TD/root/work/todelete" ] || [ -e "$TD/root/work/newfile" ] ||
+   [ "$(cat "$TD/root/work/sub/file")" != "data" ]; then
+    cat "$TD/ovprobe.err" >&2
+    echo "compat_matrix: ephemeral overlay --diff probe failed (rc=$ov_rc out=$ov_out)" >&2
+    exit 1
+fi
+mkdir -p "$TD/ovupper"
+ov2_out=$("$FP" --overlay="$TD/ovupper" --diff -r "$TD/root" -w /work /work/ovprobe 2>"$TD/ovprobe2.err")
+ov2_rc=$?
+ov2_ok=1
+for want in "A work/newfile" "M work/sub/file" "D work/todelete" "D od/child" "A od/newchild"; do
+    printf '%s\n' "$ov2_out" | grep -Fxq "$want" || ov2_ok=0
+done
+if [ "$ov2_rc" -ne 0 ] || [ "$ov2_ok" != 1 ]; then
+    cat "$TD/ovprobe2.err" >&2
+    echo "compat_matrix: persistent overlay --diff probe failed (rc=$ov2_rc out=$ov2_out)" >&2
     exit 1
 fi
 shm_out=$("$FP" --ephemeral --diff -r "$TD/root" -w /work /work/shmprobe 2>"$TD/shmprobe.err")

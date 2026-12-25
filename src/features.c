@@ -29,6 +29,7 @@ static const struct fp_feat_args g_feat_args[FP_FEAT_COUNT] = {
     [FP_FEAT_FCHMODAT2] = { FP_AT_FDCWD, 0, 0, 0, 0, 0 },
     [FP_FEAT_RSEQ] = { 0, 0, 0, 0, 0, 0 },
     [FP_FEAT_FUTEX_WAITV] = { 0, 0, 0, 0, 0, 0 },
+    [FP_FEAT_ROBUST_LIST] = { -1, 0, 0, 0, 0, 0 },
     [FP_FEAT_CLONE3] = { 0, 0, 0, 0, 0, 0 },
     [FP_FEAT_IO_URING_SETUP] = { 0, 0, 0, 0, 0, 0 },
     /* size must be nonzero: 0 would be the version query, not an error. */

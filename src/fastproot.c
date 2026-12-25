@@ -1398,6 +1398,145 @@ static void diff_tree(const char *rel, const char *orig, const char *snap) {
     }
 }
 
+/* Overlay --diff: effective tree (upper over lower) against the lower
+ * tree alone.  Upper entries are A/M, whiteout-covered lower entries
+ * are D, and an opaque upper dir makes every lower-only child D.
+ * Marker paths mirror ov_marker_path() in src/overlay.c (the launcher
+ * cannot link it): upper/.fp-wh/<percent-encoded guest path><suffix>. */
+static int ov_diff_enc(char *out, size_t cap, size_t *len, const char *s, size_t n)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t l = *len;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') || c == '_' || c == '-';
+        if (plain) {
+            if (l + 1 >= cap) return 0;
+            out[l++] = (char)c;
+        } else {
+            if (l + 3 >= cap) return 0;
+            out[l++] = '%';
+            out[l++] = hex[c >> 4];
+            out[l++] = hex[c & 15];
+        }
+    }
+    *len = l;
+    return 1;
+}
+
+static int ov_diff_marker(const char *upper, const char *rel, const char *suffix)
+{
+    char p[PATH_MAX];
+    int n = snprintf(p, sizeof(p), "%s/.fp-wh", upper);
+    if (n < 0 || (size_t)n >= sizeof(p)) return 0;
+    size_t len = (size_t)n;
+    const char *s = rel;
+    while (*s) {
+        while (*s == '/') s++;
+        if (!*s) break;
+        const char *e = s;
+        while (*e && *e != '/') e++;
+        const char *q = e;
+        while (*q == '/') q++;
+        int last = (*q == '\0');
+        if (len + 1 >= sizeof(p)) return 0;
+        p[len++] = '/';
+        if (!ov_diff_enc(p, sizeof(p), &len, s, (size_t)(e - s))) return 0;
+        if (last) {
+            size_t sl = strlen(suffix);
+            if (len + sl >= sizeof(p)) return 0;
+            memcpy(p + len, suffix, sl);
+            len += sl;
+        }
+        s = e;
+    }
+    p[len] = '\0';
+    struct stat st;
+    return lstat(p, &st) == 0;
+}
+
+static void ov_diff_tree(const char *rel, const char *lower, const char *upper);
+static void ov_diff_children(const char *root, const char *rel, const char *lower,
+                             const char *upper, int opaque, int upper_side)
+{
+    char rp[PATH_MAX];
+    if (path_join3(root, rel, NULL, rp, sizeof(rp)) != 0) return;
+    DIR *d = opendir(rp);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!rel[0] && upper_side && strcmp(de->d_name, ".fp-wh") == 0) continue;
+        char nr[PATH_MAX];
+        if (rel[0]) {
+            if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+                continue;
+        } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+            continue;
+        }
+        char up[PATH_MAX], lp[PATH_MAX];
+        if (path_join3(upper, nr, NULL, up, sizeof(up)) != 0 ||
+            path_join3(lower, nr, NULL, lp, sizeof(lp)) != 0)
+            continue;
+        struct stat ust;
+        int uh = lstat(up, &ust) == 0;
+        if (upper_side) {
+            struct stat ll;
+            if (lstat(lp, &ll) == 0) continue; /* handled by the lower pass */
+        }
+        if (opaque && !upper_side && !uh) {
+            printf("D %s\n", nr);
+            struct stat lst;
+            if (lstat(lp, &lst) == 0 && S_ISDIR(lst.st_mode))
+                diff_list_side(lower, nr, "D");
+            continue;
+        }
+        ov_diff_tree(nr, lower, upper);
+    }
+    closedir(d);
+}
+
+static void ov_diff_tree(const char *rel, const char *lower, const char *upper)
+{
+    char lp[PATH_MAX], up[PATH_MAX];
+    if (path_join3(lower, rel, NULL, lp, sizeof(lp)) != 0 ||
+        path_join3(upper, rel, NULL, up, sizeof(up)) != 0)
+        return;
+    struct stat ls, us;
+    int lh = lstat(lp, &ls) == 0, uh = lstat(up, &us) == 0;
+    if (!lh && !uh) return;
+    if (uh && !lh) {
+        printf("A %s\n", rel[0] ? rel : "/");
+        if (S_ISDIR(us.st_mode)) diff_list_side(upper, rel, "A");
+        return;
+    }
+    if (!uh && lh) {
+        /* A lower-only entry is a deletion only when a whiteout posts
+         * it; otherwise it is an unchanged lower file visible through
+         * the overlay.  (Opaque-covered children are printed by the
+         * caller and never reach here.) */
+        if (rel[0] && ov_diff_marker(upper, rel, ".wh")) {
+            printf("D %s\n", rel);
+            if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
+        }
+        return;
+    }
+    int changed = (ls.st_mode & S_IFMT) != (us.st_mode & S_IFMT) ||
+                  (ls.st_mode & 07777) != (us.st_mode & 07777) ||
+                  (S_ISREG(ls.st_mode) &&
+                   (ls.st_size != us.st_size ||
+                    ls.st_mtim.tv_sec != us.st_mtim.tv_sec ||
+                    ls.st_mtim.tv_nsec != us.st_mtim.tv_nsec)) ||
+                  (S_ISLNK(ls.st_mode) && !same_symlink_target(lp, up));
+    if (changed) printf("M %s\n", rel[0] ? rel : "/");
+    if (S_ISDIR(ls.st_mode) && S_ISDIR(us.st_mode)) {
+        int opaque = rel[0] && ov_diff_marker(upper, rel, ".opaque");
+        ov_diff_children(lower, rel, lower, upper, opaque, 0);
+        ov_diff_children(upper, rel, lower, upper, opaque, 1);
+    }
+}
+
 static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
     if (s[0] < '0' || s[0] > '9') return -1;
     char *end = NULL;
@@ -1456,7 +1595,8 @@ static void usage(FILE *out) {
         "      --ephemeral            Run in a temporary full-tree rootfs snapshot (discard on exit)\n"
         "      --upper=DIR            Run in a persistent snapshot directory (initialized from -r)\n"
         "      --overlay=DIR          Lazy copy-up upper layer over -r; copy-up on write\n"
-        "      --diff                 After --ephemeral/--upper, print added/removed/changed paths\n"
+        "      --overlay              Temporary (ephemeral) overlay upper in the runtime dir\n"
+        "      --diff                 After --ephemeral/--upper/--overlay, print added/removed/changed paths\n"
         "\nOutput:\n"
         "      --probe                Print one-line preflight JSON and exit:\n"
         "                             ok, abi, cfg_abi, page_size, loader, preload,\n"
@@ -1504,6 +1644,7 @@ int main(int argc, char **argv) {
     int kill_on_exit = 0;
     const char *upper_dir = NULL;
     const char *overlay_dir = NULL;
+    int overlay_temp = 0; /* bare --overlay: temporary upper in rt_dir */
     int cmd_idx = argc;
 
     for (int i = 1; i < argc; i++) {
@@ -1576,10 +1717,16 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--diff") == 0) {
             do_diff = 1;
         } else if (strncmp(arg, "--overlay=", 10) == 0) {
-            overlay_dir = arg + 10;
+            if (arg[10] == '\0') overlay_temp = 1;
+            else overlay_dir = arg + 10;
         } else if (strcmp(arg, "--overlay") == 0) {
-            overlay_dir = (++i < argc) ? argv[i] : NULL;
-            if (!overlay_dir) { usage(stderr); return 2; }
+            /* Bare --overlay (next token is another flag or the command
+             * separator): temporary ephemeral upper in rt_dir. */
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                overlay_dir = argv[++i];
+            } else {
+                overlay_temp = 1;
+            }
         } else if (strncmp(arg, "--upper=", 8) == 0) {
             upper_dir = arg + 8;
         } else if (strcmp(arg, "--upper") == 0) {
@@ -1880,12 +2027,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fastproot: --ephemeral and --upper are mutually exclusive\n");
         return 2;
     }
-    if (overlay_dir && (ephemeral || upper_dir || do_diff)) {
-        fprintf(stderr, "fastproot: --overlay cannot be combined with --ephemeral/--upper/--diff\n");
+    if (upper_dir && (overlay_dir || overlay_temp)) {
+        fprintf(stderr, "fastproot: --upper cannot be combined with --overlay\n");
         return 2;
     }
-    if (do_diff && !ephemeral && !upper_dir) {
-        fprintf(stderr, "fastproot: --diff requires --ephemeral or --upper=DIR\n");
+    if (overlay_dir && ephemeral) {
+        fprintf(stderr, "fastproot: --ephemeral with --overlay uses a temporary upper; drop the --overlay directory (bare --overlay)\n");
+        return 2;
+    }
+    if (do_diff && !ephemeral && !upper_dir && !overlay_dir && !overlay_temp) {
+        fprintf(stderr, "fastproot: --diff requires --ephemeral, --upper=DIR, or --overlay\n");
         return 2;
     }
     if (setup_private_runtime_dir(&cfg) != 0) {
@@ -1893,7 +2044,7 @@ int main(int argc, char **argv) {
                 cfg.tmp_dir, strerror(errno));
         return 2;
     }
-    if (ephemeral || upper_dir) {
+    if ((ephemeral && !overlay_temp) || upper_dir) {
         if (strcmp(cfg.rootfs, "/") == 0) {
             fprintf(stderr, "fastproot: snapshot mode requires an explicit rootfs (-r PATH), not /\n");
             return 2;
@@ -2000,14 +2151,31 @@ int main(int argc, char **argv) {
         cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
         snapshot_active = 1;
     }
-    if (overlay_dir) {
+    if (overlay_dir || overlay_temp) {
         if (strcmp(cfg.rootfs, "/") == 0) {
             fprintf(stderr, "fastproot: --overlay requires an explicit rootfs (-r PATH), not /\n");
             return 2;
         }
         snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
         char overlay_root[PATH_MAX];
-        if (canonicalize_new_path(overlay_dir, overlay_root, sizeof(overlay_root)) != 0) {
+        if (overlay_temp) {
+            /* Ephemeral overlay: fresh temp upper in the private runtime
+             * dir, discarded on exit like the snapshot ephemeral. */
+            if (snprintf(overlay_root, sizeof(overlay_root), "%s/.fp-ephemeral-XXXXXX",
+                         cfg.rt_dir) >= (int)sizeof(overlay_root) ||
+                !mkdtemp(overlay_root)) {
+                fprintf(stderr, "fastproot: cannot create ephemeral overlay upper in %s: %s\n",
+                        cfg.rt_dir, strerror(errno));
+                return 2;
+            }
+            char resolved[PATH_MAX];
+            if (realpath(overlay_root, resolved))
+                snprintf(overlay_root, sizeof(overlay_root), "%s", resolved);
+            snprintf(snapshot_root, sizeof(snapshot_root), "%s", overlay_root);
+            snapshot_ephemeral = 1;
+            snprintf(g_ephemeral_cleanup, sizeof(g_ephemeral_cleanup), "%s", snapshot_root);
+            atexit(cleanup_ephemeral_atexit);
+        } else if (canonicalize_new_path(overlay_dir, overlay_root, sizeof(overlay_root)) != 0) {
             fprintf(stderr, "fastproot: cannot resolve overlay %s: %s\n",
                     overlay_dir, strerror(errno));
             return 2;
@@ -2015,10 +2183,11 @@ int main(int argc, char **argv) {
         if (path_within(overlay_root, orig_rootfs) || path_within(orig_rootfs, overlay_root)) {
             fprintf(stderr, "fastproot: overlay directory must not overlap rootfs: %s\n",
                     overlay_root);
+            if (overlay_temp) remove_tree(overlay_root);
             return 2;
         }
         struct stat ost;
-        if (lstat(overlay_root, &ost) != 0) {
+        if (!overlay_temp && lstat(overlay_root, &ost) != 0) {
             if (errno != ENOENT) {
                 fprintf(stderr, "fastproot: cannot inspect overlay %s: %s\n",
                         overlay_root, strerror(errno));
@@ -2029,7 +2198,7 @@ int main(int argc, char **argv) {
                         overlay_root, strerror(errno));
                 return 2;
             }
-        } else if (!S_ISDIR(ost.st_mode)) {
+        } else if (!overlay_temp && !S_ISDIR(ost.st_mode)) {
             fprintf(stderr, "fastproot: overlay is not a directory: %s\n", overlay_root);
             return 2;
         }
@@ -2361,7 +2530,10 @@ int main(int argc, char **argv) {
     } else {
         cleanup_launcher_temp(&cfg);
         if (snapshot_active && do_diff) {
-            diff_tree("", orig_rootfs, snapshot_root);
+            if (cfg.overlay_lower[0])
+                ov_diff_tree("", orig_rootfs, cfg.rootfs);
+            else
+                diff_tree("", orig_rootfs, snapshot_root);
         }
         if (snapshot_active && snapshot_ephemeral) {
             if (remove_tree(snapshot_root) == 0) g_ephemeral_cleanup[0] = '\0';

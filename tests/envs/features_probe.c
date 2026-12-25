@@ -81,6 +81,7 @@ static const struct probe probes[] = {
     { "statx",       291, AT_FDCWD, 0, 0, 0, 0, 0 },
     { "clone3",      435, 0, 0, 0, 0, 0, 0 },
     { "futex_waitv", 449, 0, 0, 0, 0, 0, 0 },
+    { "set_robust_list", 99, -1, 0, 0, 0, 0, 0 },
     { "rseq",        293, 0, 0, 0, 0, 0, 0 },
     { "io_uring_setup", 425, 0, 0, 0, 0, 0, 0 },
     { "memfd_create", 279, 0, 0, 0, 0, 0, 0 },

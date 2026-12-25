@@ -256,7 +256,7 @@ static void t_feature(void)
     CASE("registry-feature");
     static const char *const exp_names[] = {
         "statx", "fchmodat2", "openat2", "faccessat2", "rseq",
-        "futex_waitv", "clone3", "io_uring_setup",
+        "futex_waitv", "set_robust_list", "clone3", "io_uring_setup",
         "landlock_create_ruleset", "landlock_add_rule",
         "landlock_restrict_self", "memfd_secret", "map_shadow_stack",
         "statmount", "listmount", "memfd_create", "pidfd_open",

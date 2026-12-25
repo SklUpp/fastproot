@@ -2731,8 +2731,47 @@ static long proc_write_maps(long out, FpScratch *s) {
     return 0;
 }
 
+/* /proc/<selfpid>/<leaf> and /proc/thread-self/<leaf> must synthesize
+ * exactly like /proc/self/<leaf>: guest argv/environ/auxv and filtered
+ * maps/status exist only behind the /proc/self spelling (a numeric pid
+ * would otherwise resolve to the host's unfiltered real files).  Returns
+ * out rewritten to /proc/self/<leaf>, or upath unchanged.  /task/<tid>/
+ * leaves stay untouched (host thread entries remain valid). */
+static const char *proc_self_spelling(const char *upath, char *out, size_t cap) {
+    if (!upath || fp_strncmp(upath, "/proc/", 6) != 0) return upath;
+    const char *tok = upath + 6;
+    const char *slash = tok;
+    while (*slash && *slash != '/') slash++;
+    if (*slash != '/') return upath;
+    size_t tlen = (size_t)(slash - tok);
+    int self = (tlen == 11 && fp_strncmp(tok, "thread-self", 11) == 0);
+    if (!self && tlen > 0 && tlen < 20) {
+        long v = 0;
+        int digits = 1;
+        for (size_t i = 0; i < tlen; i++) {
+            if (tok[i] < '0' || tok[i] > '9') { digits = 0; break; }
+            v = v * 10 + (tok[i] - '0');
+            if (v > 4194304L) { digits = 0; break; }
+        }
+        if (digits) {
+            long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
+            if (pid == 0) pid = fp_sc0(FP_NR_getpid);
+            self = (v == pid);
+        }
+    }
+    if (!self) return upath;
+    if (fp_strncmp(slash + 1, "task/", 5) == 0) return upath;
+    size_t rest = fp_strlen(slash);
+    if (rest + 11 > cap) return upath;
+    fp_memcpy(out, "/proc/self", 10);
+    fp_memcpy(out + 10, slash, rest + 1);
+    return out;
+}
+
 static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!upath || upath[0] != '/') return -1;
+    char norm[FP_PATH_MAX];
+    upath = proc_self_spelling(upath, norm, sizeof(norm));
     int kind = 0;
     if (fp_strcmp(upath, "/proc/self/cmdline") == 0) kind = 4;
     else if (fp_strcmp(upath, "/proc/self/environ") == 0) kind = 5;
@@ -2859,6 +2898,8 @@ static long fake_proc_open(const char *upath, int fl, FpScratch *s) {
  * host EACCES when open is synthesized.  Read-only regular file, 0444. */
 static int fake_proc_meta(const char *upath) {
     if (!upath) return 0;
+    char norm[FP_PATH_MAX];
+    upath = proc_self_spelling(upath, norm, sizeof(norm));
     if (fp_strcmp(upath, "/proc/self/cmdline") == 0 ||
         fp_strcmp(upath, "/proc/self/environ") == 0 ||
         fp_strcmp(upath, "/proc/self/auxv") == 0 ||
@@ -3350,10 +3391,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return -FP_ENOSYS;
     /* Fail-closed even on a permissive host: these expose mount topology or
      * allocate memory the guest cannot see through the path engine. */
+    /* rseq/robust-list registration carries only userspace pointers in
+     * this same process: once the host probe says the kernel answers,
+     * forwarding natively is exact (the guest libc registers its own
+     * areas).  Without the feature they stay fail-closed ENOSYS. */
     case FP_NR_rseq:
+        return fp_have(FP_FEAT_RSEQ) ? fp_sc4(nr, a0, a1, a2, a3) : -FP_ENOSYS;
     case FP_NR_futex_waitv:
+        return -FP_ENOSYS;
     case FP_NR_set_robust_list:
+        if (!fp_have(FP_FEAT_ROBUST_LIST)) return -FP_ENOSYS;
+        return fp_sc2(nr, a0, a1);
     case FP_NR_get_robust_list:
+        if (!fp_have(FP_FEAT_ROBUST_LIST)) return -FP_ENOSYS;
+        return fp_sc3(nr, a0, a1, a2);
     case FP_NR_clone3:
     /* Namespace/mount, handle and uring mediation is not implemented: fail
      * closed instead of forwarding them to the host.  fanotify_mark is also

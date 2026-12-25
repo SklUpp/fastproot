@@ -163,7 +163,7 @@ typedef struct {
     X(FP_NR_futex_waitv, "futex_waitv",                                      \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_FEATURE_PROBE, 0)        \
     X(FP_NR_set_robust_list, "set_robust_list",                              \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                                \
+      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_FEATURE_PROBE, 0)          \
     X(FP_NR_get_robust_list, "get_robust_list",                              \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                                \
     X(FP_NR_open_tree, "open_tree", FP_TIER_BPF_TRACED, 0)          \

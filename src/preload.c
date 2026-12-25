@@ -96,6 +96,11 @@ int openat(int dirfd, const char *path, int flags, ...) {
     return open_host(dirfd, path, flags, mode);
 }
 
+int openat2(int dirfd, const char *path, const void *how, size_t size) {
+    return ret_int(fp_call(FP_NR_openat2, dirfd, (long)path, (long)how,
+                           (long)size, 0, 0));
+}
+
 int openat64(int dirfd, const char *path, int flags, ...) {
     __builtin_va_list ap;
     __builtin_va_start(ap, flags);
@@ -225,6 +230,10 @@ int access(const char *path, int mode) {
 int faccessat(int dirfd, const char *path, int mode, int flags) {
     if (flags == 0)
         return ret_int(fp_call(FP_NR_faccessat, dirfd, (long)path, mode, 0, 0, 0));
+    return ret_int(fp_call(FP_NR_faccessat2, dirfd, (long)path, mode, flags, 0, 0));
+}
+
+int faccessat2(int dirfd, const char *path, int mode, int flags) {
     return ret_int(fp_call(FP_NR_faccessat2, dirfd, (long)path, mode, flags, 0, 0));
 }
 
@@ -368,6 +377,10 @@ int fchmodat(int dirfd, const char *path, unsigned int mode, int flags) {
     return ret_int(fp_call(FP_NR_fchmodat2, dirfd, (long)path, (long)mode, flags, 0, 0));
 }
 
+int fchmodat2(int dirfd, const char *path, unsigned int mode, int flags) {
+    return ret_int(fp_call(FP_NR_fchmodat2, dirfd, (long)path, (long)mode, flags, 0, 0));
+}
+
 int chown(const char *path, unsigned int owner, unsigned int group) {
     return chownat_host(FP_AT_FDCWD, path, owner, group, 0);
 }
@@ -394,6 +407,18 @@ int truncate(const char *path, long length) {
 
 int truncate64(const char *path, long length) {
     return truncate_host(path, length);
+}
+
+int ftruncate(int fd, long length) {
+    return ret_int(fp_call(FP_NR_ftruncate, fd, length, 0, 0, 0, 0));
+}
+
+int ftruncate64(int fd, long length) {
+    return ret_int(fp_call(FP_NR_ftruncate, fd, length, 0, 0, 0, 0));
+}
+
+long getdents64(int fd, void *buf, size_t len) {
+    return ret_long(fp_call(FP_NR_getdents64, fd, (long)buf, (long)len, 0, 0, 0));
 }
 
 int statfs(const char *path, void *buf) {
