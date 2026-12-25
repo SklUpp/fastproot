@@ -114,6 +114,7 @@
 #define FP_NR_prctl             167
 #define FP_NR_getpid            172
 #define FP_NR_kill              129
+#define FP_NR_capget            90
 #define FP_NR_getuid            174
 #define FP_NR_geteuid           175
 #define FP_NR_getgid            176

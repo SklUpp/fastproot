@@ -3844,6 +3844,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const char *upath = (const char *)a1;
         int fl = (int)a2;
         if (!upath) { res = -FP_EFAULT; break; }
+        /* build_open_flags(): O_TMPFILE with O_RDONLY is EINVAL before
+         * any lookup (even against a non-directory dirfd). */
+        if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE &&
+            (fl & FP_O_ACCMODE) == FP_O_RDONLY) {
+            res = -FP_EINVAL;
+            break;
+        }
         long fake = fake_proc_open(upath, fl, s);
         if (fake >= 0) { res = fake; break; }
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
@@ -4383,6 +4390,34 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             res = -FP_EINVAL;
             break;
         }
+        if ((rflags & 4U) != 0) {
+            /* RENAME_WHITEOUT needs CAP_SYS_ADMIN; the kernel checks
+             * before any lookup.  Probe our own effective set. */
+            unsigned int hdr[2] = {0x20080522U, 0};
+            unsigned int capdata[6] = {0};
+            long crc = fp_sc2(FP_NR_capget, (long)hdr, (long)capdata);
+            if (crc != 0 || !(capdata[0] & (1U << 21))) { res = -FP_EPERM; break; }
+        }
+        {
+            /* Kernel resolves both parents (filename_parent) before
+             * looking up the source: a non-directory newdirfd answers
+             * ENOTDIR even when the source is missing. */
+            if ((int)a2 != FP_AT_FDCWD) {
+                struct fp_stat pst;
+                long prc = fp_sc2(FP_NR_fstat, a2, (long)&pst);
+                if (prc != 0) { res = prc; break; }
+                if (!FP_S_ISDIR(pst.st_mode)) {
+                    if (FP_S_ISLNK(pst.st_mode)) {
+                        char fdlink[64];
+                        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%ld", a2);
+                        prc = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                     (long)fdlink, (long)&pst, 0);
+                        if (prc != 0) { res = prc; break; }
+                    }
+                    if (!FP_S_ISDIR(pst.st_mode)) { res = -FP_ENOTDIR; break; }
+                }
+            }
+        }
         /* Overlay rename source must be copied up first (mode 8): a
          * read-mode translation would hand the kernel the lower path and
          * rename (or fail on) the lower object instead of the upper copy. */
@@ -4401,16 +4436,26 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
              * NOREPLACE EEXIST.  Check merged-view existence here,
              * before translating the destination. */
             struct fp_stat sst;
-            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                       (long)&sst, FP_AT_SYMLINK_NOFOLLOW) != 0) {
+            long r1 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                             (long)&sst, FP_AT_SYMLINK_NOFOLLOW);
+            if (r1 != 0) {
+                long r2 = -FP_ENOENT;
                 int lo_ok = 0;
                 if (g_cfg->overlay_lower[0] &&
                     fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX)
-                    lo_ok = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                   (long)s->scratch, (long)&sst,
-                                   FP_AT_SYMLINK_NOFOLLOW) == 0;
-                if (!lo_ok) { res = -FP_ENOENT; break; }
+                                g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX) {
+                    r2 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                (long)s->scratch, (long)&sst,
+                                FP_AT_SYMLINK_NOFOLLOW);
+                    lo_ok = (r2 == 0);
+                }
+                /* Propagate the lookup errno (ENOTDIR from a file
+                 * dirfd, ENOENT when simply missing) instead of
+                 * flattening every failure to ENOENT. */
+                if (!lo_ok) {
+                    res = (r1 == -FP_ENOENT && g_cfg->overlay_lower[0]) ? r2 : r1;
+                    break;
+                }
             }
         }
         fp_strcpy(s->xhost1, s->host1);
