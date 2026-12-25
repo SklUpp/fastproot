@@ -705,7 +705,7 @@ typedef struct {
     uint64_t ov_off;
     uint64_t dev;
     uint64_t ino;
-    char guest[256];
+    char guest[FP_PATH_MAX];
 } FpVdirSlot;
 
 static FpVdirSlot g_vdirs[FP_MAX_VDIRS];
@@ -722,7 +722,7 @@ static void vdir_lock_release(void) {
 
 static int has_bind_children(const char *guest_dir) {
     size_t glen = fp_strlen(guest_dir);
-    if (glen >= 256) return 0;
+    if (glen >= FP_PATH_MAX) return 0;
     if (g_cfg->android_compat && fp_strcmp(guest_dir, "/") == 0)
         return 1;
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
@@ -902,14 +902,36 @@ static int dirfd_is_safe_guest(const char *guest_dir) {
     return 1;
 }
 
-/* dev/ino of an fd, so a reused descriptor number can be recognised. */
-static int vdir_fd_identity(int fd, uint64_t *dev, uint64_t *ino) {
+/* dev/ino (and optionally dir-ness) of an fd, so a reused descriptor
+ * number can be recognised.  Only directories may occupy vdir slots. */
+static int vdir_fd_identity(int fd, uint64_t *dev, uint64_t *ino, int *is_dir) {
     unsigned char st[256];
     if (fp_sc2(FP_NR_fstat, fd, (long)st) != 0)
         return -1;
     fp_memcpy(dev, st, 8);       /* struct stat: st_dev lo, st_ino lo */
     fp_memcpy(ino, st + 8, 8);
+    if (is_dir) {
+        unsigned int m = 0;
+        fp_memcpy(&m, st + 16, 4); /* struct stat: st_mode follows dev+ino */
+        *is_dir = FP_S_ISDIR(m);
+    }
     return 0;
+}
+
+static void vdir_clear_slot_unlocked(int i) {
+    int fd = g_vdirs[i].fd;
+    g_vdirs[i].fd = -1;
+    g_vdirs[i].done = 0;
+    g_vdirs[i].synthetic = 0;
+    g_vdirs[i].kernel_eof = 0;
+    g_vdirs[i].emitted = 0;
+    g_vdirs[i].eof_pos = 0;
+    g_vdirs[i].ov_off = 0;
+    g_vdirs[i].dev = 0;
+    g_vdirs[i].ino = 0;
+    g_vdirs[i].guest[0] = '\0';
+    __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
+    if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
 }
 
 static void vdir_clear_unlocked(int fd) {
@@ -921,18 +943,7 @@ static void vdir_clear_unlocked(int fd) {
     }
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (!g_vdirs[i].used || g_vdirs[i].fd != fd) continue;
-        g_vdirs[i].fd = -1;
-        g_vdirs[i].done = 0;
-        g_vdirs[i].synthetic = 0;
-        g_vdirs[i].kernel_eof = 0;
-        g_vdirs[i].emitted = 0;
-        g_vdirs[i].eof_pos = 0;
-        g_vdirs[i].ov_off = 0;
-        g_vdirs[i].dev = 0;
-        g_vdirs[i].ino = 0;
-        g_vdirs[i].guest[0] = '\0';
-        __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
-        if (fd >= 64) __atomic_sub_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
+        vdir_clear_slot_unlocked(i);
     }
     if (fd < 64) __atomic_and_fetch(&g_vdir_mask, ~(1ULL << fd), __ATOMIC_RELEASE);
 }
@@ -944,7 +955,7 @@ static void vdir_clear(int fd) {
     vdir_lock_release();
 }
 
-static void vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
+static int vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
                                    uint64_t dev, uint64_t ino) {
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         if (g_vdirs[i].used) continue;
@@ -961,20 +972,65 @@ static void vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
         __atomic_store_n(&g_vdirs[i].used, 1, __ATOMIC_RELEASE);
         if (fd < 64) __atomic_or_fetch(&g_vdir_mask, (1ULL << fd), __ATOMIC_RELEASE);
         else __atomic_add_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
-        return;
+        return 1;
     }
+    return 0;
 }
 
-static void vdir_register(int fd, const char *guest_dir, int synthetic) {
-    if (fd < 0 || fp_in_vfork_child()) return;
+/* close() is native, so a closed or reused fd leaves a stale slot behind.
+ * When the table is full, evict one slot whose fd is gone (fcntl fails)
+ * or no longer names the registered directory.  Identity checks run
+ * WITHOUT the vdir lock; the slot is revalidated under the lock before
+ * clearing, so a live re-registration is never evicted by mistake. */
+static int vdir_evict_one_dead(void) {
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        int fd;
+        uint64_t dev = 0, ino = 0;
+        if (!vdir_lock_acquire()) return 0;
+        if (!g_vdirs[i].used) { vdir_lock_release(); continue; }
+        fd = g_vdirs[i].fd;
+        dev = g_vdirs[i].dev;
+        ino = g_vdirs[i].ino;
+        vdir_lock_release();
+        int dead = 0;
+        if (fp_sc3(FP_NR_fcntl, fd, FP_F_GETFD, 0) < 0) {
+            dead = 1;
+        } else {
+            uint64_t d2 = 0, i2 = 0;
+            int is_dir = 0;
+            if (vdir_fd_identity(fd, &d2, &i2, &is_dir) != 0 || !is_dir ||
+                d2 != dev || i2 != ino)
+                dead = 1;
+        }
+        if (!dead) continue;
+        if (!vdir_lock_acquire()) return 0;
+        if (g_vdirs[i].used && g_vdirs[i].fd == fd &&
+            g_vdirs[i].dev == dev && g_vdirs[i].ino == ino) {
+            vdir_clear_slot_unlocked(i);
+            vdir_lock_release();
+            return 1;
+        }
+        vdir_lock_release();
+    }
+    return 0;
+}
+
+static int vdir_register(int fd, const char *guest_dir, int synthetic) {
+    if (fd < 0 || fp_in_vfork_child()) return 0;
     size_t glen = fp_strlen(guest_dir);
-    if (glen >= 256) return;
+    if (glen >= FP_PATH_MAX) return 0;
     uint64_t dev = 0, ino = 0;
-    if (vdir_fd_identity(fd, &dev, &ino) != 0) return;
-    if (!vdir_lock_acquire()) return;
-    vdir_clear_unlocked(fd);
-    vdir_register_unlocked(fd, guest_dir, synthetic, dev, ino);
-    vdir_lock_release();
+    int is_dir = 0;
+    if (vdir_fd_identity(fd, &dev, &ino, &is_dir) != 0 || !is_dir) return 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!vdir_lock_acquire()) return 0;
+        vdir_clear_unlocked(fd);
+        int ok = vdir_register_unlocked(fd, guest_dir, synthetic, dev, ino);
+        vdir_lock_release();
+        if (ok) return 1;
+        if (!vdir_evict_one_dead()) return 0;
+    }
+    return 0;
 }
 /* Synthetic entries are handed out with d_off in [FP_SYNTH_BASE, +items); once
  * the kernel part reported EOF it is never consulted again (some Android
@@ -1035,7 +1091,7 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz) {
         __atomic_load_n(&g_vdir_high_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
     uint64_t dev = 0, ino = 0;
-    if (vdir_fd_identity(fd, &dev, &ino) != 0) return 0;
+    if (vdir_fd_identity(fd, &dev, &ino, NULL) != 0) return 0;
     if (!vdir_lock_acquire()) return 0;
     int rc = 0;
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
@@ -1052,7 +1108,7 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz) {
 
 static void vdir_alias(int oldfd, int newfd) {
     if (fp_in_vfork_child()) return;
-    char guest[256];
+    char guest[FP_PATH_MAX];
     int syn = 0, found = 0;
     guest[0] = '\0';
     uint64_t old_dev = 0, old_ino = 0, new_dev = 0, new_ino = 0;
@@ -1060,9 +1116,9 @@ static void vdir_alias(int oldfd, int newfd) {
     if (oldfd >= 0 &&
         ((oldfd < 64 && (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << oldfd))) ||
          (oldfd >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0))) {
-        old_ok = (vdir_fd_identity(oldfd, &old_dev, &old_ino) == 0);
+        old_ok = (vdir_fd_identity(oldfd, &old_dev, &old_ino, NULL) == 0);
     }
-    new_ok = (vdir_fd_identity(newfd, &new_dev, &new_ino) == 0);
+    new_ok = (vdir_fd_identity(newfd, &new_dev, &new_ino, NULL) == 0);
     if (!vdir_lock_acquire()) return;
     if (old_ok) {
         for (int i = 0; i < FP_MAX_VDIRS; i++) {
@@ -1412,8 +1468,31 @@ static __attribute__((noinline)) long overlay_merge_dirents(
     return 0;
 }
 
+/* Reconstruct a directory fd's guest identity (inherited across exec or
+ * evicted from a full table) and re-register it, then refresh the
+ * snapshot outputs.  Shared by the first-probe and identity-mismatch
+ * paths so both re-probe in the same getdents64 call. */
+static void vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
+                         int *is_syn, int *already_done, int *kernel_eof,
+                         uint32_t *emitted, uint64_t *eof_pos, uint64_t *ov_off,
+                         uint64_t *slot_dev, uint64_t *slot_ino) {
+    FpScratch *dprev = NULL;
+    FpScratch *ds = fp_scratch_acquire_save(&dprev);
+    if (!ds) return;
+    if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
+        (has_bind_children(ds->guest1) ||
+         g_cfg->overlay_lower[0] ||
+         (g_cfg->android_compat && fp_strcmp(ds->guest1, "/dev") == 0))) {
+        vdir_register(fd, ds->guest1, 0);
+        (void)vdir_snapshot(fd, dir_guest, dir_guest_sz, is_syn, already_done,
+                            kernel_eof, emitted, eof_pos, ov_off,
+                            slot_dev, slot_ino);
+    }
+    fp_scratch_release_restore(ds, dprev);
+}
+
 static long handle_getdents64(int fd, void *buf, size_t sz) {
-    char dir_guest[256];
+    char dir_guest[FP_PATH_MAX];
     int is_syn = 0;
     int already_done = 0;
     int kernel_eof = 0;
@@ -1426,25 +1505,10 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
     (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
                         &already_done, &kernel_eof, &emitted, &eof_pos,
                         &ov_off, &slot_dev, &slot_ino);
-    if (!dir_guest[0] && fd >= 0 && !fp_in_vfork_child()) {
-        /* vdir slots are process-image state; an inherited directory fd
-         * across exec must still synthesize bind children and /dev entries.
-         * Reconstruct it from the fd's guest path on first getdents. */
-        FpScratch *dprev = NULL;
-        FpScratch *ds = fp_scratch_acquire_save(&dprev);
-        if (ds) {
-            if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
-                (has_bind_children(ds->guest1) ||
-                 g_cfg->overlay_lower[0] ||
-                 (g_cfg->android_compat && fp_strcmp(ds->guest1, "/dev") == 0))) {
-                vdir_register(fd, ds->guest1, 0);
-                (void)vdir_snapshot(fd, dir_guest, sizeof(dir_guest), &is_syn,
-                                    &already_done, &kernel_eof, &emitted, &eof_pos,
-                                    &ov_off, &slot_dev, &slot_ino);
-            }
-            fp_scratch_release_restore(ds, dprev);
-        }
-    }
+    if (!dir_guest[0] && fd >= 0 && !fp_in_vfork_child())
+        vdir_reprobe(fd, dir_guest, sizeof(dir_guest), &is_syn, &already_done,
+                     &kernel_eof, &emitted, &eof_pos, &ov_off,
+                     &slot_dev, &slot_ino);
     if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
         __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
 
@@ -1458,11 +1522,21 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
          * or another directory: answer with the kernel's own result for a
          * stranger instead of a stale guest identity. */
         uint64_t dev = 0, ino = 0;
-        if (vdir_fd_identity(fd, &dev, &ino) != 0 || dev != slot_dev || ino != slot_ino) {
+        if (vdir_fd_identity(fd, &dev, &ino, NULL) != 0 || dev != slot_dev || ino != slot_ino) {
             vdir_clear(fd);
             if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ && g_cfg->overlay_lower[0])
                 __atomic_store_n(&g_vdir_probed[fd], 0, __ATOMIC_RELAXED);
-            return read_dents_filtered(fd, buf, sz, NULL);
+            /* Re-probe in the same call: the whole directory may fit in
+             * this buffer, so deferring to the next call would lose the
+             * merged view for this listing. */
+            if (!fp_in_vfork_child())
+                vdir_reprobe(fd, dir_guest, sizeof(dir_guest), &is_syn,
+                             &already_done, &kernel_eof, &emitted, &eof_pos,
+                             &ov_off, &slot_dev, &slot_ino);
+            if (!dir_guest[0])
+                return read_dents_filtered(fd, buf, sz, NULL);
+            if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
+                __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
         }
     }
     if (!is_syn && (kernel_eof || already_done)) {
@@ -1891,16 +1965,31 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
             ro_ino_add(res);
         /* An O_TMPFILE fd has no name: dirfd/vdir bookkeeping would be a lie. */
         if (is_tmpfile || fp_in_vfork_child()) return res;
-        if (res < FP_DIRFD_SAFE_SZ) {
-            __atomic_store_n(&g_dirfd_safe[res],
-                             (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
-                             __ATOMIC_RELAXED);
-            __atomic_store_n(&g_vdir_probed[res], 1, __ATOMIC_RELAXED);
+        {
+            int want = has_bind_children(s->guest1) || g_cfg->overlay_lower[0] ||
+                       (g_cfg->android_compat && fp_strcmp(s->guest1, "/dev") == 0);
+            /* Write-mode opens cannot name a directory (kernel -EISDIR);
+             * skip the registration fstat for plain files.  Registration
+             * itself also refuses non-directories. */
+            int may_reg = want && ((fl & FP_O_ACCMODE) == FP_O_RDONLY) &&
+                          !(fl & FP_O_CREAT) && !(fl & FP_O_TRUNC);
+            int reg = 0;
+            if (may_reg)
+                reg = vdir_register((int)res, s->guest1, syn);
+            else
+                vdir_clear((int)res);
+            if (res < FP_DIRFD_SAFE_SZ) {
+                __atomic_store_n(&g_dirfd_safe[res],
+                                 (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
+                                 __ATOMIC_RELAXED);
+                /* A dir-capable open whose registration failed (full
+                 * table, oversized guest path) must stay unprobed so the
+                 * first getdents64 re-probes and registers instead of
+                 * silently losing the merged view. */
+                __atomic_store_n(&g_vdir_probed[res], (may_reg && !reg) ? 0 : 1,
+                                 __ATOMIC_RELAXED);
+            }
         }
-        if (has_bind_children(s->guest1) || g_cfg->overlay_lower[0] ||
-            (g_cfg->android_compat && fp_strcmp(s->guest1, "/dev") == 0))
-            vdir_register((int)res, s->guest1, syn);
-        else vdir_clear((int)res);
     }
     return res;
 }
@@ -3064,6 +3153,41 @@ static void ro_ino_add(long fd) {
         ro_global_add_stat(st.st_dev, st.st_ino);
 }
 
+/* fd-based mutations must never touch overlay_lower through a plain
+ * O_RDONLY descriptor: resolve the fd, and when it names a lower object
+ * copy it up (mode 1) and hand the caller the upper host path in
+ * s->host1.  Returns 1 on a copy-up hit, 0 when the fd is not a lower
+ * object (caller proceeds on the fd itself), <0 errno (fail closed:
+ * do not fall through to the raw fd).  Callers run fd_guest_ro first
+ * with the same scratch, so a NULL scratch needs no extra guard here. */
+static int fd_overlay_upper_path(long fd, FpScratch *s) {
+    if (!g_cfg->overlay_lower[0] || fd < 0 || !s) return 0;
+    char link[64];
+    fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
+    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
+                    (long)s->host1, FP_PATH_MAX - 1);
+    if (n <= 0 || n >= FP_PATH_MAX) return 0;
+    s->host1[n] = '\0';
+    /* "path (deleted)": mutating an unlinked inode cannot hurt the
+     * lower tree, and linkat may legitimately resurrect it. */
+    if (n > 10 && fp_strcmp(s->host1 + n - 10, " (deleted)") == 0) return 0;
+    size_t llen = fp_strlen(g_cfg->overlay_lower);
+    if (fp_strncmp(s->host1, g_cfg->overlay_lower, llen) != 0) return 0;
+    if (s->host1[llen] != '\0' && s->host1[llen] != '/') return 0;
+    if (s->host1[llen] == '\0') {
+        /* The lower root itself: mutations apply to the upper root. */
+        fp_strcpy(s->host1, g_cfg->rootfs);
+        return 1;
+    }
+    fp_memcpy(s->guest1, s->host1 + llen, (size_t)n - llen + 1);
+    int saved = fp_overlay_mode();
+    fp_overlay_set_write(1);
+    int rc = fp_overlay_map_guest(s->guest1, s->host1, s);
+    fp_overlay_set_write(saved);
+    if (rc < 0) return rc;
+    return rc == 1 ? 1 : 0;
+}
+
 static int fd_guest_ro(long fd, FpScratch *s) {
     if (fd < 0)
         return 0;
@@ -3448,8 +3572,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         FpScratch *fprev = NULL;
         FpScratch *fs = fp_scratch_acquire_save(&fprev);
         int ro = fd_guest_ro(a0, fs);
+        int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs) : 0;
+        if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
+        if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
+        if (ov == 1) {
+            long r;
+            if (nr == FP_NR_fchmod)
+                r = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
+            else if (g_cfg->fake_id0)
+                r = fake_fchown(a0);
+            else
+                r = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)fs->host1, a1, a2, 0);
+            fp_scratch_release_restore(fs, fprev);
+            return r;
+        }
         if (fs) fp_scratch_release_restore(fs, fprev);
-        if (ro) return -FP_EROFS;
         return nr == FP_NR_fchmod
                    ? fp_sc3(nr, a0, a1, a2)
                    : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
@@ -4249,6 +4386,26 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
         if (g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1)) { res = -FP_ENOENT; break; }
+        {
+            /* Kernel renameat2 resolves the source before the
+             * destination parent (filename_lookup before
+             * filename_create): a missing source must answer ENOENT
+             * even when the destination would fail with ENOTDIR or
+             * NOREPLACE EEXIST.  Check merged-view existence here,
+             * before translating the destination. */
+            struct fp_stat sst;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                       (long)&sst, FP_AT_SYMLINK_NOFOLLOW) != 0) {
+                int lo_ok = 0;
+                if (g_cfg->overlay_lower[0] &&
+                    fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX)
+                    lo_ok = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                   (long)s->scratch, (long)&sst,
+                                   FP_AT_SYMLINK_NOFOLLOW) == 0;
+                if (!lo_ok) { res = -FP_ENOENT; break; }
+            }
+        }
         fp_strcpy(s->xhost1, s->host1);
         fp_strcpy(s->xguest1, s->guest1);
         /* EXCHANGE needs the destination copied up too (mode 8); plain
@@ -4412,7 +4569,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         lo_dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
                                             (long)lop, (long)&rst,
                                             FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                     (rst.st_mode & 0170000U) == 0040000U;
+                                     ((rst.st_mode & 0170000U) == 0040000U ||
+                                      (rst.st_mode & 0170000U) == 0120000U);
                     if (lo_dst_dir)
                         (void)fp_overlay_mark_opaque(s->guest2);
                     else
@@ -4430,7 +4588,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                             lo_src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
                                                 (long)lop, (long)&rst,
                                                 FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                         (rst.st_mode & 0170000U) == 0040000U;
+                                         ((rst.st_mode & 0170000U) == 0040000U ||
+                                          (rst.st_mode & 0170000U) == 0120000U);
                         if (lo_src_dir)
                             (void)fp_overlay_mark_opaque(s->guest1);
                         else
@@ -4463,6 +4622,47 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * fd: the old path is a bare fd, so translate only the new path. */
         if ((a4 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s);
+                if (ov < 0) { res = ov; break; }
+                if (ov == 1) {
+                    /* Link the upper copy, never the lower inode.  The
+                     * destination translate clobbers host1, so park the
+                     * source path in xhost1 across it (same pattern as
+                     * the path-form branch below). */
+                    fp_strcpy(s->xhost1, s->host1);
+                    fp_strcpy(s->xguest1, s->guest1);
+                    int ov_saved_e2 = fp_overlay_mode();
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+                    int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
+                    if (rc2 < 0) { res = rc2; break; }
+                    long ro2 = ro_deny(s->guest2);
+                    if (ro2) { res = ro2; break; }
+                    fp_strcpy(s->host1, s->xhost1);
+                    fp_strcpy(s->guest1, s->xguest1);
+                    res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1,
+                                 FP_AT_FDCWD, (long)s->host2,
+                                 a4 & FP_AT_SYMLINK_FOLLOW);
+                    if ((res == -FP_EACCES || res == -FP_EPERM) &&
+                        g_cfg->link2symlink) {
+                        /* Same emulation as the path-form branch: Android
+                         * storage refuses hardlinks, guest-visible result
+                         * is a symlink to the (upper) source guest path. */
+                        struct fp_stat st_old;
+                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                                   (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                            FP_S_ISREG(st_old.st_mode))
+                            res = fp_sc3(FP_NR_symlinkat, (long)s->guest1,
+                                         FP_AT_FDCWD, (long)s->host2);
+                    }
+                    if (res == 0) {
+                        fp_dircache_invalidate();
+                        if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+                    }
+                    break;
+                }
+            }
             int ov_saved_e = fp_overlay_mode();
             if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
             int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
@@ -4626,6 +4826,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if ((flags & FP_AT_EMPTY_PATH) && upath[0] == '\0') {
             if (a0 < 0) { res = -FP_EBADF; break; }
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s);
+                if (ov < 0) { res = ov; break; }
+                if (ov == 1) {
+                    if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
+                        res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1,
+                                     a2, flags & FP_AT_SYMLINK_NOFOLLOW);
+                        if (res != -FP_ENOSYS) break;
+                    }
+                    if (flags & FP_AT_SYMLINK_NOFOLLOW) { res = -FP_EOPNOTSUPP; break; }
+                    res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
+                    break;
+                }
+            }
             if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
                 res = fp_sc4(FP_NR_fchmodat2, a0, a1, a2, a3);
                 if (res != -FP_ENOSYS) break;
@@ -4658,6 +4872,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const char *upath = (const char *)a1;
         if ((a4 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s);
+                if (ov < 0) { res = ov; break; }
+                if (ov == 1) {
+                    res = g_cfg->fake_id0
+                              ? fake_fchown(a0)
+                              : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
+                                       a2, a3, a4 & FP_AT_SYMLINK_NOFOLLOW);
+                    break;
+                }
+            }
             res = g_cfg->fake_id0 ? fake_fchown(a0)
                                   : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
             break;
@@ -4681,6 +4906,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const char *upath = (const char *)a1;
         if (!upath || ((a3 & FP_AT_EMPTY_PATH) && upath[0] == '\0')) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s);
+                if (ov < 0) { res = ov; break; }
+                if (ov == 1) {
+                    res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
+                                 a3 & ~FP_AT_EMPTY_PATH);
+                    break;
+                }
+            }
             res = fp_sc4(FP_NR_utimensat, a0, a1, a2, a3);
             break;
         }
@@ -4779,11 +5013,27 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_fsetxattr: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        {
+            int ov = fd_overlay_upper_path(a0, s);
+            if (ov < 0) { res = ov; break; }
+            if (ov == 1) {
+                res = fp_sc5(FP_NR_setxattr, (long)s->host1, a1, a2, a3, a4);
+                break;
+            }
+        }
         res = fp_sc5(FP_NR_fsetxattr, a0, a1, a2, a3, a4);
         break;
     }
     case FP_NR_fremovexattr: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        {
+            int ov = fd_overlay_upper_path(a0, s);
+            if (ov < 0) { res = ov; break; }
+            if (ov == 1) {
+                res = fp_sc2(FP_NR_removexattr, (long)s->host1, a1);
+                break;
+            }
+        }
         res = fp_sc2(FP_NR_fremovexattr, a0, a1);
         break;
     }

@@ -233,11 +233,20 @@ static int ov_is_opaque(const char *guest) {
     return ov_marker_is_file(guest, ".opaque");
 }
 static int ov_marker_shadowed(const char *prefix);
+static int ov_upper_exists_guest(const char *guest_prefix);
 
 
-static int ov_has_ancestor_marker(const char *guest, int opaque) {
+enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
+/* Single-pass ancestor classifier: one walk over the non-final prefixes
+ * returns the strongest marker state.  A .wh whose prefix exists in upper
+ * is shadowed (ANC_SHADOWED): it hides lower children exactly like an
+ * opaque ancestor, never the upper object itself.  Unshadowed .wh and
+ * .opaque are mutually exclusive in practice (an opaque marker implies
+ * the upper prefix exists), so the shallowest strong marker wins. */
+static int ov_ancestor_state(const char *guest) {
     char prefix[FP_PATH_MAX];
     size_t pl = 1;
+    int shadowed = 0;
     prefix[0] = '/';
     prefix[1] = '\0';
     const char *p = guest;
@@ -257,13 +266,19 @@ static int ov_has_ancestor_marker(const char *guest, int opaque) {
         fp_memcpy(prefix + pl, p, n);
         pl += n;
         prefix[pl] = '\0';
-        if (!last && (opaque ? ov_is_opaque(prefix)
-                              : (ov_marker_exists(prefix) &&
-                                 !ov_marker_shadowed(prefix))))
-            return 1;
+        if (!last) {
+            if (ov_is_opaque(prefix))
+                return ANC_OPAQUE;
+            if (ov_marker_exists(prefix)) {
+                if (ov_upper_exists_guest(prefix))
+                    shadowed = 1;
+                else
+                    return ANC_WHITEOUT;
+            }
+        }
         p = q;
     }
-    return 0;
+    return shadowed ? ANC_SHADOWED : ANC_NONE;
 }
 
 /* A .wh on prefix is shadowed when upper/<prefix> exists: the marker
@@ -281,47 +296,15 @@ static int ov_marker_shadowed(const char *prefix) {
     return ov_marker_exists(prefix) && ov_upper_exists_guest(prefix);
 }
 
-static int ov_has_whiteout_ancestor(const char *guest) {
-    return ov_has_ancestor_marker(guest, 0);
-}
-
-/* True when a .wh ancestor exists but its prefix has an upper object:
- * lower children stay hidden (like .opaque), the upper path does not. */
-static int ov_whiteout_shadowed_ancestor(const char *guest) {
-    char prefix[FP_PATH_MAX];
-    size_t pl = 1;
-    prefix[0] = '/';
-    prefix[1] = '\0';
-    const char *p = guest;
-    while (*p == '/') p++;
-    while (*p) {
-        const char *e = p;
-        while (*e && *e != '/') e++;
-        size_t n = (size_t)(e - p);
-        const char *q = e;
-        while (*q == '/') q++;
-        int last = (*q == '\0');
-        if (pl > 1) {
-            if (pl + 1 >= sizeof(prefix)) break;
-            prefix[pl++] = '/';
-        }
-        if (pl + n >= sizeof(prefix)) break;
-        fp_memcpy(prefix + pl, p, n);
-        pl += n;
-        prefix[pl] = '\0';
-        if (!last && ov_marker_shadowed(prefix)) return 1;
-        p = q;
-    }
-    return 0;
-}
-
-static int ov_has_opaque_ancestor(const char *guest) {
-    return ov_has_ancestor_marker(guest, 1);
+static int ov_lower_hidden_ancestor(const char *guest) {
+    return ov_ancestor_state(guest) != ANC_NONE;
 }
 
 static int ov_is_whiteout(const char *guest) {
-    return ov_has_whiteout_ancestor(guest) || ov_has_opaque_ancestor(guest) ||
-           ov_marker_exists(guest);
+    /* Upper existence wins over every marker, including a .wh on guest
+     * itself (shadowed marker hides lower children only). */
+    if (ov_upper_exists_guest(guest)) return 0;
+    return ov_marker_exists(guest) || ov_lower_hidden_ancestor(guest);
 }
 
 
@@ -343,7 +326,9 @@ int fp_overlay_hidden(const char *dir_guest, const char *name) {
 
 int fp_overlay_is_opaque(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest) return 0;
-    return ov_is_opaque(guest) || ov_has_opaque_ancestor(guest);
+    if (ov_is_opaque(guest) || ov_marker_shadowed(guest)) return 1;
+    int anc = ov_ancestor_state(guest);
+    return anc == ANC_OPAQUE || anc == ANC_SHADOWED;
 }
 
 int fp_overlay_whiteout(const char *guest) {
@@ -442,11 +427,41 @@ int fp_overlay_gone(const char *guest) {
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&st,
                FP_AT_SYMLINK_NOFOLLOW) == 0)
         return 0;
-    if (ov_has_opaque_ancestor(guest)) return 1;
-    if (ov_whiteout_shadowed_ancestor(guest)) return 1;
+    int anc = ov_ancestor_state(guest);
+    if (anc == ANC_OPAQUE || anc == ANC_SHADOWED) return 1;
     if (!ov_marker_exists(guest))
-        return ov_has_whiteout_ancestor(guest) ? 1 : 0;
+        return anc == ANC_WHITEOUT ? 1 : 0;
     return 1;
+}
+
+/* Publish a fully written tmp file at dst without clobbering a concurrent
+ * winner: renameat2(RENAME_NOREPLACE), with linkat+unlinkat on -ENOSYS
+ * (old kernels).  Returns 0 when dst now exists (ours or a competitor's;
+ * tmp consumed), or the real negative errno (tmp left for the caller). */
+static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
+                                const char *dst) {
+    long r = fp_sc5(FP_NR_renameat2, dfd1, (long)tmp, dfd2, (long)dst, 1);
+    if (r == 0) return 0;
+    if (r == -FP_EEXIST) {
+        fp_sc3(FP_NR_unlinkat, dfd1, (long)tmp, 0);
+        return 0;
+    }
+    if (r != -FP_ENOSYS) return (int)r;
+    r = fp_sc5(FP_NR_linkat, dfd1, (long)tmp, dfd2, (long)dst, 0);
+    if (r == 0 || r == -FP_EEXIST) {
+        fp_sc3(FP_NR_unlinkat, dfd1, (long)tmp, 0);
+        return 0;
+    }
+    return (int)r;
+}
+
+static void ov_apply_times(int fd, const struct fp_stat *st) {
+    struct fp_timespec ts[2];
+    ts[0].tv_sec = st->fp_st_atime;
+    ts[0].tv_nsec = (long)st->fp_st_atime_nsec;
+    ts[1].tv_sec = st->fp_st_mtime;
+    ts[1].tv_nsec = (long)st->fp_st_mtime_nsec;
+    (void)fp_sc4(FP_NR_utimensat, fd, (long)"", (long)ts, FP_AT_EMPTY_PATH);
 }
 
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
@@ -464,28 +479,30 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
     char *buf = s->ov_data;
-    int ok = 1;
+    int err = 0;
     for (;;) {
         long r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
         if (r == 0) break;
-        if (r < 0) { if (r == -FP_EINTR) continue; ok = 0; break; }
+        if (r < 0) { if (r == -FP_EINTR) continue; err = (int)r; break; }
         long off = 0;
         while (off < r) {
             long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
-            if (w < 0) { if (w == -FP_EINTR) continue; ok = 0; break; }
+            if (w < 0) { if (w == -FP_EINTR) continue; err = (int)w; break; }
             off += w;
         }
-        if (!ok) break;
+        if (err) break;
     }
     fp_sc1(FP_NR_close, in);
-    if (ok && fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777)) != 0)
-        ok = 0;
+    if (!err) {
+        long rc = fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777));
+        if (rc != 0) err = (int)rc;
+    }
+    if (!err) ov_apply_times((int)out, st);
     fp_sc1(FP_NR_close, out);
-    if (ok && fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
-                     FP_AT_FDCWD, (long)upper) != 0)
-        ok = 0;
-    if (!ok) fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
-    return ok ? 0 : -FP_EIO;
+    if (!err)
+        err = ov_publish_noreplace(FP_AT_FDCWD, tmp, FP_AT_FDCWD, upper);
+    if (err) fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+    return err;
 }
 
 static int ov_copy_up(const char *lower, const char *upper,
@@ -565,27 +582,30 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
     char *buf = s->ov_data;
-    int ok = 1;
+    int err = 0;
     for (;;) {
         long r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
         if (r == 0) break;
-        if (r < 0) { if (r == -FP_EINTR) continue; ok = 0; break; }
+        if (r < 0) { if (r == -FP_EINTR) continue; err = (int)r; break; }
         long off = 0;
         while (off < r) {
             long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
-            if (w < 0) { if (w == -FP_EINTR) continue; ok = 0; break; }
+            if (w < 0) { if (w == -FP_EINTR) continue; err = (int)w; break; }
             off += w;
         }
-        if (!ok) break;
+        if (err) break;
     }
     fp_sc1(FP_NR_close, in);
-    if (ok && fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777)) != 0)
-        ok = 0;
+    if (!err) {
+        long rc = fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777));
+        if (rc != 0) err = (int)rc;
+    }
+    if (!err) ov_apply_times((int)out, st);
     fp_sc1(FP_NR_close, out);
-    if (ok && fp_sc4(FP_NR_renameat, ufd, (long)tmp, ufd, (long)name) != 0)
-        ok = 0;
-    if (!ok) fp_sc3(FP_NR_unlinkat, ufd, (long)tmp, 0);
-    return ok ? 0 : -FP_EIO;
+    if (!err)
+        err = ov_publish_noreplace(ufd, tmp, ufd, name);
+    if (err) fp_sc3(FP_NR_unlinkat, ufd, (long)tmp, 0);
+    return err;
 }
 
 /* guest/glen track the guest path of the directory being copied (one shared
@@ -617,7 +637,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 guest[glen] = '/';
                 fp_memcpy(guest + glen + 1, nm, nlen + 1);
                 glen = glen + 1 + nlen;
-                if (ov_marker_exists(guest)) {
+                if (ov_marker_exists(guest) && !ov_marker_shadowed(guest)) {
                     guest[save_len] = '\0';
                     glen = save_len;
                     continue;
@@ -657,7 +677,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                  * keeps its lower children deleted: skip the recursion. */
                 uint32_t save_mode = 0;
                 int restore_mode = 0;
-                if (uex && ov_is_opaque(guest)) {
+                if (uex && (ov_is_opaque(guest) || ov_marker_shadowed(guest))) {
                     fp_sc1(FP_NR_close, cu);
                     fp_sc1(FP_NR_close, cl);
                     r = 0;
@@ -724,7 +744,8 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
         glen = fp_strlen(guest);
     }
     if (guest[0]) {
-        if (existed && ov_is_opaque(guest)) {
+        if (existed && (ov_is_opaque(guest) || ov_marker_shadowed(guest) ||
+                        ov_lower_hidden_ancestor(guest))) {
             /* Recreated opaque dir: lower children stay deleted in the
              * merged view, so there is nothing to copy up. */
             fp_sc1(FP_NR_close, ufd);
@@ -765,7 +786,8 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
 static int ov_lower_dir_has_visible_entries(const char *dir_guest,
                                             const char *lower_dir) {
     /* An opaque dir hides every lower child: none are guest-visible. */
-    if (ov_is_opaque(dir_guest) || ov_has_opaque_ancestor(dir_guest)) return 0;
+    if (ov_is_opaque(dir_guest) || ov_marker_shadowed(dir_guest) ||
+        ov_lower_hidden_ancestor(dir_guest)) return 0;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower_dir,
                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (fd < 0) return (int)fd;
@@ -795,7 +817,8 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
             else
                 cn = fp_snprintf(child, sizeof(child), "%s/%s",
                                  dir_guest, nm);
-            if (cn >= (int)sizeof(child) || !ov_marker_exists(child)) {
+            if (cn >= (int)sizeof(child) || !ov_marker_exists(child) ||
+                ov_marker_shadowed(child)) {
                 result = 1;
                 break;
             }
@@ -818,8 +841,7 @@ int fp_overlay_delete_lower(const char *guest, int flags) {
         return -FP_ENAMETOOLONG;
     struct fp_stat su, sl;
     if (ov_stat(up, &su, 0)) return 0;
-    if (ov_has_whiteout_ancestor(guest) || ov_has_opaque_ancestor(guest) ||
-        ov_whiteout_shadowed_ancestor(guest) || ov_marker_exists(guest))
+    if (ov_lower_hidden_ancestor(guest) || ov_marker_exists(guest))
         return -FP_ENOENT;
     if (!ov_stat(lo, &sl, 0)) return 0;
     int isdir = (sl.st_mode & 0170000U) == 0040000U;
@@ -908,14 +930,14 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     /* An existing upper object wins over a stale whiteout marker (e.g.
      * /a renamed over /b leaves .fp-wh/b/f.wh behind while upper/b/f
      * is the moved file): markers only hide lower-only objects. */
-    if (!ue && ov_has_whiteout_ancestor(guest))
+    int anc = ov_ancestor_state(guest);
+    if (!ue && anc == ANC_WHITEOUT)
         return -FP_ENOENT;
     int le = ov_stat(lo, &sl, 0);
     /* An opaque or whiteout-shadowed ancestor hides the whole lower
      * subtree, but the upper parent may exist (recreated/moved dir):
      * creations proceed in upper. */
-    if (ov_has_opaque_ancestor(guest) ||
-        ov_whiteout_shadowed_ancestor(guest)) le = 0;
+    if (anc == ANC_OPAQUE || anc == ANC_SHADOWED) le = 0;
     int had_wh = 0;
     if (!ue && ov_marker_exists(guest)) {
         /* Never drop a whiteout during translation: a later failing syscall

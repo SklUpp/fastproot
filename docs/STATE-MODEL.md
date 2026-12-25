@@ -114,15 +114,25 @@ across exec. *Loader restart* — the loader is entered again through
   `g_fdcache` has 64 `O_PATH|O_DIRECTORY|O_CLOEXEC` pins at fds `>= 8192`
   (`F_DUPFD_CLOEXEC`), refcounted, non-blocking locks; poisoned slots are
   orphaned, never closed. `close(2)` is Tier 0 unless `--track-close` (H5).
-- **Virtual directories.** `g_vdirs[64]` tracks directory fds on bind-parent or
-  `/dev` synthetic entries, with `fp_vdir_*` serialized by owner-tagged
-  `g_vdir_word`; self-reentry/timeout skips mutation. `vdir_register/clear/
-  store/alias` refuse to mutate in a vfork child; reads (`fp_vdir_guest`,
-  snapshots) work. `(dev, ino)` is revalidated before use. `g_vdir_probed[4096]`
-  marks fds already checked; after exec the first `getdents64` on an untracked
-  fd `<4096` reconstructs bind-parent/`/dev` metadata from `/proc/self/fd`.
-  Fds `>=4096` and tmp-dir-backed synthetic bind parents are not reconstructed
-  (H7). `close_range` clears `g_dirfd_safe`/`g_vdirs`.
+- **Virtual directories.** `g_vdirs[64]` tracks directory fds on bind-parent,
+  `/dev` synthetic, or `--overlay` paths, with `fp_vdir_*` serialized by
+  owner-tagged `g_vdir_word`; self-reentry/timeout skips mutation.
+  `vdir_register/clear/store/alias` refuse to mutate in a vfork child; reads
+  (`fp_vdir_guest`, snapshots) work. Only directories occupy slots
+  (`vdir_fd_identity` requires `S_ISDIR`, and write-mode opens skip
+  registration), so plain files never consume the table. `close(2)` is native,
+  so a full table lazily evicts exactly one dead slot — fd gone (`fcntl`
+  fails), reused, or no longer a directory — revalidated under the lock
+  before clearing. Guest paths are stored up to `FP_PATH_MAX`. `(dev, ino)`
+  is revalidated before use; on mismatch the fd is re-probed and
+  re-registered inside the same `getdents64` call, so a directory that fits
+  in one buffer still gets the merged/filtered view. `g_vdir_probed[4096]`
+  is set only after a successful registration (or a deliberate decision not
+  to track); a failed registration stays unprobed so the first `getdents64`
+  re-probes instead of silently losing the merged view. After exec the first
+  `getdents64` on an untracked fd `<4096` reconstructs metadata from
+  `/proc/self/fd`. Fds `>=4096` and tmp-dir-backed synthetic bind parents are
+  not reconstructed (H7). `close_range` clears `g_dirfd_safe`/`g_vdirs`.
 - **`brk` emulation.** Reserves 256 MiB lazily and commits/reclaims pages with
   `mprotect`/`madvise`; `g_brk_word` is owner-tagged. Self-reentry or timeout
   returns the current break unchanged (H10); state is per-image and not
@@ -253,9 +263,23 @@ Markers hide lower objects only — never an existing upper object and
 never a path beneath an existing upper directory. A whiteout whose
 prefix exists in upper (shadowed marker) behaves like `.opaque` for
 lower children: lower is invisible below the prefix, creations proceed
-in upper. `fp_overlay_gone` and `fp_overlay_delete_lower` test upper
-existence before markers; `read_dents_filtered` applies the hidden
-filter only to lower descriptors; merges skip only visible own entries.
+in upper. Ancestor state is classified in a single walk
+(`ANC_NONE`/`ANC_WHITEOUT`/`ANC_OPAQUE`/`ANC_SHADOWED`) shared by
+`fp_overlay_gone`, `fp_overlay_delete_lower`, `fp_overlay_map_guest`,
+`ov_lower_dir_has_visible_entries`, copy-tree/copy-up and the
+hidden/opaque predicates; both test upper existence before markers.
+`read_dents_filtered` applies the hidden filter only to lower
+descriptors; merges skip only visible own entries. Rename resolves
+source existence before destination checks (kernel order: missing
+source answers `ENOENT` ahead of destination `EEXIST`/`ENOTDIR`), and
+marks the destination opaque when the lower destination is a directory
+or a symlink. fd-based mutations (`fchmod`, `fchown`, `fsetxattr`,
+`fremovexattr`, `utimensat`/`linkat` with `AT_EMPTY_PATH`) never operate
+on a lower inode through an `O_RDONLY` descriptor: the fd is resolved
+via `/proc/self/fd`, a lower object is copied up first, and the
+operation applies to the upper copy. Copy-up publishes with
+`renameat2(RENAME_NOREPLACE)` (linkat fallback on old kernels),
+preserves atime/mtime, and propagates the real errno.
 
 **Fast-path registry under `--overlay`.** Every bypass must either be
 disabled or prove it cannot observe a marker-hidden object:
@@ -267,7 +291,7 @@ disabled or prove it cannot observe a marker-hidden object:
 | `g_dirfd_safe` / `dirfd_is_safe_guest` | off under overlay |
 | `g_dircache` | invalidated on remove/rename/create; never holds lower-hidden paths |
 | `g_fdcache` pins | resolve through marker-aware mapping only |
-| `g_vdir_probed` snapshots | reset on fd identity mismatch; foreign dirs unfiltered |
+| `g_vdir_probed` snapshots | reset + re-probed in the same call on `(dev, ino)` mismatch; foreign dirs unfiltered |
 | preload + svc_patch fast dispatch | route through mode-aware `fp_guest_to_host` |
 
 Any new mode (overlay/chroot/vfork/`:ro` bind) must be checked against

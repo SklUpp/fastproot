@@ -1232,6 +1232,13 @@ printf 'TGT\n' > "$LOWER/target.txt"
 ln -s /target.txt "$LOWER/hdir/hlnk" 2>/dev/null || true
 printf 'OSUB\n' > "$LOWER/qdst/sub/old"
 printf 'ASUB\n' > "$LOWER/qsrc/sub/keep"
+mkdir -p "$LOWER/vdirtest" "$LOWER/realb" "$LOWER/fdtest"
+printf 'A\n' > "$LOWER/vdirtest/a"
+printf 'B\n' > "$LOWER/vdirtest/b"
+printf 'RC\n' > "$LOWER/realb/child"
+ln -s realb "$LOWER/slink" 2>/dev/null || true
+printf 'L\n' > "$LOWER/fdtest/file"
+chmod 644 "$LOWER/fdtest/file"
 cat > "$TD/neg_opaque.c" <<EOF
 $PRELUDE
 struct de { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
@@ -1337,6 +1344,31 @@ void _start(void){
  if(sc6(79,-100,(long)"/qdst/sub/new",(long)st,0,0,0)!=0) ex(86);
  if(rd1("/qdst/sub/old")>=0) ex(87);
  if(sc6(35,-100,(long)"/qdst/sub/new",0,0,0,0)!=0) ex(88);
+ /* P0: 100 plain-file opens must not exhaust g_vdirs; the merged
+  * listing afterwards still filters the whiteouted "a". */
+ if(sc6(35,-100,(long)"/vdirtest/a",0,0,0,0)!=0) ex(90);
+ for(int i=0;i<100;i++){ if(sc6(56,-100,(long)"/vdirtest/b",0x80000,0,0,0)<0) ex(91); }
+ for(int i=3;i<140;i++) sc6(57,i,0,0,0,0,0); /* close churn: stale slots must not block the listing */
+ if(has_name("/vdirtest",'b')!=1) ex(92);
+ if(has_name("/vdirtest",'a')!=0) ex(93);
+ { long dfd=sc6(56,-100,(long)"/vdirtest",0x84000,0,0,0);
+   if(dfd<0) ex(94);
+   if(sc6(79,dfd,(long)"b",(long)st,0,0,0)!=0) ex(95);
+   sc6(57,dfd,0,0,0,0,0); }
+ if(sc6(35,-100,(long)"/vdirtest/b",0,0,0,0)!=0) ex(96);
+ if(sc6(35,-100,(long)"/vdirtest",0x200,0,0,0)!=0) ex(97);
+ /* P1: rename a dir over a lower symlink that was unlinked: the
+  * symlink target's children must stay hidden under the moved dir. */
+ if(sc6(35,-100,(long)"/slink",0,0,0,0)!=0) ex(100);
+ if(sc6(34,-100,(long)"/sdir",0755,0,0,0)!=0) ex(101);
+ if(mkfile("/sdir/new",'N')!=0) ex(102);
+ if(sc6(38,-100,(long)"/sdir",-100,(long)"/slink",0,0)!=0) ex(103);
+ if(rd1("/slink/new")!='N') ex(104);
+ if(rd1("/slink/child")>=0) ex(105);
+ if(has_name("/slink",'c')!=0) ex(106);
+ if(sc6(79,-100,(long)"/slink/new",(long)st,0,0,0)!=0) ex(107);
+ if(sc6(35,-100,(long)"/slink/new",0,0,0,0)!=0) ex(108);
+ if(sc6(35,-100,(long)"/slink",0x200,0,0,0)!=0) ex(109);
  ex(0);
 }
 EOF
@@ -1346,6 +1378,74 @@ build_probe neg_opaque "$TD/neg_opaque.c"
 cp "$TD/neg_opaque" "$LOWER/neg_opaque"
 expect_rc "opaque dir full lifecycle under overlay" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_opaque
+
+# ---------------------------------------------------------------- neg_fdmut
+# fd-based mutations on an O_RDONLY lower fd must copy up, never touch lower.
+cat > "$TD/neg_fdmut1.c" <<EOF
+$PRELUDE
+static long g_ts[4] = {1000000000,0,1000000000,0};
+void _start(void){
+ long fd=sc6(56,-100,(long)"/fdtest/file",0x80000,0,0,0);
+ if(fd<0) ex(10);
+ if(sc6(52,fd,0600,0,0,0,0)!=0) ex(11);                        /* fchmod */
+ if(sc6(88,fd,(long)"",(long)g_ts,0x1000,0,0)!=0) ex(12);     /* utimensat AT_EMPTY_PATH */
+ if(sc6(7,fd,(long)"user.fpmark",(long)"V1",2,0,0)!=0) ex(13); /* fsetxattr */
+ if(sc6(55,fd,-1,-1,0,0,0)!=0) ex(14);                         /* fchown no-op ids */
+ if(sc6(37,fd,(long)"",-100,(long)"/fdtest/linked",0x1000,0)!=0) ex(15); /* linkat AT_EMPTY_PATH */
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_fdmut1 "$TD/neg_fdmut1.c"
+cp "$TD/neg_fdmut1" "$LOWER/neg_fdmut1"
+LM=$(stat -c %Y "$LOWER/fdtest/file")
+expect_rc "fd mutations copy up from lower" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_fdmut1
+[ "$(stat -c %a "$LOWER/fdtest/file")" = "644" ] || { echo "FAIL: lower mode mutated via fd"; exit 1; }
+[ "$(stat -c %Y "$LOWER/fdtest/file")" = "$LM" ] || { echo "FAIL: lower mtime mutated via fd"; exit 1; }
+python3 -c 'import os,sys
+try:
+    sys.exit(1 if os.listxattr(sys.argv[1]) else 0)
+except Exception:
+    sys.exit(0)' "$LOWER/fdtest/file" \
+  || { echo "FAIL: lower xattr mutated via fd"; exit 1; }
+[ "$(stat -c %a "$UPPER/fdtest/file")" = "600" ] || { echo "FAIL: upper mode not 600"; exit 1; }
+[ "$(stat -c %Y "$UPPER/fdtest/file")" = "1000000000" ] || { echo "FAIL: upper mtime wrong"; exit 1; }
+python3 -c 'import os,sys
+try:
+    sys.exit(0 if os.getxattr(sys.argv[1],"user.fpmark")==b"V1" else 1)
+except AttributeError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)' "$UPPER/fdtest/file" \
+  || { echo "FAIL: upper xattr missing"; exit 1; }
+[ "$(stat -c %i "$LOWER/fdtest/file")" != "$(stat -c %i "$UPPER/fdtest/linked")" ] \
+  || { echo "FAIL: linkat linked lower inode into upper"; exit 1; }
+cat > "$TD/neg_fdmut2.c" <<EOF
+$PRELUDE
+static unsigned char g_st2[256];
+static char g_xv[16];
+void _start(void){
+ if(sc6(79,-100,(long)"/fdtest/file",(long)g_st2,0,0,0)!=0) ex(20);
+ { unsigned int md; __builtin_memcpy(&md,g_st2+16,4); if((md&07777)!=0600) ex(21); }
+ if(rd1("/fdtest/file")!='L') ex(22);
+ if(rd1("/fdtest/linked")!='L') ex(23);
+ { long xn=sc6(8,(long)"/fdtest/file",(long)"user.fpmark",(long)g_xv,16,0,0);
+   if(xn!=2||g_xv[0]!='V'||g_xv[1]!='1') ex(29); }
+ if(sc6(38,-100,(long)"/fdtest/file",-100,(long)"/fdtest/file2",0,0)!=0) ex(24);
+ if(rd1("/fdtest/file2")!='L') ex(25);
+ if(sc6(35,-100,(long)"/fdtest/file2",0,0,0,0)!=0) ex(26);
+ if(sc6(35,-100,(long)"/fdtest/linked",0,0,0,0)!=0) ex(27);
+ if(sc6(35,-100,(long)"/fdtest",0x200,0,0,0)!=0) ex(28);
+ ex(0);
+}
+EOF
+build_probe neg_fdmut2 "$TD/neg_fdmut2.c"
+cp "$TD/neg_fdmut2" "$LOWER/neg_fdmut2"
+expect_rc "fdmut upper lifecycle" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_fdmut2
+[ ! -e "$LOWER/fdtest/file2" ] && [ "$(cat "$LOWER/fdtest/file")" = "L" ] \
+  || { echo "FAIL: lower fdtest tree changed"; exit 1; }
 
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF
