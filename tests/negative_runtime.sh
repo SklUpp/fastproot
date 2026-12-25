@@ -1239,6 +1239,12 @@ printf 'RC\n' > "$LOWER/realb/child"
 ln -s realb "$LOWER/slink" 2>/dev/null || true
 printf 'L\n' > "$LOWER/fdtest/file"
 chmod 644 "$LOWER/fdtest/file"
+mkdir -p "$LOWER/od2/sub" "$LOWER/rx"
+printf 'OA\n' > "$LOWER/od2/a"
+printf 'OS\n' > "$LOWER/od2/sub/old"
+printf 'RA\n' > "$LOWER/rx/a"
+python3 -c "import sys; sys.stdout.buffer.write(b''.join(bytes([i])*1048576 for i in range(20)))" > "$LOWER/big.bin"
+touch -d @1000000000 "$LOWER/big.bin"
 cat > "$TD/neg_opaque.c" <<EOF
 $PRELUDE
 struct de { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
@@ -1369,6 +1375,42 @@ void _start(void){
  if(sc6(79,-100,(long)"/slink/new",(long)st,0,0,0)!=0) ex(107);
  if(sc6(35,-100,(long)"/slink/new",0,0,0,0)!=0) ex(108);
  if(sc6(35,-100,(long)"/slink",0x200,0,0,0)!=0) ex(109);
+ /* P0-1: opaque ancestor hides lower children, fresh fd and held fd. */
+ { long hfd=sc6(56,-100,(long)"/od2",0x84000,0,0,0);
+   if(hfd<0) ex(120);
+   if(sc6(35,-100,(long)"/od2/a",0,0,0,0)!=0) ex(121);
+   if(sc6(35,-100,(long)"/od2/sub/old",0,0,0,0)!=0) ex(122);
+   if(sc6(35,-100,(long)"/od2/sub",0x200,0,0,0)!=0) ex(123);
+   if(sc6(35,-100,(long)"/od2",0x200,0,0,0)!=0) ex(124);
+   if(sc6(34,-100,(long)"/od2",0755,0,0,0)!=0) ex(125);
+   { char *b=g_dbuf; long n; int found=0;
+     while((n=sc6(61,hfd,(long)b,512,0,0,0))>0){
+       long off=0;
+       while(off+19<=n){ struct de*d=(struct de*)(b+off);
+         if(d->reclen<19||off+d->reclen>n) break;
+         if(d->name[0]=='a') found=1;
+         off+=d->reclen; } }
+     if(found) ex(126); }
+   if(has_name("/od2",'a')!=0) ex(127);
+   sc6(57,hfd,0,0,0,0,0); }
+ /* P1-3: renameat ignores newdirfd for absolute newpath. */
+ if(sc6(38,-100,(long)"/rx/a",-1,(long)"/rx/b",0,0)!=0) ex(130);
+ { long rfd=sc6(56,-100,(long)"/rx/b",0x80000,0,0,0);
+   if(rfd<0) ex(131);
+   if(sc6(38,-100,(long)"/rx/b",rfd,(long)"/rx/c",0,0)!=0) ex(132);
+   if(sc6(38,-100,(long)"/rx/c",rfd,(long)"rel",0,0)!=-20) ex(133);
+   sc6(57,rfd,0,0,0,0,0); }
+ /* P0-2/P1-1: >16MiB copy-up byte-exact (sha checked host-side);
+    source mtime applied at copy-up before our append. */
+ { long fd=sc6(56,-100,(long)"/big.bin",0x80002,0,0,0);
+   if(fd<0) ex(140);
+   if(sc6(80,fd,(long)st,0,0,0,0)!=0) ex(141);
+   if(*(long*)((char*)st+88)!=1000000000) ex(142);
+   if(*(long*)((char*)st+48)!=20*1048576) ex(143);
+   if(sc6(62,fd,20*1048576,0,0,0,0)<0) ex(144);
+   { char zc='Z';
+     if(sc6(64,fd,(long)&zc,1,0,0,0)!=1) ex(145); }
+   sc6(57,fd,0,0,0,0,0); }
  ex(0);
 }
 EOF
@@ -1378,6 +1420,9 @@ build_probe neg_opaque "$TD/neg_opaque.c"
 cp "$TD/neg_opaque" "$LOWER/neg_opaque"
 expect_rc "opaque dir full lifecycle under overlay" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_opaque
+EXP_SHA=$(python3 -c "import hashlib; h=hashlib.sha256(); [h.update(bytes([i])*1048576) for i in range(20)]; h.update(b'Z'); print(h.hexdigest())")
+[ "$(sha256sum "$UPPER/big.bin" 2>/dev/null | cut -d' ' -f1)" = "$EXP_SHA" ] \
+  || { echo "FAIL: big copy-up >16MiB sha256 mismatch"; exit 1; }
 
 # ---------------------------------------------------------------- neg_fdmut
 # fd-based mutations on an O_RDONLY lower fd must copy up, never touch lower.
@@ -1446,6 +1491,36 @@ expect_rc "fdmut upper lifecycle" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_fdmut2
 [ ! -e "$LOWER/fdtest/file2" ] && [ "$(cat "$LOWER/fdtest/file")" = "L" ] \
   || { echo "FAIL: lower fdtest tree changed"; exit 1; }
+
+# ---------------------------------------------------------------- neg_statx
+# P0-3: with statx filtered to ENOSYS by the guest's own seccomp, the
+# handler synthesis must publish via copy_to_guest: a bad buffer is
+# -EFAULT, never a loader SIGSEGV from a direct fallback memcpy.
+cat > "$TD/neg_statx.c" <<EOF
+$PRELUDE
+struct sfilter { unsigned short code; unsigned char jt, jf; unsigned int k; };
+static const struct sfilter g_prog[] = {
+ {0x20,0,0,0},            /* ld nr */
+ {0x15,0,1,291},          /* jeq statx */
+ {0x06,0,0,0x00050026},   /* SECCOMP_RET_ERRNO|ENOSYS */
+ {0x06,0,0,0x7fff0000},   /* SECCOMP_RET_ALLOW */
+};
+struct sprog { unsigned short len; struct sfilter *filter; };
+static unsigned char g_sx[256];
+void _start(void){
+ struct sprog pr; pr.len=4; pr.filter=(struct sfilter*)g_prog;
+ if(sc6(167,38,1,0,0,0,0)!=0) ex(10);          /* prctl NO_NEW_PRIVS */
+ if(sc6(277,1,0,(long)&pr,0,0,0)!=0) ex(11);   /* seccomp FILTER */
+ { long xr=sc6(291,-100,(long)"/target.txt",0,0xfff,(long)g_sx,0);
+   if(xr!=0) ex(60+(int)xr); }
+ if(sc6(291,-100,(long)"/target.txt",0,0xfff,1,0)!=-14) ex(13);
+ ex(0);
+}
+EOF
+build_probe neg_statx "$TD/neg_statx.c"
+cp "$TD/neg_statx" "$LOWER/neg_statx"
+expect_rc "statx filtered fallback EFAULT" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_statx
 
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF

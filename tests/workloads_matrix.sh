@@ -528,6 +528,45 @@ print("ok")' ; flag=-c ;;
         rw_fail "$tag:upper-diff-persist" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
     fi
 
+    # Overlay --diff: D under a subdir with no upper dir of its own
+    # (only the .fp-wh marker subtree exists) and under opaque /
+    # shadowed-.wh ancestors (P0-4).
+    local SU2="$TD/ovdiffsub-$tag"
+    mkdir -p "$SU2/.fp-wh/work/proj"
+    : > "$SU2/.fp-wh/work/proj/b%2Etxt.wh"
+    out=$("$FP" --clean-env --overlay="$SU2" --diff -0 -L -k "$FP_KREL" -r "$M" \
+          "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c 'true' 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] &&
+       printf '%s\n' "$out" | grep -qxF 'D work/proj/b.txt' &&
+       ! printf '%s\n' "$out" | grep -qxF 'D work/proj' &&
+       ! printf '%s\n' "$out" | grep -qxF 'D work/proj/a.txt'; then
+        rw_pass "$tag:overlay-diff-subdir"
+    else
+        rw_fail "$tag:overlay-diff-subdir" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
+    local L2="$TD/ovlow-$tag"
+    cp -R "$M" "$L2"
+    mkdir -p "$L2/od/sub"
+    printf 'old\n' > "$L2/od/sub/old"
+    for mk in opaque wh; do
+        local SU3="$TD/ovdiff-$mk-$tag"
+        mkdir -p "$SU3/.fp-wh" "$SU3/od/sub"
+        : > "$SU3/.fp-wh/od.$mk"
+        printf 'new\n' > "$SU3/od/sub/new"
+        out=$("$FP" --clean-env --overlay="$SU3" --diff -0 -L -k "$FP_KREL" -r "$L2" \
+              "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c 'true' 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] &&
+           printf '%s\n' "$out" | grep -qxF 'D od/sub/old' &&
+           printf '%s\n' "$out" | grep -qxF 'A od/sub/new' &&
+           ! printf '%s\n' "$out" | grep -qxF 'D od/sub'; then
+            rw_pass "$tag:overlay-diff-deep-$mk"
+        else
+            rw_fail "$tag:overlay-diff-deep-$mk" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        fi
+    done
+
     # 7. Large directory: 3000 lower files + 5 upper files + 2 whiteouts.
     local UB="$TD/bigup-$tag"
     mkdir -p "$UB/work/fp-rw/big" "$UB/.fp-wh/work/fp-rw/big"
