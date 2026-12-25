@@ -1529,6 +1529,7 @@ static long handle_getdents64(int fd, void *buf, size_t sz) {
             /* Re-probe in the same call: the whole directory may fit in
              * this buffer, so deferring to the next call would lose the
              * merged view for this listing. */
+            dir_guest[0] = '\0'; /* reprobe must not inherit the stale identity */
             if (!fp_in_vfork_child())
                 vdir_reprobe(fd, dir_guest, sizeof(dir_guest), &is_syn,
                              &already_done, &kernel_eof, &emitted, &eof_pos,
@@ -4376,6 +4377,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_renameat:
     case FP_NR_renameat2: {
         uint32_t rflags = (nr == FP_NR_renameat2) ? (uint32_t)a4 : 0;
+        /* Kernel do_renameat2 validates flags before any lookup:
+         * unknown bits and NOREPLACE|EXCHANGE together are EINVAL. */
+        if (nr == FP_NR_renameat2 && ((rflags & ~7U) != 0 || (rflags & 3U) == 3U)) {
+            res = -FP_EINVAL;
+            break;
+        }
         /* Overlay rename source must be copied up first (mode 8): a
          * read-mode translation would hand the kernel the lower path and
          * rename (or fail on) the lower object instead of the upper copy. */
