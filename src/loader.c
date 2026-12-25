@@ -469,23 +469,30 @@ static int search_path_exec(const char *user_path, char *const envp[], int follo
 }
 
 __attribute__((noinline))
-static int __attribute__((noinline)) resolve_exec_target(const char *user_path, int dirfd, int search_path,
+static int __attribute__((noinline)) resolve_inner(const char *user_path, int dirfd, int search_path,
                                char *const orig_argv[], char *const envp[],
                                char *guest_out, char *host_out, int follow,
                                char **prefix_out, int *prefix_cnt, int *consume_argv0,
                                char *arg_pool, size_t pool_sz,
                                FpScratch *s) {
-    /* Walker/overlay scratch fields that must survive translate+validate
-     * calls: cur_* in ov_lo/ov_up (walker uses guest2/host2 internally,
-     * validate_elf_fd uses xhost1/xguest1), cand_spelling in ov_data
-     * (lookup-mode translate never copy-ups into it). */
-    char *cur_guest = s->ov_lo;
-    char *cur_host = s->ov_up;
+    /* Scratch-field discipline for cursors that must survive the loop:
+     * `s` here is a slot acquired privately by resolve_exec_target, so
+     * caller-held buffers (exec_in_process path_copy/outputs) cannot
+     * alias.  Within the slot: walker owns guest1/guest2/host1/host2/
+     * scratch/scratch2 (full_guest), validate_elf_fd owns xhost1/xguest1
+     * plus a nested translate, and fp_overlay_map_guest joins into
+     * ov_up/ov_lo with guard helpers in ov_tmp1/ov_tmp2.  So cur_guest/
+     * cur_host live in ov_guest/ov_data (untouched by walker/map/validate
+     * in this window) and the PATH candidate spelling in scratch2
+     * (written after the last walker call that needs it, consumed before
+     * the next translate). */
+    char *cur_guest = s->ov_guest;
+    char *cur_host = s->ov_data;
     size_t pool_off = 0;
     *prefix_cnt = 0;
     *consume_argv0 = 0;
 
-    char *cand_spelling = s->ov_data;
+    char *cand_spelling = s->scratch2;
     if (search_path && user_path[0] != '/' && fp_strchr(user_path, '/') == NULL && dirfd == FP_AT_FDCWD) {
         int rc = search_path_exec(user_path, envp, follow, cur_host, cur_guest,
                                   cand_spelling, s);
@@ -601,6 +608,30 @@ static int __attribute__((noinline)) resolve_exec_target(const char *user_path, 
         return -FP_ENOEXEC;
     }
     return -FP_ELOOP;
+}
+
+/* resolve_exec_target acquires a private scratch slot for its loop
+ * cursors: nested translates (validate_elf_fd PT_INTERP check, shebang
+ * re-translate) and fp_overlay_map_guest join into fixed fields of the
+ * passed slot, so sharing the caller's slot lets those joins clobber
+ * live cursors (exec_in_process holds path_copy in ov_data across the
+ * call; loader_main holds guest1/host1 outputs). */
+static int __attribute__((noinline)) resolve_exec_target(const char *user_path, int dirfd, int search_path,
+                               char *const orig_argv[], char *const envp[],
+                               char *guest_out, char *host_out, int follow,
+                               char **prefix_out, int *prefix_cnt, int *consume_argv0,
+                               char *arg_pool, size_t pool_sz,
+                               FpScratch *s) {
+    (void)s;
+    FpScratch *prev = NULL;
+    FpScratch *rs = fp_scratch_acquire_save(&prev);
+    if (!rs) return -FP_ENOMEM;
+    int rc = resolve_inner(user_path, dirfd, search_path, orig_argv, envp,
+                           guest_out, host_out, follow,
+                           prefix_out, prefix_cnt, consume_argv0,
+                           arg_pool, pool_sz, rs);
+    fp_scratch_release_restore(rs, prev);
+    return rc;
 }
 
 static const char *preload_delim(const char *p) {
