@@ -4392,11 +4392,40 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         if ((rflags & 4U) != 0) {
             /* RENAME_WHITEOUT needs CAP_SYS_ADMIN; the kernel checks
-             * before any lookup.  Probe our own effective set. */
-            unsigned int hdr[2] = {0x20080522U, 0};
-            unsigned int capdata[6] = {0};
-            long crc = fp_sc2(FP_NR_capget, (long)hdr, (long)capdata);
-            if (crc != 0 || !(capdata[0] & (1U << 21))) { res = -FP_EPERM; break; }
+             * before any lookup.  capget is not in the syscall registry
+             * and traps under guest seccomp, so read our own CapEff
+             * from /proc/self/status instead. */
+            unsigned long long eff = 0;
+            long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                              (long)"/proc/self/status", FP_O_RDONLY, 0);
+            if (ofd >= 0) {
+                long total = 0;
+                const char *p = NULL;
+                while (total < FP_PATH_MAX - 1) {
+                    long chunk = fp_sc3(FP_NR_read, ofd,
+                                        (long)(s->scratch + total),
+                                        FP_PATH_MAX - 1 - total);
+                    if (chunk <= 0) break;
+                    total += chunk;
+                    s->scratch[total] = '\0';
+                    p = fp_strstr(s->scratch, "CapEff:");
+                    if (p) break;
+                }
+                fp_sc1(FP_NR_close, ofd);
+                if (p) {
+                    p += 7;
+                    while (*p == ' ' || *p == '\t') p++;
+                    while ((*p >= '0' && *p <= '9') ||
+                           (*p >= 'a' && *p <= 'f') ||
+                           (*p >= 'A' && *p <= 'F')) {
+                        unsigned d = (*p <= '9') ? (unsigned)(*p - '0')
+                                                 : (unsigned)((*p | 32) - 'a' + 10);
+                        eff = (eff << 4) | d;
+                        p++;
+                    }
+                }
+            }
+            if (!(eff & (1ULL << 21))) { res = -FP_EPERM; break; }
         }
         {
             /* Kernel resolves both parents (filename_parent) before
