@@ -4393,41 +4393,55 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             break;
         }
         if ((rflags & 4U) != 0) {
-            /* RENAME_WHITEOUT needs CAP_MKNOD (it creates a device
-             * node); the kernel checks before any lookup.  capget is
-             * not in the syscall registry and traps under guest
-             * seccomp, so read our own CapEff from /proc/self/status. */
-            unsigned long long eff = 0;
-            long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
-                              (long)"/proc/self/status", FP_O_RDONLY, 0);
-            if (ofd >= 0) {
-                long total = 0;
-                const char *p = NULL;
-                while (total < FP_PATH_MAX - 1) {
-                    long chunk = fp_sc3(FP_NR_read, ofd,
-                                        (long)(s->scratch + total),
-                                        FP_PATH_MAX - 1 - total);
-                    if (chunk <= 0) break;
-                    total += chunk;
-                    s->scratch[total] = '\0';
-                    p = fp_strstr(s->scratch, "CapEff:");
-                    if (p) break;
-                }
-                fp_sc1(FP_NR_close, ofd);
-                if (p) {
-                    p += 7;
-                    while (*p == ' ' || *p == '\t') p++;
-                    while ((*p >= '0' && *p <= '9') ||
-                           (*p >= 'a' && *p <= 'f') ||
-                           (*p >= 'A' && *p <= 'F')) {
-                        unsigned d = (*p <= '9') ? (unsigned)(*p - '0')
-                                                 : (unsigned)((*p | 32) - 'a' + 10);
-                        eff = (eff << 4) | d;
-                        p++;
-                    }
+            /* Pre-6.0 kernels EPERM whiteout creation without
+             * CAP_MKNOD before parent resolution; 6.0+ exempt the
+             * internal whiteout mknod from the capability check and
+             * the host kernel decides.  capget is not in the syscall
+             * registry and traps under guest seccomp, so read CapEff
+             * from /proc/self/status. */
+            long urc = fp_sc6(FP_NR_uname, (long)s->scratch, 0, 0, 0, 0, 0);
+            int major = 99;
+            if (urc == 0) {
+                const char *rel = s->scratch + 130; /* utsname.release */
+                major = 0;
+                while (*rel >= '0' && *rel <= '9') {
+                    major = major * 10 + (*rel - '0');
+                    rel++;
                 }
             }
-            if (!(eff & (1ULL << 27))) { res = -FP_EPERM; break; }
+            if (major < 6) {
+                unsigned long long eff = 0;
+                long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                                  (long)"/proc/self/status", FP_O_RDONLY, 0);
+                if (ofd >= 0) {
+                    long total = 0;
+                    const char *p = NULL;
+                    while (total < FP_PATH_MAX - 1) {
+                        long chunk = fp_sc3(FP_NR_read, ofd,
+                                            (long)(s->scratch + total),
+                                            FP_PATH_MAX - 1 - total);
+                        if (chunk <= 0) break;
+                        total += chunk;
+                        s->scratch[total] = '\0';
+                        p = fp_strstr(s->scratch, "CapEff:");
+                        if (p) break;
+                    }
+                    fp_sc1(FP_NR_close, ofd);
+                    if (p) {
+                        p += 7;
+                        while (*p == ' ' || *p == '\t') p++;
+                        while ((*p >= '0' && *p <= '9') ||
+                               (*p >= 'a' && *p <= 'f') ||
+                               (*p >= 'A' && *p <= 'F')) {
+                            unsigned d = (*p <= '9') ? (unsigned)(*p - '0')
+                                                     : (unsigned)((*p | 32) - 'a' + 10);
+                            eff = (eff << 4) | d;
+                            p++;
+                        }
+                    }
+                }
+                if (!(eff & (1ULL << 27))) { res = -FP_EPERM; break; }
+            }
         }
         {
             /* Kernel resolves both parents (filename_parent) before
@@ -4458,37 +4472,6 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
-        if (g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1)) { res = -FP_ENOENT; break; }
-        {
-            /* Kernel renameat2 resolves the source before the
-             * destination parent (filename_lookup before
-             * filename_create): a missing source must answer ENOENT
-             * even when the destination would fail with ENOTDIR or
-             * NOREPLACE EEXIST.  Check merged-view existence here,
-             * before translating the destination. */
-            struct fp_stat sst;
-            long r1 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                             (long)&sst, FP_AT_SYMLINK_NOFOLLOW);
-            if (r1 != 0) {
-                long r2 = -FP_ENOENT;
-                int lo_ok = 0;
-                if (g_cfg->overlay_lower[0] &&
-                    fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX) {
-                    r2 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                (long)s->scratch, (long)&sst,
-                                FP_AT_SYMLINK_NOFOLLOW);
-                    lo_ok = (r2 == 0);
-                }
-                /* Propagate the lookup errno (ENOTDIR from a file
-                 * dirfd, ENOENT when simply missing) instead of
-                 * flattening every failure to ENOENT. */
-                if (!lo_ok) {
-                    res = (r1 == -FP_ENOENT && g_cfg->overlay_lower[0]) ? r2 : r1;
-                    break;
-                }
-            }
-        }
         fp_strcpy(s->xhost1, s->host1);
         fp_strcpy(s->xguest1, s->guest1);
         /* EXCHANGE needs the destination copied up too (mode 8); plain
@@ -4498,6 +4481,36 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
         fp_strcpy(s->host1, s->xhost1);
         fp_strcpy(s->guest1, s->xguest1);
+        if ((rflags & 4U) == 0) {
+            /* Kernel order (do_renameat2): both parents are resolved by
+             * the translates above, then the source is looked up
+             * (ENOENT if missing) before NOREPLACE destination
+             * existence is tested below.  WHITEOUT renames skip these
+             * pre-checks so the host kernel decides (its whiteout
+             * creation can answer EPERM after the lookups). */
+            if (g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1)) { res = -FP_ENOENT; break; }
+            {
+                struct fp_stat sst;
+                long r1 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                                 (long)&sst, FP_AT_SYMLINK_NOFOLLOW);
+                if (r1 != 0) {
+                    long r2 = -FP_ENOENT;
+                    int lo_ok = 0;
+                    if (g_cfg->overlay_lower[0] &&
+                        fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                    g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX) {
+                        r2 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                    (long)s->scratch, (long)&sst,
+                                    FP_AT_SYMLINK_NOFOLLOW);
+                        lo_ok = (r2 == 0);
+                    }
+                    if (!lo_ok) {
+                        res = (r1 == -FP_ENOENT && g_cfg->overlay_lower[0]) ? r2 : r1;
+                        break;
+                    }
+                }
+            }
+        }
         long ro = ro_deny(s->guest1);
         if (!ro) ro = ro_deny(s->guest2);
         if (ro) { res = ro; break; }
