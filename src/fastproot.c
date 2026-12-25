@@ -1456,7 +1456,8 @@ static int ov_diff_marker(const char *upper, const char *rel, const char *suffix
     return lstat(p, &st) == 0;
 }
 
-static void ov_diff_tree(const char *rel, const char *lower, const char *upper);
+static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
+                           int parent_opaque);
 static void ov_diff_children(const char *root, const char *rel, const char *lower,
                              const char *upper, int opaque, int upper_side)
 {
@@ -1492,12 +1493,43 @@ static void ov_diff_children(const char *root, const char *rel, const char *lowe
                 diff_list_side(lower, nr, "D");
             continue;
         }
-        ov_diff_tree(nr, lower, upper);
+        ov_diff_tree(nr, lower, upper, opaque);
     }
     closedir(d);
 }
 
-static void ov_diff_tree(const char *rel, const char *lower, const char *upper)
+/* Lower-only subtree under a directory that has no upper entry of its
+ * own: deletions are posted per-file under upper/.fp-wh/<rel>/..., so
+ * descend and print D only where a .wh marker actually stands. */
+static void ov_diff_wh_tree(const char *rel, const char *lower, const char *upper)
+{
+    char lp[PATH_MAX];
+    if (path_join3(lower, rel, NULL, lp, sizeof(lp)) != 0) return;
+    DIR *d = opendir(lp);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char nr[PATH_MAX];
+        if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+            continue;
+        char cp[PATH_MAX];
+        if (path_join3(lower, nr, NULL, cp, sizeof(cp)) != 0) continue;
+        struct stat cst;
+        if (lstat(cp, &cst) != 0) continue;
+        if (ov_diff_marker(upper, nr, ".wh")) {
+            printf("D %s\n", nr);
+            if (S_ISDIR(cst.st_mode)) diff_list_side(lower, nr, "D");
+        } else if (S_ISDIR(cst.st_mode) && ov_diff_marker(upper, nr, "")) {
+            ov_diff_wh_tree(nr, lower, upper);
+        }
+    }
+    closedir(d);
+}
+
+static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
+                         int parent_opaque)
 {
     char lp[PATH_MAX], up[PATH_MAX];
     if (path_join3(lower, rel, NULL, lp, sizeof(lp)) != 0 ||
@@ -1519,6 +1551,14 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper)
         if (rel[0] && ov_diff_marker(upper, rel, ".wh")) {
             printf("D %s\n", rel);
             if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
+        } else if (parent_opaque) {
+            printf("D %s\n", rel);
+            if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
+        } else if (rel[0] && S_ISDIR(ls.st_mode) &&
+                   ov_diff_marker(upper, rel, "")) {
+            /* No upper/<rel>, but upper/.fp-wh/<rel>/ holds per-file
+             * whiteouts for deletions inside this untouched subtree. */
+            ov_diff_wh_tree(rel, lower, upper);
         }
         return;
     }
@@ -1531,7 +1571,11 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper)
                   (S_ISLNK(ls.st_mode) && !same_symlink_target(lp, up));
     if (changed) printf("M %s\n", rel[0] ? rel : "/");
     if (S_ISDIR(ls.st_mode) && S_ISDIR(us.st_mode)) {
-        int opaque = rel[0] && ov_diff_marker(upper, rel, ".opaque");
+        /* A shadowed .wh on an existing upper dir hides its lower
+         * children exactly like .opaque; parent coverage propagates. */
+        int opaque = parent_opaque ||
+                     (rel[0] && (ov_diff_marker(upper, rel, ".opaque") ||
+                                 ov_diff_marker(upper, rel, ".wh")));
         ov_diff_children(lower, rel, lower, upper, opaque, 0);
         ov_diff_children(upper, rel, lower, upper, opaque, 1);
     }
@@ -1720,9 +1764,18 @@ int main(int argc, char **argv) {
             if (arg[10] == '\0') overlay_temp = 1;
             else overlay_dir = arg + 10;
         } else if (strcmp(arg, "--overlay") == 0) {
-            /* Bare --overlay (next token is another flag or the command
-             * separator): temporary ephemeral upper in rt_dir. */
+            /* Bare --overlay: temporary ephemeral upper in rt_dir when
+             * the next token is a flag, the command separator, or not an
+             * existing host directory (the command itself, as in
+             * `--overlay /bin/sh` -- on Termux the guest path does not
+             * stat at all).  An existing directory is taken as DIR; an
+             * explicit --overlay=DIR always names the directory. */
+            int take_dir = 0;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
+                struct stat ost;
+                take_dir = stat(argv[i + 1], &ost) == 0 && S_ISDIR(ost.st_mode);
+            }
+            if (take_dir) {
                 overlay_dir = argv[++i];
             } else {
                 overlay_temp = 1;
@@ -2531,7 +2584,7 @@ int main(int argc, char **argv) {
         cleanup_launcher_temp(&cfg);
         if (snapshot_active && do_diff) {
             if (cfg.overlay_lower[0])
-                ov_diff_tree("", orig_rootfs, cfg.rootfs);
+                ov_diff_tree("", orig_rootfs, cfg.rootfs, 0);
             else
                 diff_tree("", orig_rootfs, snapshot_root);
         }

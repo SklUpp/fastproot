@@ -325,17 +325,17 @@ static int guest_read_mem(void *dst, uintptr_t src, size_t len) {
     return r == (long)len ? 0 : -FP_EFAULT;
 }
 
-static int guest_string_check(uintptr_t ptr, size_t *len_out) {
+static int guest_string_check(uintptr_t ptr, size_t *len_out,
+                              char *chunk, size_t chunk_sz) {
     size_t total = 0;
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
     while (total < (1U << 20)) {
-        /* Static buffer: full-page reads without a 4 KiB stack frame
-         * (the loader runs under -Wframe-larger-than=2048); checks are
-         * sequential and never nested, so sharing is safe. */
-        static char chunk[4096];
+        /* Caller-supplied scratch buffer (FpScratch field): a static
+         * would race between concurrent execve calls on two threads
+         * (and signal re-entry), corrupting the length scan. */
         size_t off = (ptr + total) & (pagesz - 1);
         size_t page_rem = pagesz - off;
-        size_t want = page_rem < sizeof(chunk) ? page_rem : sizeof(chunk);
+        size_t want = page_rem < chunk_sz ? page_rem : chunk_sz;
         if (guest_read_mem(chunk, ptr + total, want) != 0)
             return -FP_EFAULT;
         for (size_t i = 0; i < want; i++)
@@ -348,7 +348,7 @@ static int guest_string_check(uintptr_t ptr, size_t *len_out) {
     return -FP_E2BIG;
 }
 
-static int guest_vector_check(uintptr_t vec) {
+static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz) {
     if (!vec) return 0;
     for (size_t i = 0; i < 131072; i++) {
         uintptr_t slot = vec + i * sizeof(uintptr_t);
@@ -358,7 +358,7 @@ static int guest_vector_check(uintptr_t vec) {
             return -FP_EFAULT;
         if (!s) return 0;
         size_t slen = 0;
-        int rc = guest_string_check((uintptr_t)s, &slen);
+        int rc = guest_string_check((uintptr_t)s, &slen, chunk, chunk_sz);
         if (rc < 0) return rc;
     }
     return -FP_E2BIG;
@@ -850,18 +850,19 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags, uint64_t exec_mask, int has_mask) {
-    size_t plen = 0;
-    if (user_path) {
-        int pr = guest_string_check((uintptr_t)user_path, &plen);
-        if (pr < 0) return pr;
-        if (plen + 1 > FP_PATH_MAX) return -FP_ENAMETOOLONG;
-    }
-    int avr = guest_vector_check((uintptr_t)argv);
-    if (avr < 0) return avr;
-    int evr = guest_vector_check((uintptr_t)envp);
-    if (evr < 0) return evr;
     FpScratch *s = fp_scratch_acquire();
     if (!s) return -FP_ENOMEM;
+    size_t plen = 0;
+    if (user_path) {
+        int pr = guest_string_check((uintptr_t)user_path, &plen,
+                                      s->scratch, FP_PATH_MAX);
+        if (pr < 0) { fp_scratch_release(s); return pr; }
+        if (plen + 1 > FP_PATH_MAX) { fp_scratch_release(s); return -FP_ENAMETOOLONG; }
+    }
+    int avr = guest_vector_check((uintptr_t)argv, s->scratch, FP_PATH_MAX);
+    if (avr < 0) { fp_scratch_release(s); return avr; }
+    int evr = guest_vector_check((uintptr_t)envp, s->scratch, FP_PATH_MAX);
+    if (evr < 0) { fp_scratch_release(s); return evr; }
     char *path_copy = s->ov_data;
     if (user_path) {
         fp_memcpy(path_copy, user_path, plen + 1);
@@ -981,6 +982,7 @@ typedef struct {
     char      interp[FP_PATH_MAX];
     int       has_interp;
     Elf64_Ehdr ehdr_copy;
+    Elf64_Phdr phdrs[64];  /* whole table, one pread in map_elf_fd */
 } LoadedElf;
 
 static uint64_t page_floor(uint64_t v, size_t page) {
@@ -994,26 +996,18 @@ static uint64_t page_ceil(uint64_t v, size_t page) {
 /* Protection a page must end up with after a copy-based map.  A 4 KiB-aligned
  * guest on a 16 KiB kernel can put .text and .data in one kernel page; the
  * only correct protection is the union, because mprotect() cannot split it. */
-static int elf_ph_at(long fd, const Elf64_Ehdr *eh, uint16_t i, Elf64_Phdr *out) {
-    /* One phdr per pread: keeps map_elf_fd's frame far below the loader
-     * limit (the whole 64-entry table was 3.5 KiB on stack).  Exec-path
-     * only, phnum <= 64, so the extra syscalls are immaterial. */
-    return fp_sc4(FP_NR_pread64, fd, (long)out, (long)sizeof(*out),
-                  (long)(eh->e_phoff + (uint64_t)i * sizeof(*out))) == (long)sizeof(*out) ? 0 : -1;
-}
-
-static uint32_t load_prot_for_page(long fd, const Elf64_Ehdr *eh, uint64_t pg, size_t page) {
+static uint32_t load_prot_for_page(const Elf64_Phdr *phdrs, uint16_t phnum,
+                                   uint64_t pg, size_t page) {
     uint32_t prot = 0;
-    for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        Elf64_Phdr ph;
-        if (elf_ph_at(fd, eh, i, &ph) != 0) continue;
-        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
-        uint64_t s = page_floor(ph.p_vaddr, page);
-        uint64_t e = page_ceil(ph.p_vaddr + ph.p_memsz, page);
+    for (uint16_t i = 0; i < phnum; i++) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        uint64_t s = page_floor(ph->p_vaddr, page);
+        uint64_t e = page_ceil(ph->p_vaddr + ph->p_memsz, page);
         if (pg < s || pg >= e) continue;
-        if (ph.p_flags & PF_R) prot |= FP_PROT_READ;
-        if (ph.p_flags & PF_W) prot |= FP_PROT_WRITE;
-        if (ph.p_flags & PF_X) prot |= FP_PROT_EXEC;
+        if (ph->p_flags & PF_R) prot |= FP_PROT_READ;
+        if (ph->p_flags & PF_W) prot |= FP_PROT_WRITE;
+        if (ph->p_flags & PF_X) prot |= FP_PROT_EXEC;
     }
     return prot;
 }
@@ -1049,6 +1043,13 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
     }
 
     size_t ph_sz = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    /* Whole table in one pread into the mmap'd LoadedElf: the per-entry
+     * pread64 version was O(phnum^2) syscalls in the needs_copy check
+     * and O(pages*phnum) in load_prot_for_page. */
+    if (pread_exact(fd, out->phdrs, ph_sz, eh.e_phoff) != 0) {
+        fp_sc1(FP_NR_close, fd);
+        return -FP_ENOEXEC;
+    }
 
     /* A segment claiming more file bytes than the file has maps a hole past
      * EOF that faults on the first read (SIGBUS); reject such images. */
@@ -1062,11 +1063,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
 
     uint64_t min_va = UINT64_MAX, max_va = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        Elf64_Phdr ph;
-        if (elf_ph_at(fd, &eh, i, &ph) != 0) {
-            fp_sc1(FP_NR_close, fd);
-            return -FP_ENOEXEC;
-        }
+        Elf64_Phdr ph = out->phdrs[i];
         if (ph.p_type == PT_INTERP && ph.p_filesz > 0 && ph.p_filesz < sizeof(out->interp)) {
             long rn = fp_sc4(FP_NR_pread64, fd, (long)out->interp, (long)ph.p_filesz, (long)ph.p_offset);
             if (rn > 0 && rn == (long)ph.p_filesz) {
@@ -1099,11 +1096,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
      * segment keeps its own page window; otherwise copy the exact bytes. */
     int needs_copy = 0;
     for (uint16_t i = 0; i < eh.e_phnum && !needs_copy; i++) {
-        Elf64_Phdr ph;
-        if (elf_ph_at(fd, &eh, i, &ph) != 0) {
-            fp_sc1(FP_NR_close, fd);
-            return -FP_ENOEXEC;
-        }
+        Elf64_Phdr ph = out->phdrs[i];
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
         if ((ph.p_vaddr - ph.p_offset) & (uint64_t)(g_page_size - 1)) {
             needs_copy = 1;
@@ -1112,11 +1105,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         uint64_t si = page_floor(ph.p_vaddr, g_page_size);
         uint64_t ei = page_ceil(ph.p_vaddr + ph.p_memsz, g_page_size);
         for (uint16_t j = 0; j < i; j++) {
-            Elf64_Phdr pj;
-            if (elf_ph_at(fd, &eh, j, &pj) != 0) {
-                fp_sc1(FP_NR_close, fd);
-                return -FP_ENOEXEC;
-            }
+            Elf64_Phdr pj = out->phdrs[j];
             if (pj.p_type != PT_LOAD || pj.p_memsz == 0) continue;
             uint64_t sj = page_floor(pj.p_vaddr, g_page_size);
             uint64_t ej = page_ceil(pj.p_vaddr + pj.p_memsz, g_page_size);
@@ -1156,11 +1145,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
          * offsets.  Copy the exact bytes into the anonymous reservation,
          * zero BSS, then restore the union protection per page. */
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
-            Elf64_Phdr ph;
-            if (elf_ph_at(fd, &eh, i, &ph) != 0) {
-                fp_sc1(FP_NR_close, fd);
-                return -FP_ENOEXEC;
-            }
+            Elf64_Phdr ph = out->phdrs[i];
             if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
             uint64_t s = page_floor(ph.p_vaddr, g_page_size);
             uint64_t e = page_ceil(ph.p_vaddr + ph.p_memsz, g_page_size);
@@ -1187,27 +1172,22 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
          * under its final PROT_EXEC-only protection.  Pages are still
          * PROT_READ|PROT_WRITE from the copy loop here. */
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
-            Elf64_Phdr ph;
-            if (elf_ph_at(fd, &eh, i, &ph) != 0) break;
+            Elf64_Phdr ph = out->phdrs[i];
             if (ph.p_type != PT_LOAD || ph.p_filesz == 0 ||
                 !(ph.p_flags & PF_X)) continue;
             __clear_cache((void *)(bias + ph.p_vaddr),
                           (void *)(bias + ph.p_vaddr + ph.p_filesz));
         }
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
-            Elf64_Phdr ph;
-            if (elf_ph_at(fd, &eh, i, &ph) != 0) {
-                fp_sc1(FP_NR_close, fd);
-                return -FP_ENOEXEC;
-            }
+            Elf64_Phdr ph = out->phdrs[i];
             if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
             uint64_t s = page_floor(ph.p_vaddr, g_page_size);
             uint64_t e = page_ceil(ph.p_vaddr + ph.p_memsz, g_page_size);
             for (uint64_t pg = s; pg < e;) {
-                uint32_t prot = load_prot_for_page(fd, &eh, pg, g_page_size);
+                uint32_t prot = load_prot_for_page(out->phdrs, eh.e_phnum, pg, g_page_size);
                 uint64_t end = pg + g_page_size;
                 while (end < e &&
-                       load_prot_for_page(fd, &eh, end, g_page_size) == prot)
+                       load_prot_for_page(out->phdrs, eh.e_phnum, end, g_page_size) == prot)
                     end += g_page_size;
                 if (fp_sc3(FP_NR_mprotect, (long)(bias + pg), (long)(end - pg), prot) < 0) {
                     fp_sc1(FP_NR_close, fd);
@@ -1218,11 +1198,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         }
     } else {
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
-            Elf64_Phdr ph;
-            if (elf_ph_at(fd, &eh, i, &ph) != 0) {
-                fp_sc1(FP_NR_close, fd);
-                return -FP_ENOEXEC;
-            }
+            Elf64_Phdr ph = out->phdrs[i];
             if (ph.p_type != PT_LOAD) continue;
 
             int prot = 0;
@@ -1279,11 +1255,9 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
     out->min_va = bias + (uintptr_t)min_va;
     out->ehdr_copy = eh;
     /* Locate the mapped program headers through the LOAD that contains the
-     * whole table (base + phdr_vaddr - e_phoff must stay inside that mapping).
-     * The fd stays open until the table has been re-read chunk by chunk. */
+     * whole table (base + phdr_vaddr - e_phoff must stay inside that mapping). */
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        Elf64_Phdr ph;
-        if (elf_ph_at(fd, &eh, i, &ph) != 0) break;
+        Elf64_Phdr ph = out->phdrs[i];
         if (ph.p_type != PT_LOAD) continue;
         if (eh.e_phoff < ph.p_offset) continue;
         uint64_t doff = eh.e_phoff - ph.p_offset;
@@ -1971,6 +1945,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_memcpy(comm, bname, fp_strnlen(bname, 15));
     fp_sc2(FP_NR_prctl, FP_PR_SET_NAME, (long)comm);
 
+    fp_sc2(FP_NR_munmap, (long)main_elf_p, (long)(2 * sizeof(LoadedElf)));
     fp_scratch_release(s);
     fp_jump_to_guest((uint64_t)entry_pc, (uint64_t)guest_sp);
 }

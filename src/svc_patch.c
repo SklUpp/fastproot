@@ -114,9 +114,13 @@ static void svc_cache_evict(void) {
     if (dfd < 0) return;
     static FpSvcCacheEnt ents[FP_SVC_CACHE_MAX_FILES + 64];
     size_t nent = 0;
-    char dbuf[512];
+    FpScratch *eprev = NULL;
+    int eowned = 0;
+    FpScratch *es = svc_scratch_get(&eprev, &eowned);
+    if (!es) { fp_sc1(FP_NR_close, dfd); return; }
+    char *dbuf = es->ov_data;
     for (;;) {
-        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)FP_PATH_MAX);
         if (r <= 0) break;
         for (size_t off = 0; off + sizeof(struct fp_linux_dirent64) <= (size_t)r;) {
             struct fp_linux_dirent64 *de =
@@ -144,6 +148,7 @@ static void svc_cache_evict(void) {
         }
     }
     svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES, 1);
+    svc_scratch_put(es, eprev, eowned);
     fp_sc1(FP_NR_close, dfd);
 }
 
@@ -163,9 +168,13 @@ static void svc_stats_evict(void) {
     if (dfd < 0) return;
     static FpSvcCacheEnt sents[256];
     size_t nstats = 0;
-    char dbuf[512];
+    FpScratch *eprev = NULL;
+    int eowned = 0;
+    FpScratch *es = svc_scratch_get(&eprev, &eowned);
+    if (!es) { fp_sc1(FP_NR_close, dfd); return; }
+    char *dbuf = es->ov_data;
     for (;;) {
-        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)FP_PATH_MAX);
         if (r <= 0) break;
         for (size_t off = 0; off + sizeof(struct fp_linux_dirent64) <= (size_t)r;) {
             struct fp_linux_dirent64 *de =
@@ -185,6 +194,7 @@ static void svc_stats_evict(void) {
         }
     }
     if (nstats <= FP_SVC_STATS_KEEP) {
+        svc_scratch_put(es, eprev, eowned);
         fp_sc1(FP_NR_close, dfd);
         return;
     }
@@ -202,33 +212,52 @@ static void svc_stats_evict(void) {
         }
     }
     svc_evict_oldest(dfd, sents, kept, FP_SVC_STATS_KEEP, 0);
+    svc_scratch_put(es, eprev, eowned);
     fp_sc1(FP_NR_close, dfd);
 }
-int fp_svc_is_supported_nr(int nr) {
-    static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
+/* Supported-nr membership as four 512-bit maps keyed by
+ * (fake_id0, compat_uname): SVC_FAKE_ID0 rows need fake0 (and win over
+ * uname, matching the old scan's precedence), SVC_UNAME rows need uname.
+ * Built lazily with atomic ORs like the ENOSYS policy map. */
+static uint32_t g_svc_maps[4][FP_NR_BITMAP_WORDS];
+static unsigned g_svc_maps_ready;
 
-    for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
-        const FpNrDesc *d = &nr_table[i];
-        if (d->nr != nr) continue;
-        if (!(d->tiers & FP_TIER_SVC)) return 0;
-        if (d->tiers & FP_TIER_SVC_FAKE_ID0)
-            return g_cfg && g_cfg->fake_id0;
-        if (d->tiers & FP_TIER_SVC_UNAME)
-            return g_cfg && g_cfg->compat_uname;
-        return 1;
-    }
-    return 0;
-}
-
-unsigned fp_svc_supported_count(void) {
+static void svc_build_maps(void) {
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
-    unsigned n = 0;
     for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
         const FpNrDesc *d = &nr_table[i];
         if (!(d->tiers & FP_TIER_SVC)) continue;
-        if ((d->tiers & FP_TIER_SVC_FAKE_ID0) && !(g_cfg && g_cfg->fake_id0)) continue;
-        if ((d->tiers & FP_TIER_SVC_UNAME) && !(g_cfg && g_cfg->compat_uname)) continue;
-        n++;
+        int need_f = (d->tiers & FP_TIER_SVC_FAKE_ID0) != 0;
+        int need_u = (d->tiers & FP_TIER_SVC_UNAME) &&
+                     !(d->tiers & FP_TIER_SVC_FAKE_ID0);
+        for (unsigned combo = 0; combo < 4; combo++) {
+            if (need_f && !(combo & 2U)) continue;
+            if (need_u && !(combo & 1U)) continue;
+            fp_nr_bitmap_set(g_svc_maps[combo], (unsigned)d->nr);
+        }
+    }
+    __atomic_store_n(&g_svc_maps_ready, 1U, __ATOMIC_RELEASE);
+}
+
+static const uint32_t *svc_supported_map(void) {
+    if (!__atomic_load_n(&g_svc_maps_ready, __ATOMIC_ACQUIRE))
+        svc_build_maps();
+    unsigned idx = ((g_cfg && g_cfg->fake_id0) ? 2U : 0U) |
+                   ((g_cfg && g_cfg->compat_uname) ? 1U : 0U);
+    return g_svc_maps[idx];
+}
+
+int fp_svc_is_supported_nr(int nr) {
+    if (nr < 0) return 0;
+    return fp_nr_bitmap_test(svc_supported_map(), (unsigned)nr);
+}
+
+unsigned fp_svc_supported_count(void) {
+    const uint32_t *map = svc_supported_map();
+    unsigned n = 0;
+    for (unsigned i = 0; i < FP_NR_BITMAP_WORDS; i++) {
+        uint32_t w = __atomic_load_n(&map[i], __ATOMIC_RELAXED);
+        while (w) { w &= w - 1; n++; }
     }
     return n;
 }
