@@ -577,7 +577,7 @@ cmd_restore() {
 # absolute, cannot contain .. components, and their existing parent directory
 # must resolve inside the installed rootfs (symlink escape is rejected).
 ref_to_host() {
-    local arg=$1 name rest root root_real parent real_parent
+    local arg=$1 name rest root root_real real_full
     case "$arg" in
         *:*)
             name=${arg%%:*}
@@ -597,14 +597,11 @@ ref_to_host() {
                 *"/."|*"/./"*) die "container path may not contain '.': $arg" ;;
             esac
             root_real=$(realpath -- "$root") || die "cannot resolve rootfs: $root"
-            parent=$(dirname -- "$rest")
-            if [ -e "$root$parent" ] || [ -L "$root$parent" ]; then
-                real_parent=$(realpath -- "$root$parent") || die "cannot resolve path: $arg"
-                case "$real_parent" in
-                    "$root_real"|"$root_real"/*) ;;
-                    *) die "container path escapes rootfs: $arg" ;;
-                esac
-            fi
+            real_full=$(realpath -m -- "$root$rest") || die "cannot resolve path: $arg"
+            case "$real_full" in
+                "$root_real"|"$root_real"/*) ;;
+                *) die "container path escapes rootfs: $arg" ;;
+            esac
             printf '%s%s' "$root" "$rest"
             ;;
         *) printf '%s' "$arg" ;;
@@ -613,19 +610,21 @@ ref_to_host() {
 sync_tree() {
     local src=$1 dst=$2 checksum=$3 entry base s d need
     mkdir -p -- "$dst" || return 1
-    local nullglob_was=0
+    local nullglob_was=0 dotglob_was=0
     shopt -q nullglob && nullglob_was=1
     shopt -s nullglob
+    shopt -q dotglob && dotglob_was=1
+    shopt -s dotglob
     for entry in "$src"/*; do
         base=${entry##*/}
         s=$entry
         d=$dst/$base
         if [ -L "$s" ]; then
             [ -L "$d" ] && [ "$(readlink -- "$s")" = "$(readlink -- "$d")" ] ||
-                ln -sfn -- "$(readlink -- "$s")" "$d" || { shopt -u nullglob; return 1; }
+                ln -sfn -- "$(readlink -- "$s")" "$d" || { shopt -u nullglob dotglob; return 1; }
         elif [ -d "$s" ]; then
             [ -e "$d" ] && [ ! -d "$d" ] && rm -f -- "$d"
-            sync_tree "$s" "$d" "$checksum" || { shopt -u nullglob; return 1; }
+            sync_tree "$s" "$d" "$checksum" || { shopt -u nullglob dotglob; return 1; }
             chmod --reference="$s" "$d" 2>/dev/null || :
             touch -r "$s" "$d" 2>/dev/null || :
         elif [ -f "$s" ]; then
@@ -640,12 +639,13 @@ sync_tree() {
             fi
             if [ "$need" = 1 ]; then
                 cp --preserve=mode,timestamps -- "$s" "$d.fp-sync.$$" &&
-                mv -f -- "$d.fp-sync.$$" "$d" || { shopt -u nullglob; return 1; }
+                mv -f -- "$d.fp-sync.$$" "$d" || { shopt -u nullglob dotglob; return 1; }
             fi
         fi
         # Explicitly skip block/char devices, FIFOs and sockets.
     done
     [ "$nullglob_was" = 1 ] || shopt -u nullglob
+    [ "$dotglob_was" = 1 ] || shopt -u dotglob
     return 0
 }
 cmd_copy() {
@@ -697,7 +697,7 @@ cmd_sync() {
     printf 'synced %s -> %s\n' "${rest_args[0]}" "${rest_args[1]}"
 }
 cmd_ps() {
-    local filter=${1:-} d d2 pid cmd root name shown=0
+    local filter=${1:-} d d2 pid cmd root name shown=0 w
     for d in /proc/[0-9]*; do
         pid=${d##*/}
         cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
@@ -709,9 +709,14 @@ cmd_ps() {
         for d2 in "$ROOTDIR"/*; do
             [ -d "$d2" ] || continue
             name=${d2##*/}
-            case "$cmd" in
-                *"$d2"*) root=$name; break ;;
-            esac
+            # Whole-word match only: a substring test conflates roots
+            # such as "deb" with "debian-trixie" in the same cmdline.
+            for w in $cmd; do
+                case "$w" in
+                    "$d2"|"$d2/"|"--rootfs=$d2"|"--rootfs=$d2/") root=$name; break ;;
+                esac
+            done
+            [ -n "$root" ] && break
         done
         [ -n "$root" ] || continue
         [ -z "$filter" ] || [ "$root" = "$filter" ] || continue

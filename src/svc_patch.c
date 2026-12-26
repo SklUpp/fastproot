@@ -58,7 +58,11 @@ static void __attribute__((noinline)) svc_stats_write(void) {
     FpScratch *ss = svc_scratch_get(&prev, &owned);
     if (!ss) return;
     char *path = ss->ov_data;
-    fp_snprintf(path, FP_PATH_MAX, "%s/.fp-svc-stats-%ld", g_cfg->tmp_dir, fp_sc0(FP_NR_getpid));
+    /* Stats live in their own subdirectory so the per-publish eviction
+     * scan lists only our files, not the whole shared tmp_dir. */
+    fp_snprintf(path, FP_PATH_MAX, "%s/.fp-svc-stats", g_cfg->tmp_dir);
+    (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)path, 0700);
+    fp_snprintf(path, FP_PATH_MAX, "%s/.fp-svc-stats/%ld", g_cfg->tmp_dir, fp_sc0(FP_NR_getpid));
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)path,
                      FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0644);
     if (fd >= 0) {
@@ -163,8 +167,13 @@ static void svc_cache_evict(void) {
  * recreates it (only --probe aggregation loses the stale counters). */
 static void svc_stats_evict(void) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
-    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
-                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    long tdfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
+                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (tdfd < 0) return;
+    long dfd = fp_sc4(FP_NR_openat, tdfd, (long)".fp-svc-stats",
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC |
+                      FP_O_NOFOLLOW, 0);
+    fp_sc1(FP_NR_close, tdfd);
     if (dfd < 0) return;
     static FpSvcCacheEnt sents[256];
     size_t nstats = 0;
@@ -183,7 +192,7 @@ static void svc_stats_evict(void) {
                 off + de->d_reclen > (size_t)r)
                 break;
             const char *nm = de->d_name;
-            if (fp_strncmp(nm, ".fp-svc-stats-", 14) == 0 &&
+            if (nm[0] >= '0' && nm[0] <= '9' &&
                 nstats < sizeof(sents) / sizeof(sents[0])) {
                 fp_snprintf(sents[nstats].name, sizeof(sents[nstats].name),
                             "%s", nm);
@@ -754,14 +763,15 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
         g_cache_misses++;
     }
     if (nsites >= MAX_SVC_SITES) {
-        /* Trailing svc sites stay unpatched: their syscalls reach the kernel
-         * with guest paths. Loud once, because the failure is silent later. */
+        /* Trailing svc sites stay unpatched: their syscalls still hit the
+         * seccomp SIGSYS trap (path translation intact), only slower.
+         * Loud once, because the degradation is otherwise silent. */
         static int warned = 0;
         if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
             char msg[256];
             int n = fp_snprintf(msg, sizeof(msg),
                                 "fastproot: warning: svc patch limit (%d) reached in '%s'; "
-                                "some syscalls may bypass path translation\n",
+                                "remaining syscalls use the slower seccomp trap path\n",
                                 MAX_SVC_SITES, path_hint ? path_hint : "?");
             if (n > 0)
                 fp_sc3(FP_NR_write, 2, (long)msg,

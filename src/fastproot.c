@@ -471,6 +471,24 @@ static void *map_gate_page(const FpConfig *cfg) {
     return gp;
 }
 
+/* Aggregate one per-pid svc stats file into the --probe totals. */
+static void probe_agg_stats_file(const char *path, unsigned *h, unsigned *m,
+                                 unsigned *e) {
+    int sfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    FILE *sf = sfd >= 0 ? fdopen(sfd, "r") : NULL;
+    if (!sf) {
+        if (sfd >= 0) close(sfd);
+        return;
+    }
+    unsigned hh, mm, ee;
+    if (fscanf(sf, "%u %u %u", &hh, &mm, &ee) == 3) {
+        *h += hh;
+        *m += mm;
+        *e += ee;
+    }
+    fclose(sf);
+}
+
 /* Measure the runtime feature table in a real loader child (the table is only
  * meaningful under the installed seccomp filter).  The child never resolves
  * or executes a guest; the launcher-side temp config is unlinked before the
@@ -854,10 +872,15 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
              * (e.g. EXDEV/ENOSYS). */
             saved = 0;
         if (!ok) {
-            char buf[65536];
+            /* Heap copy buffer: a 64 KiB stack frame here compounds with
+             * copy_tree recursion depth under small ulimits. */
+            char *buf = malloc(65536);
+            if (!buf) {
+                if (!saved) saved = ENOMEM;
+            } else {
             for (;;) {
                 if (g_snapshot_signal) { if (!saved) saved = EINTR; break; }
-                ssize_t n = read(in, buf, sizeof(buf));
+                ssize_t n = read(in, buf, 65536);
                 if (n < 0) {
                     if (errno == EINTR) continue;
                     if (!saved) saved = errno;
@@ -876,6 +899,8 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
                     done += w;
                 }
                 if (done != n) break;
+            }
+            free(buf);
             }
         }
     }
@@ -921,19 +946,25 @@ static int copy_tree(const char *src, const char *dst) {
         if (chmod(dst, 0700) != 0) return -1;
         DIR *d = opendir(src);
         if (!d) return -1;
+        /* Heap path buffers: stack arrays here cost 8 KiB per recursion
+         * level and overflow small ulimits on deep trees. */
+        char *sp = malloc(PATH_MAX), *dp = malloc(PATH_MAX);
+        if (!sp || !dp) {
+            free(sp); free(dp); closedir(d); errno = ENOMEM; return -1;
+        }
         int rc = 0;
         struct dirent *de;
         while (rc == 0 && (de = readdir(d)) != NULL) {
             if (g_snapshot_signal) { errno = EINTR; rc = -1; break; }
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
-            char sp[PATH_MAX], dp[PATH_MAX];
-            if (snprintf(sp, sizeof(sp), "%s/%s", src, de->d_name) >= (int)sizeof(sp) ||
-                snprintf(dp, sizeof(dp), "%s/%s", dst, de->d_name) >= (int)sizeof(dp)) {
+            if (snprintf(sp, PATH_MAX, "%s/%s", src, de->d_name) >= PATH_MAX ||
+                snprintf(dp, PATH_MAX, "%s/%s", dst, de->d_name) >= PATH_MAX) {
                 errno = ENAMETOOLONG; rc = -1; break;
             }
             if (copy_tree(sp, dp) != 0) rc = -1;
         }
+        free(sp); free(dp);
         closedir(d);
         if (rc != 0) return -1;
         copy_snapshot_owner(dst, &st, 0);
@@ -1179,18 +1210,32 @@ static int runtime_dir_referenced(const char *dir) {
         snprintf(ep, sizeof(ep), "/proc/%s/environ", de->d_name);
         int fd = open(ep, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
-        char buf[8192];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n <= 0) continue;
-        buf[n] = '\0';
-        for (ssize_t i = 0; i + (ssize_t)nl + 1 < n; i++) {
-            if (buf[i] == '\0' && strncmp(buf + i + 1, needle, nl) == 0) {
-                used = 1;
-                break;
+        /* Environ may exceed any fixed read window and FP_CFG_FILE may
+         * sit past it: stream in chunks, keeping an nl-byte tail so a
+         * needle split across reads (whose preceding NUL is then the
+         * tail's second byte at worst) is still matched at an entry
+         * boundary. */
+        char buf[4096 + PATH_MAX];
+        size_t carry = 0;
+        int first = 1;
+        for (;;) {
+            ssize_t n = read(fd, buf + carry, sizeof(buf) - carry - 1);
+            if (n <= 0) break;
+            size_t total = carry + (size_t)n;
+            buf[total] = '\0';
+            for (size_t i = 0; i + nl <= total && !used; i++) {
+                int at_start = (i == 0 && first);
+                int after_nul = (i > 0 && buf[i - 1] == '\0');
+                if ((at_start || after_nul) && memcmp(buf + i, needle, nl) == 0)
+                    used = 1;
             }
+            if (used) break;
+            first = 0;
+            size_t keep = nl < total ? nl : total;
+            memmove(buf, buf + total - keep, keep);
+            carry = keep;
         }
-        if (!used && strncmp(buf, needle, nl) == 0) used = 1;
+        close(fd);
     }
     closedir(p);
     return used;
@@ -1335,22 +1380,30 @@ static void diff_list_side(const char *root, const char *rel, const char *tag) {
 }
 
 static void diff_tree(const char *rel, const char *orig, const char *snap) {
-    char op[PATH_MAX], sp[PATH_MAX];
-    if (path_join3(orig, rel, NULL, op, sizeof(op)) != 0 ||
-        path_join3(snap, rel, NULL, sp, sizeof(sp)) != 0)
+    /* Heap path buffers: stack arrays cost 8-16 KiB per recursion level
+     * and overflow small ulimits on deep trees (same fix as copy_tree). */
+    char *op = malloc(PATH_MAX), *sp = malloc(PATH_MAX);
+    char *nr = malloc(PATH_MAX), *och = malloc(PATH_MAX);
+    if (!op || !sp || !nr || !och) {
+        free(op); free(sp); free(nr); free(och);
         return;
+    }
+    if (path_join3(orig, rel, NULL, op, PATH_MAX) != 0 ||
+        path_join3(snap, rel, NULL, sp, PATH_MAX) != 0)
+        goto done;
+    {
     struct stat os, ss;
     int oh = lstat(op, &os) == 0, sh = lstat(sp, &ss) == 0;
-    if (!oh && !sh) return;
+    if (!oh && !sh) goto done;
     if (oh && !sh) {
         printf("D %s\n", rel[0] ? rel : "/");
         if (S_ISDIR(os.st_mode)) diff_list_side(orig, rel, "D");
-        return;
+        goto done;
     }
     if (!oh && sh) {
         printf("A %s\n", rel[0] ? rel : "/");
         if (S_ISDIR(ss.st_mode)) diff_list_side(snap, rel, "A");
-        return;
+        goto done;
     }
     int changed = (os.st_mode & S_IFMT) != (ss.st_mode & S_IFMT) ||
                   (os.st_mode & 07777) != (ss.st_mode & 07777) ||
@@ -1366,11 +1419,10 @@ static void diff_tree(const char *rel, const char *orig, const char *snap) {
             struct dirent *de;
             while ((de = readdir(d)) != NULL) {
                 if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-                char nr[PATH_MAX];
                 if (rel[0]) {
-                    if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+                    if (snprintf(nr, PATH_MAX, "%s/%s", rel, de->d_name) >= PATH_MAX)
                         continue;
-                } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+                } else if (snprintf(nr, PATH_MAX, "%s", de->d_name) >= PATH_MAX) {
                     continue;
                 }
                 diff_tree(nr, orig, snap);
@@ -1382,20 +1434,22 @@ static void diff_tree(const char *rel, const char *orig, const char *snap) {
             struct dirent *de;
             while ((de = readdir(d)) != NULL) {
                 if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-                char nr[PATH_MAX], och[PATH_MAX];
                 if (rel[0]) {
-                    if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+                    if (snprintf(nr, PATH_MAX, "%s/%s", rel, de->d_name) >= PATH_MAX)
                         continue;
-                } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+                } else if (snprintf(nr, PATH_MAX, "%s", de->d_name) >= PATH_MAX) {
                     continue;
                 }
-                if (path_join3(orig, nr, NULL, och, sizeof(och)) != 0) continue;
+                if (path_join3(orig, nr, NULL, och, PATH_MAX) != 0) continue;
                 struct stat ost;
                 if (lstat(och, &ost) != 0) diff_tree(nr, orig, snap);
             }
             closedir(d);
         }
     }
+    }
+done:
+    free(op); free(sp); free(nr); free(och);
 }
 
 /* Overlay --diff: effective tree (upper over lower) against the lower
@@ -1461,24 +1515,29 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
 static void ov_diff_children(const char *root, const char *rel, const char *lower,
                              const char *upper, int opaque, int upper_side)
 {
-    char rp[PATH_MAX];
-    if (path_join3(root, rel, NULL, rp, sizeof(rp)) != 0) return;
+    /* Heap buffers: see diff_tree (recursion depth vs ulimit). */
+    char *rp = malloc(PATH_MAX), *nr = malloc(PATH_MAX);
+    char *up = malloc(PATH_MAX), *lp = malloc(PATH_MAX);
+    if (!rp || !nr || !up || !lp) {
+        free(rp); free(nr); free(up); free(lp);
+        return;
+    }
+    if (path_join3(root, rel, NULL, rp, PATH_MAX) != 0) goto done;
+    {
     DIR *d = opendir(rp);
-    if (!d) return;
+    if (!d) goto done;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (!rel[0] && upper_side && strcmp(de->d_name, ".fp-wh") == 0) continue;
-        char nr[PATH_MAX];
         if (rel[0]) {
-            if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+            if (snprintf(nr, PATH_MAX, "%s/%s", rel, de->d_name) >= PATH_MAX)
                 continue;
-        } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+        } else if (snprintf(nr, PATH_MAX, "%s", de->d_name) >= PATH_MAX) {
             continue;
         }
-        char up[PATH_MAX], lp[PATH_MAX];
-        if (path_join3(upper, nr, NULL, up, sizeof(up)) != 0 ||
-            path_join3(lower, nr, NULL, lp, sizeof(lp)) != 0)
+        if (path_join3(upper, nr, NULL, up, PATH_MAX) != 0 ||
+            path_join3(lower, nr, NULL, lp, PATH_MAX) != 0)
             continue;
         struct stat ust;
         int uh = lstat(up, &ust) == 0;
@@ -1496,6 +1555,9 @@ static void ov_diff_children(const char *root, const char *rel, const char *lowe
         ov_diff_tree(nr, lower, upper, opaque);
     }
     closedir(d);
+    }
+done:
+    free(rp); free(nr); free(up); free(lp);
 }
 
 /* Lower-only subtree under a directory that has no upper entry of its
@@ -1503,19 +1565,22 @@ static void ov_diff_children(const char *root, const char *rel, const char *lowe
  * descend and print D only where a .wh marker actually stands. */
 static void ov_diff_wh_tree(const char *rel, const char *lower, const char *upper)
 {
-    char lp[PATH_MAX];
-    if (path_join3(lower, rel, NULL, lp, sizeof(lp)) != 0) return;
+    char *lp = malloc(PATH_MAX), *nr = malloc(PATH_MAX), *cp = malloc(PATH_MAX);
+    if (!lp || !nr || !cp) {
+        free(lp); free(nr); free(cp);
+        return;
+    }
+    if (path_join3(lower, rel, NULL, lp, PATH_MAX) != 0) goto done;
+    {
     DIR *d = opendir(lp);
-    if (!d) return;
+    if (!d) goto done;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
-        char nr[PATH_MAX];
-        if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+        if (snprintf(nr, PATH_MAX, "%s/%s", rel, de->d_name) >= PATH_MAX)
             continue;
-        char cp[PATH_MAX];
-        if (path_join3(lower, nr, NULL, cp, sizeof(cp)) != 0) continue;
+        if (path_join3(lower, nr, NULL, cp, PATH_MAX) != 0) continue;
         struct stat cst;
         if (lstat(cp, &cst) != 0) continue;
         if (ov_diff_marker(upper, nr, ".wh")) {
@@ -1526,22 +1591,30 @@ static void ov_diff_wh_tree(const char *rel, const char *lower, const char *uppe
         }
     }
     closedir(d);
+    }
+done:
+    free(lp); free(nr); free(cp);
 }
 
 static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
                          int parent_opaque)
 {
-    char lp[PATH_MAX], up[PATH_MAX];
-    if (path_join3(lower, rel, NULL, lp, sizeof(lp)) != 0 ||
-        path_join3(upper, rel, NULL, up, sizeof(up)) != 0)
+    char *lp = malloc(PATH_MAX), *up = malloc(PATH_MAX);
+    if (!lp || !up) {
+        free(lp); free(up);
         return;
+    }
+    if (path_join3(lower, rel, NULL, lp, PATH_MAX) != 0 ||
+        path_join3(upper, rel, NULL, up, PATH_MAX) != 0)
+        goto done;
+    {
     struct stat ls, us;
     int lh = lstat(lp, &ls) == 0, uh = lstat(up, &us) == 0;
-    if (!lh && !uh) return;
+    if (!lh && !uh) goto done;
     if (uh && !lh) {
         printf("A %s\n", rel[0] ? rel : "/");
         if (S_ISDIR(us.st_mode)) diff_list_side(upper, rel, "A");
-        return;
+        goto done;
     }
     if (!uh && lh) {
         /* A lower-only entry is a deletion only when a whiteout posts
@@ -1560,7 +1633,7 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
              * whiteouts for deletions inside this untouched subtree. */
             ov_diff_wh_tree(rel, lower, upper);
         }
-        return;
+        goto done;
     }
     int changed = (ls.st_mode & S_IFMT) != (us.st_mode & S_IFMT) ||
                   (ls.st_mode & 07777) != (us.st_mode & 07777) ||
@@ -1579,6 +1652,9 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
         ov_diff_children(lower, rel, lower, upper, opaque, 0);
         ov_diff_children(upper, rel, lower, upper, opaque, 1);
     }
+    }
+done:
+    free(lp); free(up);
 }
 
 static int parse_id_spec(const char *s, uint32_t *uid, uint32_t *gid) {
@@ -1867,7 +1943,12 @@ int main(int argc, char **argv) {
             }
             FpBind *b = &cfg.binds[cfg.nbinds++];
             size_t grawlen = strlen(graw);
-            if (grawlen > 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
+            if (col && (strcmp(graw, "ro") == 0 || strcmp(graw, "rw") == 0)) {
+                /* HOST:ro / HOST:rw shorthand: the guest path is the host
+                 * path (a literal guest "/ro" is spelled HOST:/ro). */
+                if (strcmp(graw, "ro") == 0) b->ro = 1;
+                snprintf(graw, sizeof(graw), "%s", hraw);
+            } else if (grawlen > 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
                 graw[grawlen - 3] = '\0';
                 b->ro = 1;
             }
@@ -2005,19 +2086,26 @@ int main(int argc, char **argv) {
         if (cd) {
             struct dirent *de;
             while ((de = readdir(cd)) != NULL) {
-                if (strncmp(de->d_name, ".fp-svc-stats", 13) == 0) {
+                if (strcmp(de->d_name, ".fp-svc-stats") == 0) {
+                    /* Per-pid stats directory (current layout). */
+                    char subp[PATH_MAX + 32];
+                    snprintf(subp, sizeof(subp), "%s/%s", cfg.tmp_dir, de->d_name);
+                    DIR *sd = opendir(subp);
+                    if (sd) {
+                        struct dirent *se;
+                        while ((se = readdir(sd)) != NULL) {
+                            if (se->d_name[0] < '0' || se->d_name[0] > '9') continue;
+                            char stpath[PATH_MAX + 64];
+                            snprintf(stpath, sizeof(stpath), "%s/%s", subp, se->d_name);
+                            probe_agg_stats_file(stpath, &chits, &cmisses, &cevict);
+                        }
+                        closedir(sd);
+                    }
+                } else if (strncmp(de->d_name, ".fp-svc-stats-", 14) == 0) {
+                    /* Legacy flat stats files from older versions. */
                     char stpath[PATH_MAX + 32];
                     snprintf(stpath, sizeof(stpath), "%s/%s", cfg.tmp_dir, de->d_name);
-                    int sfd = open(stpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                    FILE *sf = sfd >= 0 ? fdopen(sfd, "r") : NULL;
-                    if (!sf && sfd >= 0) close(sfd);
-                    if (sf) {
-                        unsigned h, m, e;
-                        if (fscanf(sf, "%u %u %u", &h, &m, &e) == 3) {
-                            chits += h; cmisses += m; cevict += e;
-                        }
-                        fclose(sf);
-                    }
+                    probe_agg_stats_file(stpath, &chits, &cmisses, &cevict);
                 } else if (strncmp(de->d_name, ".fp-svc-", 8) == 0) {
                     cfiles++;
                 }
@@ -2567,7 +2655,7 @@ int main(int argc, char **argv) {
      * measurement child, whose files this path does not touch. */
     if (cfg.tmp_dir[0]) {
         char stats_path[PATH_MAX + 48];
-        snprintf(stats_path, sizeof(stats_path), "%s/.fp-svc-stats-%ld",
+        snprintf(stats_path, sizeof(stats_path), "%s/.fp-svc-stats/%ld",
                  cfg.tmp_dir, (long)pid);
         unlink(stats_path);
     }

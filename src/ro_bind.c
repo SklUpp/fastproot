@@ -36,6 +36,20 @@ volatile uint64_t g_ro_lock;
 #define FP_RO_GLOBAL_MAX 65536UL
 static char g_ro_file[FP_PATH_MAX + 80];
 static int g_ro_file_on;
+/* In-memory mirror of the registry file, synced incrementally: each
+ * sync fstats the file and reads only the records past the consumed
+ * offset, so repeat lookups for absent inodes cost one tail read at
+ * most instead of a full linear file scan (was O(1 MiB) per call).
+ * Records are appended by this and peer processes; the consumed
+ * offset only ever advances over bytes actually parsed, and a size
+ * shrink (truncation/recreation) resets the mirror.  Own writes are
+ * not cached directly: the next sync parses them exactly once, which
+ * keeps concurrent appends from being skipped. */
+static uint64_t g_ro_seen[2 * 65536];
+static uint32_t g_ro_seen_n;
+static uint64_t g_ro_scan_off;
+static uint64_t g_ro_file_sz;
+static int g_ro_sentinel;
 
 void fp_ro_registry_init(void) {
     g_ro_file[0] = '\0';
@@ -64,34 +78,63 @@ void fp_ro_registry_init(void) {
      * per-mutation file scan in fd_guest_ro is pure overhead: keep the
      * registry completely off in that configuration. */
     g_ro_file_on = any_ro;
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+}
+
+static void ro_global_sync(void) {
+    if (!g_ro_file_on) return;
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct fp_stat st;
+    uint64_t sz = 0;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0)
+        fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
+    g_ro_file_sz = sz;
+    if (sz < g_ro_scan_off) {
+        /* Truncated/recreated by a peer: drop the stale mirror. */
+        g_ro_seen_n = 0;
+        g_ro_scan_off = 0;
+        g_ro_sentinel = 0;
+    }
+    char buf[512];
+    while (g_ro_scan_off < sz) {
+        uint64_t want = sz - g_ro_scan_off;
+        if (want > sizeof(buf)) want = sizeof(buf);
+        long n = fp_sc4(FP_NR_pread64, fd, (long)buf, (long)want,
+                        (long)g_ro_scan_off);
+        if (n <= 0) break;
+        size_t recs = (size_t)n / FP_RO_GLOBAL_REC;
+        for (size_t i = 0; i < recs; i++) {
+            uint64_t rec[2];
+            fp_memcpy(rec, buf + i * FP_RO_GLOBAL_REC, sizeof(rec));
+            if (rec[0] == ~(uint64_t)0 && rec[1] == ~(uint64_t)0)
+                g_ro_sentinel = 1;
+            else if (g_ro_seen_n < FP_RO_GLOBAL_MAX) {
+                g_ro_seen[2 * g_ro_seen_n] = rec[0];
+                g_ro_seen[2 * g_ro_seen_n + 1] = rec[1];
+                g_ro_seen_n++;
+            }
+        }
+        /* Advance over whole records only: a partial tail record (peer
+         * crashed mid-write) is re-read once completed. */
+        g_ro_scan_off += (uint64_t)recs * FP_RO_GLOBAL_REC;
+        if (n < (long)want) break;
+    }
+    fp_sc1(FP_NR_close, fd);
 }
 
 static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
     if (!g_ro_file_on) return 0;
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
-                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return 0;
-    int found = 0;
-    /* Buffered scan in 512-byte blocks (records are appended with single
-     * 16-byte writes, so whole records fill each block except at EOF). */
-    char buf[512];
-    uint64_t off = 0;
-    for (;;) {
-        long n = fp_sc4(FP_NR_pread64, fd, (long)buf, (long)sizeof(buf), (long)off);
-        if (n <= 0) break;
-        off += (uint64_t)n;
-        size_t recs = (size_t)n / FP_RO_GLOBAL_REC;
-        for (size_t i = 0; i < recs && !found; i++) {
-            uint64_t rec[2];
-            fp_memcpy(rec, buf + i * FP_RO_GLOBAL_REC, sizeof(rec));
-            if ((rec[0] == ~(uint64_t)0 && rec[1] == ~(uint64_t)0) ||
-                (rec[0] == dev && rec[1] == ino))
-                found = 1;
-        }
-        if (found || n < (long)sizeof(buf)) break;
-    }
-    fp_sc1(FP_NR_close, fd);
-    return found;
+    ro_global_sync();
+    if (g_ro_sentinel) return 1;
+    for (uint32_t i = 0; i < g_ro_seen_n; i++)
+        if (g_ro_seen[2 * i] == dev && g_ro_seen[2 * i + 1] == ino)
+            return 1;
+    return 0;
 }
 
 static void ro_global_write_rec(uint64_t dev, uint64_t ino) {
@@ -100,24 +143,19 @@ static void ro_global_write_rec(uint64_t dev, uint64_t ino) {
                      FP_O_WRONLY | FP_O_CREAT | FP_O_APPEND | FP_O_CLOEXEC, 0600);
     if (fd < 0) return;
     uint64_t rec[2] = { dev, ino };
-    fp_sc3(FP_NR_write, fd, (long)rec, (long)sizeof(rec));
+    if (fp_sc3(FP_NR_write, fd, (long)rec, (long)sizeof(rec)) ==
+        (long)sizeof(rec))
+        g_ro_file_sz += sizeof(rec);
     fp_sc1(FP_NR_close, fd);
 }
 
 static void ro_global_add_stat(uint64_t dev, uint64_t ino) {
     if (!g_ro_file_on) return;
     if (ro_global_has_stat(dev, ino)) return;
-    /* Bound growth; once full, publish the all-ones sentinel and fail closed. */
-    struct fp_stat st;
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
-                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    uint64_t sz = 0;
-    if (fd >= 0) {
-        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0)
-            fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
-        fp_sc1(FP_NR_close, fd);
-    }
-    if (sz >= FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC)
+    /* Bound growth; once full, publish the all-ones sentinel and fail
+     * closed.  g_ro_file_sz was refreshed by the sync inside
+     * ro_global_has_stat (plus our own writes since). */
+    if (g_ro_file_sz >= FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC)
         ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
     else
         ro_global_write_rec(dev, ino);
