@@ -14,6 +14,7 @@
 struct fp_ov_thread_slot {
     volatile uint64_t key;
     volatile uint64_t stamp;
+    volatile uint64_t tid;    /* owner tid, recorded at claim (eviction guard) */
     volatile int mode;
     FpScratch *scratch;   /* slot bound by fp_scratch_acquire (trap.c) */
 };
@@ -32,7 +33,8 @@ void fp_overlay_after_fork(void) {
     fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
 }
 
-static volatile int *ov_claim_slot(size_t idx) {
+static volatile int *ov_claim_slot(size_t idx, uint64_t tid) {
+    __atomic_store_n(&g_ov_threads[idx].tid, tid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
     g_ov_threads[idx].scratch = NULL;
     __atomic_store_n(&g_ov_threads[idx].stamp,
@@ -47,6 +49,7 @@ static volatile int *ov_mode_slot(void) {
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
+    uint64_t mytid = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
         size_t lru_idx = 0;
         uint64_t lru_stamp = UINT64_MAX, lru_key = 0;
@@ -68,11 +71,19 @@ static volatile int *ov_mode_slot(void) {
                 uint64_t want = key;
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                    return ov_claim_slot(idx);
+                    return ov_claim_slot(idx, mytid ? mytid : (mytid = 1));
                 continue;
             }
             uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
-            if (st < lru_stamp) { lru_stamp = st; lru_idx = idx; lru_key = cur; }
+            if (st < lru_stamp &&
+                /* Raw gate-less svc: kill is untraced so the BPF filter
+                 * answers ALLOW (no SIGSYS); avoiding the g_fp_gate call
+                 * inside ov_mode_slot keeps this path free of gate
+                 * re-entry while a display syscall is dispatched. */
+                fp_raw_sc6(FP_NR_kill, (long)__atomic_load_n(&g_ov_threads[idx].tid,
+                                              __ATOMIC_RELAXED), 0, 0, 0, 0, 0) != -FP_EPERM) {
+                lru_stamp = st; lru_idx = idx; lru_key = cur;
+            }
         }
         /* Table full: evict the LRU entry and retry. */
         uint64_t want = key;
@@ -84,7 +95,7 @@ static volatile int *ov_mode_slot(void) {
                              __ATOMIC_RELAXED);
             if (__atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                return ov_claim_slot(lru_idx);
+                return ov_claim_slot(lru_idx, mytid ? mytid : (mytid = 1));
         }
     }
     return &g_ov_mode_fallback;
@@ -655,6 +666,28 @@ static int ov_copy_fd_data(long in, long out, FpScratch *s) {
     return err;
 }
 
+/* Best-effort xattr carry-over for copy-up.  Runs after ov_copy_fd_data,
+ * when ov_data is free; never touches caller path buffers (ov_up, ov_lo,
+ * ov_tmp1, ov_tmp2, ov_guest all carry live paths during copy-up). */
+static void ov_copy_xattrs(long in_fd, long out_fd, FpScratch *s) {
+    char *list = s->ov_data;
+    long ln = fp_sc3(FP_NR_flistxattr, in_fd, (long)list, FP_PATH_MAX);
+    if (ln <= 0 || ln > FP_PATH_MAX) return;
+    char val[512];
+    size_t off = 0;
+    while (off < (size_t)ln) {
+        const char *name = list + off;
+        size_t nlen = fp_strlen(name) + 1;
+        if (off + nlen > (size_t)ln) break;
+        long vs = fp_sc4(FP_NR_fgetxattr, in_fd, (long)name, (long)val,
+                         (long)sizeof(val));
+        if (vs >= 0 && vs <= (long)sizeof(val))
+            (void)fp_sc5(FP_NR_fsetxattr, out_fd, (long)name, (long)val,
+                         (unsigned long)vs, 0);
+        off += nlen;
+    }
+}
+
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
                            FpScratch *s) {
     static uint32_t seq;
@@ -670,6 +703,7 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
     int err = ov_copy_fd_data(in, out, s);
+    if (!err) ov_copy_xattrs(in, out, s);
     fp_sc1(FP_NR_close, in);
     if (!err) {
         long rc = fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777));
@@ -691,46 +725,79 @@ static int ov_copy_up(const char *lower, const char *upper,
     if (ul + 1 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
     const char *slash = fp_strrchr(upper, '/');
     size_t plen = slash ? (size_t)(slash - upper) : 0;
+    size_t cpos[8];
+    int nc = 0;
+    size_t base = fp_strlen(g_cfg->rootfs);
     if (plen > 0) {
         fp_memcpy(up, upper, plen);
         up[plen] = '\0';
-        size_t base = fp_strlen(g_cfg->rootfs);
         if (plen > base && fp_strcmp(up, g_cfg->rootfs) != 0) {
-            /* mkdir -p only under the upper root */
+            /* mkdir -p only under the upper root.  New ancestors are
+             * created 0700 so the copy-up can populate them even when
+             * the lower dir is 0555/0500; lower modes are restored
+             * after the object is in place. */
             for (size_t i = base + 1; i <= plen; i++) {
                 if (up[i] == '/' || up[i] == '\0') {
                     char save = up[i];
                     up[i] = '\0';
-                    (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)up, 0700);
+                    if (fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)up, 0700) == 0 &&
+                        nc < 8)
+                        cpos[nc++] = i;
                     up[i] = save;
                 }
             }
         }
     }
+    int rc;
     if ((st->st_mode & 0170000U) == 0040000U) {
         long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)upper, 0700);
         if (r == 0) {
-            (void)fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
-                         (long)(st->st_mode & 07777) | 0700);
-            return 0;
+            /* Exact lower mode (overlayfs parity): OR-ing in 0700 made
+             * a 0555 lower dir permanently 0755 in upper and added a
+             * spurious M line to --diff. */
+            (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
+                         (long)(st->st_mode & 07777), 0);
+            rc = 0;
         }
-        /* EEXIST: a pre-existing upper dir keeps its own mode — the
-         * lower mode must not overwrite it (guest set it deliberately,
-         * e.g. 0500; tree copy-up handles writability separately). */
-        return r == -FP_EEXIST ? 0 : (int)r;
-    }
-    if ((st->st_mode & 0170000U) == 0100000U)
-        return ov_copy_up_file(lower, upper, st, s);
-    if ((st->st_mode & 0170000U) == 0120000U) {
+        /* EEXIST: a pre-existing upper dir keeps its own mode. */
+        else rc = r == -FP_EEXIST ? 0 : (int)r;
+    } else if ((st->st_mode & 0170000U) == 0100000U) {
+        rc = ov_copy_up_file(lower, upper, st, s);
+    } else if ((st->st_mode & 0170000U) == 0120000U) {
         char *tgt = s->ov_tmp2;
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)lower,
                         (long)tgt, FP_PATH_MAX - 1);
-        if (n <= 0) return -FP_EIO;
-        tgt[n] = '\0';
-        long r = fp_sc3(FP_NR_symlinkat, (long)tgt, FP_AT_FDCWD, (long)upper);
-        return r == 0 || r == -FP_EEXIST ? 0 : (int)r;
+        if (n <= 0) rc = -FP_EIO;
+        else {
+            tgt[n] = '\0';
+            long r = fp_sc3(FP_NR_symlinkat, (long)tgt, FP_AT_FDCWD, (long)upper);
+            rc = r == 0 || r == -FP_EEXIST ? 0 : (int)r;
+        }
+    } else {
+        rc = 0;
     }
-    return 0;
+    if (rc == 0 && nc > 0 && g_cfg->overlay_lower[0]) {
+        /* Restore the exact lower mode on ancestors this call created,
+         * deepest first so a restrictive parent never blocks the chmod
+         * of its children; up[base..i] maps to overlay_lower + suffix. */
+        for (int k = nc - 1; k >= 0; k--) {
+            size_t i = cpos[k];
+            char save = up[i];
+            up[i] = '\0';
+            char *lp = s->ov_tmp2;
+            int ln = fp_snprintf(lp, FP_PATH_MAX, "%s%s",
+                                 g_cfg->overlay_lower, up + base);
+            struct fp_stat lst;
+            if (ln > 0 && ln < FP_PATH_MAX &&
+                fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)lp,
+                       (long)&lst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                (lst.st_mode & 0170000U) == 0040000U)
+                (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)up,
+                             (long)(lst.st_mode & 07777), 0);
+            up[i] = save;
+        }
+    }
+    return rc;
 }
 
 static __attribute__((noinline)) int ov_copy_symlink_at(int lfd, int ufd,
@@ -760,6 +827,7 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
     int err = ov_copy_fd_data(in, out, s);
+    if (!err) ov_copy_xattrs(in, out, s);
     fp_sc1(FP_NR_close, in);
     if (!err) {
         long rc = fp_sc2(FP_NR_fchmod, out, (long)(st->st_mode & 07777));
