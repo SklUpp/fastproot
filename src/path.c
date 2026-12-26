@@ -78,7 +78,7 @@ static void cwd_drain_pending(uint32_t tid, uint64_t *seen) {
         }
         if (bi < 0) return;
         FpCwdPending *p = &g_cwd_pending[bi];
-        fp_strcpy(g_state.guest_cwd, p->cwd);
+        fp_strcpy(g_state.guest_cwd[(__atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_RELAXED) & 1U) ^ 1U], p->cwd);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&p->seq, __ATOMIC_ACQUIRE) != best)
             continue;
@@ -145,10 +145,11 @@ void fp_locks_reset_after_fork(void) {
         static char guest[FP_PATH_MAX];
         long n = fp_sc3(FP_NR_getcwd, (long)host, sizeof(host), 0);
         /* fork() does not change the host cwd, so it is a valid source. */
+        uint32_t cidx = __atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_RELAXED) & 1U;
         if (n > 0 && fp_detranslate_path(host, guest) == 0) {
-            fp_strcpy(g_state.guest_cwd, guest);
+            fp_strcpy(g_state.guest_cwd[cidx], guest);
         } else {
-            fp_memcpy(g_state.guest_cwd, "/", 2);
+            fp_memcpy(g_state.guest_cwd[cidx], "/", 2);
         }
         __atomic_store_n(&g_cwd_word, (uint64_t)((cs & ~1U) + 2U),
                          __ATOMIC_RELEASE);
@@ -206,25 +207,14 @@ static int vfork_cwd_get(char *out, size_t out_sz) {
 void fp_cwd_get(char *out, size_t out_sz) {
     if (fp_in_vfork_child() && vfork_cwd_get(out, out_sz))
         return;
-    for (int spins = 0;; spins++) {
-        uint64_t w = __atomic_load_n(&g_cwd_word, __ATOMIC_ACQUIRE);
-        uint32_t s1 = cwd_word_seq(w);
-        if (s1 & 1U) {
-            if (spins < FP_SEQ_SPIN) continue;
-        } else {
-            size_t len = fp_strnlen(g_state.guest_cwd, out_sz - 1);
-            fp_memcpy(out, g_state.guest_cwd, len);
-            out[len] = '\0';
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (cwd_word_seq(__atomic_load_n(&g_cwd_word, __ATOMIC_ACQUIRE)) == s1)
-                return;
-            if (spins < FP_SEQ_SPIN) continue;
-        }
-        size_t len = fp_strnlen(g_state.guest_cwd, out_sz - 1);
-        fp_memcpy(out, g_state.guest_cwd, len);
-        out[len] = '\0';
-        return;
-    }
+    /* Double-buffered slot (mirrors g_vroot_slot): writers fill the
+     * inactive slot under the cwd word lock and flip the index with a
+     * release store, so a reader never spins on a writer interrupted by
+     * its own signal and never falls back to a torn copy. */
+    uint32_t idx = __atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_ACQUIRE) & 1U;
+    size_t len = fp_strnlen(g_state.guest_cwd[idx], out_sz - 1);
+    fp_memcpy(out, g_state.guest_cwd[idx], len);
+    out[len] = '\0';
 }
 
 void fp_cwd_set(const char *cwd) {
@@ -253,13 +243,28 @@ void fp_cwd_set(const char *cwd) {
              * overwriting its in-progress copy. */
             fp_cpu_relax();
         }
+        int wrote = 0;
         if (!copied) {
-            fp_strcpy(g_state.guest_cwd, cwd);
+            uint32_t inact = (__atomic_load_n(&g_state.guest_cwd_cur,
+                                              __ATOMIC_RELAXED) & 1U) ^ 1U;
+            fp_strcpy(g_state.guest_cwd[inact], cwd);
             copied = 1;
+            wrote = 1;
         }
         /* Apply any nested chdir calls that interrupted our copy or an earlier
-         * drain.  A signal arriving after this scan is caught after release. */
-        cwd_drain_pending(my_tid, &seen);
+         * drain (into the same inactive slot).  A signal arriving after this
+         * scan is caught after release. */
+        {
+            uint64_t seen0 = seen;
+            cwd_drain_pending(my_tid, &seen);
+            if (seen != seen0) wrote = 1;
+        }
+        if (wrote) {
+            uint32_t cidx = __atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&g_state.guest_cwd_cur, (cidx & 1U) ^ 1U,
+                             __ATOMIC_RELEASE);
+        }
         uint64_t cur = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
         __atomic_store_n(&g_cwd_word,
                          (uint64_t)(((uint32_t)cur + 1U) & ~1U),

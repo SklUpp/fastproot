@@ -93,7 +93,8 @@ typedef struct {
 
 typedef struct {
     char guest_exe[FP_PATH_MAX];
-    char guest_cwd[FP_PATH_MAX];
+    char guest_cwd[2][FP_PATH_MAX]; /* double-buffered; guest_cwd_cur indexes the live slot */
+    uint32_t guest_cwd_cur;
     uint32_t uid, euid, suid, fsuid;
     uint32_t gid, egid, sgid, fsgid;
     uint8_t dumpable;

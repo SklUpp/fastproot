@@ -1565,15 +1565,16 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     fp_strcpy(g_state.guest_exe, (exe_env && exe_env[0]) ? exe_env : guest_target);
 
     const char *cwd_env = find_env_val(envp, "__FP_CWD");
+    g_state.guest_cwd_cur = 0;
     if (cwd_env && cwd_env[0] == '/') {
-        fp_strcpy(g_state.guest_cwd, cwd_env);
+        fp_strcpy(g_state.guest_cwd[0], cwd_env);
     } else {
         /* Detranslate kernel cwd */
         char *host_cwd = s->xhost1;
         long n = fp_sc2(FP_NR_getcwd, (long)host_cwd, FP_PATH_MAX);
-        if (n > 0 && fp_detranslate_path(host_cwd, g_state.guest_cwd) == 0) {
+        if (n > 0 && fp_detranslate_path(host_cwd, g_state.guest_cwd[0]) == 0) {
         } else {
-            fp_strcpy(g_state.guest_cwd, "/");
+            fp_strcpy(g_state.guest_cwd[0], "/");
         }
     }
 
@@ -1885,10 +1886,12 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         guest_envc = envc;
     }
 
-    Elf64_auxv_t new_auxv[40];
+    /* Room for a full modern auxv (56 preserved + 6 rewritten + AT_NULL);
+     * the old 32 cap silently dropped tail AT_* entries on new kernels. */
+    Elf64_auxv_t new_auxv[64];
     int naux = 0;
     int seen_phdr = 0, seen_phent = 0, seen_phnum = 0, seen_entry = 0, seen_base = 0, seen_execfn = 0;
-    for (Elf64_auxv_t *a = orig_auxv; a->a_type != AT_NULL && naux < 32; a++) {
+    for (Elf64_auxv_t *a = orig_auxv; a->a_type != AT_NULL && naux < 56; a++) {
         Elf64_auxv_t item = *a;
         switch (item.a_type) {
         case AT_PHDR:   item.a_un.a_val = main_elf.phdr_vaddr; seen_phdr = 1; break;

@@ -552,7 +552,8 @@ void stubs_reset_cfg(void)
     fp_strcpy(g_test_cfg.tmp_dir, "/tmp");
     g_cfg = &g_test_cfg;
     fp_memset(&g_state, 0, sizeof(g_state));
-    fp_strcpy(g_state.guest_cwd, "/");
+    fp_strcpy(g_state.guest_cwd[0], "/");
+    g_state.guest_cwd_cur = 0;
     g_gate_addr = FP_GATE_ADDR;
     g_page_size = 4096;
     for (int i = 0; i < FDS_MAX; i++)
