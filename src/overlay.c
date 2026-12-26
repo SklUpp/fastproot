@@ -49,7 +49,6 @@ static volatile int *ov_mode_slot(void) {
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
-    uint64_t mytid = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
         size_t lru_idx = 0;
         uint64_t lru_stamp = UINT64_MAX, lru_key = 0;
@@ -71,7 +70,7 @@ static volatile int *ov_mode_slot(void) {
                 uint64_t want = key;
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                    return ov_claim_slot(idx, mytid ? mytid : (mytid = 1));
+                    return ov_claim_slot(idx, (uint64_t)fp_sc0(FP_NR_gettid));
                 continue;
             }
             uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
@@ -95,7 +94,7 @@ static volatile int *ov_mode_slot(void) {
                              __ATOMIC_RELAXED);
             if (__atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                return ov_claim_slot(lru_idx, mytid ? mytid : (mytid = 1));
+                return ov_claim_slot(lru_idx, (uint64_t)fp_sc0(FP_NR_gettid));
         }
     }
     return &g_ov_mode_fallback;
