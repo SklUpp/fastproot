@@ -1151,12 +1151,14 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
             uint64_t e = page_ceil(ph.p_vaddr + ph.p_memsz, g_page_size);
             if (fp_sc3(FP_NR_mprotect, (long)(bias + s), (long)(e - s),
                        FP_PROT_READ | FP_PROT_WRITE) < 0) {
+                fp_sc2(FP_NR_munmap, base_res, (long)span);
                 fp_sc1(FP_NR_close, fd);
                 return -FP_ENOEXEC;
             }
             if (ph.p_filesz > 0 &&
                 pread_exact(fd, (void *)(bias + ph.p_vaddr),
                             (size_t)ph.p_filesz, ph.p_offset) != 0) {
+                fp_sc2(FP_NR_munmap, base_res, (long)span);
                 fp_sc1(FP_NR_close, fd);
                 return -FP_ENOEXEC;
             }
@@ -1190,6 +1192,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
                        load_prot_for_page(out->phdrs, eh.e_phnum, end, g_page_size) == prot)
                     end += g_page_size;
                 if (fp_sc3(FP_NR_mprotect, (long)(bias + pg), (long)(end - pg), prot) < 0) {
+                    fp_sc2(FP_NR_munmap, base_res, (long)span);
                     fp_sc1(FP_NR_close, fd);
                     return -FP_ENOEXEC;
                 }
@@ -1223,6 +1226,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
                                  (long)(file_page_end - seg_start),
                                  map_prot, FP_MAP_PRIVATE | FP_MAP_FIXED, fd, (long)seg_off);
                 if (mp < 0) {
+                    fp_sc2(FP_NR_munmap, base_res, (long)span);
                     fp_sc1(FP_NR_close, fd);
                     return (int)mp;
                 }
@@ -1240,6 +1244,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
                                  (long)(mem_end - file_page_end),
                                  prot, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED, -1, 0);
                 if (bp < 0) {
+                    fp_sc2(FP_NR_munmap, base_res, (long)span);
                     fp_sc1(FP_NR_close, fd);
                     return (int)bp;
                 }
