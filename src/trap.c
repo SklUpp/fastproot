@@ -1833,15 +1833,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
     case FP_NR_getresuid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (a0 && copy_to_guest((void *)a0, &g_state.uid, 4) < 0) return -FP_EFAULT;
-        if (a1 && copy_to_guest((void *)a1, &g_state.euid, 4) < 0) return -FP_EFAULT;
-        if (a2 && copy_to_guest((void *)a2, &g_state.suid, 4) < 0) return -FP_EFAULT;
+        /* Kernel put_user() semantics: a NULL argument faults, so any
+         * NULL is -EFAULT (golden contract), and a bad non-NULL pointer
+         * must be -EFAULT via copy_to_guest, never a loader SIGSEGV. */
+        if (!a0 || !a1 || !a2) return -FP_EFAULT;
+        if (copy_to_guest((void *)a0, &g_state.uid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a1, &g_state.euid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a2, &g_state.suid, 4) < 0) return -FP_EFAULT;
         return 0;
     case FP_NR_getresgid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (a0 && copy_to_guest((void *)a0, &g_state.gid, 4) < 0) return -FP_EFAULT;
-        if (a1 && copy_to_guest((void *)a1, &g_state.egid, 4) < 0) return -FP_EFAULT;
-        if (a2 && copy_to_guest((void *)a2, &g_state.sgid, 4) < 0) return -FP_EFAULT;
+        if (!a0 || !a1 || !a2) return -FP_EFAULT;
+        if (copy_to_guest((void *)a0, &g_state.gid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a1, &g_state.egid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a2, &g_state.sgid, 4) < 0) return -FP_EFAULT;
         return 0;
     case FP_NR_getgroups:
         if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);

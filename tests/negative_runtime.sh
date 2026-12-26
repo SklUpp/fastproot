@@ -1616,17 +1616,27 @@ static void z(struct bsa *b, const char *p) {
 }
 void _start(void){
     ((unsigned long*)g_sa)[0]=1; /* SIG_IGN: harmless install target */
-    /* NOTE: all-NULL getresuid is deliberately not asserted: upstream
-     * kernels return 0, some Android 5.4 kernels return -EFAULT.  The
-     * safety property under test is bad-pointer -> -EFAULT, no crash. */
-    if(sc6(148,(long)&g_u32,(long)&g_u32,(long)&g_u32,0,0,0)!=0) ex(10);
-    if(sc6(150,(long)&g_u32,(long)&g_u32,(long)&g_u32,0,0,0)!=0) ex(11);
+    /* put_user semantics: a NULL argument faults in the kernel, so any
+     * NULL is -EFAULT (golden contract); bad non-NULL is -EFAULT too. */
+    if(sc6(148,0,0,0,0,0,0)!=-14) ex(10);
+    if(sc6(148,(long)&g_u32,0,0,0,0,0)!=-14) ex(10);
+    if(sc6(150,0,0,0,0,0,0)!=-14) ex(11);
+    if(sc6(150,(long)&g_u32,(long)&g_u32,0,0,0,0)!=-14) ex(11);
+    if(sc6(148,(long)&g_u32,(long)&g_u32,(long)&g_u32,0,0,0)!=0) ex(9);
+    if(sc6(150,(long)&g_u32,(long)&g_u32,(long)&g_u32,0,0,0)!=0) ex(9);
     if(sc6(148,1,(long)&g_u32,(long)&g_u32,0,0,0)!=-14) ex(12);
     if(sc6(150,(long)&g_u32,1,(long)&g_u32,0,0,0)!=-14) ex(13);
     if(sc6(148,(long)&g_u32,1,(long)&g_u32,0,0,0)!=-14) ex(14);
-    { long r=sc6(158,0,0,0,0,0,0); if(r<0) ex(15); }
-    if(sc6(158,17,1,0,0,0,0)!=-14) ex(16);
-    if(sc6(158,17,(long)g_buf,0,0,0,0)<0) ex(17);
+    { long gc=sc6(158,0,0,0,0,0,0); if(gc<0) ex(15); }
+    /* getgroups(1,NULL) is -EFAULT only when the process has at least one
+     * supplementary group to put; zero groups returns 0 without writing.
+     * Both are safe outcomes; a crash is not. */
+    /* Native with >1 supplementary groups answers -EINVAL for a too-small
+     * gidsetsize before touching the pointer; fake-id0 has one group and
+     * answers -EFAULT.  Either is correct, a crash is not. */
+    { long g1=sc6(158,1,0,0,0,0,0); if(g1!=-14 && g1!=-22 && g1!=0) ex(16); }
+    { long g2=sc6(158,17,1,0,0,0,0); if(g2!=-14 && g2!=-22 && g2!=0) ex(16); }
+    { long r=sc6(158,17,(long)g_buf,0,0,0,0); if(r<0) ex(17); }
     if(sc6(17,1,512,0,0,0,0)!=-14) ex(18);       /* getcwd bad buf */
     if(sc6(17,(long)g_buf,512,0,0,0,0)<=0) ex(19);
     if(sc6(78,-100,(long)"/proc/self/cwd",1,16,0,0)!=-14) ex(20);
