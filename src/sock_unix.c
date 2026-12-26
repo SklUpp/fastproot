@@ -295,6 +295,18 @@ long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
 
 long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
                                   long addrlen, FpScratch *s) {
+    /* Prepare reads the guest sockaddr field by field: when it fits a
+     * sockaddr_un, work on a checked local copy (bad pointer -> EFAULT);
+     * oversized/foreign families keep the pass-through to the kernel. */
+    struct fp_sockaddr_un kua;
+    int have_local = 0;
+    if (addr && addrlen > 0 && addrlen <= (long)sizeof(kua)) {
+        fp_memset(&kua, 0, sizeof(kua));
+        if (copy_from_guest(&kua, addr, (size_t)addrlen) < 0)
+            return -FP_EFAULT;
+        addr = &kua;
+        have_local = 1;
+    }
     if (nr == FP_NR_bind && g_cfg->isolate_abstract && addr && addrlen == 2 &&
         addr->sun_family == FP_AF_UNIX)
         return explicit_abstract_bind(sockfd);
@@ -304,7 +316,7 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s);
     if (tr < 0) return tr;
     if (tr == 0)
-        return fp_sc3(nr, sockfd, (long)addr, addrlen);
+        return fp_sc3(nr, sockfd, have_local ? (long)&kua : (long)addr, addrlen);
     if (nr == FP_NR_connect) {
         long ab = abstract_autobind(sockfd);
         if (ab < 0) return ab;
@@ -352,34 +364,44 @@ static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen
 
 /* Detranslate the kernel address (if AF_UNIX) and copy at most the guest
  * buffer capacity back, reporting the kernel's real length either way. */
-static void copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
+static long copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
                                struct fp_sockaddr_storage *kaddr, uint32_t klen, FpScratch *s) {
     if (klen >= 2 && kaddr->ss_family == FP_AF_UNIX)
         unix_sock_addr_to_guest((struct fp_sockaddr_un *)kaddr, &klen, s);
     uint32_t cpy = fp_sockaddr_copy_len(klen, orig_len);
-    fp_memcpy(uaddr, kaddr, cpy);
-    *uaddrlen_out = klen;
+    if (cpy && copy_to_guest(uaddr, kaddr, cpy) < 0) return -FP_EFAULT;
+    if (copy_to_guest(uaddrlen_out, &klen, sizeof(klen)) < 0) return -FP_EFAULT;
+    return 0;
 }
 
 long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
                                  uint32_t *addrlen, FpScratch *s) {
     if (!addr || !addrlen) return -FP_EFAULT;
-    uint32_t orig_len = *addrlen;
+    uint32_t orig_len = 0;
+    if (copy_from_guest(&orig_len, addrlen, sizeof(orig_len)) < 0)
+        return -FP_EFAULT;
     struct fp_sockaddr_storage kaddr;
     kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
-    copy_out_sock_addr(addr, orig_len, addrlen, &kaddr, klen, s);
-    return 0;
+    return copy_out_sock_addr(addr, orig_len, addrlen, &kaddr, klen, s);
 }
 
 long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, FpScratch *s) {
     struct fp_sockaddr_storage kaddr;
     kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
+    uint32_t orig_len = 0;
     long r;
     if (uaddr && !uaddrlen) return -FP_EFAULT;
+    /* The kernel validates addrlen before consuming the connection: a
+     * bad pointer returns EFAULT leaving the pending connection for the
+     * next accept.  Validate before the syscall for the same reason;
+     * closing the fd after would drop the queued peer. */
+    if (uaddr && copy_from_guest(&orig_len, (void *)uaddrlen,
+                                 sizeof(orig_len)) < 0)
+        return -FP_EFAULT;
     if (!uaddr)
         r = (nr == FP_NR_accept4) ? fp_sc4(nr, sockfd, 0, 0, flags)
                                   : fp_sc3(nr, sockfd, 0, 0);
@@ -389,9 +411,11 @@ long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, 
         r = fp_sc3(nr, sockfd, (long)&kaddr, (long)&klen);
     if (r < 0) return r;
     guest_fd_forget((int)r);
-    if (uaddr)
-        copy_out_sock_addr((void *)uaddr, *(uint32_t *)uaddrlen, (uint32_t *)uaddrlen,
-                           &kaddr, klen, s);
+    if (uaddr && copy_out_sock_addr((void *)uaddr, orig_len, (uint32_t *)uaddrlen,
+                                    &kaddr, klen, s) < 0) {
+        fp_sc1(FP_NR_close, r);
+        return -FP_EFAULT;
+    }
     return r;
 }
 
@@ -406,9 +430,14 @@ long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
     kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, (long)&kaddr, (long)&klen);
-    if (r >= 0)
-        copy_out_sock_addr((void *)uaddr, *(uint32_t *)uaddrlen, (uint32_t *)uaddrlen,
-                           &kaddr, klen, s);
+    if (r >= 0) {
+        uint32_t orig_len = 0;
+        if (copy_from_guest(&orig_len, (void *)uaddrlen, sizeof(orig_len)) < 0)
+            return -FP_EFAULT;
+        if (copy_out_sock_addr((void *)uaddr, orig_len, (uint32_t *)uaddrlen,
+                               &kaddr, klen, s) < 0)
+            return -FP_EFAULT;
+    }
     return r;
 }
 
@@ -418,36 +447,59 @@ void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
     if (!msg->msg_control || msg->msg_controllen == 0) return;
     size_t off = 0;
     while (off + sizeof(struct fp_cmsghdr) <= msg->msg_controllen) {
-        const struct fp_cmsghdr *c =
-            (const struct fp_cmsghdr *)((const char *)msg->msg_control + off);
-        if (c->cmsg_len < sizeof(struct fp_cmsghdr)) break;
-        if (c->cmsg_len > msg->msg_controllen - off) break;
-        if (c->cmsg_level == FP_SOL_SOCKET && c->cmsg_type == FP_SCM_RIGHTS) {
-            size_t n = (c->cmsg_len - sizeof(struct fp_cmsghdr)) / sizeof(int);
-            const int *fds = (const int *)((const char *)c + sizeof(struct fp_cmsghdr));
-            for (size_t i = 0; i < n; i++) {
-                guest_fd_forget(fds[i]);
-                /* A descriptor received from another process still names the
-                 * same inode; if its current guest path is under a read-only
-                 * bind, pin that identity for ftruncate/fchown checks. */
-                if (fds[i] >= 0 && fd_guest_ro(fds[i], s))
-                    ro_ino_add(fds[i]);
+        /* msg itself is a handler-local copy; its msg_control buffer is
+         * guest memory and may be invalid: read in checked chunks. */
+        struct fp_cmsghdr hdr;
+        if (copy_from_guest(&hdr, (const char *)msg->msg_control + off,
+                            sizeof(hdr)) < 0)
+            return;
+        if (hdr.cmsg_len < sizeof(struct fp_cmsghdr)) break;
+        if (hdr.cmsg_len > msg->msg_controllen - off) break;
+        if (hdr.cmsg_level == FP_SOL_SOCKET && hdr.cmsg_type == FP_SCM_RIGHTS) {
+            size_t n = (hdr.cmsg_len - sizeof(struct fp_cmsghdr)) / sizeof(int);
+            const char *fbase = (const char *)msg->msg_control + off +
+                                sizeof(struct fp_cmsghdr);
+            for (size_t i = 0; i < n;) {
+                int fds[16];
+                size_t chunk = n - i < 16 ? n - i : 16;
+                if (copy_from_guest(fds, fbase + i * sizeof(int),
+                                    chunk * sizeof(int)) < 0)
+                    return;
+                for (size_t j = 0; j < chunk; j++) {
+                    guest_fd_forget(fds[j]);
+                    /* A descriptor received from another process still names the
+                     * same inode; if its current guest path is under a read-only
+                     * bind, pin that identity for ftruncate/fchown checks. */
+                    if (fds[j] >= 0 && fd_guest_ro(fds[j], s))
+                        ro_ino_add(fds[j]);
+                }
+                i += chunk;
             }
         }
-        off += (c->cmsg_len + 7UL) & ~7UL;
+        off += (hdr.cmsg_len + 7UL) & ~7UL;
     }
 }
 
 /* Hide internal .fp.l2s.* backing files from directory listings when -L is
  * active (prevents tools like git gc/fsck from tripping over backing files). */
 long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s) {
-    const struct fp_msghdr *umsg = (const struct fp_msghdr *)umsg_ptr;
-    if (umsg && umsg->msg_name) {
-        const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)umsg->msg_name;
+    /* umsg and its sockaddr live in guest memory: copy both in first. */
+    struct fp_msghdr lumsg;
+    const struct fp_msghdr *umsg = &lumsg;
+    if (umsg_ptr && copy_from_guest(&lumsg, (const void *)umsg_ptr,
+                                    sizeof(lumsg)) < 0)
+        return -FP_EFAULT;
+    if (umsg_ptr && lumsg.msg_name) {
+        struct fp_sockaddr_un kua;
+        fp_memset(&kua, 0, sizeof(kua));
+        size_t cpy = lumsg.msg_namelen < (uint32_t)sizeof(kua)
+                     ? (size_t)lumsg.msg_namelen : sizeof(kua);
+        if (cpy && copy_from_guest(&kua, lumsg.msg_name, cpy) < 0)
+            return -FP_EFAULT;
         struct fp_sockaddr_un kaddr;
         uint32_t klen = 0;
         int pin_fd = -1;
-        long tr = prepare_unix_sock_addr_any(ua, (long)umsg->msg_namelen,
+        long tr = prepare_unix_sock_addr_any(&kua, (long)lumsg.msg_namelen,
                                              &kaddr, &klen, &pin_fd, s);
         if (tr < 0) return tr;
         if (tr > 0) {
@@ -469,12 +521,19 @@ long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s) {
 
 long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
                              int umsg_local) {
-    struct fp_msghdr *umsg = (struct fp_msghdr *)umsg_ptr;
-    if (!umsg)
+    struct fp_msghdr *orig_umsg = (struct fp_msghdr *)umsg_ptr;
+    if (!orig_umsg)
         return fp_sc3(FP_NR_recvmsg, fd, umsg_ptr, flags);
+    /* Work on a handler-local copy: the guest msghdr (and, for the
+     * recvmmsg caller, the stack struct naming guest buffers) is only
+     * ever touched through copy_from_guest/copy_to_guest. */
+    struct fp_msghdr lumsg;
+    if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)
+        return -FP_EFAULT;
+    struct fp_msghdr *umsg = &lumsg;
     uint32_t orig_ncap = umsg->msg_name ? umsg->msg_namelen : 0;
     int local_name = (umsg->msg_name != NULL && orig_ncap > 0);
-    struct fp_msghdr kmsg = *umsg;
+    struct fp_msghdr kmsg = lumsg;
     struct fp_sockaddr_storage kaddr;
     if (local_name) {
         fp_memset(&kaddr, 0, sizeof(kaddr));
@@ -484,7 +543,7 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
     long r = fp_sc3(FP_NR_recvmsg, fd, local_name ? (long)&kmsg : umsg_ptr, flags);
     if (r >= 0) {
         if (local_name) {
-            struct fp_msghdr cm = *umsg;
+            struct fp_msghdr cm = lumsg;
             cm.msg_controllen = kmsg.msg_controllen;
             sock_rights_forget(&cm, s);
             uint32_t new_namelen = kmsg.msg_namelen;
@@ -509,18 +568,22 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
             if (umsg_local) {
                 /* umsg is a handler-local struct (recvmmsg): write fields
                  * directly instead of three copy_to_guest round trips. */
-                umsg->msg_namelen = new_namelen;
-                umsg->msg_controllen = kmsg.msg_controllen;
-                umsg->msg_flags = kmsg.msg_flags;
-            } else if (copy_to_guest(&umsg->msg_namelen, &new_namelen,
+                orig_umsg->msg_namelen = new_namelen;
+                orig_umsg->msg_controllen = kmsg.msg_controllen;
+                orig_umsg->msg_flags = kmsg.msg_flags;
+            } else if (copy_to_guest(&orig_umsg->msg_namelen, &new_namelen,
                               sizeof(new_namelen)) < 0 ||
-                copy_to_guest(&umsg->msg_controllen, &kmsg.msg_controllen,
+                copy_to_guest(&orig_umsg->msg_controllen, &kmsg.msg_controllen,
                               sizeof(kmsg.msg_controllen)) < 0 ||
-                copy_to_guest(&umsg->msg_flags, &kmsg.msg_flags,
+                copy_to_guest(&orig_umsg->msg_flags, &kmsg.msg_flags,
                               sizeof(kmsg.msg_flags)) < 0)
                 return -FP_EFAULT;
         } else {
-            sock_rights_forget(umsg, s);
+            /* The kernel wrote the real controllen into guest memory;
+             * refresh the local copy before scanning SCM_RIGHTS. */
+            if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)
+                return -FP_EFAULT;
+            sock_rights_forget(&lumsg, s);
         }
     }
     return r;

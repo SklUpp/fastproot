@@ -108,7 +108,7 @@ static long write_readlink_str(const char *str, char *buf, size_t bufsiz) {
     if (bufsiz == 0) return -FP_EINVAL;
     size_t len = fp_strlen(str);
     size_t n = (len < bufsiz) ? len : bufsiz;
-    fp_memcpy(buf, str, n);
+    if (copy_to_guest(buf, str, n) < 0) return -FP_EFAULT;
     return (long)n;
 }
 
@@ -1376,11 +1376,14 @@ long copy_from_guest(void *dst, const void *src, size_t len) {
         fp_memcpy(dst, src, len);
         return 0;
     }
-    struct { void *base; size_t len; } local = { (void *)src, len };
-    struct { void *base; size_t len; } remote = { dst, len };
+    /* Reading from the guest mirror of copy_to_guest: process_vm_readv
+     * takes local=dst (us), remote=src (guest), matching copy_in()
+     * and guest_read_mem(). */
+    struct { void *base; size_t len; } local = { dst, len };
+    struct { void *base; size_t len; } remote = { (void *)src, len };
     long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
     if (pid == 0) pid = fp_sc0(FP_NR_getpid);
-    long r = fp_sc6(FP_NR_process_vm_writev, pid, (long)&local, 1,
+    long r = fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
                     (long)&remote, 1, 0);
     if (r == (long)len) return 0;
     return r < 0 ? r : -FP_EFAULT;
@@ -1792,13 +1795,22 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
         struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
         if (sig == FP_SIGSYS) {
+            /* Guest pointers: validate through copy helpers so a bad act
+             * or oldact yields -EFAULT instead of a loader SIGSEGV. */
+            struct fp_k_sigaction newact;
+            if (act && copy_from_guest(&newact, act, sizeof(newact)) < 0)
+                return -FP_EFAULT;
             uint32_t tid = fp_thread_token();
             if (!tid_lock_acquire(&g_sigact_word, tid))
                 return -FP_EBUSY;
-            if (oldact) *oldact = g_guest_sigsys_act;
+            if (oldact && copy_to_guest(oldact, &g_guest_sigsys_act,
+                                        sizeof(g_guest_sigsys_act)) < 0) {
+                tid_lock_release(&g_sigact_word);
+                return -FP_EFAULT;
+            }
             if (act) {
-                g_guest_sigsys_act = *act;
-                __atomic_store_n(&g_guest_sigsys_fn, (void *)act->sa_handler_fn,
+                g_guest_sigsys_act = newact;
+                __atomic_store_n(&g_guest_sigsys_fn, (void *)newact.sa_handler_fn,
                                  __ATOMIC_RELEASE);
             }
             tid_lock_release(&g_sigact_word);
@@ -1806,7 +1818,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         struct fp_k_sigaction clean_act;
         if (act && a3 == 8) {
-            clean_act = *act;
+            if (copy_from_guest(&clean_act, act, sizeof(clean_act)) < 0)
+                return -FP_EFAULT;
             clean_act.sa_mask &= ~(1ULL << (FP_SIGSYS - 1));
             act = &clean_act;
         }
@@ -1820,17 +1833,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
     case FP_NR_getresuid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (!a0 || !a1 || !a2) return -FP_EFAULT;
-        *(uint32_t *)a0 = g_state.uid;
-        *(uint32_t *)a1 = g_state.euid;
-        *(uint32_t *)a2 = g_state.suid;
+        if (a0 && copy_to_guest((void *)a0, &g_state.uid, 4) < 0) return -FP_EFAULT;
+        if (a1 && copy_to_guest((void *)a1, &g_state.euid, 4) < 0) return -FP_EFAULT;
+        if (a2 && copy_to_guest((void *)a2, &g_state.suid, 4) < 0) return -FP_EFAULT;
         return 0;
     case FP_NR_getresgid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (!a0 || !a1 || !a2) return -FP_EFAULT;
-        *(uint32_t *)a0 = g_state.gid;
-        *(uint32_t *)a1 = g_state.egid;
-        *(uint32_t *)a2 = g_state.sgid;
+        if (a0 && copy_to_guest((void *)a0, &g_state.gid, 4) < 0) return -FP_EFAULT;
+        if (a1 && copy_to_guest((void *)a1, &g_state.egid, 4) < 0) return -FP_EFAULT;
+        if (a2 && copy_to_guest((void *)a2, &g_state.sgid, 4) < 0) return -FP_EFAULT;
         return 0;
     case FP_NR_getgroups:
         if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
@@ -1840,7 +1851,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (gidsetsize == 0) return 1;
         }
         if (!a1) return -FP_EFAULT;
-        *(uint32_t *)a1 = g_state.gid;
+        if (copy_to_guest((void *)a1, &g_state.gid, 4) < 0) return -FP_EFAULT;
         return 1;
     case FP_NR_setuid:
         return g_cfg->fake_id0 ? fake_setuid(a0) : fp_sc1(nr, a0);
@@ -2132,7 +2143,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         fp_vroot_strip(s->host1, s->guest1, FP_PATH_MAX);
         size_t len = fp_strlen(s->guest1) + 1;
         if (size < len) { res = -FP_ERANGE; break; }
-        fp_memcpy(buf, s->guest1, len);
+        if (copy_to_guest(buf, s->guest1, len) < 0) { res = -FP_EFAULT; break; }
         res = (long)len;
         break;
     }
@@ -2244,10 +2255,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         int fl = (int)how->flags;
         int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
         if (resf & FP_RESOLVE_NO_XDEV) {
+            /* Lookup-only EXDEV verdict pass: pin the overlay to read
+             * mode so it cannot create or copy-up before the RO check
+             * below has run, and run before fake_proc_open (a synthetic
+             * /proc file still crosses a bind and has to fail EXDEV). */
+            int ov_saved = fp_overlay_mode();
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(0);
             int special_chk = FP_SPECIAL_NONE;
             int chk = fp_translate_path_scoped_ex(target_dfd, path, follow,
                                                   s->host1, s->guest1, &special_chk,
                                                   xflags, s, scope ? s->xhost1 : NULL);
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved);
             if (chk == -FP_EXDEV) { res = -FP_EXDEV; break; }
         }
         long fake = fake_proc_open(path, (int)how->flags, s);
@@ -3363,6 +3381,23 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
     case FP_NR_ftruncate: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        /* A lower-layer fd (inherited or SCM_RIGHTS-passed) must copy up
+         * first, like every other fd mutation.  Reopen the upper file
+         * with the fd's own access mode so an O_RDONLY original still
+         * fails in the kernel.  O_PATH/symlink fds return 0 from the
+         * helper and stay on the native path. */
+        int ov = fd_overlay_upper_path(a0, s, 0);
+        if (ov < 0) { res = ov; break; }
+        if (ov >= 1) {
+            long fl = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
+            int acc = fl < 0 ? FP_O_RDWR : (int)(fl & FP_O_ACCMODE);
+            long nfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
+                              acc | FP_O_CLOEXEC, 0);
+            if (nfd < 0) { res = nfd; break; }
+            res = fp_sc2(FP_NR_ftruncate, nfd, a1);
+            fp_sc1(FP_NR_close, nfd);
+            break;
+        }
         res = fp_sc2(FP_NR_ftruncate, a0, a1);
         break;
     }
@@ -3970,9 +4005,12 @@ static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
 
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
     if (!setp) return fp_sc4(FP_NR_rt_sigprocmask, how, 0L, oldp, 8);
-    if (!fp_guest_seccomp_active())
-        return guest_rt_sigprocmask_safe(how, setp, oldp, newmask);
-    return guest_rt_sigprocmask_fallback(how, setp, oldp, newmask);
+    /* Always the safe path: its copy_from_guest is guest-seccomp aware.
+     * The fallback applies the raw guest mask first (SIGSYS included),
+     * leaving a window with SIGSYS blocked before the corrective
+     * UNBLOCK; safe() still degrades internally when a checked copy is
+     * unavailable for reasons other than EFAULT. */
+    return guest_rt_sigprocmask_safe(how, setp, oldp, newmask);
 }
 
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
