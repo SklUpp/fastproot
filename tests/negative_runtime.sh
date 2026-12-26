@@ -772,6 +772,30 @@ expect_rc "RO bind fake-id0" 0 \
     fail "RO bind content mutated"
 ok "RO bind host content untouched"
 
+# HOST:ro / HOST:rw shorthand: guest path equals the host path.  (A
+# literal guest "/ro" is spelled HOST:/ro.)
+printf 'hx\n' > "$TD/rofile"
+printf 'rw\n' > "$TD/rwfile"
+cat > "$TD/neg_bsh.c" <<EOF
+$PRELUDE
+void _start(void){
+ if(rd1("$TD/rofile")!='h') ex(10);
+ long fd=sc6(56,-100,(long)"$TD/rofile",1,0,0,0);
+ if(fd!=-30) ex(11);
+ fd=sc6(56,-100,(long)"$TD/rwfile",0,0,0,0);
+ if(fd<0) ex(12);
+ sc6(57,fd,0,0,0,0,0);
+ fd=sc6(56,-100,(long)"$TD/rwfile",1,0,0,0);
+ if(fd<0) ex(13);
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_bsh "$TD/neg_bsh.c"
+cp "$TD/neg_bsh" "$ROOT/neg_bsh"
+expect_rc "bind HOST:ro/HOST:rw shorthand" 0 \
+    "$FP" --clean-env -r "$ROOT" -b "$TD/rofile:ro" -b "$TD/rwfile:rw" /neg_bsh
+
 # ---------------------------------------------------------------- neg_dev
 cat > "$TD/neg_dev.c" <<EOF
 $PRELUDE
@@ -1424,6 +1448,52 @@ EXP_SHA=$(python3 -c "import hashlib; h=hashlib.sha256(); [h.update(bytes([i])*1
 [ "$(sha256sum "$UPPER/big.bin" 2>/dev/null | cut -d' ' -f1)" = "$EXP_SHA" ] \
   || { echo "FAIL: big copy-up >16MiB sha256 mismatch"; exit 1; }
 
+# copy-up carries xattrs (best effort: skipped where the filesystem
+# rejects user.* xattrs) and mirrors the lower directory mode exactly.
+mkdir -p "$LOWER/rod0555"
+printf 'cu\n' > "$LOWER/cux.bin"
+chmod 644 "$LOWER/cux.bin"
+printf 'L\n' > "$LOWER/rod0555/f"
+chmod 644 "$LOWER/rod0555/f"
+chmod 555 "$LOWER/rod0555"
+HAS_X=0
+if python3 -c 'import ctypes,sys
+libc=ctypes.CDLL("libc.so")
+sys.exit(0 if libc.syscall(5, sys.argv[1].encode(), b"user.fpcu", b"C", 1, 0)==0 else 1)' "$LOWER/cux.bin" 2>/dev/null; then
+    HAS_X=1
+fi
+cat > "$TD/neg_cux.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd=sc6(56,-100,(long)"/cux.bin",0x401,0,0,0); /* O_WRONLY|O_APPEND */
+ if(fd<0) ex(10);
+ if(sc6(64,fd,(long)"X",1,0,0,0)!=1) ex(11);
+ sc6(57,fd,0,0,0,0,0);
+ fd=sc6(56,-100,(long)"/rod0555/f",0x401,0,0,0);
+ if(fd<0) ex(12);
+ if(sc6(64,fd,(long)"X",1,0,0,0)!=1) ex(13);
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_cux "$TD/neg_cux.c"
+cp "$TD/neg_cux" "$LOWER/neg_cux"
+expect_rc "copy-up dir-mode + xattr probe" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_cux
+[ "$(stat -c %a "$UPPER/rod0555" 2>/dev/null)" = "555" ] \
+  || { echo "FAIL: copy-up dir mode not mirrored (got $(stat -c %a "$UPPER/rod0555" 2>/dev/null))"; exit 1; }
+[ "$(cat "$UPPER/rod0555/f")" = "$(printf 'L\nX')" ] ||
+  { echo "FAIL: rod0555 file append lost"; exit 1; }
+if [ "$HAS_X" = 1 ]; then
+    python3 -c 'import ctypes,sys
+libc=ctypes.CDLL("libc.so")
+b=ctypes.create_string_buffer(16)
+n=libc.syscall(8, sys.argv[1].encode(), b"user.fpcu", b, 16, 0)
+sys.exit(0 if n==1 and b.raw[:1]==b"C" else 1)' "$UPPER/cux.bin" \
+      || { echo "FAIL: copy-up did not carry user xattr"; exit 1; }
+fi
+chmod 755 "$LOWER/rod0555" "$UPPER/rod0555" 2>/dev/null || true
+
 # ---------------------------------------------------------------- neg_fdmut
 # fd-based mutations on an O_RDONLY lower fd must copy up, never touch lower.
 cat > "$TD/neg_fdmut1.c" <<EOF
@@ -1522,6 +1592,103 @@ cp "$TD/neg_statx" "$LOWER/neg_statx"
 expect_rc "statx filtered fallback EFAULT" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_statx
 
+# ---------------------------------------------------------------- neg_badptr
+# Wave-11: handlers must never dereference guest pointers directly.
+# A bad pointer is -EFAULT (kernel and fake-id0 paths alike), a NULL
+# getresuid/gid argument is legal, and the process must survive every
+# case (a loader SIGSEGV here exits 139 and fails the run).
+cat > "$TD/neg_badptr.c" <<EOF
+$PRELUDE
+static unsigned char g_buf[512];
+static unsigned int g_u32;
+static unsigned char g_sa[32];
+struct bsa { unsigned short fam; char path[108]; };
+struct mh { void *name; unsigned int nlen; unsigned int pad0; void *iov;
+            unsigned long iovlen; void *ctl; unsigned long clen;
+            int flags; int pad1; };
+struct iov1 { void *base; unsigned long len; };
+static char g_ch = 'x';
+static void z(struct bsa *b, const char *p) {
+    unsigned long i;
+    for(i=0;i<sizeof(*b);i++) ((unsigned char*)b)[i]=0;
+    b->fam=1;
+    for(i=0;p[i];i++) b->path[i]=p[i];
+}
+void _start(void){
+    ((unsigned long*)g_sa)[0]=1; /* SIG_IGN: harmless install target */
+    /* NOTE: all-NULL getresuid is deliberately not asserted: upstream
+     * kernels return 0, some Android 5.4 kernels return -EFAULT.  The
+     * safety property under test is bad-pointer -> -EFAULT, no crash. */
+    if(sc6(148,(long)&g_u32,(long)&g_u32,(long)&g_u32,0,0,0)!=0) ex(10);
+    if(sc6(150,(long)&g_u32,(long)&g_u32,(long)&g_u32,0,0,0)!=0) ex(11);
+    if(sc6(148,1,(long)&g_u32,(long)&g_u32,0,0,0)!=-14) ex(12);
+    if(sc6(150,(long)&g_u32,1,(long)&g_u32,0,0,0)!=-14) ex(13);
+    if(sc6(148,(long)&g_u32,1,(long)&g_u32,0,0,0)!=-14) ex(14);
+    { long r=sc6(158,0,0,0,0,0,0); if(r<0) ex(15); }
+    if(sc6(158,17,1,0,0,0,0)!=-14) ex(16);
+    if(sc6(158,17,(long)g_buf,0,0,0,0)<0) ex(17);
+    if(sc6(17,1,512,0,0,0,0)!=-14) ex(18);       /* getcwd bad buf */
+    if(sc6(17,(long)g_buf,512,0,0,0,0)<=0) ex(19);
+    if(sc6(78,-100,(long)"/proc/self/cwd",1,16,0,0)!=-14) ex(20);
+    if(sc6(134,31,1,0,8,0,0)!=-14) ex(21);     /* SIGSYS bad act */
+    if(sc6(134,31,0,1,8,0,0)!=-14) ex(22);     /* SIGSYS bad oldact */
+    if(sc6(134,31,(long)g_sa,0,8,0,0)!=0) ex(23);
+    if(sc6(134,10,1,0,8,0,0)!=-14) ex(24);     /* SIGUSR1 bad act */
+    if(sc6(134,10,(long)g_sa,0,8,0,0)!=0) ex(25);
+    {
+        long sv[2];
+        struct mh m; struct iov1 iov; struct bsa ba, bu;
+        unsigned long i;
+        for(i=0;i<sizeof(m);i++) ((unsigned char*)&m)[i]=0;
+        iov.base=&g_ch; iov.len=1;
+        m.iov=&iov; m.iovlen=1;
+        if(sc6(199,1,2,0,(long)sv,0,0)!=0) ex(30);   /* socketpair */
+        if(sc6(211,sv[0],1,0,0,0,0)!=-14) ex(31);     /* sendmsg bad umsg */
+        m.name=(void*)1; m.nlen=110;
+        if(sc6(211,sv[0],(long)&m,0,0,0,0)!=-14) ex(32); /* bad msg_name */
+        m.name=0; m.nlen=0;
+        if(sc6(211,sv[0],(long)&m,0,0,0,0)!=1) ex(33);
+        if(sc6(212,sv[1],1,0,0,0,0)!=-14) ex(34);     /* recvmsg bad umsg */
+        if(sc6(207,sv[1],(long)g_buf,16,0,1,0)!=-14) ex(35); /* recvfrom bad len ptr */
+        {
+            long sfd=sc6(198,1,1,0,0,0,0); if(sfd<0) ex(40);
+            z(&ba,"/neg.sock");
+            sc6(35,-100,(long)"/neg.sock",0,0,0,0);   /* unlink stale bind */
+            if(sc6(200,sfd,1,110,0,0,0)!=-14) ex(41); /* bind bad addr */
+            { long br=sc6(200,sfd,(long)&ba,110,0,0,0); if(br!=0) ex(42-br); }
+            if(sc6(201,sfd,4,0,0,0,0)!=0) ex(43);     /* listen */
+            if(sc6(204,sfd,(long)g_buf,1,0,0,0)!=-14) ex(44);
+            g_u32=512;
+            if(sc6(204,sfd,1,(long)&g_u32,0,0,0)!=-14) ex(46);
+            g_u32=512;
+            if(sc6(204,sfd,(long)&bu,(long)&g_u32,0,0,0)!=0) ex(45);
+            {
+                long c1=sc6(198,1,1,0,0,0,0); if(c1<0) ex(47);
+                if(sc6(203,c1,(long)&ba,110,0,0,0)!=0) ex(48);
+                /* bad uaddrlen: EFAULT, connection consumed either way */
+                /* accept4(242): Termux's app seccomp returns ENOSYS for
+                 * raw accept(202), and libc always uses accept4. */
+                if(sc6(242,sfd,(long)g_buf,1,0,0,0)!=-14) ex(49);
+                {
+                    long c2=sc6(198,1,1,0,0,0,0); if(c2<0) ex(51);
+                    if(sc6(203,c2,(long)&ba,110,0,0,0)!=0) ex(52);
+                    g_u32=512;
+                    { long ar=sc6(242,sfd,(long)g_buf,(long)&g_u32,0,0,0);
+                      if(ar<0) ex(50-ar); if(ar<0) ex(50); }
+                }
+            }
+        }
+    }
+    ex(0);
+}
+EOF
+build_probe neg_badptr "$TD/neg_badptr.c"
+cp "$TD/neg_badptr" "$LOWER/neg_badptr"
+expect_rc "badptr native kernel" 0 \
+    "$FP" --clean-env -r "$LOWER" /neg_badptr
+expect_rc "badptr fake-id0 handlers" 0 \
+    "$FP" --clean-env -0 -r "$LOWER" /neg_badptr
+
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF
 $PRELUDE
@@ -1555,6 +1722,57 @@ rc=$?
 set -e 2>/dev/null || true
 [ "$rc" -eq 0 ] || fail "small-stack launch: rc=$rc"
 ok "launch under ulimit -s 1024"
+
+# Deep tree --diff recursion with heap path buffers: 90 levels must not
+# overflow a small stack, and a modified leaf must still be reported.
+DL="$TD/deepdiff"
+mkdir -p "$DL/lower" "$DL/upper"
+_d="$DL/lower"
+for _i in $(seq 1 90); do _d="$_d/d$_i"; done
+mkdir -p "$_d"
+printf 'old\n' > "$_d/leaf"
+_d="$DL/upper"
+for _i in $(seq 1 90); do _d="$_d/d$_i"; done
+mkdir -p "$_d"
+printf 'new!\n' > "$_d/leaf"
+cp "$TD/neg_tc" "$DL/lower/neg_tc"
+mkdir -p "$DL/lower/etc" "$DL/upper/etc"
+printf '3.19\n' > "$DL/lower/etc/alpine-release"
+set +e
+( ulimit -s 512; "$FP" --overlay="$DL/upper" --diff -r "$DL/lower" /neg_tc 0 ) \
+    >"$TD/deepdiff.out" 2>"$TD/deepdiff.err"
+rc=$?
+set -e 2>/dev/null || true
+[ "$rc" -eq 0 ] || fail "deep --diff under ulimit -s 512: rc=$rc $(tail -2 "$TD/deepdiff.err")"
+grep -q "M .*d90/leaf" "$TD/deepdiff.out" || fail "deep --diff did not report modified leaf"
+ok "deep --diff under ulimit -s 512"
+
+# Runtime-dir prune must stream a long environ: a live process whose
+# FP_CFG_FILE sits past the first 8 KiB keeps its .fp-rt-* tree; an
+# unreferenced old tree is removed.
+RBASE="$TD/rtbase"
+mkdir -p "$RBASE/.fp-rt-livex" "$RBASE/.fp-rt-deadx"
+touch -t 202001010000 "$RBASE/.fp-rt-livex" "$RBASE/.fp-rt-deadx"
+python3 - "$RBASE/.fp-rt-livex/cfg.bin" <<'PY' &
+import os, subprocess, sys
+env = {}
+for i in range(200):
+    env["FP_BIG_VAR_%03d" % i] = "x" * 60
+env["FP_CFG_FILE"] = sys.argv[1]
+p = subprocess.Popen(["sleep", "5"], env=env)
+print(p.pid, flush=True)
+import time; time.sleep(0.01)
+PY
+SLEEPER=$!
+sleep 0.6
+TMPDIR="$RBASE" "$FP" --clean-env -r "$TD/deepdiff/lower" /neg_tc 0 >/dev/null 2>&1
+rc=$?
+kill "$SLEEPER" 2>/dev/null || true
+wait "$SLEEPER" 2>/dev/null || true
+[ "$rc" -eq 0 ] || fail "prune test fastproot run failed rc=$rc"
+[ -d "$RBASE/.fp-rt-livex" ] || fail "prune removed a live runtime dir (FP_CFG_FILE past 8 KiB environ)"
+[ ! -d "$RBASE/.fp-rt-deadx" ] || fail "prune kept an unreferenced stale runtime dir"
+ok "runtime-dir prune streams long environ"
 
 mkdir -p "$TD/lonely"
 cp "$FP" "$TD/lonely/fastproot"

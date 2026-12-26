@@ -203,7 +203,8 @@ round() { # <round-number>
     finals=() tmps=() stats=()
     for p in "$CACHE"/*; do
         case ${p##*/} in
-            .fp-svc-stats|.fp-svc-stats-*) stats+=("$p") ;;
+            .fp-svc-stats) stats+=("$p"/*) ;;
+            .fp-svc-stats-*) stats+=("$p") ;;
             .fp-svc-*.tmp.*) tmps+=("${p##*/}") ;;
             .fp-svc-*) finals+=("$p") ;;
         esac

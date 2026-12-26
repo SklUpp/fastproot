@@ -608,11 +608,34 @@ if ! run_copy sync "$TD/copy-src" box:/work/tree >"$TD/sync-ok.out" 2>"$TD/sync-
     cat "$TD/sync-ok.err" >&2
     lifecycle_fail "sync into rootfs failed"
 fi
-[ "$(cat "$TD/copy-roots/box/work/tree/sub/b.txt")" = nested ] ||
+[ "$(cat "$TD/copy-src/sub/b.txt")" = nested ] ||
     lifecycle_fail "sync into rootfs produced wrong data"
+# dotfiles and hidden directories must survive a sync (nullglob alone
+# drops them; dotglob is required).
+mkdir -p "$TD/copy-src/.hidden-dir" || exit 2
+printf 'secret\n' > "$TD/copy-src/.hidden-file"
+printf 'nested-hidden\n' > "$TD/copy-src/.hidden-dir/.cfg"
+run_copy sync "$TD/copy-src" box:/work/tree >"$TD/sync-dot.out" 2>"$TD/sync-dot.err" ||
+    lifecycle_fail "sync with dotfiles failed"
+[ "$(cat "$TD/copy-roots/box/work/tree/.hidden-file" 2>/dev/null)" = secret ] ||
+    lifecycle_fail "sync dropped a top-level dotfile"
+[ "$(cat "$TD/copy-roots/box/work/tree/.hidden-dir/.cfg" 2>/dev/null)" = nested-hidden ] ||
+    lifecycle_fail "sync dropped a nested dotfile directory"
 if run_copy copy box:/../etc/passwd "$TD/copy-pwn" \
     >"$TD/copy-escape.out" 2>"$TD/copy-escape.err"; then
     lifecycle_fail "copy accepted an escaping container path"
+fi
+# An escape through a symlink whose parent directory does not exist
+# yet must also be refused (realpath -m resolves the full path).
+ln -s "$TD" "$TD/copy-roots/box/work/esc" ||
+    lifecycle_fail "cannot create escape symlink fixture"
+if run_copy copy box:/work/esc/pwn "$TD/copy-pwn2" \
+    >"$TD/copy-escape2.out" 2>"$TD/copy-escape2.err"; then
+    lifecycle_fail "copy accepted a symlink escape via a missing parent dir"
+fi
+if run_copy copy box:/work/esc/newdir/file "$TD/copy-pwn3" \
+    >"$TD/copy-escape3.out" 2>"$TD/copy-escape3.err"; then
+    lifecycle_fail "copy accepted a symlink escape creating new dirs"
 fi
 # Sync only rewrites changed content when --checksum is given.
 printf 'changed\n' > "$TD/copy-roots/box/work/tree/sub/b.txt"
@@ -625,6 +648,35 @@ if ! run_copy ps >"$TD/ps.out" 2>"$TD/ps.err"; then
 fi
 grep -q 'no active sessions' "$TD/ps.out" ||
     lifecycle_fail "ps output unexpected: $(cat "$TD/ps.out")"
+# ps must match the rootfs path as a whole argv word: a root named "de"
+# must not match a session whose root is ".../demo".
+mkdir -p "$TD/copy-roots/de" || exit 2
+mkdir -p "$TD/copy-roots/demo" || exit 2
+cat > "$TD/sleeper.c" <<'EOF'
+static volatile unsigned long sink;
+void _start(void) { for (;;) sink++; }
+EOF
+"$CC" -O0 -fno-builtin -nostdlib -static -fno-pie "$TD/sleeper.c" \
+    -o "$TD/copy-roots/demo/sleeper" || {
+    echo "fp_rootfs: failed to build sleeper fixture" >&2
+    exit 2
+}
+env FP="$FP" FP_ROOTFS_DIR="$TD/copy-roots" FP_TMP_DIR="$TD/fp-tmp" \
+    HOME="$TD/home" TMPDIR="$TD/tmp" \
+    "$FP" --clean-env -r "$TD/copy-roots/demo" /sleeper >/dev/null 2>&1 &
+FAKE_PID=$!
+DISOWN_OK=0
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+    run_copy ps >"$TD/ps2.out" 2>"$TD/ps2.err" || break
+    grep -q ' demo ' "$TD/ps2.out" && { DISOWN_OK=1; break; }
+    sleep 0.2
+done
+kill "$FAKE_PID" 2>/dev/null || :
+pkill -f "$TD/copy-roots/demo /sleeper" 2>/dev/null || :
+wait "$FAKE_PID" 2>/dev/null || :
+[ "$DISOWN_OK" = 1 ] || lifecycle_fail "ps did not list the demo session: $(cat "$TD/ps2.out" 2>/dev/null)"
+grep -q ' de ' "$TD/ps2.out" &&
+    lifecycle_fail "ps substring-matched root 'de' for demo session: $(cat "$TD/ps2.out")"
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS copy_sync_ps\n'
 

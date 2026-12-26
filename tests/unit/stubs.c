@@ -526,6 +526,10 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         m->used = 0;
         return 0;
     }
+    case FP_NR_mkdirat:
+        /* Directory existence is not modeled; the svc stats subdir
+         * creation is best-effort in production code. */
+        return 0;
     default:
         unexpected_n++;
         return -FP_ENOSYS;
