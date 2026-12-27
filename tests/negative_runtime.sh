@@ -1873,6 +1873,13 @@ static void segv_h(int sig, void *si, void *uc){
  sc6(64,2,(long)" sp=",4,0,0,0); puthex(2,u[54]);
  sc6(64,2,(long)" lr=",4,0,0,0); puthex(2,u[53]);
  sc6(64,2,(long)"\n",1,0,0,0);
+ { unsigned long pcv=u[55];
+   for(int i=-8;i<8;i++){ unsigned long a=(pcv&~3UL)+(unsigned long)(i*4);
+     unsigned long w=(a>=0x1000)? (unsigned long)(*(volatile unsigned int*)a):0;
+     puthex(2,w); sc6(64,2,(long)(i==7?"\n":" "),1,0,0,0); } }
+ { static char mb[4096];
+   long fd=sc6(56,-100,(long)"/proc/self/maps",0,0,0,0);
+   if(fd>=0){ long n=sc6(63,fd,(long)mb,4095,0,0,0); if(n>0){ mb[n]=0; sc6(64,2,(long)mb,n,0,0,0);} sc6(57,fd,0,0,0,0,0); } }
  sc6(94,99,0,0,0,0,0); for(;;){}
 }
 static unsigned char *stacks;
