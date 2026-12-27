@@ -17,6 +17,9 @@ FpConfig *g_cfg = &g_test_cfg;
 FpProcState g_state;
 uint64_t g_gate_addr = FP_GATE_ADDR;
 uint64_t g_page_size = 4096;
+/* Empty range: path_copy_user's pool fast path never triggers in unit
+ * tests, matching the pre-existing copy_from_guest behavior. */
+uintptr_t g_scratch_lo = 0, g_scratch_hi = 0;
 void fp_svc_entry(void) { }
 int fp_in_vfork_child(void) { return 0; }
 int fp_vdir_guest(int fd, char *out, size_t out_sz)

@@ -3821,6 +3821,66 @@ expect_rc "wave2 bind HOST:/guest:rw writable" 0 \
 [ "$(head -c 1 "$TD/bindrwfile")" = "R" ] || fail "wave2 bindrw: host file not written"
 ok "wave2 bind :rw suffix stripped + writable"
 
+# ---------------------------------------------------------------- wave-3 audit
+# clone3 plain shape (fork with exit_signal) translates to clone;
+# undersized clone_args stay EINVAL.
+cat > "$TD/neg_w3_clone3.c" <<EOF
+$PRELUDE
+static unsigned long ca[11];
+void _start(void){
+ ca[0] = 0;
+ ca[4] = 17; /* SIGCHLD exit signal */
+ long pid = sc6(435, (long)ca, 88, 0, 0, 0, 0);
+ if (pid == 0) { sc6(94, 42, 0, 0, 0, 0, 0); for (;;) {} }
+ if (pid < 0) ex(50 - pid);
+ int st = 0;
+ long w = sc6(260, pid, (long)&st, 0, 0, 0, 0);
+ if (w != pid) ex(3);
+ if (((st >> 8) & 0xff) != 42) ex(4);
+ ex(0);
+}
+EOF
+build_probe neg_w3_clone3 "$TD/neg_w3_clone3.c"
+cp "$TD/neg_w3_clone3" "$ROOT/neg_w3_clone3"
+expect_rc "wave3 clone3 fork translation" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_clone3
+
+# futex_waitv forwards natively when the host probe sees the feature
+# (EINVAL for a zero-length waiters array), else stays fail-closed
+# ENOSYS -- both clean answers, never a crash.
+cat > "$TD/neg_w3_futexw.c" <<EOF
+$PRELUDE
+void _start(void){
+ long r = sc6(449, 0, 0, 0, 0, 0, 0);
+ if (r != -22 && r != -38) ex(2);
+ ex(0);
+}
+EOF
+build_probe neg_w3_futexw "$TD/neg_w3_futexw.c"
+cp "$TD/neg_w3_futexw" "$ROOT/neg_w3_futexw"
+expect_rc "wave3 futex_waitv feature-gated forward" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_futexw
+
+# Virtual brk heap extends past the old 256 MiB cap (300 MiB commit).
+cat > "$TD/neg_w3_brk.c" <<EOF
+$PRELUDE
+void _start(void){
+ long cur = sc6(214, 0, 0, 0, 0, 0, 0);
+ if (cur <= 0) ex(2);
+ long want = cur + 300 * 1024 * 1024;
+ long got = sc6(214, want, 0, 0, 0, 0, 0);
+ if (got != want) ex(3);
+ *(volatile unsigned char *)(cur + 299 * 1024 * 1024) = 0x5a;
+ if (*(volatile unsigned char *)(cur + 299 * 1024 * 1024) != 0x5a) ex(4);
+ if (sc6(214, cur, 0, 0, 0, 0, 0) != cur) ex(5);
+ ex(0);
+}
+EOF
+build_probe neg_w3_brk "$TD/neg_w3_brk.c"
+cp "$TD/neg_w3_brk" "$ROOT/neg_w3_brk"
+expect_rc "wave3 brk beyond 256MiB" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_brk
+
 # ---------------------------------------------------------------- ELF negatives
 # ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do

@@ -1259,13 +1259,26 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
 static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
     if (!user_path || !dst || dst_sz == 0) return -1;
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
+    /* Loader-owned strings (composed paths in scratch fields) live inside
+     * the scratch pool: copy those directly instead of paying a
+     * process_vm_readv per chunk -- under an active guest seccomp filter
+     * that syscall is trapped and re-reads /proc/self/maps every time.
+     * Guest pointers cannot alias the pool without already being inside
+     * the loader's own address space (same-process guest model), and the
+     * bytes are identical either way. */
+    int internal = (uintptr_t)user_path >= g_scratch_lo &&
+                   (uintptr_t)user_path < g_scratch_hi;
     size_t total = 0;
     while (total < dst_sz) {
         size_t off = (size_t)((uintptr_t)user_path + total) & (pagesz - 1);
         size_t want = pagesz - off;
-        if (want > 128) want = 128;
         if (want > dst_sz - total) want = dst_sz - total;
-        if (copy_from_guest(dst + total, user_path + total, want) < 0)
+        if (internal) {
+            size_t remain = (size_t)(g_scratch_hi - (uintptr_t)(user_path + total));
+            if (want > remain) want = remain;
+            if (want == 0) return -2;
+            fp_memcpy(dst + total, user_path + total, want);
+        } else if (copy_from_guest(dst + total, user_path + total, want) < 0)
             return -1;
         for (size_t i = 0; i < want; i++)
             if (dst[total + i] == '\0') return (long)(total + i);

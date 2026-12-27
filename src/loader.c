@@ -1180,6 +1180,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
     }
     uintptr_t bias = is_pie ? ((uintptr_t)base_res - (uintptr_t)min_va) : 0;
 
+copy_path:;
     if (needs_copy) {
         /* A page shared by two segments cannot be mapped from two file
          * offsets.  Copy the exact bytes into the anonymous reservation,
@@ -1266,6 +1267,13 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
                                  (long)(file_page_end - seg_start),
                                  map_prot, FP_MAP_PRIVATE | FP_MAP_FIXED, fd, (long)seg_off);
                 if (mp < 0) {
+                    /* A PROT_EXEC file mapping denied by host policy
+                     * (noexec mount, W^X): retry the whole image through
+                     * the anonymous copy path on the same reservation. */
+                    if (mp == -FP_EACCES || mp == -FP_EPERM) {
+                        needs_copy = 1;
+                        goto copy_path;
+                    }
                     fp_sc2(FP_NR_munmap, base_res, (long)span);
                     fp_sc1(FP_NR_close, fd);
                     return (int)mp;
@@ -1284,6 +1292,10 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
                                  (long)(mem_end - file_page_end),
                                  prot, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED, -1, 0);
                 if (bp < 0) {
+                    if (bp == -FP_EACCES || bp == -FP_EPERM) {
+                        needs_copy = 1;
+                        goto copy_path;
+                    }
                     fp_sc2(FP_NR_munmap, base_res, (long)span);
                     fp_sc1(FP_NR_close, fd);
                     return (int)bp;

@@ -38,8 +38,9 @@ void fp_guest_seccomp_restore(int active) {
  * rt_sigaction() cannot tear or race the unlocked handler read. */
 static void *volatile g_guest_sigsys_fn = NULL;
 
-/* Virtualized brk heap (256 MiB anonymous region, committed/released on demand) */
-#define FP_BRK_MAX (256ULL * 1024ULL * 1024ULL)
+/* Virtualized brk heap (2 GiB anonymous reservation, committed/released
+ * on demand; the reservation itself costs only VA). */
+#define FP_BRK_MAX (2ULL * 1024ULL * 1024ULL * 1024ULL)
 static uintptr_t g_brk_base = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_committed = 0;
@@ -1903,14 +1904,51 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_rseq:
         return fp_have(FP_FEAT_RSEQ) ? fp_sc4(nr, a0, a1, a2, a3) : -FP_ENOSYS;
     case FP_NR_futex_waitv:
-        return -FP_ENOSYS;
+        /* Same-process guest: the waiters array pointer is directly
+         * usable by the kernel once the host probe says futex_waitv
+         * answers; forwarding is exact.  Without the feature it stays
+         * fail-closed ENOSYS. */
+        return fp_have(FP_FEAT_FUTEX_WAITV)
+                   ? fp_sc5(nr, a0, a1, a2, a3, a4)
+                   : -FP_ENOSYS;
     case FP_NR_set_robust_list:
         if (!fp_have(FP_FEAT_ROBUST_LIST)) return -FP_ENOSYS;
         return fp_sc2(nr, a0, a1);
     case FP_NR_get_robust_list:
         if (!fp_have(FP_FEAT_ROBUST_LIST)) return -FP_ENOSYS;
         return fp_sc3(nr, a0, a1, a2);
-    case FP_NR_clone3:
+    case FP_NR_clone3: {
+        /* Basic clone3 -> clone translation for the plain shapes glibc
+         * and Go actually use: no pidfd, no set_tid array, no cgroup.
+         * Anything richer stays fail-closed ENOSYS.  The translated
+         * arguments fall through into the clone case below, whose
+         * ucontext/thread-frame handling a native forward cannot do.
+         * clone_args layout (kernel UAPI): flags, pidfd, child_tid,
+         * parent_tid, exit_signal, stack, stack_size, tls, set_tid,
+         * set_tid_size, cgroup -- 64 bytes through tls (VER0 minimum). */
+        unsigned long ca[11] = {0};
+        long cpy = a1 < 88 ? a1 : 88;
+        if (cpy < 64) return -FP_EINVAL;
+        if (copy_from_guest(ca, (void *)a0, (size_t)cpy) < 0)
+            return -FP_EFAULT;
+        if (ca[1] || ca[8] || ca[9] || ca[10])
+            return -FP_ENOSYS; /* pidfd / set_tid / cgroup: unsupported */
+        {
+            unsigned long top = ca[5];
+            if (ca[5] && ca[6]) {
+                top = ca[5] + ca[6];
+                if (top < ca[5]) return -FP_EINVAL;
+            }
+            a0 = (long)(ca[0] | (ca[4] & 0xffUL));
+            a1 = (long)top;
+            a2 = (long)ca[3];
+            a3 = (long)ca[7];
+            a4 = (long)ca[2];
+            a5 = 0;
+        }
+        nr = FP_NR_clone; /* the clone case forwards nr to the gate entry */
+        goto clone_dispatch;
+    }
     /* Namespace/mount, handle and uring mediation is not implemented: fail
      * closed instead of forwarding them to the host.  fanotify_mark is also
      * fail-closed, but through the ENOSYS tier above. */
@@ -2326,6 +2364,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (fs) trap_scratch_put(fs, fprev, fowned);
         break;
     }
+clone_dispatch:;
     case FP_NR_clone: {
         long cflags = a0;
         uint64_t orig_child_stack = (uint64_t)a1;
@@ -2730,7 +2769,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         int fl = (int)how->flags;
         int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        if (resf & FP_RESOLVE_NO_XDEV) {
+        /* The lookup pass exists to pin overlay reads before any copy-up
+         * and to let EXDEV precede fake-proc synthesis.  Outside overlay
+         * and outside /proc the main walker enforces NO_XDEV itself via
+         * xflags, so a second full translation is skipped there. */
+        if ((resf & FP_RESOLVE_NO_XDEV) &&
+            (g_cfg->overlay_lower[0] || fp_strcmp(path, "/proc") == 0 ||
+             fp_strncmp(path, "/proc/", 6) == 0)) {
             /* Lookup-only EXDEV verdict pass: pin the overlay to read
              * mode so it cannot create or copy-up before the RO check
              * below has run, and run before fake_proc_open (a synthetic

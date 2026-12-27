@@ -857,7 +857,7 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
         for (;;) {
             if (g_snapshot_signal) { break; }
             ssize_t n = syscall(__NR_copy_file_range, in, &off_in, out, &off_out,
-                                (size_t)64 * 1024, 0);
+                                (size_t)16 * 1024 * 1024, 0);
             if (n > 0) continue;
             if (n == 0) { ok = 1; break; }
             if (errno == EINTR) continue;

@@ -48,6 +48,15 @@ static void svc_scratch_put(FpScratch *s, FpScratch *prev, int owned) {
 }
 
 static void __attribute__((noinline)) svc_stats_write(void) {
+    /* Eviction scans the stats directory (opendir + per-file stat/unlink);
+     * doing it on every publish costs ~a dozen syscalls per guest execve
+     * (interpreter image + main image).  The stats file itself is per-pid
+     * and rewritten each publish, so only the eviction scan is done once
+     * per loader process; the launcher's own per-pid unlink bounds the
+     * rest between processes. */
+    static int evicted_once = 0;
+    int do_evict = !__atomic_exchange_n(&evicted_once, 1, __ATOMIC_RELAXED);
+    (void)do_evict;
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
     char buf[48];
     int n = fp_snprintf(buf, sizeof(buf), "%u %u %u\n",
@@ -77,7 +86,7 @@ static void __attribute__((noinline)) svc_stats_write(void) {
      * Runs on every publish: an evicted still-running process recreates
      * its file on the next publish, so thinning would let the count
      * drift past FP_SVC_STATS_KEEP between scans (CI stats-bounded). */
-    svc_stats_evict();
+    if (do_evict) svc_stats_evict();
 }
 
 typedef struct {

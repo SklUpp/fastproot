@@ -97,23 +97,28 @@ FpScratch *fp_scratch_from_sp(void) {
     uintptr_t sp;
     __asm__ __volatile__("mov %0, sp" : "=r"(sp));
     size_t pad = sizeof(((FpScratch *)0)->stack_pad);
-    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
-        uintptr_t lo = (uintptr_t)scratch_slot(i);
-        /* Touch no slot memory: lazy-guarded slots may still be PROT_NONE
-         * for other threads, only the address arithmetic matters. */
-        if (sp > lo && sp <= lo + pad) {
-            /* The svc dispatcher owns this slot's stack, but its string/
-             * path fields are live only while data_busy is held.  A signal
-             * handler running on the same stack_pad (no SA_ONSTACK) must
-             * not reuse them: lose the CAS and let the caller acquire a
-             * fresh slot. */
-            uint32_t busy = 0;
-            if (__atomic_compare_exchange_n(&g_scratch_state[i].data_busy,
-                                            &busy, 1U, 0,
-                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                return scratch_slot(i);
-            return NULL;
-        }
+    /* O(1): slots are stride-spaced from g_scratch_pool in both layouts
+     * (guarded stride, or sizeof(FpScratch) in the unpacked fallback), and
+     * stack_pad < stride always, so one division names the only possible
+     * candidate slot.  Touch no slot memory: lazy-guarded slots may still
+     * be PROT_NONE for other threads, only arithmetic matters. */
+    uintptr_t base = (uintptr_t)g_scratch_pool;
+    if (sp <= base || !g_scratch_stride) return NULL;
+    size_t idx = (size_t)(sp - base) / g_scratch_stride;
+    if (idx >= FP_SCRATCH_SLOTS) return NULL;
+    uintptr_t lo = base + idx * g_scratch_stride;
+    if (sp > lo && sp <= lo + pad) {
+        /* The svc dispatcher owns this slot's stack, but its string/
+         * path fields are live only while data_busy is held.  A signal
+         * handler running on the same stack_pad (no SA_ONSTACK) must
+         * not reuse them: lose the CAS and let the caller acquire a
+         * fresh slot. */
+        uint32_t busy = 0;
+        if (__atomic_compare_exchange_n(&g_scratch_state[idx].data_busy,
+                                        &busy, 1U, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return scratch_slot((int)idx);
+        return NULL;
     }
     return NULL;
 }
