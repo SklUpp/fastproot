@@ -89,6 +89,7 @@ static long rd1(const char*p){
 build_probe() { # <name> <c-source-file>
     "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
         -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+        -mno-outline-atomics \
         -Wl,-e,_start "$2" -o "$TD/$1" ||
         fail "cannot build probe $1"
 }
