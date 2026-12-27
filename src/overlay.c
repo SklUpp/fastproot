@@ -68,9 +68,12 @@ static volatile int *ov_mode_slot(void) {
                                  __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                                  __ATOMIC_RELAXED);
                 uint64_t want = key;
+                /* Fetch tid before publishing key: after the CAS a concurrent
+                 * kill-scan must never see this slot with a stale dead tid. */
+                uint64_t my_tid = (uint64_t)fp_sc0(FP_NR_gettid);
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                    return ov_claim_slot(idx, (uint64_t)fp_sc0(FP_NR_gettid));
+                    return ov_claim_slot(idx, my_tid);
                 continue;
             }
             /* Hot path stays syscall-free: just remember the LRU entry in
@@ -87,11 +90,16 @@ static volatile int *ov_mode_slot(void) {
         uint64_t vkey = lru_key;
         if (!vkey)
             return &g_ov_mode_fallback;
+        uint64_t seq_now = __atomic_load_n(&g_ov_seq, __ATOMIC_RELAXED);
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
             size_t idx = (size_t)((lru_idx + i) & (FP_OV_THREAD_SLOTS - 1));
             uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
             uint64_t tid = __atomic_load_n(&g_ov_threads[idx].tid, __ATOMIC_RELAXED);
-            if (cur && tid && fp_sc2(FP_NR_kill, (long)tid, 0) == -FP_ESRCH) {
+            uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
+            /* Freshly stamped slots may be mid-claim between the key CAS and
+             * the owner-tid store: never treat their old tid as dead. */
+            if (cur && tid && (seq_now - st) >= FP_OV_THREAD_SLOTS &&
+                fp_sc2(FP_NR_kill, (long)tid, 0) == -FP_ESRCH) {
                 victim = idx;
                 vkey = cur;
                 break;
@@ -103,9 +111,11 @@ static volatile int *ov_mode_slot(void) {
         __atomic_store_n(&g_ov_threads[victim].stamp,
                          __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                          __ATOMIC_RELAXED);
+        /* Fetch tid before the CAS (never between CAS and ov_claim_slot). */
+        uint64_t my_tid = (uint64_t)fp_sc0(FP_NR_gettid);
         if (__atomic_compare_exchange_n(&g_ov_threads[victim].key, &cur, want, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            return ov_claim_slot(victim, (uint64_t)fp_sc0(FP_NR_gettid));
+            return ov_claim_slot(victim, my_tid);
     }
     return &g_ov_mode_fallback;
 }
@@ -726,107 +736,164 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
     return err;
 }
 
+/* Directory-chain materialization shared by copy-up and upper-parent
+ * creation.  Walk path[0..total) (a full upper path with rootfs prefix of
+ * length base) component by component: create missing directories 0700 and
+ * temporarily widen existing directories that lack 0700 (0555/0500/0000/0111)
+ * so deeper components and the final object can be created.  Every change is
+ * recorded in rec[] (root -> deep).  The caller MUST call ov_chain_restore()
+ * unconditionally afterwards, even on error: it restores the saved modes and
+ * lower-derived modes deepest-first while ancestors are still widened. */
+#define OV_CHAIN_MAX 64
+#define OV_CHAIN_CREATED 0x80000000U
+struct ov_chain_rec {
+    uint32_t pos;
+    uint32_t mode;
+};
+
+static int ov_chain_make(char *path, size_t total, size_t base,
+                         struct ov_chain_rec *rec, int *nrec) {
+    *nrec = 0;
+    for (size_t i = base + 1; i <= total; i++) {
+        if (i < total && path[i] != '/') continue;
+        char save = path[i];
+        path[i] = '\0';
+        struct fp_stat st;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)path,
+                         (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+        if (sr == 0) {
+            if ((st.st_mode & 0170000U) != 0040000U) {
+                path[i] = save;
+                return -FP_ENOTDIR;
+            }
+        } else if (sr == -FP_ENOENT) {
+            long mr = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)path, 0700);
+            if (mr == 0) {
+                if (*nrec >= OV_CHAIN_MAX) {
+                    path[i] = save;
+                    return -FP_ENAMETOOLONG;
+                }
+                rec[(*nrec)++] = (struct ov_chain_rec){
+                    (uint32_t)i, OV_CHAIN_CREATED };
+                path[i] = save;
+                continue;
+            }
+            if (mr != -FP_EEXIST) {
+                path[i] = save;
+                return (int)mr;
+            }
+            sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)path,
+                        (long)&st, FP_AT_SYMLINK_NOFOLLOW);
+            if (sr != 0 || (st.st_mode & 0170000U) != 0040000U) {
+                path[i] = save;
+                return sr == 0 ? -FP_ENOTDIR : (int)sr;
+            }
+        } else {
+            path[i] = save;
+            return (int)sr;
+        }
+        uint32_t mode = st.st_mode & 07777;
+        if ((mode & 0700) != 0700) {
+            if (*nrec >= OV_CHAIN_MAX) {
+                path[i] = save;
+                return -FP_ENAMETOOLONG;
+            }
+            long cr = fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)path,
+                             (long)(mode | 0700), 0);
+            if (cr != 0) {
+                path[i] = save;
+                return (int)cr;
+            }
+            rec[(*nrec)++] = (struct ov_chain_rec){ (uint32_t)i, mode };
+        }
+        path[i] = save;
+    }
+    return 0;
+}
+
+static void ov_chain_restore(char *path, const struct ov_chain_rec *rec,
+                             int nrec, size_t base, char *lowbuf) {
+    for (int k = nrec - 1; k >= 0; k--) {
+        size_t i = rec[k].pos;
+        char save = path[i];
+        path[i] = '\0';
+        uint32_t m = rec[k].mode;
+        if (m & OV_CHAIN_CREATED) {
+            m &= ~OV_CHAIN_CREATED;
+            int have = 0;
+            if (g_cfg->overlay_lower[0] && i > base && path[base] == '/') {
+                int ln = fp_snprintf(lowbuf, FP_PATH_MAX, "%s%s",
+                                     g_cfg->overlay_lower, path + base);
+                struct fp_stat lst;
+                if (ln > 0 && ln < FP_PATH_MAX &&
+                    fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)lowbuf,
+                           (long)&lst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                    (lst.st_mode & 0170000U) == 0040000U) {
+                    m = lst.st_mode & 07777;
+                    have = 1;
+                }
+            }
+            if (have)
+                (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)path,
+                             (long)m, 0);
+        } else {
+            (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)path,
+                         (long)(m & 07777), 0);
+        }
+        path[i] = save;
+    }
+}
+
 static int ov_copy_up(const char *lower, const char *upper,
                       const struct fp_stat *st, FpScratch *s) {
-    /* create upper parent directories */
     char *up = s->ov_tmp1;
     size_t ul = fp_strlen(upper);
     if (ul + 1 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
     const char *slash = fp_strrchr(upper, '/');
     size_t plen = slash ? (size_t)(slash - upper) : 0;
-    size_t cpos[8];
-    int nc = 0;
-    int parent_widen = 0;
-    uint32_t parent_orig_mode = 0;
     size_t base = fp_strlen(g_cfg->rootfs);
+    struct ov_chain_rec rec[OV_CHAIN_MAX];
+    int nrec = 0;
+    int rc = 0;
     if (plen > 0) {
+        if (plen >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
         fp_memcpy(up, upper, plen);
         up[plen] = '\0';
-        if (plen > base && fp_strcmp(up, g_cfg->rootfs) != 0) {
-            /* mkdir -p only under the upper root.  New ancestors are
-             * created 0700 so the copy-up can populate them even when
-             * the lower dir is 0555/0500; lower modes are restored
-             * after the object is in place. */
-            for (size_t i = base + 1; i <= plen; i++) {
-                if (up[i] == '/' || up[i] == '\0') {
-                    char save = up[i];
-                    up[i] = '\0';
-                    if (fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)up, 0700) == 0 &&
-                        nc < 8)
-                        cpos[nc++] = i;
-                    up[i] = save;
-                }
+        if (plen > base && fp_strcmp(up, g_cfg->rootfs) != 0)
+            rc = ov_chain_make(up, plen, base, rec, &nrec);
+    }
+    if (rc == 0) {
+        if ((st->st_mode & 0170000U) == 0040000U) {
+            long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)upper, 0700);
+            if (r == 0) {
+                /* Exact lower mode (overlayfs parity): OR-ing in 0700 made
+                 * a 0555 lower dir permanently 0755 in upper and added a
+                 * spurious M line to --diff. */
+                (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
+                             (long)(st->st_mode & 07777), 0);
+                rc = 0;
+            }
+            /* EEXIST: a pre-existing upper dir keeps its own mode. */
+            else rc = r == -FP_EEXIST ? 0 : (int)r;
+        } else if ((st->st_mode & 0170000U) == 0100000U) {
+            rc = ov_copy_up_file(lower, upper, st, s);
+        } else if ((st->st_mode & 0170000U) == 0120000U) {
+            char *tgt = s->ov_tmp2;
+            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)lower,
+                            (long)tgt, FP_PATH_MAX - 1);
+            if (n <= 0) rc = -FP_EIO;
+            else {
+                tgt[n] = '\0';
+                long r = fp_sc3(FP_NR_symlinkat, (long)tgt, FP_AT_FDCWD, (long)upper);
+                rc = r == 0 || r == -FP_EEXIST ? 0 : (int)r;
             }
         }
-        /* An upper parent created earlier from a 0555/0500 lower dir keeps
-         * that restrictive mode; creating the child would fail with EACCES
-         * unless we add owner-write for this copy and restore it in the
-         * epilogue (success or failure). */
-        struct fp_stat pst;
-        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&pst, 0) == 0 &&
-            (pst.st_mode & 0170000U) == 0040000U) {
-            parent_orig_mode = pst.st_mode & 07777;
-            if (!(parent_orig_mode & 0200) &&
-                fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)up,
-                       (long)(parent_orig_mode | 0200), 0) == 0)
-                parent_widen = 1;
-        }
     }
-    int rc;
-    if ((st->st_mode & 0170000U) == 0040000U) {
-        long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)upper, 0700);
-        if (r == 0) {
-            /* Exact lower mode (overlayfs parity): OR-ing in 0700 made
-             * a 0555 lower dir permanently 0755 in upper and added a
-             * spurious M line to --diff. */
-            (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
-                         (long)(st->st_mode & 07777), 0);
-            rc = 0;
-        }
-        /* EEXIST: a pre-existing upper dir keeps its own mode. */
-        else rc = r == -FP_EEXIST ? 0 : (int)r;
-    } else if ((st->st_mode & 0170000U) == 0100000U) {
-        rc = ov_copy_up_file(lower, upper, st, s);
-    } else if ((st->st_mode & 0170000U) == 0120000U) {
-        char *tgt = s->ov_tmp2;
-        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)lower,
-                        (long)tgt, FP_PATH_MAX - 1);
-        if (n <= 0) rc = -FP_EIO;
-        else {
-            tgt[n] = '\0';
-            long r = fp_sc3(FP_NR_symlinkat, (long)tgt, FP_AT_FDCWD, (long)upper);
-            rc = r == 0 || r == -FP_EEXIST ? 0 : (int)r;
-        }
-    } else {
-        rc = 0;
-    }
-    if (rc == 0 && nc > 0 && g_cfg->overlay_lower[0]) {
-        /* Restore the exact lower mode on ancestors this call created,
-         * deepest first so a restrictive parent never blocks the chmod
-         * of its children; up[base..i] maps to overlay_lower + suffix. */
-        for (int k = nc - 1; k >= 0; k--) {
-            size_t i = cpos[k];
-            char save = up[i];
-            up[i] = '\0';
-            char *lp = s->ov_tmp2;
-            int ln = fp_snprintf(lp, FP_PATH_MAX, "%s%s",
-                                 g_cfg->overlay_lower, up + base);
-            struct fp_stat lst;
-            if (ln > 0 && ln < FP_PATH_MAX &&
-                fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)lp,
-                       (long)&lst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                (lst.st_mode & 0170000U) == 0040000U)
-                (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)up,
-                             (long)(lst.st_mode & 07777), 0);
-            up[i] = save;
-        }
-    }
-    if (parent_widen) {
-        /* Restore regardless of rc: a 0555/0500 lower parent must never
-         * stay owner-writable in upper after a failed copy-up either. */
-        (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)up,
-                     (long)parent_orig_mode, 0);
-    }
+    /* Unconditional epilogue: restore widened/created ancestors whether the
+     * copy-up succeeded or failed (a 0555/0500 lower parent must never stay
+     * owner-writable or created ancestors stay 0700). */
+    if (nrec > 0)
+        ov_chain_restore(up, rec, nrec, base, s->ov_data);
     return rc;
 }
 
@@ -1252,14 +1319,14 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
             char *tmp = s->ov_tmp2;
             fp_memcpy(tmp, up, total);
             tmp[total] = '\0';
-            for (size_t i = base + 1; i <= total && r == 0; i++) {
-                if (tmp[i] != '/' && tmp[i] != '\0') continue;
-                char save = tmp[i];
-                tmp[i] = '\0';
-                mr = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)tmp, 0700);
-                tmp[i] = save;
-                if (mr < 0 && mr != -FP_EEXIST) r = (int)mr;
-            }
+            struct ov_chain_rec rec[OV_CHAIN_MAX];
+            int nrec = 0;
+            r = ov_chain_make(tmp, total, base, rec, &nrec);
+            /* Restore widened existing parents and lower-derived modes of
+             * freshly created ancestors regardless of r (deepest first).
+             * upar (ov_tmp1) is free after the checks above. */
+            if (nrec > 0)
+                ov_chain_restore(tmp, rec, nrec, base, upar);
         }
     }
     ov_guard_release(&g, s);
