@@ -1861,6 +1861,20 @@ expect_rc "ftruncate rdonly lower + high-fd getdents filter" 0 \
 cat > "$TD/neg_r11_thr160.c" <<EOF
 $PRELUDE
 #define NTHR 160
+static void segv_restorer(void) __attribute__((naked));
+static void segv_restorer(void){ __asm__ volatile("mov x8,#139\n\tsvc #0"); }
+static void puthex(long fd, unsigned long v){ char b[18]; b[0]='0'; b[1]='x'; for(int i=0;i<16;i++){ int d=(v>>(60-4*i))&15; b[2+i]=(char)(d<10?'0'+d:'a'+d-10);} sc6(64,fd,(long)b,18,0,0,0); }
+static void segv_h(int sig, void *si, void *uc){
+ (void)sig;
+ unsigned long *s=(unsigned long*)si; unsigned long *u=(unsigned long*)uc;
+ sc6(64,2,(long)"SEGV code=",10,0,0,0); puthex(2,s[1]);
+ sc6(64,2,(long)" addr=",6,0,0,0); puthex(2,s[2]);
+ sc6(64,2,(long)" pc=",4,0,0,0); puthex(2,u[55]);
+ sc6(64,2,(long)" sp=",4,0,0,0); puthex(2,u[54]);
+ sc6(64,2,(long)" lr=",4,0,0,0); puthex(2,u[53]);
+ sc6(64,2,(long)"\n",1,0,0,0);
+ sc6(94,99,0,0,0,0,0); for(;;){}
+}
 static unsigned char *stacks;
 static unsigned long tlsbuf[NTHR][8] __attribute__((aligned(16)));
 static volatile long done_count;
@@ -1916,6 +1930,9 @@ static long clone_thread(long tid){
  return x0;
 }
 void _start(void){
+ { struct { void *h; unsigned long fl; void *rs; unsigned long mk; } act =
+     { (void*)segv_h, 0x4UL|0x04000000UL|0x08000000UL, (void*)segv_restorer, 0 };
+   sc6(134,11,(long)&act,0,8,0,0); }
  long p=sc6(222,0,NTHR*65536,3,0x22,-1,0);
  if(p<=0) ex(90);
  stacks=(unsigned char*)p;
