@@ -65,12 +65,17 @@ where it exists; `--` options are accepted only as documented.
 - **Read-only binds.** `-b SRC:GUEST:ro` enforces path mutations and metadata
   changes fail-closed: `fchmod`, `fchownat(AT_EMPTY_PATH)` and `utimensat(fd)`
   return `EROFS` for an inode opened through (or reachable through) any
-  read-only bind, even via a writable alias. The per-process set holds 1024
-  entries; overflow denies all fd metadata changes until exec. Inode-number
-  reuse can reject an unrelated file until the next exec. A shared append-only
-  registry (`$TMP_DIR/.fp-ro-<hash>`, bounded at 64 KiB) covers same-config
-  processes and `SCM_RIGHTS`; overflow publishes a fail-closed sentinel.
-  Without a writable shared `tmp_dir`, cross-process rename boundaries remain.
+  read-only bind, even via a writable alias. The per-process table holds up to
+  1024 distinct inodes (duplicate opens do not consume slots); further inodes
+  are still tracked by the shared registry. Inode-number reuse can reject an
+  unrelated file until the next exec. A shared append-only registry
+  (`$TMP_DIR/.fp-ro-<hash>`) covers same-config processes and `SCM_RIGHTS`; it
+  is capped at 65536 16-byte `{dev,ino}` records (1 MiB), and overflow publishes
+  an all-ones fail-closed sentinel. When the shared mirror is unavailable or
+  its lock cannot be taken, fd metadata checks fail closed; if the shared file
+  cannot be opened/read, only locally observed inodes are tracked and
+  cross-process checks fall back to path detranslation. Without a writable
+  shared `tmp_dir`, cross-process rename boundaries remain.
 - **`openat2` scope.** `RESOLVE_BENEATH`, `IN_ROOT`, `NO_MAGICLINKS`,
   `NO_SYMLINKS`, `NO_XDEV` and `CACHED` are translated and validated before
   fallback. `NO_SYMLINKS` rejects symlinks component-by-component with `ELOOP`

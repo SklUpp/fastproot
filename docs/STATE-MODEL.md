@@ -381,17 +381,31 @@ this table before merge.
   - Thread altstack pool: `g_thr_alts[256]` maps one 128 KiB altstack per
     concurrent shared-VM child and records `(tgid, tid)` returned/derived at
     clone commit (state 0 free, -1 claim, >0 owner). A later claim reuses a
-    slot whose owner answers `tgkill(tgid, tid, 0) != 0` (tgid is
-    `g_proc_pid` for CLONE_THREAD and the child's own pid for raw CLONE_VM);
-    mmap happens only when no free or dead slot exists. Fork children reset
-    the pool (tids are meaningless in the child). Without pooling, every
-    pthread_create leaked 128 KiB of VA/RSS.
+    slot only when `tgkill(tgid, tid, 0)` answers `-ESRCH` or `-EPERM` for a
+    foreign group; `-ENOSYS`/own-group `-EPERM` are treated as alive. `tgid` is
+    `getpid()` for CLONE_THREAD and the child's own pid for raw CLONE_VM; mmap
+    happens only when no free or dead slot exists. Abort/fork clear `tgid`
+    before releasing `tid`. Without pooling, every pthread_create leaked 128 KiB
+    of VA/RSS.
   - Cross-tier scratch isolation: see `data_busy` under **Scratch pool**; a
     nested Tier A/B dispatch from a signal handler on a Tier B `stack_pad`
     must acquire a fresh slot with saved/restored binding instead of reusing
     the interrupted dispatcher's `host1/guest1/scratch` buffers.
-  - Overlay thread slots: liveness (`tgkill(tgid, tid, 0) != 0`) is probed
-    only after every slot is occupied; the hot path never issues a syscall.
+  - Overlay thread slots (`512` entries): a slot is claimed/reclaimed by one
+    CAS on its `owner` word (`(tgid << 32) | tid`, bit 62 = unique key token
+    when getpid/gettid is unavailable, bit 63 = initializing). The CAS
+    publishes the claimant identity (with INIT) before any field/key update;
+    `key` is stored with release after the fields and INIT is cleared last, so
+    a live slot is never selected by idle/LRU eviction and a thread dying at
+    any point leaves a liveness-checkable owner. Liveness (`tgkill(tgid, tid,
+    0)` = `-ESRCH`, or `-EPERM` for a foreign group; other errors/unknown
+    tokens stay alive) is probed only after all slots are occupied; a self
+    `tgkill(my_tgid, my_tid, 0)` must succeed first (guards against guest
+    seccomp spoofing `ESRCH`), and only dead owners are reclaimed. Live owners
+    are never evicted (if all 512 slots are live, the thread uses the shared
+    fallback mode). A nested same-thread call
+    sees `own & ~INIT == my_owner` without a published key and uses fallback.
+    The hot path issues no syscall and probes only published keys.
   - fd mutations under overlay (`fchmod*`, `fchown*`, `utimensat`, xattr) pass
     `allow_path` to `fd_overlay_upper_path`: O_PATH-only callers keep native
     EBADF, `fchmodat2` on an O_PATH symlink is `-EOPNOTSUPP`, and `futimens`
@@ -456,6 +470,25 @@ this table before merge.
 - `renameat`/`renameat2` validate the old path pointer (`a1`) before the
   newdirfd/newpath checks, matching Linux getname ordering (`EFAULT` not
   `ENOTDIR` for `renameat(AT_FDCWD, NULL, -1, "b")`).
+
+### Review-14 invariants
+
+- `fp_relocate_extra_context()` walks `sigcontext.__reserved[]` strictly as a
+  chain of `_aarch64_ctx { magic, size }` records (16-byte aligned, bounded
+  sizes, terminator stop) and reads `extra_context { head, datap, size }` at
+  offsets 8/16. Vector-register contents are never scanned as record headers.
+- `dispatch_syscall()` saves `bound_scratch`, clears it for the nested call,
+  and restores it on return. The vfork snapshot slot is acquired with
+  `fp_scratch_acquire_save()`, detached immediately (`bind(NULL)`), and released
+  with `fp_scratch_release_restore()`; a vfork child never sees `vs` as bound.
+- `fp_overlay_map_guest("/")` maps `/` to the upper rootfs for every mode, so
+  reads, `O_CREAT` opens, metadata mutations, and getdents share one inode; the
+  launcher seeds a freshly created upper root's mode/atime/mtime from the lower
+  root. FIFO nodes are copied up with `mknodat`, and `ov_diff_tree` lists child
+  entries as `A`/`D` when an object changes type between file and directory.
+  Overlay slot claims/reclaims CAS the packed owner identity (with INIT) before
+  writing fields, publish `key` last, and clear INIT last; live owners are never
+  evicted and no age-only odd-lock reclaim exists.
 - No `FP_STRICT` runtime assertions are implemented; behavioral suites are
   listed in [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).
 
