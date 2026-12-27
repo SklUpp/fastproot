@@ -1861,27 +1861,6 @@ expect_rc "ftruncate rdonly lower + high-fd getdents filter" 0 \
 cat > "$TD/neg_r11_thr160.c" <<EOF
 $PRELUDE
 #define NTHR 160
-static void segv_restorer(void) __attribute__((naked));
-static void segv_restorer(void){ __asm__ volatile("mov x8,#139\n\tsvc #0"); }
-static void puthex(long fd, unsigned long v){ char b[18]; b[0]='0'; b[1]='x'; for(int i=0;i<16;i++){ int d=(v>>(60-4*i))&15; b[2+i]=(char)(d<10?'0'+d:'a'+d-10);} sc6(64,fd,(long)b,18,0,0,0); }
-static void segv_h(int sig, void *si, void *uc){
- (void)sig;
- unsigned long *s=(unsigned long*)si; unsigned long *u=(unsigned long*)uc;
- sc6(64,2,(long)"SEGV code=",10,0,0,0); puthex(2,s[1]);
- sc6(64,2,(long)" addr=",6,0,0,0); puthex(2,s[2]);
- sc6(64,2,(long)" pc=",4,0,0,0); puthex(2,u[55]);
- sc6(64,2,(long)" sp=",4,0,0,0); puthex(2,u[54]);
- sc6(64,2,(long)" lr=",4,0,0,0); puthex(2,u[53]);
- sc6(64,2,(long)"\n",1,0,0,0);
- { unsigned long pcv=u[55];
-   for(int i=-8;i<8;i++){ unsigned long a=(pcv&~3UL)+(unsigned long)(i*4);
-     unsigned long w=(a>=0x1000)? (unsigned long)(*(volatile unsigned int*)a):0;
-     puthex(2,w); sc6(64,2,(long)(i==7?"\n":" "),1,0,0,0); } }
- { static char mb[4096];
-   long fd=sc6(56,-100,(long)"/proc/self/maps",0,0,0,0);
-   if(fd>=0){ long n=sc6(63,fd,(long)mb,4095,0,0,0); if(n>0){ mb[n]=0; sc6(64,2,(long)mb,n,0,0,0);} sc6(57,fd,0,0,0,0,0); } }
- sc6(94,99,0,0,0,0,0); for(;;){}
-}
 static unsigned char *stacks;
 static unsigned long tlsbuf[NTHR][8] __attribute__((aligned(16)));
 static volatile long done_count;
@@ -1893,7 +1872,8 @@ static void done_inc(void){
    : "=&r"(old),"=&r"(news),"=&r"(status) : "r"(&done_count) : "memory");
  (void)old; (void)news; (void)status;
 }
-static void thread_main(long tid){
+void thread_main(long tid) __attribute__((noinline,noreturn,used));
+void thread_main(long tid){
  { struct { void *sp; int flags; unsigned long size; } ss;
    ss.sp=0; ss.flags=0; ss.size=0;
    long sr=sc6(132,0,(long)&ss,0,0,0,0);
@@ -1929,17 +1909,14 @@ static long clone_thread(long tid){
  register long x0 __asm__("x0")=0x90f00;
  register long x1 __asm__("x1")=(long)(stk + 65536);
  register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)&tlsbuf[tid], x4 __asm__("x4")=0;
- __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
- if(x0==0){
-  long t; __asm__ volatile("ldr %0,[sp,#-8]":"=r"(t));
-  thread_main(t); for(;;){}
- }
+ /* The child resumes here with SP at the top of its new stack (the parent
+  * compiler frame does not exist there): enter thread_main through a tail
+  * branch so its own prologue moves SP down before any local slot is used. */
+ __asm__ volatile("svc #0\n\tcbnz x0, 1f\n\tldr x0, [sp, #-8]\n\tb thread_main\n\t1:\n\t"
+   : "+r"(x0) : "r"(r8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
  return x0;
 }
 void _start(void){
- { struct { void *h; unsigned long fl; void *rs; unsigned long mk; } act =
-     { (void*)segv_h, 0x4UL|0x04000000UL|0x08000000UL, (void*)segv_restorer, 0 };
-   sc6(134,11,(long)&act,0,8,0,0); }
  long p=sc6(222,0,NTHR*65536,3,0x22,-1,0);
  if(p<=0) ex(90);
  stacks=(unsigned char*)p;
