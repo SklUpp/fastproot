@@ -2590,7 +2590,19 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        (void)chdir(host_cwd);
+        if (chdir(host_cwd) != 0 && cfg.overlay_lower[0]) {
+            /* With --overlay=DIR the -w /cwd directory may exist only in
+             * the lower tree (not yet copied up into upper).  Fall back to
+             * the lower-mapped path so the loader's host cwd matches the
+             * guest cwd instead of silently staying on the launch dir. */
+            char ovcwd[PATH_MAX];
+            int n = (strcmp(init_cwd, "/") == 0)
+                        ? snprintf(ovcwd, sizeof(ovcwd), "%s", cfg.overlay_lower)
+                        : snprintf(ovcwd, sizeof(ovcwd), "%s%s",
+                                   cfg.overlay_lower, init_cwd);
+            if (n > 0 && (size_t)n < sizeof(ovcwd))
+                (void)chdir(ovcwd);
+        }
 
         const char *default_cmd = "/bin/sh";
         if (cmd_idx >= argc && strcmp(cfg.rootfs, "/") == 0) {
