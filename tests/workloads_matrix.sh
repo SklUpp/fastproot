@@ -464,23 +464,24 @@ print("ok")' ; flag=-c ;;
     # 6. Snapshot modes on a minimal root: shell-only diff plus optional build.
     local M="$W/minroot" MN_BINDS=()
     make_minroot "$R" "$M"
-    local before_e after_e
-    before_e=$(find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' 2>/dev/null | wc -l)
+    local before_list="$TD/.rt-before" after_list="$TD/.rt-after" new_e
+    find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' -printf '%f\n' 2>/dev/null | sort > "$before_list"
     out=$("$FP" --clean-env --ephemeral --diff -0 -L -k "$FP_KREL" -r "$M" \
           "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
           set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; cd /work/proj
           echo changed >> a.txt; mkdir -p d; echo x > d/x; rm -f b.txt' 2>&1)
     rc=$?
-    after_e=$(find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' 2>/dev/null | wc -l)
+    find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' -printf '%f\n' 2>/dev/null | sort > "$after_list"
+    new_e=$(comm -13 "$before_list" "$after_list" | wc -l)
     if [ "$rc" -eq 0 ] &&
        printf '%s\n' "$out" | grep -qxF 'M work/proj/a.txt' &&
        printf '%s\n' "$out" | grep -qxF 'A work/proj/d' &&
        printf '%s\n' "$out" | grep -qxF 'A work/proj/d/x' &&
        printf '%s\n' "$out" | grep -qxF 'D work/proj/b.txt' &&
-       [ "$before_e" -eq "$after_e" ]; then
+       [ "$new_e" -eq 0 ]; then
         rw_pass "$tag:ephemeral-diff-shell"
     else
-        rw_fail "$tag:ephemeral-diff-shell" "rc=$rc before=$before_e after=$after_e $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        rw_fail "$tag:ephemeral-diff-shell" "rc=$rc new_rt=$new_e $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
     fi
     rw_check "$tag:ephemeral-lower-untouched" \
         test "$(cat "$M/work/proj/a.txt")" = a -a -f "$M/work/proj/b.txt"
