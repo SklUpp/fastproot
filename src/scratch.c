@@ -51,6 +51,7 @@ void runtime_altstack_install(void *sp, size_t size) {
 static struct {
     uint32_t in_use;
     uint32_t mapped;
+    uint32_t data_busy; /* slot data borrowed by dispatch_syscall_inner */
 } g_scratch_state[FP_SCRATCH_SLOTS];
 static size_t g_scratch_slotbytes;
 static int g_scratch_guarded;
@@ -94,10 +95,29 @@ FpScratch *fp_scratch_from_sp(void) {
         uintptr_t lo = (uintptr_t)scratch_slot(i);
         /* Touch no slot memory: lazy-guarded slots may still be PROT_NONE
          * for other threads, only the address arithmetic matters. */
-        if (sp > lo && sp <= lo + pad)
-            return scratch_slot(i);
+        if (sp > lo && sp <= lo + pad) {
+            /* The svc dispatcher owns this slot's stack, but its string/
+             * path fields are live only while data_busy is held.  A signal
+             * handler running on the same stack_pad (no SA_ONSTACK) must
+             * not reuse them: lose the CAS and let the caller acquire a
+             * fresh slot. */
+            uint32_t busy = 0;
+            if (__atomic_compare_exchange_n(&g_scratch_state[i].data_busy,
+                                            &busy, 1U, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return scratch_slot(i);
+            return NULL;
+        }
     }
     return NULL;
+}
+
+void fp_scratch_unbusy(FpScratch *s) {
+    if (!s || !g_scratch_pool) return;
+    long idx = (long)(((char *)s - (char *)g_scratch_pool) /
+                      (long)g_scratch_stride);
+    if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+        __atomic_store_n(&g_scratch_state[idx].data_busy, 0U, __ATOMIC_RELEASE);
 }
 
 FpScratch *fp_scratch_acquire(void) {
@@ -138,9 +158,12 @@ void fp_scratch_release(FpScratch *s) {
             fp_overlay_bind_scratch(NULL);
         long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                           (long)g_scratch_stride);
-        if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+        if (idx >= 0 && idx < FP_SCRATCH_SLOTS) {
+            __atomic_store_n(&g_scratch_state[idx].data_busy, 0U,
+                             __ATOMIC_RELEASE);
             __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
                              __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -231,6 +254,8 @@ void tid_lock_release(volatile uint64_t *word) {
 
 void fp_scratch_reset_all(void) {
     if (!g_scratch_pool) return;
-    for (int i = 0; i < FP_SCRATCH_SLOTS; i++)
+    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
+        __atomic_store_n(&g_scratch_state[i].data_busy, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&g_scratch_state[i].in_use, 0U, __ATOMIC_RELEASE);
+    }
 }

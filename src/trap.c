@@ -281,6 +281,67 @@ static void vfork_restore(const FpScratch *vs) {
     fp_cwd_set(vs->guest1);
     fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
 }
+
+/* Per-thread altstacks for shared-VM clone children (CLONE_THREAD and raw
+ * CLONE_VM).  Each pool slot records the child tid returned by clone; a
+ * later allocation reuses the mapping once kill(tid, 0) answers -ESRCH, so
+ * a long-lived process creating threads sequentially (pthread_create, Go,
+ * Rust) does not leak 128 KiB of VA/RSS per thread.  States: 0 = free,
+ * -1 = claim in progress, >0 = owner tid. */
+#define FP_THR_ALT_SLOTS 256
+static struct {
+    unsigned char *asp;
+    volatile long tid;
+} g_thr_alts[FP_THR_ALT_SLOTS];
+
+static unsigned char *thr_altstack_claim(int *slot_out) {
+    *slot_out = -1;
+    for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
+        long t = __atomic_load_n(&g_thr_alts[i].tid, __ATOMIC_RELAXED);
+        if (t == 0) {
+            if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                continue;
+        } else if (t > 0) {
+            if (fp_sc2(FP_NR_kill, t, 0) != -FP_ESRCH) continue;
+            if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                continue;
+        } else {
+            continue; /* claim in progress */
+        }
+        unsigned char *a = g_thr_alts[i].asp;
+        if (!a) {
+            long m = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
+                            FP_PROT_READ | FP_PROT_WRITE,
+                            FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+            if (m <= 0) {
+                __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
+                return NULL;
+            }
+            a = (unsigned char *)m;
+            g_thr_alts[i].asp = a;
+        }
+        *slot_out = i;
+        return a;
+    }
+    return NULL;
+}
+
+static void thr_altstack_commit(int slot, long child_tid) {
+    if (slot >= 0 && slot < FP_THR_ALT_SLOTS)
+        __atomic_store_n(&g_thr_alts[slot].tid, child_tid, __ATOMIC_RELEASE);
+}
+
+static void thr_altstack_abort(int slot) {
+    if (slot >= 0 && slot < FP_THR_ALT_SLOTS)
+        __atomic_store_n(&g_thr_alts[slot].tid, 0L, __ATOMIC_RELEASE);
+}
+
+static void thr_altstack_after_fork(void) {
+    for (int i = 0; i < FP_THR_ALT_SLOTS; i++)
+        __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
+}
 static int is_clean_single_component(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '/') return 0;
     if (s[0] == '.' && (s[1] == '\0' || (s[1] == '.' && s[2] == '\0'))) return 0;
@@ -2058,32 +2119,61 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * clone(CLONE_THREAD). */
         if (is_clone_vm && !is_vfork) {
             if (!uc) return -FP_ENOSYS;
-            long asp = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
-                              FP_PROT_READ | FP_PROT_WRITE,
-                              FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-            if (asp <= 0) return (int)(asp == 0 ? -FP_ENOMEM : asp);
-            char *fbuf = (char *)asp;
-            /* Copy the whole signal frame tail too: rt_sigreturn requires the
-             * fpsimd_context record right after struct ucontext (a frame with
-             * only the 584-byte siginfo+ucontext part is rejected with
-             * -EINVAL and turned into a synthetic SIGSEGV after the regs have
-             * already been restored).  1024 bytes cover the first context
-             * record + terminator; the rest of asp is zero. */
-            fp_memcpy(fbuf, (const char *)uc - 128, 128 + sizeof(*uc) + 1024);
+            int alt_slot = -1;
+            unsigned char *asp = thr_altstack_claim(&alt_slot);
+            if (!asp) {
+                /* Every pooled slot is owned by a live thread (or its mmap
+                 * failed): fall back to an unpooled mapping. */
+                long m = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
+                                FP_PROT_READ | FP_PROT_WRITE,
+                                FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+                if (m <= 0) return (int)(m == 0 ? -FP_ENOMEM : m);
+                asp = (unsigned char *)m;
+                alt_slot = -1;
+            }
+            /* Keep the copied frame 8 KiB above the mapping base: the child
+             * runs with SP=fbuf, so even an unexpected signal frame (4688
+             * bytes) still lands inside the mapping instead of below it. */
+            char *fbuf = (char *)asp + 8192;
+            /* Copy the whole arm64 rt_sigframe: siginfo (128) + ucontext
+             * including its 16-byte aligned 4096-byte __reserved area
+             * (464 + 4096).  The kernel packs the fpsimd/sve/esr contexts
+             * into __reserved; a truncated copy loses sve_context (VL=16
+             * needs 1112 bytes after fpsimd_context) and rt_sigreturn kills
+             * the child on SVE hardware. */
+            fp_memcpy(fbuf, (const char *)uc - 128, 128 + 464 + 4096);
             struct fp_ucontext *cuc = (struct fp_ucontext *)(fbuf + 128);
             cuc->regs[0] = 0;
             if (orig_child_stack != 0) cuc->sp = orig_child_stack;
             cuc->uc_stack.ss_sp = (void *)asp;
             cuc->uc_stack.ss_flags = 0;
             cuc->uc_stack.ss_size = FP_RUNTIME_ALTSTACK_SIZE;
-            uintptr_t *top = (uintptr_t *)(fbuf + FP_RUNTIME_ALTSTACK_SIZE - 16);
+            uintptr_t *top = (uintptr_t *)(asp + FP_RUNTIME_ALTSTACK_SIZE - 16);
             top[0] = (uintptr_t)fp_clone_child_resume;
-            top[1] = (uintptr_t)asp;
+            top[1] = (uintptr_t)fbuf;
             long (*cg)(long, long, long, long, long, long, long) =
                 (void *)(FP_GATE_ADDR + FP_GATE_CLONE_OFF);
+            /* Block maskable signals (except SIGSYS) across clone: the child
+             * reaches rt_sigreturn on its private stack before any handler
+             * can run, and rt_sigreturn atomically restores cuc->uc_sigmask,
+             * uc_stack and orig_child_stack. */
+            uint64_t bset = ~(1ULL << (FP_SIGSYS - 1));
+            uint64_t oset = 0;
+            long smr = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK,
+                              (long)&bset, (long)&oset, 8);
             long r = cg(cflags, (long)top, a2, a3, a4, 0, FP_NR_clone);
-            if (r < 0)
-                (void)fp_sc2(FP_NR_munmap, asp, FP_RUNTIME_ALTSTACK_SIZE);
+            if (smr == 0)
+                (void)fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK,
+                             (long)&oset, 0, 8);
+            if (r > 0) {
+                thr_altstack_commit(alt_slot, r);
+            } else {
+                if (alt_slot >= 0)
+                    thr_altstack_abort(alt_slot);
+                else
+                    (void)fp_sc2(FP_NR_munmap, (long)asp,
+                                 FP_RUNTIME_ALTSTACK_SIZE);
+            }
             return (int)r;
         }
         uint64_t child_sp = (orig_child_stack != 0 && !(cflags & FP_CLONE_THREAD))
@@ -2126,10 +2216,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 __atomic_store_n(&g_vdir_word, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_ro_lock, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_ro_global_lock, 0ULL, __ATOMIC_RELEASE);
+                ro_global_after_fork();
                 fp_locks_reset_after_fork();
                 if (!is_vfork && g_cfg->overlay_lower[0])
                     fp_overlay_after_fork();
                 fp_scratch_reset_all();
+                thr_altstack_after_fork();
             }
         } else {
             if (is_vfork) {
@@ -2183,10 +2275,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
      * as scratch would overwrite the snapshot before vfork_restore(). */
     FpScratch *s = uc ? NULL : fp_scratch_from_sp();
     int s_owned = 0;
+    int s_busy = 0;
+    FpScratch *s_prev = NULL;
     if (s) {
+        s_busy = 1;
         fp_overlay_bind_scratch(s);
     } else {
-        s = fp_scratch_acquire();
+        /* Save the outer dispatcher's binding so a nested signal handler's
+         * dispatch does not strand it (release restores prev first). */
+        s = fp_scratch_acquire_save(&s_prev);
         s_owned = 1;
     }
     if (!s) return -FP_ENOMEM;
@@ -2867,6 +2964,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             }
         }
         {
+            /* Kernel order: getname(oldname) then getname(newname), both
+             * copy the user string before any parent (dirfd) lookup.  Check
+             * the old pointer first so renameat(AT_FDCWD, NULL, -1, "b")
+             * answers EFAULT like Linux, not ENOTDIR from newdirfd. */
+            char oc0 = 0;
+            if (copy_from_guest(&oc0, (void *)a1, 1) != 0) {
+                res = -FP_EFAULT;
+                break;
+            }
             /* Kernel resolves both parents (filename_parent) before
              * looking up the source: a non-directory newdirfd answers
              * ENOTDIR even when the source is missing.  An absolute
@@ -3355,7 +3461,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                      a2, flags & FP_AT_SYMLINK_NOFOLLOW);
                         if (res != -FP_ENOSYS) break;
                     }
-                    if (flags & FP_AT_SYMLINK_NOFOLLOW) { res = -FP_EOPNOTSUPP; break; }
+                    /* ov == 2 (symlink target) was rejected above; a regular
+                     * lower-backed file must honour AT_EMPTY_PATH |
+                     * AT_SYMLINK_NOFOLLOW even without native fchmodat2. */
                     res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
                     break;
                 }
@@ -3909,7 +4017,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     if (s_owned)
-        fp_scratch_release(s);
+        fp_scratch_release_restore(s, s_prev);
+    else if (s_busy)
+        fp_scratch_unbusy(s);
     return res;
 }
 

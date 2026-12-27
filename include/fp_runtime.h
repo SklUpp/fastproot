@@ -95,8 +95,12 @@ int fp_features_format(char *buf, size_t size);
 int fp_scratch_init(void);
 FpScratch *fp_scratch_acquire(void);
 /* The pool slot whose stack_pad currently backs this thread's dispatch
- * stack, or NULL when running on an external stack. */
+ * stack, or NULL when running on an external stack or when that slot's
+ * data is already in use (nested signal re-entry; caller then acquires a
+ * fresh slot).  A successful claim marks data_busy and must be paired with
+ * fp_scratch_unbusy() on the same thread before returning. */
 FpScratch *fp_scratch_from_sp(void);
+void fp_scratch_unbusy(FpScratch *s);
 void fp_scratch_release(FpScratch *s);
 FpScratch *fp_scratch_acquire_save(FpScratch **prev_out);
 void fp_scratch_release_restore(FpScratch *s, FpScratch *prev);

@@ -138,6 +138,7 @@ void fp_scratch_reset_all(void);
 /* ro_bind.c lock words (fork reset needs them) */
 extern volatile uint64_t g_ro_lock;
 extern volatile uint64_t g_ro_global_lock;
+void ro_global_after_fork(void);
 
 /* fake_proc.c / sock_unix.c helpers also used by trap.c dispatch */
 int is_proc_leaf(const char *p);

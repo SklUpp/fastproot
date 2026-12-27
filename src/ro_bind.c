@@ -95,6 +95,15 @@ void fp_ro_registry_init(void) {
     }
 }
 
+/* Called in the single-threaded fork child after g_ro_global_lock was
+ * cleared: a fork that interrupted ro_global_sync() in the parent may have
+ * copied a half-updated cursor/mirror, so restart the tail scan from the
+ * file start instead of appending on top of possibly duplicated records. */
+void ro_global_after_fork(void) {
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+}
+
 static void ro_global_sync(void) {
     if (!g_ro_file_on || !g_ro_seen) return;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
