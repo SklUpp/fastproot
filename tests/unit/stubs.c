@@ -27,7 +27,15 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz)
 long copy_from_guest(void *dst, const void *src, size_t len)
 {
     if (!dst || !src) return -FP_EFAULT;
-    fp_memcpy(dst, src, len);
+    /* Bytewise to the NUL: path_copy_user requests page-bounded chunks
+     * that may extend past a short string literal; a bulk memcpy would
+     * read the ASan redzone past the literal. */
+    unsigned char *d = dst;
+    const unsigned char *p = src;
+    for (size_t i = 0; i < len; i++) {
+        d[i] = p[i];
+        if (p[i] == '\0') break;
+    }
     return 0;
 }
 long copy_to_guest(void *dst, const void *src, size_t len)
