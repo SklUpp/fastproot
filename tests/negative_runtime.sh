@@ -1864,6 +1864,7 @@ $PRELUDE
 static unsigned char *stacks;
 static unsigned long tlsbuf[NTHR][8] __attribute__((aligned(16)));
 static volatile long done_count;
+static volatile long started;
 static volatile long errs[NTHR];
 static unsigned long altsp[NTHR];
 static void done_inc(void){
@@ -1874,6 +1875,8 @@ static void done_inc(void){
 }
 void thread_main(long tid) __attribute__((noinline,noreturn,used));
 void thread_main(long tid){
+ __atomic_fetch_add(&started,1,__ATOMIC_SEQ_CST);
+ while(__atomic_load_n(&started,__ATOMIC_SEQ_CST)<NTHR){}
  { struct { void *sp; int flags; unsigned long size; } ss;
    ss.sp=0; ss.flags=0; ss.size=0;
    long sr=sc6(132,0,(long)&ss,0,0,0,0);
@@ -2026,6 +2029,447 @@ void _start(void){
 EOF
 build_probe neg_env "$TD/neg_env.c"
 cp "$TD/neg_env" "$ROOT/neg_env"
+
+# ---------------------------------------------------------- round 12 tests
+# P1-6: fchmodat2(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW) on a regular lower file
+# under --overlay must work even without native fchmodat2 (host fchmodat
+# fallback), copying the file up and leaving lower untouched.  Also checks
+# renameat(AT_FDCWD, NULL, -1, "b") answers EFAULT before any newdirfd lookup.
+mkdir -p "$LOWER/fm2"
+printf 'm' > "$LOWER/fm2/f"
+chmod 644 "$LOWER/fm2/f"
+cat > "$TD/neg_r12_fm2.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd=sc6(56,-100,(long)"/fm2/f",0,0,0,0);
+ if(fd<0) ex(10);
+ long r=sc6(452,fd,(long)"",0600,0x1100,0,0);
+ if(r!=0) ex(11);
+ sc6(57,fd,0,0,0,0,0);
+ if(sc6(38,-100,0,-1,(long)"b",0,0) != -14) ex(12);
+ ex(0);
+}
+EOF
+build_probe neg_r12_fm2 "$TD/neg_r12_fm2.c"
+cp "$TD/neg_r12_fm2" "$LOWER/neg_r12_fm2"
+expect_rc "overlay fchmodat2 empty-path fallback" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r12_fm2
+[ "$(stat -c '%a' "$UPPER/fm2/f" 2>/dev/null)" = "600" ] ||
+    fail "fchmodat2 fallback did not copy up/chmod upper fm2/f"
+[ "$(stat -c '%a' "$LOWER/fm2/f")" = "644" ] ||
+    fail "fchmodat2 fallback mutated lower fm2/f mode"
+
+# P1-5: overlay multi-level 0555 ancestor materialization (both copy-up and
+# upper-parent creation): upper/ro=0555 must be widened for the operation and
+# restored afterwards; created ancestors must take their lower mode (0755),
+# not stay 0700 (spurious --diff M).
+P5L="$TD/p555lower"; P5U="$TD/p555upper"
+mkdir -p "$P5L/ro/rw_sub" "$P5U"
+printf 'f1\n' > "$P5L/ro/f1"
+printf 'f\n' > "$P5L/ro/rw_sub/f"
+chmod 755 "$P5L/ro/rw_sub"
+chmod 555 "$P5L/ro"
+cat > "$TD/neg_r12_555.c" <<EOF
+$PRELUDE
+static void wr_app(const char*p,long fl){
+ long fd=sc6(56,-100,(long)p,fl,0644,0,0);
+ if(fd<0) ex(10);
+ if(sc6(64,fd,(long)"X",1,0,0,0)!=1) ex(11);
+ sc6(57,fd,0,0,0,0,0);
+}
+void _start(void){
+ /* 1: materialize upper/ro (0555) by copying up /ro/f1 */
+ wr_app("/ro/f1",1|0x200);
+ /* 2: create inside a not-yet-materialized subdir: ensure_upper_parents must
+  * widen upper/ro=0555, create rw_sub and restore modes. */
+ wr_app("/ro/rw_sub/new",1|0x40);
+ /* 3: copy up /ro/rw_sub/f through upper/ro=0555 + upper/ro/rw_sub=0755 */
+ wr_app("/ro/rw_sub/f",1|0x200);
+ ex(0);
+}
+EOF
+cat > "$TD/neg_r12_nop.c" <<EOF
+$PRELUDE
+void _start(void){ ex(0); }
+EOF
+build_probe neg_r12_555 "$TD/neg_r12_555.c"
+build_probe neg_r12_nop "$TD/neg_r12_nop.c"
+cp "$TD/neg_r12_555" "$P5L/neg_r12_555"
+cp "$TD/neg_r12_nop" "$P5L/neg_r12_nop"
+expect_rc "overlay multi-level 0555 ancestor" 0 \
+    "$FP" --clean-env --overlay="$P5U" -0 -k 6.6.0-fastproot -r "$P5L" /neg_r12_555
+[ "$(stat -c '%a' "$P5U/ro")" = "555" ] ||
+    fail "upper/ro mode not restored to 555: $(stat -c '%a' "$P5U/ro")"
+[ "$(stat -c '%a' "$P5U/ro/rw_sub")" = "755" ] ||
+    fail "upper/ro/rw_sub mode not lowered-derived 755: $(stat -c '%a' "$P5U/ro/rw_sub")"
+[ "$(cat "$P5U/ro/f1")" = "X" ] && [ "$(cat "$P5U/ro/rw_sub/f")" = "X" ] &&
+    [ "$(cat "$P5U/ro/rw_sub/new")" = "X" ] &&
+    [ "$(cat "$P5L/ro/f1")" = "f1" ] && [ "$(cat "$P5L/ro/rw_sub/f")" = "f" ] ||
+    fail "0555 ancestor overlay contents wrong"
+set +e
+p5out=$("$FP" --clean-env --overlay="$P5U" --diff -0 -k 6.6.0-fastproot \
+        -r "$P5L" /neg_r12_nop 2>&1)
+p5rc=$?
+set -e 2>/dev/null || true
+[ "$p5rc" -eq 0 ] || fail "0555 ancestor --diff run: rc=$p5rc"
+if printf '%s\n' "$p5out" | grep -qxF 'M ro' ||
+   printf '%s\n' "$p5out" | grep -qxF 'M ro/rw_sub'; then
+    fail "0555 ancestor --diff reports spurious dir M: $p5out"
+fi
+ok "overlay multi-level 0555 ancestor --diff clean"
+
+# P2: --overlay=DIR -w /dir where the dir exists only in lower: fastproot
+# must fall back to chdir(overlay_lower + cwd) instead of staying in the
+# host launch directory.
+WU="$TD/wdirupper"; WL="$TD/wdirlower"
+mkdir -p "$WU" "$WL/wdir"
+printf 'W' > "$WL/wdir/f"
+cat > "$TD/neg_r12_cwd.c" <<EOF
+$PRELUDE
+void _start(void){
+ char buf[64];
+ long n=sc6(17,(long)buf,64,0,0,0,0);
+ if(n<=0) ex(10);
+ if(!seq(buf,"/wdir")) ex(11);
+ if(rd1("f")!='W') ex(12);
+ char lb[32];
+ long l=sc6(78,-100,(long)"/proc/self/cwd",(long)lb,31,0,0);
+ if(l<=0) ex(13);
+ lb[l]=0;
+ if(!seq(lb,"/wdir")) ex(14);
+ ex(0);
+}
+EOF
+build_probe neg_r12_cwd "$TD/neg_r12_cwd.c"
+cp "$TD/neg_r12_cwd" "$WL/neg_r12_cwd"
+expect_rc "overlay -w lower-only dir fallback" 0 \
+    "$FP" --clean-env --overlay="$WU" -w /wdir -0 -k 6.6.0-fastproot -r "$WL" /neg_r12_cwd
+
+# P0-2: per-thread FpScratch altstack pool reuse.  500 threads created and
+# exited in batches of 4 inside one guest: VmSize and VMA count after 500
+# threads must not grow like the ~128 KiB/thread leak (450*128 KiB = 57 MiB).
+cat > "$TD/neg_r12_thrleak.c" <<EOF
+$PRELUDE
+#define NTHR 500
+#define SLOTS 4
+static unsigned char *stacks;
+static unsigned long tlsbuf[SLOTS][8] __attribute__((aligned(16)));
+static volatile long finished;
+static char stbuf[2048];
+static char mapsbuf[65536];
+void thr_main(long slot) __attribute__((noinline,noreturn,used));
+void thr_main(long slot){
+ (void)slot;
+ __atomic_fetch_add(&finished,1,__ATOMIC_SEQ_CST);
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+static long spawn(long slot){
+ unsigned char *stk=stacks+slot*65536;
+ *(volatile long*)(stk+65536-8)=slot;
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(stk+65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)&tlsbuf[slot], x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0\n\tcbnz x0, 1f\n\tldr x0,[sp,#-8]\n\tb thr_main\n\t1:\n\t"
+   : "+r"(x0) : "r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4) : "memory");
+ return x0;
+}
+static void sleep_us(long us){
+ long ts[2]; ts[0]=0; ts[1]=us*1000;
+ sc6(101,(long)ts,0,0,0,0,0);
+}
+static void wait_dead(long tid){
+ long spin=0;
+ while(sc6(129,tid,0,0,0,0,0)!=-3){
+   if(++spin>200000) ex(91);
+   sleep_us(200);
+ }
+}
+static long read_vmsize_kb(void){
+ long fd=sc6(56,-100,(long)"/proc/self/status",0,0,0,0);
+ if(fd<0) return -1;
+ long n=sc6(63,fd,(long)stbuf,sizeof(stbuf)-1,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ if(n<=0) return -1;
+ for(long i=0;i+7<n;i++){
+   if(stbuf[i]=='V'&&stbuf[i+1]=='m'&&stbuf[i+2]=='S'&&stbuf[i+3]=='i'&&
+      stbuf[i+4]=='z'&&stbuf[i+5]=='e'&&stbuf[i+6]==':'){
+     long j=i+7;
+     while(j<n && (stbuf[j]==' '||stbuf[j]=='\t')) j++;
+     long v=0;
+     while(j<n && stbuf[j]>='0'&&stbuf[j]<='9'){ v=v*10+(stbuf[j]-'0'); j++; }
+     return v;
+   }
+ }
+ return -1;
+}
+static long read_vmas(void){
+ long fd=sc6(56,-100,(long)"/proc/self/maps",0,0,0,0);
+ if(fd<0) return -1;
+ long total=0, cnt=0;
+ for(;;){
+   long n=sc6(63,fd,(long)mapsbuf+total,sizeof(mapsbuf)-total,0,0,0);
+   if(n<=0) break;
+   total+=n;
+   if(total>=(long)sizeof(mapsbuf)) break;
+ }
+ sc6(57,fd,0,0,0,0,0);
+ for(long i=0;i<total;i++) if(mapsbuf[i]=='\n') cnt++;
+ return total>0 ? cnt : -1;
+}
+void _start(void){
+ long p=sc6(222,0,SLOTS*65536,3,0x22,-1,0);
+ if(p<=0) ex(90);
+ stacks=(unsigned char*)p;
+ long vm50=-1,vma50=-1,vm500=-1,vma500=-1;
+ long done=0;
+ while(done<NTHR){
+   long batch=SLOTS;
+   if(done+batch>NTHR) batch=NTHR-done;
+   long tids[SLOTS];
+   long target=finished+batch;
+   for(long k=0;k<batch;k++){
+     long t=spawn(k);
+     if(t<0){ if(t==-18) ex(77); ex(80); }
+     tids[k]=t;
+   }
+   long spin=0;
+   while(finished<target){
+     if(++spin>200000) ex(92);
+     sleep_us(200);
+   }
+   for(long k=0;k<batch;k++) wait_dead(tids[k]);
+   done+=batch;
+   if(vm50<0 && done>=50){ vm50=read_vmsize_kb(); vma50=read_vmas(); }
+   if(done==NTHR){ vm500=read_vmsize_kb(); vma500=read_vmas(); }
+ }
+ if(vm50<=0||vm500<=0||vma50<=0||vma500<=0) ex(93);
+ if(vm500-vm50 > 2048) ex(94);
+ if(vma500-vma50 > 8) ex(95);
+ ex(0);
+}
+EOF
+build_probe neg_r12_thrleak "$TD/neg_r12_thrleak.c"
+cp "$TD/neg_r12_thrleak" "$LOWER/neg_r12_thrleak"
+expect_rc "thread altstack pool reuse (VA/VMA bound)" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" -b /proc -b /dev /neg_r12_thrleak
+
+# P0-4: signal without SA_ONSTACK interrupting Tier B (svc-patched openat
+# whose dispatch runs on the thread's FpScratch stack_pad); the handler calls
+# Tier A (gate +64 = fp_preload_dispatch, uc == NULL) for newfstatat("/other")
+# on that same stack.  Without the data_busy CAS the nested dispatch aliases
+# the interrupted slot and corrupts the outer path/stat.
+mkdir -p "$LOWER/r12dir"
+printf 'T' > "$LOWER/r12target"
+printf 'O' > "$LOWER/other"
+truncate -s 777 "$LOWER/other" 2>/dev/null || printf 'O' > "$LOWER/other"
+# Multi-component symlink chain: outer openat walks several userland
+# translation steps with s->host1/scratch live between native readlinkat
+# calls, so an aliasing handler stat("/other") corrupts the in-flight path.
+ln -sf /l2 "$LOWER/l1"
+ln -sf /l3 "$LOWER/l2"
+ln -sf /r12target "$LOWER/l3"
+cat > "$TD/neg_r12_sig.c" <<EOF
+$PRELUDE
+static volatile long sig_count, sig_err, outer_err, stop_flag;
+static long sender_tid;
+static unsigned char *sndstack;
+static unsigned long sndtls[4] __attribute__((aligned(16)));
+static long open56(long dfd,long path,long fl) __attribute__((noinline));
+static long open56(long dfd,long path,long fl){
+ register long x8 __asm__("x8")=56;
+ register long x0 __asm__("x0")=dfd;
+ register long x1 __asm__("x1")=path;
+ register long x2 __asm__("x2")=fl;
+ register long x3 __asm__("x3")=0;
+ __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3):"memory");
+ return x0;
+}
+typedef long (*gate_disp)(long,long,long,long,long,long,long);
+__asm__(".text\n.balign 4\n.type r12_restorer,%function\nr12_restorer:\n mov x8,#139\n svc #0\n");
+extern void r12_restorer(void);
+void sigusr1(long s){
+ (void)s;
+ __atomic_add_fetch(&sig_count,1,__ATOMIC_RELAXED);
+ long st[24];
+ for(long i=0;i<24;i++) st[i]=0;
+ long r=((gate_disp)(0x4000000000UL+64UL))(-100,(long)"/other",(long)st,0,0,0,79);
+ if(r!=0 || st[6]!=777) __atomic_add_fetch(&sig_err,1,__ATOMIC_RELAXED);
+}
+static void sleep_us(long us){
+ long ts[2]; ts[0]=0; ts[1]=us*1000;
+ sc6(101,(long)ts,0,0,0,0,0);
+}
+void sender_far(long main_tid) __attribute__((noinline,noreturn,used));
+void sender_far(long main_tid){
+ long pid=sc6(172,0,0,0,0,0,0);
+ while(!__atomic_load_n(&stop_flag,__ATOMIC_ACQUIRE)){
+   sc6(131,pid,main_tid,10,0,0,0);
+   sleep_us(100);
+ }
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+void _start(void){
+ struct { void *h; unsigned long fl; void *rs; unsigned long mk; } act =
+   { (void*)sigusr1, 0x04000000UL, (void*)r12_restorer, 0 };
+ if(sc6(134,10,(long)&act,0,8,0,0)!=0) ex(1);
+ long p=sc6(222,0,65536,3,0x22,-1,0);
+ if(p<=0) ex(90);
+ sndstack=(unsigned char*)p;
+ long main_tid=sc6(178,0,0,0,0,0,0);
+ *(volatile long*)(sndstack+65536-8)=main_tid;
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(sndstack+65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)&sndtls[0], x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0\n\tcbnz x0, 1f\n\tldr x0,[sp,#-8]\n\tb sender_far\n\t1:\n\t"
+   : "+r"(x0) : "r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4) : "memory");
+ if(x0<0){ if(x0==-18) ex(77); ex(91); }
+ sender_tid=x0;
+ long iter=0;
+ while(__atomic_load_n(&sig_count,__ATOMIC_RELAXED)<300 &&
+       iter<2000000 && !outer_err){
+   long fd=open56(-100,(long)"/l1",0);
+   if(fd<0){ outer_err=1; break; }
+   char c=0;
+   long rd=sc6(63,fd,(long)&c,1,0,0,0);
+   sc6(57,fd,0,0,0,0,0);
+   if(rd!=1 || c!='T'){ outer_err=1; break; }
+   iter++;
+ }
+ __atomic_store_n(&stop_flag,1,__ATOMIC_RELEASE);
+ long spin=0;
+ while(sc6(129,sender_tid,0,0,0,0,0)!=-3){
+   if(++spin>20000) break;
+   sleep_us(200);
+ }
+ if(outer_err) ex(10);
+ if(sig_err) ex(11);
+ if(sig_count<50) ex(12);
+ ex(0);
+}
+EOF
+build_probe neg_r12_sig "$TD/neg_r12_sig.c"
+cp "$TD/neg_r12_sig" "$LOWER/neg_r12_sig"
+expect_rc "Tier B + Tier A signal scratch isolation" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r12_sig
+
+# P0-1/P0-3: threads created under process-directed SIGUSR1 storm (no
+# SA_ONSTACK handler); with SVE present the parent activates SVE state before
+# clone so the SIGSYS frame carries sve_context (truncated frame copy made
+# rt_sigreturn fail and killed the child with SIGSEGV).  Signal mask is
+# blocked around clone so no handler frame can land below the child's resume
+# SP before rt_sigreturn.
+cat > "$TD/neg_r12_thrsig.c" <<EOF
+$PRELUDE
+static unsigned char *stacks;
+static unsigned long tlsbuf[2][8] __attribute__((aligned(16)));
+static unsigned long sndtls[4] __attribute__((aligned(16)));
+static unsigned char *sndstack;
+static unsigned long g_hwcap;
+static volatile long sig_count, sig_err, err_flag, stop_flag, finished;
+static long sender_tid;
+typedef long (*gate_disp)(long,long,long,long,long,long,long);
+__asm__(".text\n.global _start\n_start:\n mov x0, sp\n bl probe_start\n"
+        ".balign 4\n.type r12_restorer2,%function\nr12_restorer2:\n mov x8,#139\n svc #0\n");
+extern void r12_restorer2(void);
+void sigusr1(long s){
+ (void)s;
+ __atomic_add_fetch(&sig_count,1,__ATOMIC_RELAXED);
+ long st[24];
+ for(long i=0;i<24;i++) st[i]=0;
+ long r=((gate_disp)(0x4000000000UL+64UL))(-100,(long)"/other",(long)st,0,0,0,79);
+ if(r!=0 || st[6]!=777) __atomic_add_fetch(&sig_err,1,__ATOMIC_RELAXED);
+}
+static void sleep_us(long us){
+ long ts[2]; ts[0]=0; ts[1]=us*1000;
+ sc6(101,(long)ts,0,0,0,0,0);
+}
+static void wait_dead(long tid){
+ long spin=0;
+ while(tid>0 && sc6(129,tid,0,0,0,0,0)!=-3){
+   if(++spin>200000) ex(91);
+   sleep_us(100);
+ }
+}
+void thr_main(long slot) __attribute__((noinline,noreturn,used));
+void thr_main(long slot){
+ (void)slot;
+ __atomic_fetch_add(&finished,1,__ATOMIC_SEQ_CST);
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+static long spawn(long slot){
+ unsigned char *stk=stacks+slot*65536;
+ *(volatile long*)(stk+65536-8)=slot;
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(stk+65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)&tlsbuf[slot], x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0\n\tcbnz x0, 1f\n\tldr x0,[sp,#-8]\n\tb thr_main\n\t1:\n\t"
+   : "+r"(x0) : "r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4) : "memory");
+ return x0;
+}
+void sender_far(long main_tid) __attribute__((noinline,noreturn,used));
+void sender_far(long main_tid){
+ (void)main_tid;
+ unsigned long set=1UL<<9; /* SIGUSR1 blocked in the sender itself */
+ sc6(135,0,(long)&set,0,8,0,0);
+ long pid=sc6(172,0,0,0,0,0,0);
+ while(!__atomic_load_n(&stop_flag,__ATOMIC_ACQUIRE)){
+   sc6(129,pid,10,0,0,0,0);
+   sleep_us(1000);
+ }
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+void probe_start(unsigned long *sp){
+ long argc=(long)sp[0];
+ char **envp=(char**)(sp+1+argc+1);
+ while(*envp) envp++;
+ unsigned long *av=(unsigned long*)(envp+1);
+ while(av[0]){ if(av[0]==16) g_hwcap=av[1]; av+=2; }
+ struct { void *h; unsigned long fl; void *rs; unsigned long mk; } act =
+   { (void*)sigusr1, 0x04000000UL, (void*)r12_restorer2, 0 };
+ if(sc6(134,10,(long)&act,0,8,0,0)!=0) ex(1);
+ long p=sc6(222,0,2*65536,3,0x22,-1,0);
+ if(p<=0) ex(90);
+ stacks=(unsigned char*)p;
+ long sp2=sc6(222,0,65536,3,0x22,-1,0);
+ if(sp2<=0) ex(90);
+ sndstack=(unsigned char*)sp2;
+ long main_tid=sc6(178,0,0,0,0,0,0);
+ *(volatile long*)(sndstack+65536-8)=main_tid;
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(sndstack+65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)&sndtls[0], x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0\n\tcbnz x0, 1f\n\tldr x0,[sp,#-8]\n\tb sender_far\n\t1:\n\t"
+   : "+r"(x0) : "r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4) : "memory");
+ if(x0<0){ if(x0==-18) ex(77); ex(91); }
+ sender_tid=x0;
+ if(g_hwcap & (1UL<<22)) __asm__ volatile(".inst 0x2598e3e0" ::: "memory");
+ long tid_slot[2]={0,0};
+ for(long i=0;i<600 && !err_flag;i++){
+   long sl=i&1;
+   wait_dead(tid_slot[sl]);
+   long t=spawn(sl);
+   if(t<0){ if(t==-18) ex(77); ex(80); }
+   tid_slot[sl]=t;
+   sleep_us(1000);
+ }
+ wait_dead(tid_slot[0]);
+ wait_dead(tid_slot[1]);
+ __atomic_store_n(&stop_flag,1,__ATOMIC_RELEASE);
+ wait_dead(sender_tid);
+ if(sig_err) ex(10);
+ if(sig_count<50) ex(11);
+ if(finished<600) ex(12);
+ ex(0);
+}
+EOF
+build_probe neg_r12_thrsig "$TD/neg_r12_thrsig.c"
+cp "$TD/neg_r12_thrsig" "$LOWER/neg_r12_thrsig"
+expect_rc "threads under SIGUSR1 storm (+SVE if present)" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r12_thrsig
 
 # ---------------------------------------------------------------- launcher
 set +e

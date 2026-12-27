@@ -18,7 +18,7 @@ across exec. *Loader restart* — the loader is entered again through
 - **Per-process, recreated on each loader start:** `load_config` maps a fresh
   `FpConfig`; `init_proc_state` rebuilds `FpProcState`; the gate is mapped;
   `fp_trap_init` installs the `SIGSYS` action and 128 KiB altstack;
-  `fp_scratch_init` maps 128 slots; `fp_features_probe` re-probes host syscalls;
+  `fp_scratch_init` maps 256 slots; `fp_features_probe` re-probes host syscalls;
   `fp_ro_registry_init` derives the RO registry; `guest_exe` is rebuilt.
 - **Carried across exec by the kernel:** fds, host cwd, ids, umask, signal
   mask/dispositions, seccomp filter. The loader re-derives its view through
@@ -99,13 +99,18 @@ across exec. *Loader restart* — the loader is entered again through
   `CLONE_THREAD` is demoted when ucontext/altstack/scratch is unusable; true
   NULL-stack vfork children use `vs->stack_pad`, other `CLONE_VM` children get a
   private altstack; diagnostics are suppressed while `g_vfork_active != 0`.
-- **Scratch pool (`FpScratch`).** 128 slots, one atomic exchange to acquire and
-  one store to release; no malloc/blocking. Fields valid through the issuing
-  syscall: `host1/guest1/host2/guest2`, `scratch/scratch2`, `xhost1/xguest1`,
-  `l2s_hit`, `stack_pad` (32 KiB), `in_use`. Compile-time assertions pin slot
-  count, vfork/header sizes and stack/altstack coverage. A true vfork child
-  keeps its vfork/dispatch slot leased until the parent resumes. Exhaustion
-  returns `-ENOMEM` (H11).
+- **Scratch pool (`FpScratch`).** 256 slots, one atomic exchange to acquire
+  and one store to release; no malloc/blocking. Fields valid through the
+  issuing syscall: `host1/guest1/host2/guest2`, `scratch/scratch2`,
+  `xhost1/xguest1`, `l2s_hit`, `stack_pad` (128 KiB), `in_use`, plus
+  `data_busy`: the svc dispatcher (uc == NULL) claims the slot whose
+  `stack_pad` backs its stack only via a `data_busy` 0→1 CAS; a nested
+  no-SA_ONSTACK signal handler on the same stack fails the CAS, gets a fresh
+  slot via `fp_scratch_acquire_save`, and releases/restores the outer binding
+  instead of aliasing live path buffers (exit clears `data_busy`). Compile-time
+  assertions pin slot count, vfork/header sizes and stack/altstack coverage. A
+  true vfork child keeps its vfork/dispatch slot leased until the parent
+  resumes. Exhaustion returns `-ENOMEM` (H11).
 - **Directory caches.** `g_dircache` is 512 two-way seqlock entries with a
   2-second `cntvct_el0` TTL; vfork children refuse writes; fork repair fixes odd
   sequences and invalidates broken entries. `g_dirfd_safe[4096]` marks clean
@@ -131,8 +136,10 @@ across exec. *Loader restart* — the loader is entered again through
   to track); a failed registration stays unprobed so the first `getdents64`
   re-probes instead of silently losing the merged view. After exec the first
   `getdents64` on an untracked fd `<4096` reconstructs metadata from
-  `/proc/self/fd`. Fds `>=4096` and tmp-dir-backed synthetic bind parents are
-  not reconstructed (H7). `close_range` clears `g_dirfd_safe`/`g_vdirs`.
+  `/proc/self/fd`. Fds `>= FP_DIRFD_SAFE_SZ` (4096) always route through
+  `handle_getdents64` and reconstruct metadata the same way; only tmp-dir-backed
+  synthetic bind parents still bypass reconstruction (H7). `close_range` clears
+  `g_dirfd_safe`/`g_vdirs`.
 - **`brk` emulation.** Reserves 256 MiB lazily and commits/reclaims pages with
   `mprotect`/`madvise`; `g_brk_word` is owner-tagged. Self-reentry or timeout
   returns the current break unchanged (H10); state is per-image and not
@@ -151,11 +158,15 @@ across exec. *Loader restart* — the loader is entered again through
   the reserved scratch; parent restores altstack/state after `clone`.
   Multithreaded callers are detected via `/proc/self/task` and demoted to
   private-mm fork-like clones; fallback is `gettid != getpid` (H1). Other
-  `clone`/`vfork` reach dispatch with `ucontext`; `CLONE_THREAD` stays native;
-  explicit-stack non-thread clones are demoted with child-SP restoration.
-  Non-vfork fork children reset locks (`g_brk_word`, `g_sigact_word`,
-  `g_vdir_word`, `g_ro_lock`, path/cwd/vroot/dircache, scratch `in_use`); a
-  `CLONE_VM` child without `CLONE_SIGHAND` gets a private altstack/action.
+  `clone`/`vfork` reach dispatch with `ucontext`; every `clone(220)`,
+  including `CLONE_THREAD`, is gated (no native Tier-0 allow): a shared-VM
+  child resumes from a copied full arm64 `rt_sigframe` on a pooled private
+  128 KiB altstack while maskable signals are blocked across `clone`; the
+  explicit-stack non-thread fallback restores child SP. Non-vfork fork children
+  reset locks (`g_brk_word`, `g_sigact_word`, `g_vdir_word`, `g_ro_lock`,
+  `g_ro_global_lock`, `g_ro_seen_n`/`g_ro_scan_off`, path/cwd/vroot/dircache,
+  scratch `in_use`/`data_busy`, thread altstack pool); a `CLONE_VM` child
+  without `CLONE_SIGHAND` gets a private altstack/action.
 - **Guest `SIGSYS` action and seccomp.** `g_guest_sigsys_act` is written under
   `g_sigact_word`; the handler reads only the atomic published function pointer;
   busy/self-reentry returns `-EBUSY` without tearing state. Guest seccomp uses
@@ -211,8 +222,8 @@ reset in the launcher child before exec.
   snapshotted. This is the Linux vfork contract, not a security boundary;
   multithreaded callers are demoted unless H1 fallback occurs.
 - **H3 altstack thresholds.** `FP_ALTSTACK_FRAME_MIN=24576`,
-  `FP_EXEC_BLOCK_MAX=16384`, 128 KiB runtime altstack and 32 KiB `stack_pad` are
-  coupled by compile-time assertions. A guest-replaced small altstack loses
+  `FP_EXEC_BLOCK_MAX=16384`, 128 KiB runtime altstack and 128 KiB `stack_pad`
+  are coupled by compile-time assertions. A guest-replaced small altstack loses
   vfork-demotion eligibility and blocks maskable signals during dispatch.
 - **H4 cwd pending ring.** 8 slots; more than 8 nested self-reentrant `chdir`
   calls can overwrite an older pending entry; latest normally wins.
@@ -225,16 +236,16 @@ reset in the launcher child before exec.
   execs fail closed.
 - **H7 exec loses directory bookkeeping (partially mitigated).** `g_vdirs`,
   `g_dirfd_safe`, dircache/fdcache and probes are per-image. Inherited fds
-  `<4096` re-probe on first `getdents64`; fds `>=4096` and synthetic
-  tmp-dir-backed bind parents are not reconstructed. Fast-path hints start cold
-  after exec.
+  `<4096` re-probe on first `getdents64`; fds `>=4096` route through the
+  getdents64 handler and are reconstructed too; only synthetic tmp-dir-backed
+  bind parents are not reconstructed. Fast-path hints start cold after exec.
 - **H8 config trust.** Same-uid code can point `FP_CFG_FILE`/`FP_CFG_FD` at a
   crafted valid header; loader is not a security boundary.
 - **H9/H10/H13 resolved.** SIGSYS action publication is atomic under
   `g_sigact_word`; `brk` uses owner-tagged lock and returns current break on
   timeout; non-directory dirfd with dot components returns `ENOTDIR` via
   no-follow empty-path probe.
-- **H11 scratch exhaustion.** Nested dispatch/vfork uses more slots; at 128 the
+- **H11 scratch exhaustion.** Nested dispatch/vfork uses more slots; at 256 the
   guest gets `-ENOMEM` (no corruption), indistinguishable from kernel ENOMEM.
 - **H12 gate/IP trust.** Offset-0 raw gate executes any syscall at the gate IP
   (allowed by filter); guest can bypass dispatch for `rt_sigprocmask`/
@@ -347,16 +358,33 @@ this table before merge.
     native `CLONE_THREAD` fast allow) because kernels >= 6.x inherit the
     parent's altstack across `clone(CLONE_THREAD)`, so native threads share
     `g_runtime_altstack` and overwrite each other's SIGSYS frames under
-    concurrent trapped syscalls. The loader prebuilds a copied guest signal
-    frame on a private 128 KiB mapping (siginfo + ucontext + the trailing
-    fpsimd context records — a frame without the fpsimd record is rejected
-    by `rt_sigreturn` with `-EINVAL`, delivered as a synthetic SIGSEGV after
-    the registers were already restored) and calls clone through the gate's
-    child-start entry (`FP_GATE_CLONE_OFF`, x1 = private stack block holding
-    `[fp_clone_child_resume, frame_ptr]`). The child switches to that private
-    stack and `rt_sigreturn`s directly with x0=0, SP=requested child stack
-    (or the frame's SP when 0) and `uc_stack` = its private 128 KiB altstack.
-    `clone` with `uc == NULL` (svc path) answers `-ENOSYS` for `CLONE_VM`.
+    concurrent trapped syscalls. The loader copies the complete arm64
+    `rt_sigframe` (`128 + 464 + 4096 = 4688` bytes from `uc - 128`: siginfo,
+    ucontext and the full 4096-byte `__reserved` area holding
+    fpsimd/sve/esr contexts; truncating it drops `sve_context` on ARMv9/SVE
+    and `rt_sigreturn` kills the child with SIGSEGV) onto a pooled private
+    128 KiB mapping (frame starts at `asp + 8192`, never at the mapping's
+    lower bound), and calls clone through the gate's child-start entry
+    (`FP_GATE_CLONE_OFF`, x1 = private stack block holding
+    `[fp_clone_child_resume, frame_ptr]`). Maskable signals except SIGSYS are
+    blocked via `rt_sigprocmask` across the `cg()` call and the parent's mask
+    restored right after, so no handler frame can be pushed below the child's
+    resume SP or onto the inherited parent altstack before `rt_sigreturn`
+    atomically restores `uc_sigmask`, `uc_stack` and the requested SP. The
+    child switches to the private stack and `rt_sigreturn`s directly with
+    x0=0, SP=requested child stack (or the frame's SP when 0) and
+    `uc_stack` = its private 128 KiB altstack. `clone` with `uc == NULL` (svc
+    path) answers `-ENOSYS` for `CLONE_VM`.
+  - Thread altstack pool: `g_thr_alts[256]` maps one 128 KiB altstack per
+    concurrent shared-VM child and records the child tid returned by clone
+    (state 0 free, -1 claim, >0 owner). A later claim reuses a slot whose
+    owner answers `kill(tid,0) == -ESRCH`; mmap happens only when no free or
+    dead slot exists. Fork children reset the pool (tids are meaningless in
+    the child). Without pooling, every pthread_create leaked 128 KiB of VA/RSS.
+  - Cross-tier scratch isolation: see `data_busy` under **Scratch pool**; a
+    nested Tier A/B dispatch from a signal handler on a Tier B `stack_pad`
+    must acquire a fresh slot with saved/restored binding instead of reusing
+    the interrupted dispatcher's `host1/guest1/scratch` buffers.
   - Overlay thread slots: liveness (`kill(tid,0)==-ESRCH`) is probed only
     after every slot is occupied; the hot path never issues a syscall.
   - fd mutations under overlay (`fchmod*`, `fchown*`, `utimensat`, xattr) pass
@@ -376,6 +404,31 @@ this table before merge.
     fail-closed sentinel.
   - `getdents64` fds `>= FP_DIRFD_SAFE_SZ` always take the `handle_getdents64`
     route (no untracked filtering bypass).
+### Review-12 invariants
+
+- Overlay ancestor materialization is one shared helper
+  (`ov_chain_make`/`ov_chain_restore`, depth 64): it widens every existing
+  upper ancestor lacking `0700` (0555/0500/...), creates missing ancestors
+  `0700`, and an unconditional epilogue restores widened modes and
+  lower-derived modes of created dirs deepest-first on success and on error.
+  `ov_copy_up` and `ov_ensure_upper_parents` both use it (multi-level 0555
+  ancestors no longer fail with EACCES or stay 0700 in `--diff`).
+- `ov_mode_slot` fetches its own tid **before** the key CAS (never between CAS
+  and `ov_claim_slot`), and the kill-liveness scan skips freshly stamped slots
+  (stamp within `FP_OV_THREAD_SLOTS` sequence ticks) so a just-claimed slot is
+  never mistaken for a dead owner.
+- `fchmodat2(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW)` under overlay accepts regular
+  lower-backed fds (copy-up + host `fchmodat`) even when the host lacks native
+  fchmodat2; only symlink targets (`ov == 2`) answer `-EOPNOTSUPP`.
+- `--overlay=DIR -w /dir` falls back to `chdir(overlay_lower + dir)` when the
+  directory exists only in lower; loader guest cwd still comes from
+  `__FP_CWD`.
+- Fork children reset `g_ro_seen_n = 0; g_ro_scan_off = 0` together with
+  `g_ro_global_lock` (`ro_global_after_fork`) so an interrupted mirror sync
+  cannot duplicate records in the child.
+- `renameat`/`renameat2` validate the old path pointer (`a1`) before the
+  newdirfd/newpath checks, matching Linux getname ordering (`EFAULT` not
+  `ENOTDIR` for `renameat(AT_FDCWD, NULL, -1, "b")`).
 - No `FP_STRICT` runtime assertions are implemented; behavioral suites are
   listed in [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).
 

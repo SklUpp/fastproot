@@ -182,7 +182,10 @@ where it exists; `--` options are accepted only as documented.
   private-mm fork-like clone with the same child-SP restoration. On the
   patched-svc path (`uc == NULL`) child SP is restored through the relay frame
   (`saved x16/x17` at `child_stack-16`); the caller must provide a writable
-  child stack. Pthreads with `CLONE_THREAD` stay native.
+  child stack. `clone(CLONE_THREAD)` is gated too (every `clone(220)` enters
+  the loader): the child resumes from a full 4688-byte `rt_sigframe` copy on a
+  pooled private 128 KiB altstack, while maskable signals are blocked across
+  the clone call (see `docs/STATE-MODEL.md` §Review-12 invariants).
 - **`svc` patching.** At most 8192 `svc #0` sites per exec image; one warning on
   overflow. The cache header is self-describing (~176 B for ld-linux, not
   16 KiB). Trailing sites still work through `SIGSYS` (slower); the limit is

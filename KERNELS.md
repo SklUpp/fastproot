@@ -56,8 +56,10 @@ feature-probe поддержке ядра (`rseq`, robust list) или возв�
   fallback сканирует host `/proc/self/fd` и пробрасывает ошибки.
 - `pidfd_open`/`pidfd_getfd` пробрасываются нативно; старые ядра естественно
   возвращают `ENOSYS`.
-- `clone3`, `rseq`, `futex_waitv` всегда fail-closed с `ENOSYS`: glibc/musl/Go
-  ожидают именно такой errno для legacy-путей.
+- `clone3` и `futex_waitv` всегда fail-closed с `ENOSYS`: glibc/musl/Go
+  ожидают именно такой errno для legacy-путей. `rseq` и `set_robust_list`
+  feature-probed: при подтверждённой поддержке ядра передаются нативно
+  (`fp_have(FP_FEAT_RSEQ)`), иначе возвращают `ENOSYS`.
 
 ## 3. Android app seccomp
 
@@ -85,7 +87,8 @@ Android применяет один фильтр к uid zygote-приложен�
 | `fchmodat2` | **заблокирован** | проверка и `fchmodat`/`fchmod`; поддержка `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`, `O_PATH` |
 | `clone3` | **заблокирован ≤ Android 14; разрешён Android 15+** | `-ENOSYS` fail-closed; гости повторяют `clone` |
 | `futex_waitv` | **заблокирован** | `-ENOSYS` |
-| `rseq`, `io_uring_*` | **заблокированы** | `-ENOSYS` |
+| `rseq` | **заблокирован** | feature-probe: нативно при поддержке ядра, иначе `-ENOSYS` |
+| `io_uring_*` | **заблокированы** | `-ENOSYS` |
 | `landlock_create_ruleset`, `map_shadow_stack`, `memfd_secret` [I] | **заблокированы** [I] | попадают в gate и возвращают `ENOSYS` |
 | `statmount`/`listmount` [I] | **заблокированы** [I] | `ENOSYS` [I] |
 
@@ -129,8 +132,8 @@ AOSP поддерживает userspace для 16 KiB начиная с лини
   возвращается `ENOEXEC`.
 - Синтетические `stat`/`statx` отдают `st_blksize`/`stx_blksize` по
   `g_page_size`, а не фиксированные 4096.
-- 64 KiB `stack_pad`, relay-стратегия `0x10000`, scratch-пул и `PATH_MAX` не
-  зависят от размера страницы.
+- 128 KiB `stack_pad` (и столько же runtime altstack), relay-стратегия
+  `0x10000`, scratch-пул и `PATH_MAX` не зависят от размера страницы.
 - Altstack-порог (`4096..24576`) оставлен как есть: 16 KiB altstack
   классифицируется как tight, это поведение/скорость, не корректность.
 
