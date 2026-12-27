@@ -81,6 +81,7 @@ int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s);
 extern uint8_t g_dirfd_safe[FP_DIRFD_SAFE_SZ];
 extern uint8_t g_vdir_probed[FP_DIRFD_SAFE_SZ];
 void vdir_clear(int fd);
+void vdir_after_fork(void);
 
 /* scratch.c bounds + lock primitives (defined in scratch.c) */
 extern uintptr_t g_scratch_lo, g_scratch_hi;
@@ -145,6 +146,6 @@ int is_proc_leaf(const char *p);
 long abstract_autobind(long sockfd);
 long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
                                 struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
-                                int *pin_fd_out, FpScratch *s);
+                                int *pin_fd_out, FpScratch *s, int is_bind);
 
 #endif

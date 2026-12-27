@@ -39,7 +39,7 @@ long fake_setuid(long uid) {
 long fake_setgid(long gid) {
     uint32_t g = (uint32_t)gid;
     if (g == 0xffffffffU) return -FP_EINVAL;
-    if (g_state.egid == 0) {
+    if (g_state.euid == 0) {
         g_state.gid = g_state.egid = g_state.sgid = g_state.fsgid = g;
         return 0;
     }
@@ -67,7 +67,7 @@ long fake_setregid(long rgid, long egid) {
     uint32_t rg = (uint32_t)rgid;
     uint32_t eg = (uint32_t)egid;
     uint32_t old_gid = g_state.gid;
-    if (g_state.egid != 0 &&
+    if (g_state.euid != 0 &&
         ((rg != 0xffffffffU && !fake_gid_in_set(rg)) ||
          (eg != 0xffffffffU && !fake_gid_in_set(eg))))
         return -FP_EPERM;
@@ -97,7 +97,7 @@ long fake_setresgid(long rgid, long egid, long sgid) {
     uint32_t rg = (uint32_t)rgid;
     uint32_t eg = (uint32_t)egid;
     uint32_t sg = (uint32_t)sgid;
-    if (g_state.egid != 0 &&
+    if (g_state.euid != 0 &&
         ((rg != 0xffffffffU && !fake_gid_in_set(rg)) ||
          (eg != 0xffffffffU && !fake_gid_in_set(eg)) ||
          (sg != 0xffffffffU && !fake_gid_in_set(sg))))
@@ -119,7 +119,7 @@ long fake_setfsuid(long uid) {
 long fake_setfsgid(long gid) {
     uint32_t prev = g_state.fsgid;
     uint32_t g = (uint32_t)gid;
-    if (g != 0xffffffffU && g != prev && (g_state.egid == 0 || fake_gid_in_set(g)))
+    if (g != 0xffffffffU && g != prev && (g_state.euid == 0 || fake_gid_in_set(g)))
         g_state.fsgid = g;
     return (long)prev;
 }

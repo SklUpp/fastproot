@@ -294,6 +294,35 @@ static struct {
     volatile long tgid;
     volatile long tid;
 } g_thr_alts[FP_THR_ALT_SLOTS];
+#define FP_UNPOOLED_ALT_SLOTS 128
+static struct {
+    unsigned char *asp;
+    volatile long tgid;
+    volatile long tid;
+} g_unpooled_alts[FP_UNPOOLED_ALT_SLOTS];
+
+static int thr_alt_owner_dead(long tg, long t, long my_tgid) {
+    if (tg <= 0 || t <= 0) return 0;
+    long r = fp_sc3(FP_NR_tgkill, tg, t, 0);
+    return r == -FP_ESRCH || (r == -FP_EPERM && tg != my_tgid);
+}
+
+static void thr_altstack_track_unpooled(unsigned char *asp, long child_tid,
+                                        long child_tgid) {
+    if (!asp) return;
+    for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
+        if (g_unpooled_alts[i].asp) continue;
+        long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_RELAXED);
+        if (t != 0) continue;
+        if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        g_unpooled_alts[i].asp = asp;
+        __atomic_store_n(&g_unpooled_alts[i].tgid, child_tgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_unpooled_alts[i].tid, child_tid, __ATOMIC_RELEASE);
+        return;
+    }
+}
 
 static unsigned char *thr_altstack_claim(int *slot_out) {
     *slot_out = -1;
@@ -306,13 +335,8 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
                 continue;
         } else if (t > 0) {
             long tg = __atomic_load_n(&g_thr_alts[i].tgid, __ATOMIC_RELAXED);
-            int dead = 0;
-            if (tg > 0) {
-                long r = fp_sc3(FP_NR_tgkill, tg, t, 0);
-                dead = r == -FP_ESRCH ||
-                       (r == -FP_EPERM && tg != my_tgid);
-            }
-            if (!dead) continue; /* live, unknown, or seccomp-denied probe */
+            if (!thr_alt_owner_dead(tg, t, my_tgid))
+                continue; /* live, unknown, or seccomp-denied probe */
             if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 continue;
@@ -335,6 +359,22 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
         *slot_out = i;
         return a;
     }
+    /* Pool full of live owners: reclaim a dead tracked unpooled mapping
+     * (slot encodes FP_THR_ALT_SLOTS + index) instead of leaking a fresh
+     * 128 KiB mapping per extra thread. */
+    for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
+        unsigned char *a = g_unpooled_alts[i].asp;
+        if (!a) continue;
+        long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
+        if (t <= 0) continue;
+        long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
+        if (!thr_alt_owner_dead(tg, t, my_tgid)) continue;
+        if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        *slot_out = FP_THR_ALT_SLOTS + i;
+        return a;
+    }
     return NULL;
 }
 
@@ -342,6 +382,11 @@ static void thr_altstack_commit(int slot, long child_tid, long child_tgid) {
     if (slot >= 0 && slot < FP_THR_ALT_SLOTS) {
         __atomic_store_n(&g_thr_alts[slot].tgid, child_tgid, __ATOMIC_RELAXED);
         __atomic_store_n(&g_thr_alts[slot].tid, child_tid, __ATOMIC_RELEASE);
+    } else if (slot >= FP_THR_ALT_SLOTS &&
+               slot < FP_THR_ALT_SLOTS + FP_UNPOOLED_ALT_SLOTS) {
+        int i = slot - FP_THR_ALT_SLOTS;
+        __atomic_store_n(&g_unpooled_alts[i].tgid, child_tgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_unpooled_alts[i].tid, child_tid, __ATOMIC_RELEASE);
     }
 }
 
@@ -349,13 +394,22 @@ static void thr_altstack_abort(int slot) {
     if (slot >= 0 && slot < FP_THR_ALT_SLOTS) {
         __atomic_store_n(&g_thr_alts[slot].tgid, 0L, __ATOMIC_RELAXED);
         __atomic_store_n(&g_thr_alts[slot].tid, 0L, __ATOMIC_RELEASE);
+    } else if (slot >= FP_THR_ALT_SLOTS &&
+               slot < FP_THR_ALT_SLOTS + FP_UNPOOLED_ALT_SLOTS) {
+        int i = slot - FP_THR_ALT_SLOTS;
+        __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
     }
-}
 
+}
 static void thr_altstack_after_fork(void) {
     for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
         __atomic_store_n(&g_thr_alts[i].tgid, 0L, __ATOMIC_RELAXED);
         __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
+    }
+    for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
+        __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
     }
 }
 static int is_clean_single_component(const char *s) {
@@ -829,9 +883,11 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
             }
         }
         if (dup) continue;
-        seen[nseen].p = sub;
-        seen[nseen].n = nlen;
-        nseen++;
+        if (nseen < 256) {
+            seen[nseen].p = sub;
+            seen[nseen].n = nlen;
+            nseen++;
+        }
 
         if (dlen == 1) {
             cand_guest[0] = '/';
@@ -939,9 +995,11 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
                            (long)&st, FP_AT_SYMLINK_NOFOLLOW) != 0)
                     continue;
             }
-            seen[nseen].p = name;
-            seen[nseen].n = nlen;
-            nseen++;
+            if (nseen < 256) {
+                seen[nseen].p = name;
+                seen[nseen].n = nlen;
+                nseen++;
+            }
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if (idx++ < emitted) continue;
             if (out_off + reclen > sz) { truncated = 1; break; }
@@ -1735,7 +1793,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         uint32_t c_first = (uint32_t)a0;
         uint32_t c_last = (uint32_t)a1;
         int in_vfork = fp_in_vfork_child();
-        if (!in_vfork) {
+        /* CLOSE_RANGE_CLOEXEC (4) only sets FD_CLOEXEC: fds stay open,
+         * so vdir/dircache/dircache-safe tracking must survive. */
+        if (!in_vfork && !(a2 & 4) && c_first <= c_last) {
             if (c_last >= FP_FD_CACHE_MIN)
                 fp_dircache_drop_all_fds();
             if (c_first <= c_last) {
@@ -2137,6 +2197,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * altstack (asp).  This also keeps every thread's SIGSYS frame off the
          * parent's altstack on kernels that inherit the altstack across
          * clone(CLONE_THREAD). */
+        if ((cflags & FP_CLONE_SETTLS) && g_cfg->overlay_lower[0])
+            fp_overlay_invalidate_tls_key((uint64_t)a3);
         if (is_clone_vm && !is_vfork) {
             if (!uc) return -FP_ENOSYS;
             int alt_slot = -1;
@@ -2170,7 +2232,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 char *resv = fbuf + 128 + 464;
                 char *xend = resv + 4096;
                 size_t avail = (size_t)((char *)asp + FP_RUNTIME_ALTSTACK_SIZE - xend);
-                (void)fp_relocate_extra_context(resv, 4096, xend, avail);
+                if (fp_relocate_extra_context(resv, 4096, xend, avail) < 0) {
+                    if (alt_slot >= 0)
+                        thr_altstack_abort(alt_slot);
+                    else
+                        (void)fp_sc2(FP_NR_munmap, (long)asp,
+                                     FP_RUNTIME_ALTSTACK_SIZE);
+                    return -FP_ENOMEM;
+                }
             }
             struct fp_ucontext *cuc = (struct fp_ucontext *)(fbuf + 128);
             cuc->regs[0] = 0;
@@ -2200,7 +2269,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                  * g_proc_pid); raw CLONE_VM without CLONE_THREAD starts its
                  * own group whose tgid is the child's pid r. */
                 long child_tgid = (cflags & FP_CLONE_THREAD) ? (long)fp_sc0(FP_NR_getpid) : r;
-                thr_altstack_commit(alt_slot, r, child_tgid);
+                if (alt_slot < 0)
+                    thr_altstack_track_unpooled(asp, r, child_tgid);
+                else
+                    thr_altstack_commit(alt_slot, r, child_tgid);
             } else {
                 if (alt_slot >= 0)
                     thr_altstack_abort(alt_slot);
@@ -2252,6 +2324,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 __atomic_store_n(&g_ro_global_lock, 0ULL, __ATOMIC_RELEASE);
                 ro_global_after_fork();
                 fp_locks_reset_after_fork();
+                vdir_after_fork();
                 if (!is_vfork && g_cfg->overlay_lower[0])
                     fp_overlay_after_fork();
                 fp_scratch_reset_all();
@@ -2522,6 +2595,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, (long)&lst, a3);
         } else if ((a3 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+            fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
             res = fp_sc4(FP_NR_newfstatat, a0, a1,
                          (long)(direct ? (struct fp_stat *)a2 : &lst), a3);
             if (direct && res == 0) sp = (struct fp_stat *)a2;
@@ -2638,6 +2712,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
                              (uint32_t)a3, &lstx);
         } else if ((a2 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+            fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
             res = direct ? host_statx_guest((int)a0, (const char *)a1, (int)a2,
                                             (uint32_t)a3, (struct fp_statx *)a4)
                          : host_statx((int)a0, (const char *)a1, (int)a2,
@@ -3842,7 +3917,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         struct fp_sockaddr_un kaddr;
         uint32_t klen = 0;
         int pin_fd = -1;
-        long tr = prepare_unix_sock_addr_any(ua, a5, &kaddr, &klen, &pin_fd, s);
+        long tr = prepare_unix_sock_addr_any(ua, a5, &kaddr, &klen, &pin_fd, s, 0);
         if (tr < 0) { res = tr; break; }
         if (tr == 0) {
             res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3,

@@ -6,7 +6,9 @@
 /* Walk sigcontext.__reserved[] strictly by _aarch64_ctx records (magic,size)
  * and relocate an extra_context payload behind a copied rt_sigframe.  The
  * reserved area also contains vector register state, so scanning raw words
- * for EXTRA_MAGIC is unsafe.  Returns 1 when relocated, 0 otherwise. */
+ * for EXTRA_MAGIC is unsafe.  Returns 1 when relocated, 0 when no
+ * extra_context record is present, and -1 when one is present but
+ * cannot be relocated (the caller must refuse the clone). */
 int fp_relocate_extra_context(char *resv, size_t resv_len,
                               char *dst, size_t dst_avail)
 {
@@ -18,14 +20,17 @@ int fp_relocate_extra_context(char *resv, size_t resv_len,
         if (magic == 0 && csz == 0)
             break;
         if (csz < 8 || (csz & 15U) != 0 || (size_t)csz > resv_len - off)
-            break;
-        if (magic == FP_EXTRA_MAGIC && csz >= 32) {
+            return magic == FP_EXTRA_MAGIC ? -1 : 0;
+        if (magic == FP_EXTRA_MAGIC && csz < 32)
+            return -1;
+        if (magic == FP_EXTRA_MAGIC) {
             uint64_t datap = 0;
             uint32_t xsz = 0;
             fp_memcpy(&datap, resv + off + 8, sizeof(datap));
             fp_memcpy(&xsz, resv + off + 16, sizeof(xsz));
-            if (!datap || !xsz || xsz > 65536U || (size_t)xsz > dst_avail)
-                return 0;
+            if (!datap || (datap & 15U) || !xsz || xsz > 65536U ||
+                (size_t)xsz > dst_avail)
+                return -1;
             fp_memcpy(dst, (const void *)(uintptr_t)datap, (size_t)xsz);
             uint64_t nd = (uint64_t)(uintptr_t)dst;
             fp_memcpy(resv + off + 8, &nd, sizeof(nd));

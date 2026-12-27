@@ -44,6 +44,11 @@ typedef struct {
     char ov_tmp2[FP_PATH_MAX];
     char ov_data[FP_PATH_MAX];
     char ov_guest[FP_PATH_MAX];
+    /* Validated copy of the incoming translate_path user_path.  Dedicated
+     * field: every other FP_PATH_MAX buffer can be a caller guest_out /
+     * host_out alias (e.g. resolve_exec_target's ov_guest must survive a
+     * nested validate translate). */
+    char upath[FP_PATH_MAX];
 } FpScratch;
 _Static_assert(offsetof(FpScratch, stack_pad) % 16 == 0,
                "stack_pad (altstack ss_sp) must be 16-byte aligned");
@@ -219,6 +224,7 @@ long fp_safe_copy_to_guest(void *dst, const void *src, size_t len);
 void fp_overlay_set_write(int on);
 int fp_overlay_mode(void);
 void fp_overlay_after_fork(void);
+void fp_overlay_invalidate_tls_key(uint64_t tp);
 FpScratch *fp_overlay_bound_scratch(void);
 void fp_overlay_bind_scratch(FpScratch *s);
 int fp_overlay_whiteout(const char *guest);

@@ -91,6 +91,28 @@ void vdir_clear(int fd) {
     vdir_lock_release();
 }
 
+/* Fork child is single-threaded and inherits a by-value copy of the
+ * table.  Rebuild mask/high-count from the slots that survived whole;
+ * a slot caught mid-clear/mid-register at fork (used=1 with fd<0 or an
+ * empty guest path) is dropped instead of leaking a phantom entry that
+ * would underflow g_vdir_high_count on a later clear. */
+void vdir_after_fork(void) {
+    __atomic_store_n(&g_vdir_mask, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vdir_high_count, 0U, __ATOMIC_RELEASE);
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (!g_vdirs[i].used) continue;
+        int fd = g_vdirs[i].fd;
+        if (fd < 0 || g_vdirs[i].guest[0] == '\0') {
+            g_vdirs[i].fd = -1;
+            g_vdirs[i].guest[0] = '\0';
+            __atomic_store_n(&g_vdirs[i].used, 0, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (fd < 64) __atomic_or_fetch(&g_vdir_mask, 1ULL << fd, __ATOMIC_RELEASE);
+        else __atomic_add_fetch(&g_vdir_high_count, 1U, __ATOMIC_RELEASE);
+    }
+}
+
 static int vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
                                    uint64_t dev, uint64_t ino) {
     for (int i = 0; i < FP_MAX_VDIRS; i++) {

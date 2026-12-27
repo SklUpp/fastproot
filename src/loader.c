@@ -368,6 +368,20 @@ static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz) {
  * exec the loader.  A malformed executable or a missing interpreter must make
  * execve() return ENOEXEC/ENOENT rather than killing a loader child with 127. */
 static int validate_elf_fd(long fd, FpScratch *s) {
+    struct fp_stat fst;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&fst) != 0)
+        return -FP_ENOEXEC;
+    /* execveat(AT_EMPTY_PATH)/fexecve on a directory or a descriptor
+     * without execute permission fails EACCES in the kernel; check
+     * before parsing any ELF bytes. */
+    if (!FP_S_ISREG(fst.st_mode))
+        return -FP_EACCES;
+    {
+        char fdlink[48];
+        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%ld", fd);
+        if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, 1 /* X_OK */) != 0)
+            return -FP_EACCES;
+    }
     Elf64_Ehdr eh;
     if (fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0) != (long)sizeof(eh))
         return -FP_ENOEXEC;
@@ -375,9 +389,6 @@ static int validate_elf_fd(long fd, FpScratch *s) {
         (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
         eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
         eh.e_phnum > 64)
-        return -FP_ENOEXEC;
-    struct fp_stat fst;
-    if (fp_sc2(FP_NR_fstat, fd, (long)&fst) != 0)
         return -FP_ENOEXEC;
     uint64_t phoff = eh.e_phoff;
     uint64_t phbytes = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);

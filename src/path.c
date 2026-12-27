@@ -1,4 +1,6 @@
 #include "fp_runtime.h"
+#include "fp_limits.h"
+#include "fp_trap_internal.h"
 
 #define FP_DC_BUCKETS (FP_DIR_CACHE_SZ / 2)
 
@@ -1057,7 +1059,7 @@ static size_t compact_path(const char *prefix, const char *user_path, char *out)
         const char *sl = fp_strchr(q, '/');
         size_t clen = sl ? (size_t)(sl - q) : fp_strlen(q);
         if (clen == 1 && q[0] == '.') {
-            if (!sl) return 0;
+            if (!sl || sl[1] == '\0') return 0; /* trailing "/./": walker */
             q = sl + 1;
             continue;
         }
@@ -1227,6 +1229,43 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     return 1;
 }
 
+/* Validate and copy an incoming path pointer without dereferencing it in
+ * loader space: chunked at page boundaries through copy_from_guest, so a
+ * bad guest pointer answers -1 (EFAULT) and an overlong string -2
+ * (ENAMETOOLONG) instead of a loader SIGSEGV.  Internal loader-owned
+ * strings take the same kernel-mediated copy harmlessly. */
+static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
+    if (!user_path || !dst || dst_sz == 0) return -1;
+    size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
+    size_t total = 0;
+    while (total < dst_sz) {
+        size_t off = (size_t)((uintptr_t)user_path + total) & (pagesz - 1);
+        size_t want = pagesz - off;
+        if (want > 128) want = 128;
+        if (want > dst_sz - total) want = dst_sz - total;
+        if (copy_from_guest(dst + total, user_path + total, want) < 0)
+            return -1;
+        for (size_t i = 0; i < want; i++)
+            if (dst[total + i] == '\0') return (long)(total + i);
+        total += want;
+    }
+    return -2;
+}
+
+/* readlink("/proc/self/fd/N") appends " (deleted)" for an unlinked
+ * object; strip it so detranslation sees the guest identity again.
+ * Returns 1 when the suffix was present. */
+static int path_strip_deleted(char *p) {
+    static const char suf[] = " (deleted)";
+    size_t n = fp_strlen(p);
+    size_t sl = sizeof(suf) - 1;
+    if (n >= sl && fp_memcmp(p + n - sl, suf, sl) == 0) {
+        p[n - sl] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
 int fp_translate_clean_fd(int dirfd, const char *user_path,
                           char *host_out, char *guest_out,
                           int *pinned_dirfd, int *pinned_slot,
@@ -1234,15 +1273,14 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
     if (pinned_dirfd) *pinned_dirfd = -1;
     if (pinned_slot) *pinned_slot = -1;
     if (base_out) *base_out = NULL;
-    if (!user_path || user_path[0] == '\0')
-        return 0;
-    if (dirfd != FP_AT_FDCWD && user_path[0] != '/')
-        return 0;
-    if (fp_strlen(user_path) >= FP_PATH_MAX)
+    if (!s) return 0;
+    long plen = path_copy_user(user_path, s->upath, FP_PATH_MAX);
+    if (plen <= 0) return 0;
+    if (dirfd != FP_AT_FDCWD && s->upath[0] != '/')
         return 0;
     if (!fp_vroot_is_root())
         return 0;
-    return try_fast_clean(dirfd, user_path, 0, host_out, guest_out,
+    return try_fast_clean(dirfd, s->upath, 0, host_out, guest_out,
                           NULL, NULL, NULL, pinned_dirfd, pinned_slot, base_out, s);
 }
 
@@ -1254,15 +1292,17 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
     if (special_out) *special_out = FP_SPECIAL_NONE;
     if (st_valid) *st_valid = 0;
     if (st_rc) *st_rc = 0;
-    if (!user_path)
+    if (!user_path || !s)
         return -FP_EFAULT;
-    if (user_path[0] == '\0')
+    long plen_ll = path_copy_user(user_path, s->upath, FP_PATH_MAX);
+    if (plen_ll < 0)
+        return plen_ll == -2 ? -FP_ENAMETOOLONG : -FP_EFAULT;
+    user_path = s->upath;
+    if (plen_ll == 0)
         return -FP_ENOENT;
     s->l2s_hit = 0;
 
-    size_t ulen = fp_strlen(user_path);
-    if (ulen >= FP_PATH_MAX)
-        return -FP_ENAMETOOLONG;
+    size_t ulen = (size_t)plen_ll;
 
     if (!scope_base_guest &&
         !(flags & (FP_XLATE_NO_SYMLINKS | FP_XLATE_NO_XDEV | FP_XLATE_NO_MAGICLINKS)) &&
@@ -1333,6 +1373,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             if (n < 0)
                 return (int)n;
             s->scratch2[n] = '\0';
+            (void)path_strip_deleted(s->scratch2);
             if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
                 /* Not under the rootfs and not a bind host: only compat
                  * namespaces (guest spelling == host spelling, or /dev/shm)
@@ -1532,6 +1573,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                                     FP_PATH_MAX - 1);
                     if (ln <= 0) return ln < 0 ? (int)ln : -FP_ENOENT;
                     s->scratch2[ln] = '\0';
+                    int was_deleted = path_strip_deleted(s->scratch2);
                     if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
                         /* Same compat mapping the dirfd argument uses,
                          * so both spellings of one descriptor agree. */
@@ -1555,6 +1597,20 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                                 return 0;
                             }
                             return -FP_EACCES;
+                        }
+                    }
+                    else if (was_deleted && is_final && !trailing_slash &&
+                             (flags & FP_XLATE_FD_REOPEN)) {
+                        /* The name is unlinked: reopen through the magic
+                         * link itself, not the (gone) detranslated path. */
+                        struct fp_stat fst;
+                        if (fp_sc2(FP_NR_fstat, fdnum, (long)&fst) == 0 &&
+                            !FP_S_ISDIR(fst.st_mode)) {
+                            fp_snprintf(cur_host, FP_PATH_MAX,
+                                        "/proc/self/fd/%ld", fdnum);
+                            fp_strcpy(host_out, cur_host);
+                            if (guest_out) fp_strcpy(guest_out, cur_guest);
+                            return 0;
                         }
                     }
                     continue;

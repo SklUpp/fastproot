@@ -149,6 +149,7 @@
 #define FP_CLONE_SIGHAND        0x00000800UL
 #define FP_CLONE_VFORK          0x00004000UL
 #define FP_CLONE_THREAD         0x00010000UL
+#define FP_CLONE_SETTLS         0x00100000UL
 #define FP_NR_execve            221
 #define FP_NR_mmap              222
 #define FP_NR_mprotect          226
@@ -218,6 +219,7 @@
 #define FP_EPROTONOSUPPORT 93
 #define FP_ENOTEMPTY    39
 #define FP_ELOOP        40
+#define FP_EADDRINUSE   98
 #define FP_EOPNOTSUPP   95
 /* Open / AT flags (ARM64) */
 #define FP_O_RDONLY     0

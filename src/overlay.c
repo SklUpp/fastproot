@@ -71,6 +71,10 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
                                    uint64_t owner, uint64_t old_owner,
                                    uint64_t tid, uint64_t tgid) {
     (void)old_owner; /* the owner CAS already reserved this slot */
+    /* Unpublish any stale key first (release): a new thread reusing a
+     * dead thread's TPIDR must not fast-path into this initializing
+     * slot and race the field reset below. */
+    __atomic_store_n(&g_ov_threads[idx].key, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ov_threads[idx].tid, tid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tgid, tgid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
@@ -84,6 +88,34 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
     __atomic_store_n(&g_ov_threads[idx].key, key, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ov_threads[idx].owner, owner, __ATOMIC_RELEASE);
     return &g_ov_threads[idx].mode;
+}
+
+/* A clone(CLONE_SETTLS) child starts with the supplied TPIDR_EL0.  When
+ * that key still names a dead owner's slot, drop the stale mapping
+ * before the child runs, so the child claims a fresh slot instead of
+ * sharing the dead owner's mode word (which a later dead-owner reclaim
+ * could then steal from under it). */
+void fp_overlay_invalidate_tls_key(uint64_t tp) {
+    if (!g_cfg || !g_cfg->overlay_lower[0]) return;
+    uint64_t key = tp ^ (tp >> 32);
+    if (!key) key = 1;
+    long my_tgid = fp_sc0(FP_NR_getpid);
+    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_ACQUIRE) != key)
+            continue;
+        uint64_t own = __atomic_load_n(&g_ov_threads[i].owner, __ATOMIC_ACQUIRE);
+        if (!own || !ov_owner_dead(own, my_tgid)) return;
+        uint64_t exp = own;
+        if (__atomic_compare_exchange_n(&g_ov_threads[i].owner, &exp, 0, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_ov_threads[i].key, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ov_threads[i].tid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[i].tgid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[i].mode, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[i].scratch, NULL, __ATOMIC_RELAXED);
+        }
+        return;
+    }
 }
 
 static volatile int *ov_mode_slot(void) {
@@ -996,7 +1028,9 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
 static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth,
                                                      char *guest, size_t glen, FpScratch *s) {
     if (depth > 24) return -FP_ELOOP;
-    char buf[256];
+    /* 512 B: a 255-byte name needs a 280-byte dirent64 record, which a
+     * 256-byte buffer cannot hold (getdents64 would fail EINVAL). */
+    char buf[512];
     for (;;) {
         long dn = fp_sc3(FP_NR_getdents64, lfd, (long)buf, sizeof(buf));
         if (dn == 0) return 0;

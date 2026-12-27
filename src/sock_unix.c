@@ -103,7 +103,7 @@ static int unix_alias_to_host(const char *path, FpScratch *s) {
 
 static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_len,
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
-                                  int *pin_fd_out, FpScratch *s) {
+                                  int *pin_fd_out, FpScratch *s, int is_bind) {
     *pin_fd_out = -1;
     /* Local copy: fp_translate_path() may use s->scratch for its own cwd
      * lookup on a dircache miss, and user_path must survive that. */
@@ -112,7 +112,24 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
     fp_memcpy(sun_copy, addr->sun_path, maxp);
     sun_copy[maxp] = '\0';
 
-    int rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 1, s->host1, s->guest1, NULL, s);
+    int rc;
+    if (is_bind) {
+        /* bind creates the node: do not follow a final symlink, honour
+         * ro binds, and materialise overlay parents in upper (mode 10)
+         * without copying a lower victim up.  An existing lower object
+         * surfaces as EEXIST from the mapper; bind reports EADDRINUSE. */
+        int ov_saved = fp_overlay_mode();
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+        rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 0, s->host1, s->guest1, NULL, s);
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved);
+        if (rc == -FP_EEXIST) return -FP_EADDRINUSE;
+        if (rc == 0) {
+            long ro = ro_deny(s->guest1);
+            if (ro) return (int)ro;
+        }
+    } else {
+        rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 1, s->host1, s->guest1, NULL, s);
+    }
     if (rc < 0) return rc;
 
     fp_memset(kaddr, 0, sizeof(*kaddr));
@@ -281,7 +298,7 @@ static long explicit_abstract_bind(long sockfd) {
  * negative errno for a fail-closed refusal (oversized isolated abstract name). */
 long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
                                        struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
-                                       int *pin_fd_out, FpScratch *s) {
+                                       int *pin_fd_out, FpScratch *s, int is_bind) {
     *pin_fd_out = -1;
     if (!addr || addrlen <= 2) return 0;
     if (addr->sun_family == FP_AF_UNIX && addr->sun_path[0] == '\0') {
@@ -289,7 +306,7 @@ long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
     }
     long path_len = fp_sockaddr_guest_name_len(addr, addrlen);
     if (path_len < 0) return 0;
-    int rc = prepare_unix_sock_addr(addr, path_len, kaddr, klen_out, pin_fd_out, s);
+    int rc = prepare_unix_sock_addr(addr, path_len, kaddr, klen_out, pin_fd_out, s, is_bind);
     return rc < 0 ? rc : 1;
 }
 
@@ -323,7 +340,8 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     struct fp_sockaddr_un kaddr;
     uint32_t klen = 0;
     int pin_fd = -1;
-    long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s);
+    long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s,
+                                         nr == FP_NR_bind);
     if (tr < 0) return tr;
     if (tr == 0)
         return fp_sc3(nr, sockfd,
@@ -336,6 +354,8 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     }
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+    if (r == 0 && nr == FP_NR_bind && g_cfg->overlay_lower[0])
+        (void)fp_overlay_clear_whiteout(s->guest1);
     return r;
 }
 
@@ -520,7 +540,7 @@ long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
         uint32_t klen = 0;
         int pin_fd = -1;
         long tr = prepare_unix_sock_addr_any(&kua, (long)lumsg.msg_namelen,
-                                             &kaddr, &klen, &pin_fd, s);
+                                             &kaddr, &klen, &pin_fd, s, 0);
         if (tr < 0) return tr;
         if (tr > 0) {
             struct fp_msghdr kmsg = *umsg;
