@@ -145,6 +145,13 @@ FpScratch *fp_scratch_acquire(void) {
                                  __ATOMIC_RELEASE);
             }
             FpScratch *slot = scratch_slot(i);
+            /* Default owner holds the slot's data: only fp_svc_dispatch
+             * explicitly marks its stack slot unbusy so the svc dispatcher
+             * can reuse it via fp_scratch_from_sp().  Any other acquired
+             * slot (vfork snapshot vs, nested signal handler slot, ...) can
+             * never be claimed by a same-stack re-entry. */
+            __atomic_store_n(&g_scratch_state[i].data_busy, 1U,
+                             __ATOMIC_RELEASE);
             fp_overlay_bind_scratch(slot);
             return slot;
         }
@@ -185,9 +192,12 @@ void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
     if (s) {
         long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                           (long)g_scratch_stride);
-        if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+        if (idx >= 0 && idx < FP_SCRATCH_SLOTS) {
+            __atomic_store_n(&g_scratch_state[idx].data_busy, 0U,
+                             __ATOMIC_RELEASE);
             __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
                              __ATOMIC_RELEASE);
+        }
     }
 }
 int g_proc_pid;

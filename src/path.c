@@ -670,7 +670,8 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
                     FpScratch *ovs = fp_overlay_bound_scratch();
                     int acquired = 0;
                     if (!ovs) { ovs = fp_scratch_acquire(); acquired = ovs != NULL; }
-                    int ov = ovs ? fp_overlay_map_guest(guest_path, host_out, ovs) : 0;
+                    if (!ovs) return -FP_ENOMEM;
+                    int ov = fp_overlay_map_guest(guest_path, host_out, ovs);
                     if (acquired) fp_scratch_release(ovs);
                     if (ov < 0) return ov;
                 }

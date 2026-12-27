@@ -291,19 +291,28 @@ static void vfork_restore(const FpScratch *vs) {
 #define FP_THR_ALT_SLOTS 256
 static struct {
     unsigned char *asp;
+    volatile long tgid;
     volatile long tid;
 } g_thr_alts[FP_THR_ALT_SLOTS];
 
 static unsigned char *thr_altstack_claim(int *slot_out) {
     *slot_out = -1;
     for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
-        long t = __atomic_load_n(&g_thr_alts[i].tid, __ATOMIC_RELAXED);
+        long t = __atomic_load_n(&g_thr_alts[i].tid, __ATOMIC_ACQUIRE);
         if (t == 0) {
             if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 continue;
         } else if (t > 0) {
-            if (fp_sc2(FP_NR_kill, t, 0) != -FP_ESRCH) continue;
+            /* tgkill(tgid, tid, 0) only matches a task in our thread group;
+             * a reused PID from another process (other UID on Android) gives
+             * ESRCH/EPERM instead of kill(pid, 0)'s sticky success/EPERM. */
+            long tg = __atomic_load_n(&g_thr_alts[i].tgid, __ATOMIC_RELAXED);
+            if (tg > 0) {
+                if (fp_sc3(FP_NR_tgkill, tg, t, 0) == 0) continue;
+            } else if (fp_sc2(FP_NR_kill, t, 0) != -FP_ESRCH) {
+                continue;
+            }
             if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 continue;
@@ -328,14 +337,18 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
     return NULL;
 }
 
-static void thr_altstack_commit(int slot, long child_tid) {
-    if (slot >= 0 && slot < FP_THR_ALT_SLOTS)
+static void thr_altstack_commit(int slot, long child_tid, long child_tgid) {
+    if (slot >= 0 && slot < FP_THR_ALT_SLOTS) {
+        __atomic_store_n(&g_thr_alts[slot].tgid, child_tgid, __ATOMIC_RELAXED);
         __atomic_store_n(&g_thr_alts[slot].tid, child_tid, __ATOMIC_RELEASE);
+    }
 }
 
 static void thr_altstack_abort(int slot) {
-    if (slot >= 0 && slot < FP_THR_ALT_SLOTS)
+    if (slot >= 0 && slot < FP_THR_ALT_SLOTS) {
         __atomic_store_n(&g_thr_alts[slot].tid, 0L, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_thr_alts[slot].tgid, 0L, __ATOMIC_RELAXED);
+    }
 }
 
 static void thr_altstack_after_fork(void) {
@@ -2142,6 +2155,27 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
              * needs 1112 bytes after fpsimd_context) and rt_sigreturn kills
              * the child on SVE hardware. */
             fp_memcpy(fbuf, (const char *)uc - 128, 128 + 464 + 4096);
+            /* SVE VL > 512 / SME extension state lives in extra_context
+             * records inside __reserved whose datap points past the frame
+             * (on the parent's stack).  Relocate that data behind the copy
+             * so the child's rt_sigreturn never reads the parent's stack. */
+            {
+                uint64_t *resv = (uint64_t *)(fbuf + 128 + 464);
+                uint64_t *ext = NULL;
+                for (size_t i = 0; i + 3 <= 4096 / 8; i++) {
+                    if (resv[i] == 0x45585401ULL) { ext = &resv[i]; break; }
+                }
+                if (ext) {
+                    uint64_t xsz = ext[1];
+                    uintptr_t xdp = (uintptr_t)ext[2];
+                    char *xend = fbuf + 128 + 464 + 4096;
+                    if (xdp != 0 && xsz > 0 && xsz <= 65536 &&
+                        (size_t)((char *)asp + FP_RUNTIME_ALTSTACK_SIZE - xend) >= xsz) {
+                        fp_memcpy(xend, (const void *)xdp, (size_t)xsz);
+                        ext[2] = (uint64_t)(uintptr_t)xend;
+                    }
+                }
+            }
             struct fp_ucontext *cuc = (struct fp_ucontext *)(fbuf + 128);
             cuc->regs[0] = 0;
             if (orig_child_stack != 0) cuc->sp = orig_child_stack;
@@ -2166,7 +2200,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 (void)fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK,
                              (long)&oset, 0, 8);
             if (r > 0) {
-                thr_altstack_commit(alt_slot, r);
+                /* CLONE_THREAD: the child joins our thread group (tgid ==
+                 * g_proc_pid); raw CLONE_VM without CLONE_THREAD starts its
+                 * own group whose tgid is the child's pid r. */
+                long child_tgid = (cflags & FP_CLONE_THREAD) ? (long)g_proc_pid : r;
+                thr_altstack_commit(alt_slot, r, child_tgid);
             } else {
                 if (alt_slot >= 0)
                     thr_altstack_abort(alt_slot);
@@ -2279,6 +2317,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     FpScratch *s_prev = NULL;
     if (s) {
         s_busy = 1;
+        s_prev = fp_overlay_bound_scratch();
         fp_overlay_bind_scratch(s);
     } else {
         /* Save the outer dispatcher's binding so a nested signal handler's
@@ -2983,6 +3022,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             char nc0 = 0;
             if (copy_from_guest(&nc0, (void *)a3, 1) != 0) {
                 res = -FP_EFAULT;
+                break;
+            }
+            if (oc0 == '\0' || nc0 == '\0') {
+                res = -FP_ENOENT;
                 break;
             }
             if (nc0 != '/' && (int)a2 != FP_AT_FDCWD) {
@@ -4018,8 +4061,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     if (s_owned)
         fp_scratch_release_restore(s, s_prev);
-    else if (s_busy)
+    else if (s_busy) {
+        fp_overlay_bind_scratch(s_prev);
         fp_scratch_unbusy(s);
+    }
     return res;
 }
 
@@ -4107,14 +4152,19 @@ long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
         for (;;) __asm__ __volatile__("" ::: "memory");
     }
     long r;
-    FpScratch *stk = fp_scratch_acquire();
+    FpScratch *prev = NULL;
+    FpScratch *stk = fp_scratch_acquire_save(&prev);
     if (stk) {
         uintptr_t new_sp = ((uintptr_t)(stk->stack_pad + sizeof(stk->stack_pad))) & ~15ULL;
+        /* Allow dispatch_syscall_inner on this stack to reuse the slot's
+         * buffers (it claims them with the data_busy CAS); ownership stays
+         * with stk here and is released below. */
+        fp_scratch_unbusy(stk);
         r = fp_dispatch_on_stack((long)regs[8],
                                  (long)regs[0], (long)regs[1], (long)regs[2],
                                  (long)regs[3], (long)regs[4], (long)regs[5],
                                  new_sp);
-        fp_scratch_release(stk);
+        fp_scratch_release_restore(stk, prev);
     } else {
         r = dispatch_syscall((long)regs[8],
                              (long)regs[0], (long)regs[1], (long)regs[2],

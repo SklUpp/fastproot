@@ -15,6 +15,7 @@ struct fp_ov_thread_slot {
     volatile uint64_t key;
     volatile uint64_t stamp;
     volatile uint64_t tid;    /* owner tid, recorded at claim (eviction guard) */
+    volatile uint64_t tgid;   /* owner thread group id (tgkill liveness) */
     volatile int mode;
     FpScratch *scratch;   /* slot bound by fp_scratch_acquire (trap.c) */
 };
@@ -33,7 +34,8 @@ void fp_overlay_after_fork(void) {
     fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
 }
 
-static volatile int *ov_claim_slot(size_t idx, uint64_t tid) {
+static volatile int *ov_claim_slot(size_t idx, uint64_t tid, uint64_t tgid) {
+    __atomic_store_n(&g_ov_threads[idx].tgid, tgid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tid, tid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
     g_ov_threads[idx].scratch = NULL;
@@ -71,9 +73,10 @@ static volatile int *ov_mode_slot(void) {
                 /* Fetch tid before publishing key: after the CAS a concurrent
                  * kill-scan must never see this slot with a stale dead tid. */
                 uint64_t my_tid = (uint64_t)fp_sc0(FP_NR_gettid);
+                uint64_t my_tgid = (uint64_t)fp_sc0(FP_NR_getpid);
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                    return ov_claim_slot(idx, my_tid);
+                    return ov_claim_slot(idx, my_tid, my_tgid);
                 continue;
             }
             /* Hot path stays syscall-free: just remember the LRU entry in
@@ -95,11 +98,16 @@ static volatile int *ov_mode_slot(void) {
             size_t idx = (size_t)((lru_idx + i) & (FP_OV_THREAD_SLOTS - 1));
             uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
             uint64_t tid = __atomic_load_n(&g_ov_threads[idx].tid, __ATOMIC_RELAXED);
+            uint64_t tg = __atomic_load_n(&g_ov_threads[idx].tgid, __ATOMIC_RELAXED);
             uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
             /* Freshly stamped slots may be mid-claim between the key CAS and
-             * the owner-tid store: never treat their old tid as dead. */
-            if (cur && tid && (seq_now - st) >= FP_OV_THREAD_SLOTS &&
-                fp_sc2(FP_NR_kill, (long)tid, 0) == -FP_ESRCH) {
+             * the owner-tid store: never treat their old tid as dead.  A
+             * concurrent stamp can land after seq_now was loaded, so guard
+             * against unsigned wrap (seq_now - st would be huge). */
+            if (cur && tid && st <= seq_now &&
+                (seq_now - st) >= FP_OV_THREAD_SLOTS &&
+                (tg ? fp_sc3(FP_NR_tgkill, (long)tg, (long)tid, 0) != 0
+                    : fp_sc2(FP_NR_kill, (long)tid, 0) == -FP_ESRCH)) {
                 victim = idx;
                 vkey = cur;
                 break;
@@ -113,9 +121,10 @@ static volatile int *ov_mode_slot(void) {
                          __ATOMIC_RELAXED);
         /* Fetch tid before the CAS (never between CAS and ov_claim_slot). */
         uint64_t my_tid = (uint64_t)fp_sc0(FP_NR_gettid);
+        uint64_t my_tgid = (uint64_t)fp_sc0(FP_NR_getpid);
         if (__atomic_compare_exchange_n(&g_ov_threads[victim].key, &cur, want, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            return ov_claim_slot(victim, my_tid);
+            return ov_claim_slot(victim, my_tid, my_tgid);
     }
     return &g_ov_mode_fallback;
 }
