@@ -10,7 +10,7 @@
  * other's copy-up decision.  TLS is unavailable in the freestanding loader, so
  * keep a small open-addressed table keyed by TPIDR_EL0 (the same thread token
  * trap.c uses for its locks).  Callers save/restore around nested dispatch. */
-#define FP_OV_THREAD_SLOTS 128
+#define FP_OV_THREAD_SLOTS 256
 struct fp_ov_thread_slot {
     volatile uint64_t key;
     volatile uint64_t stamp;
@@ -73,29 +73,39 @@ static volatile int *ov_mode_slot(void) {
                     return ov_claim_slot(idx, (uint64_t)fp_sc0(FP_NR_gettid));
                 continue;
             }
+            /* Hot path stays syscall-free: just remember the LRU entry in
+             * case every slot turns out to be occupied. */
             uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
-            if (st < lru_stamp &&
-                /* Raw gate-less svc: kill is untraced so the BPF filter
-                 * answers ALLOW (no SIGSYS); avoiding the g_fp_gate call
-                 * inside ov_mode_slot keeps this path free of gate
-                 * re-entry while a display syscall is dispatched. */
-                fp_raw_sc6(FP_NR_kill, (long)__atomic_load_n(&g_ov_threads[idx].tid,
-                                              __ATOMIC_RELAXED), 0, 0, 0, 0, 0) != -FP_EPERM) {
-                lru_stamp = st; lru_idx = idx; lru_key = cur;
+            if (st < lru_stamp) { lru_stamp = st; lru_idx = idx; lru_key = cur; }
+        }
+        /* Every slot is occupied.  Prefer a slot whose owner thread has
+         * exited: kill(tid, 0) through the normal gate answers -ESRCH
+         * (a zero tid means a claim in progress and is skipped).  Only
+         * when all FP_OV_THREAD_SLOTS owners are still alive do we evict
+         * the LRU slot. */
+        size_t victim = lru_idx;
+        uint64_t vkey = lru_key;
+        if (!vkey)
+            return &g_ov_mode_fallback;
+        for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+            size_t idx = (size_t)((lru_idx + i) & (FP_OV_THREAD_SLOTS - 1));
+            uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
+            uint64_t tid = __atomic_load_n(&g_ov_threads[idx].tid, __ATOMIC_RELAXED);
+            if (cur && tid && fp_sc2(FP_NR_kill, (long)tid, 0) == -FP_ESRCH) {
+                victim = idx;
+                vkey = cur;
+                break;
             }
         }
-        /* Table full: evict the LRU entry and retry. */
         uint64_t want = key;
-        uint64_t cur = lru_key;
-        if (lru_key) {
-            /* Stamp the victim before CAS steals it (see empty-slot case). */
-            __atomic_store_n(&g_ov_threads[lru_idx].stamp,
-                             __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                             __ATOMIC_RELAXED);
-            if (__atomic_compare_exchange_n(&g_ov_threads[lru_idx].key, &cur, want, 0,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                return ov_claim_slot(lru_idx, (uint64_t)fp_sc0(FP_NR_gettid));
-        }
+        uint64_t cur = vkey;
+        /* Stamp the victim before CAS steals it (see empty-slot case). */
+        __atomic_store_n(&g_ov_threads[victim].stamp,
+                         __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                         __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&g_ov_threads[victim].key, &cur, want, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return ov_claim_slot(victim, (uint64_t)fp_sc0(FP_NR_gettid));
     }
     return &g_ov_mode_fallback;
 }
@@ -726,6 +736,8 @@ static int ov_copy_up(const char *lower, const char *upper,
     size_t plen = slash ? (size_t)(slash - upper) : 0;
     size_t cpos[8];
     int nc = 0;
+    int parent_widen = 0;
+    uint32_t parent_orig_mode = 0;
     size_t base = fp_strlen(g_cfg->rootfs);
     if (plen > 0) {
         fp_memcpy(up, upper, plen);
@@ -745,6 +757,19 @@ static int ov_copy_up(const char *lower, const char *upper,
                     up[i] = save;
                 }
             }
+        }
+        /* An upper parent created earlier from a 0555/0500 lower dir keeps
+         * that restrictive mode; creating the child would fail with EACCES
+         * unless we add owner-write for this copy and restore it in the
+         * epilogue (success or failure). */
+        struct fp_stat pst;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&pst, 0) == 0 &&
+            (pst.st_mode & 0170000U) == 0040000U) {
+            parent_orig_mode = pst.st_mode & 07777;
+            if (!(parent_orig_mode & 0200) &&
+                fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)up,
+                       (long)(parent_orig_mode | 0200), 0) == 0)
+                parent_widen = 1;
         }
     }
     int rc;
@@ -795,6 +820,12 @@ static int ov_copy_up(const char *lower, const char *upper,
                              (long)(lst.st_mode & 07777), 0);
             up[i] = save;
         }
+    }
+    if (parent_widen) {
+        /* Restore regardless of rc: a 0555/0500 lower parent must never
+         * stay owner-writable in upper after a failed copy-up either. */
+        (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)up,
+                     (long)parent_orig_mode, 0);
     }
     return rc;
 }
@@ -895,41 +926,58 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
             if (type == 0040000U) {
                 r = (int)fp_sc3(FP_NR_mkdirat, ufd, (long)nm, 0700);
                 if (r < 0 && r != -FP_EEXIST) return r;
-                long cl = fp_sc4(FP_NR_openat, lfd, (long)nm,
-                                 FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-                if (cl < 0) return (int)cl;
-                long cu = fp_sc4(FP_NR_openat, ufd, (long)nm,
-                                 FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-                if (cu < 0) { fp_sc1(FP_NR_close, cl); return (int)cu; }
-                /* A pre-existing upper dir keeps its guest-set mode.  If
-                 * it is read-only (0500), temporarily add owner-write so
-                 * children can be created, then restore the mode (only
-                 * when actually changed).  A freshly created dir instead
-                 * receives the lower mode.  An opaque pre-existing dir
+                /* A pre-existing upper dir keeps its guest-set mode.  Widen
+                 * it to 0700 by path *before* openat(cu) so a restrictive
+                 * 0555/0500/0000/0111 dir is readable and writable for the
+                 * recursion; the exact mode is restored below (or on any
+                 * error return).  A freshly created dir receives the lower
+                 * mode after the recursion.  An opaque pre-existing dir
                  * keeps its lower children deleted: skip the recursion. */
                 uint32_t save_mode = 0;
                 int restore_mode = 0;
+                if (uex) {
+                    save_mode = ust.st_mode & 07777;
+                    if ((save_mode & 0700) != 0700) {
+                        (void)fp_sc4(FP_NR_fchmodat, ufd, (long)nm,
+                                     (long)(save_mode | 0700), 0);
+                        restore_mode = 1;
+                    }
+                }
+                long cl = fp_sc4(FP_NR_openat, lfd, (long)nm,
+                                 FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                if (cl < 0) {
+                    if (restore_mode)
+                        (void)fp_sc4(FP_NR_fchmodat, ufd, (long)nm,
+                                     (long)save_mode, 0);
+                    return (int)cl;
+                }
+                long cu = fp_sc4(FP_NR_openat, ufd, (long)nm,
+                                 FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                if (cu < 0) {
+                    if (restore_mode)
+                        (void)fp_sc4(FP_NR_fchmodat, ufd, (long)nm,
+                                     (long)save_mode, 0);
+                    fp_sc1(FP_NR_close, cl);
+                    return (int)cu;
+                }
                 if (uex && (ov_is_opaque(guest) || ov_marker_shadowed(guest))) {
+                    if (restore_mode)
+                        (void)fp_sc2(FP_NR_fchmod, cu, (long)save_mode);
                     fp_sc1(FP_NR_close, cu);
                     fp_sc1(FP_NR_close, cl);
                     r = 0;
                 } else {
-                    if (uex) {
-                        save_mode = ust.st_mode & 07777;
-                        if (!(save_mode & 0200)) {
-                            (void)fp_sc2(FP_NR_fchmod, cu,
-                                         (long)(save_mode | 0200));
-                            restore_mode = 1;
-                        }
-                    }
                     r = ov_copy_tree_at((int)cl, (int)cu, depth + 1,
                                         guest, glen, s);
                     if (restore_mode)
                         (void)fp_sc2(FP_NR_fchmod, cu, (long)save_mode);
-                    else if (!uex && r == 0) {
+                    else if (!uex) {
+                        /* Fresh nested dir: set the lower mode even when
+                         * the recursion failed (no stuck 0700 dirs). */
                         (void)fp_sc2(FP_NR_fchmod, cu,
                                      (long)(cst.st_mode & 07777));
-                        (void)fp_overlay_clear_opaque(guest);
+                        if (r == 0)
+                            (void)fp_overlay_clear_opaque(guest);
                     }
                     fp_sc1(FP_NR_close, cu);
                     fp_sc1(FP_NR_close, cl);
@@ -958,12 +1006,42 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
                          (long)&pre, FP_AT_SYMLINK_NOFOLLOW) == 0;
     int r = ov_copy_up(lower, upper, st, s);
     if (r < 0) return r;
+    /* Capture the mode the upper tree root must end up with: the guest-set
+     * mode for a pre-existing dir, the exact lower mode for a fresh one
+     * (ov_copy_up just applied it).  Widen to 0700 before openat(ufd) so a
+     * restrictive 0555/0500/0000/0111 dir can still be read and populated;
+     * restore unconditionally after the recursion (or on any error return). */
+    uint32_t final_mode = 0;
+    int have_mode = 0;
+    {
+        struct fp_stat cur;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)upper, (long)&cur,
+                   FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+            (cur.st_mode & 0170000U) == 0040000U) {
+            final_mode = cur.st_mode & 07777;
+            have_mode = 1;
+            if ((final_mode & 0700) != 0700)
+                (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
+                             (long)(final_mode | 0700), 0);
+        }
+    }
     long lfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-    if (lfd < 0) return (int)lfd;
+    if (lfd < 0) {
+        if (have_mode)
+            (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
+                         (long)final_mode, 0);
+        return (int)lfd;
+    }
     long ufd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)upper,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-    if (ufd < 0) { fp_sc1(FP_NR_close, lfd); return (int)ufd; }
+    if (ufd < 0) {
+        fp_sc1(FP_NR_close, lfd);
+        if (have_mode)
+            (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
+                         (long)final_mode, 0);
+        return (int)ufd;
+    }
     /* Guest path = lower path minus the overlay_lower prefix (scratch
      * buffer: a 4 KiB stack array here sat on the 32 KiB altstack above
      * up to 24 recursion levels of ov_copy_tree_at). */
@@ -980,6 +1058,8 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
                         ov_lower_hidden_ancestor(guest))) {
             /* Recreated opaque dir: lower children stay deleted in the
              * merged view, so there is nothing to copy up. */
+            if (have_mode)
+                (void)fp_sc2(FP_NR_fchmod, ufd, (long)final_mode);
             fp_sc1(FP_NR_close, ufd);
             fp_sc1(FP_NR_close, lfd);
             return 0;
@@ -987,27 +1067,13 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
         if (!existed)
             (void)fp_overlay_clear_opaque(guest);
     }
-    /* A pre-existing upper tree root keeps its guest-set mode; if it is
-     * read-only, add owner-write for the copy and restore afterwards.
-     * A freshly created root receives the lower mode instead. */
-    uint32_t save_mode = 0;
-    int restore = 0;
-    if (existed) {
-        struct fp_stat cur;
-        if (fp_sc4(FP_NR_newfstatat, (int)ufd, (long)"", (long)&cur,
-                   FP_AT_EMPTY_PATH) == 0) {
-            save_mode = cur.st_mode & 07777;
-            if (!(save_mode & 0200)) {
-                (void)fp_sc2(FP_NR_fchmod, ufd, (long)(save_mode | 0200));
-                restore = 1;
-            }
-        }
-    }
     r = ov_copy_tree_at((int)lfd, (int)ufd, 0, guest, glen, s);
-    if (r == 0 && !existed)
+    if (have_mode)
+        (void)fp_sc2(FP_NR_fchmod, ufd, (long)final_mode);
+    else if (!existed)
         (void)fp_sc2(FP_NR_fchmod, ufd, (long)(st->st_mode & 07777));
-    if (restore)
-        (void)fp_sc2(FP_NR_fchmod, ufd, (long)save_mode);
+    if (r == 0 && !existed)
+        (void)fp_overlay_clear_opaque(guest);
     fp_sc1(FP_NR_close, ufd);
     fp_sc1(FP_NR_close, lfd);
     return r;
