@@ -3355,6 +3355,320 @@ cp "$TD/neg_r15_crcloexec" "$L15C/neg_r15_crcloexec"
 expect_rc "close_range cloexec keeps merged vdir" 0 \
     "$FP" --clean-env --overlay="$U15C" -0 -k 6.6.0-fastproot -r "$L15C" /neg_r15_crcloexec
 
+# ---------------------------------------------------------------- wave-1 audit
+# Bad guest pathname pointers (1) must answer -EFAULT on every path-taking
+# syscall that used to dereference upath before translation, in both the
+# svc-patch and SIGSYS-only tiers, and the process must stay alive.
+cat > "$TD/neg_w1_badupath.c" <<EOF
+$PRELUDE
+struct how { unsigned long flags, mode, resolve; };
+static char sbuf[256];
+static long stxbuf[32];
+void _start(void){
+ char *bad=(char*)1;
+ long r;
+ r=sc6(56,-100,(long)bad,0,0,0,0); if(r!=-14) ex(11);
+ struct how h={0,0,0};
+ r=sc6(437,-100,(long)bad,(long)&h,24,0,0); if(r!=-14) ex(12);
+ long dfd=sc6(56,-100,(long)"/work",040000,0,0,0);
+ if(dfd<0) ex(13);
+ r=sc6(79,dfd,(long)bad,(long)sbuf,0,0,0); if(r!=-14) ex(14);
+ r=sc6(79,-100,(long)bad,(long)sbuf,0,0,0); if(r!=-14) ex(15);
+ r=sc6(291,dfd,(long)bad,0,0xfff,(long)stxbuf,0); if(r!=-14) ex(16);
+ r=sc6(291,-100,(long)bad,0,0x7ff,(long)stxbuf,0); if(r!=-14) ex(17);
+ r=sc6(48,-100,(long)bad,0,0,0,0); if(r!=-14) ex(18);
+ r=sc6(439,-100,(long)bad,0,0,0,0); if(r!=-14) ex(19);
+ r=sc6(78,-100,(long)bad,(long)sbuf,16,0,0); if(r!=-14) ex(110);
+ r=sc6(37,-100,(long)bad,-100,(long)"/work/x",0x1000,0); if(r!=-14) ex(121);
+ r=sc6(53,-100,(long)bad,0644,0,0,0); if(r!=-14) ex(131);
+ r=sc6(452,-100,(long)bad,0644,0,0,0); if(r!=-14) ex(141);
+ r=sc6(54,-100,(long)bad,0,0,0x1000,0); if(r!=-14) ex(151);
+ r=sc6(88,-100,(long)bad,0,0x1000,0,0); if(r!=-14) ex(161);
+ ex(0);
+}
+EOF
+build_probe neg_w1_badupath "$TD/neg_w1_badupath.c"
+cp "$TD/neg_w1_badupath" "$ROOT/neg_w1_badupath"
+expect_rc "wave1 bad upath EFAULT (svc tier)" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_badupath
+expect_rc "wave1 bad upath EFAULT (SIGSYS tier)" 0 \
+    "$FP" --clean-env --no-svc-patch -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_badupath
+
+# -L + AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW on an l2s-symlink fd must report
+# the target as a regular file with nlink>=2, not the symlink itself.
+cat > "$TD/neg_w1_l2s_empty.c" <<EOF
+$PRELUDE
+static unsigned char buf[512];
+static unsigned int u32at(long off){ unsigned int v=0; for(int i=0;i<4;i++) v|=(unsigned int)buf[off+i]<<(8*i); return v; }
+void _start(void){
+ sc6(35,-100,(long)"/work/w1a",0,0,0,0);
+ sc6(35,-100,(long)"/work/w1b",0,0,0,0);
+ long fd=sc6(56,-100,(long)"/work/w1a",0101,0644,0,0);
+ if(fd<0) ex(2);
+ if(sc6(64,fd,(long)"hi",2,0,0,0)!=2) ex(3);
+ sc6(57,fd,0,0,0,0,0);
+ if(sc6(37,-100,(long)"/work/w1a",-100,(long)"/work/w1b",0,0)!=0) ex(4);
+ long ofd=sc6(56,-100,(long)"/work/w1b",010000000|0400000|02000000,0,0,0);
+ if(ofd<0) ex(5);
+ long r=sc6(79,ofd,(long)"",(long)buf,0x100|0x1000,0,0);
+ if(r!=0) ex(6);
+ if((u32at(16)&0170000u)!=0100000u) ex(7);
+ if(u32at(20)<2) ex(8);
+ r=sc6(291,ofd,(long)"",0x100|0x1000,0x7ff,(long)buf,0);
+ if(r!=0) ex(9);
+ unsigned short mx=(unsigned short)(buf[28]|(buf[29]<<8));
+ if((mx&0170000u)!=0100000u) ex(10);
+ if(u32at(16)<2) ex(11);
+ ex(0);
+}
+EOF
+build_probe neg_w1_l2s_empty "$TD/neg_w1_l2s_empty.c"
+cp "$TD/neg_w1_l2s_empty" "$ROOT/neg_w1_l2s_empty"
+expect_rc "wave1 -L empty-path stat reports target" 0 \
+    "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_l2s_empty
+
+# getdents64 under --overlay with a 128 KiB guest buffer whose bytes past
+# 64 KiB are PROT_NONE: synthetic merged entries must publish through
+# copy_to_guest and stop at the boundary (partial count), never fault.
+LWG="$TD/lowerw1g"; UWG="$TD/upperw1g"
+mkdir -p "$LWG" "$UWG"
+i=0
+while [ "$i" -lt 3000 ]; do
+    : > "$LWG/$(printf 'f%04d' "$i")"
+    i=$((i + 1))
+done
+cat > "$TD/neg_w1_getdents.c" <<EOF
+$PRELUDE
+static unsigned char mbuf[192*1024];
+void _start(void){
+ long base=sc6(222,0,192*1024,3,0x22,-1,0);
+ if(base<0) ex(3);
+ if(sc6(226,base+65536,192*1024-65536,0,0,0,0)!=0) ex(4);
+ long fd=sc6(56,-100,(long)"/",040000|02000000,0,0,0);
+ if(fd<0) ex(2);
+ long pre=sc6(61,fd,(long)mbuf,4096,0,0,0);
+ if(pre<0) ex(20);
+ long r=sc6(61,fd,base,131072,0,0,0);
+ if(r<0) ex(5);
+ if(r>65536) ex(6);
+ int found=0;
+ for(long i=0;i+2<=r;i++){ if(*(unsigned char*)(base+i)=='f'&&*(unsigned char*)(base+i+1)=='0'){found=1;break;} }
+ if(!found) ex(7);
+ /* Same listing into a fully mapped buffer runs to completion. */
+ long fd2=sc6(56,-100,(long)"/",040000|02000000,0,0,0);
+ if(fd2<0) ex(8);
+ long total=0; int last=0;
+ for(int k=0;k<12;k++){
+  long n=sc6(61,fd2,(long)mbuf,131072,0,0,0);
+  if(n<0) ex(9);
+  if(n==0) break;
+  total+=n;
+  for(long i=0;i+5<=n;i++) if(mbuf[i]=='f'&&mbuf[i+1]=='2'&&mbuf[i+4]=='9') last=1;
+ }
+ if(total<=65536) ex(10);
+ if(!last) ex(11);
+ ex(0);
+}
+EOF
+build_probe neg_w1_getdents "$TD/neg_w1_getdents.c"
+cp "$TD/neg_w1_getdents" "$LWG/neg_w1_getdents"
+expect_rc "wave1 getdents guard-page partial" 0 \
+    "$FP" --clean-env --overlay="$UWG" -0 -k 6.6.0-fastproot -r "$LWG" /neg_w1_getdents
+
+# Deleted descriptors: stat via /proc/self/fd/N must describe the unlinked
+# inode, not a recreated file at the same path; a deleted dirfd must not
+# resolve relative names into a recreated directory.
+cat > "$TD/neg_w1_deleted.c" <<EOF
+$PRELUDE
+static char pbuf[64];
+static unsigned char buf[256];
+static void mkfdpath(long fd){
+ const char *pre="/proc/self/fd/"; long n=0;
+ while(pre[n]){pbuf[n]=pre[n];n++;}
+ char rev[24]; long rn=0; long v=fd;
+ if(v==0) rev[rn++]='0';
+ while(v>0){rev[rn++]=(char)('0'+(v%10));v/=10;}
+ while(rn>0)pbuf[n++]=rev[--rn];
+ pbuf[n]=0;
+}
+void _start(void){
+ sc6(35,-100,(long)"/work/delvictim",0,0,0,0);
+ long fd=sc6(56,-100,(long)"/work/delvictim",0102,0644,0,0);
+ if(fd<0) ex(2);
+ if(sc6(64,fd,(long)"old",3,0,0,0)!=3) ex(3);
+ sc6(35,-100,(long)"/work/delvictim",0,0,0,0);
+ long fd2=sc6(56,-100,(long)"/work/delvictim",0101,0644,0,0);
+ if(fd2<0) ex(4);
+ if(sc6(64,fd2,(long)"new-new-new-content",19,0,0,0)!=19) ex(5);
+ sc6(57,fd2,0,0,0,0,0);
+ mkfdpath(fd);
+ long r=sc6(79,-100,(long)pbuf,(long)buf,0,0,0);
+ if(r!=0) ex(6);
+ unsigned long szv=0;
+ for(int i=0;i<8;i++) szv|=(unsigned long)buf[48+i]<<(8*i);
+ if(szv!=3) ex(7);
+ long fd3=sc6(56,-100,(long)pbuf,0,0,0,0);
+ if(fd3<0) ex(8);
+ if(sc6(63,fd3,(long)buf,3,0,0,0)!=3) ex(9);
+ if(buf[0]!='o'||buf[1]!='l') ex(10);
+ sc6(35,-100,(long)"/work/dd/x",0,0,0,0);
+ sc6(35,-100,(long)"/work/dd",0x200,0,0,0);
+ sc6(34,-100,(long)"/work/dd",0755,0,0,0);
+ long dd=sc6(56,-100,(long)"/work/dd",040000|02000000,0,0,0);
+ if(dd<0) ex(11);
+ if(sc6(35,-100,(long)"/work/dd",0x200,0,0,0)!=0) ex(12);
+ sc6(34,-100,(long)"/work/dd",0755,0,0,0);
+ sc6(34,-100,(long)"/work/dd/sub",0755,0,0,0);
+ long nf=sc6(56,-100,(long)"/work/dd/sub/x",0101,0644,0,0);
+ if(nf>=0) sc6(57,nf,0,0,0,0,0);
+ long xr=sc6(79,dd,(long)"sub/.",(long)buf,0,0,0);
+ if(xr!=-2) ex(13);
+ ex(0);
+}
+EOF
+build_probe neg_w1_deleted "$TD/neg_w1_deleted.c"
+cp "$TD/neg_w1_deleted" "$ROOT/neg_w1_deleted"
+expect_rc "wave1 deleted fd no name substitution" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_deleted
+
+# execve permission boundaries: a 0644 ELF is a clean EACCES (never a
+# /proc-dependent verdict), execveat(AT_EMPTY_PATH) on a 0644 fd is
+# -EACCES with the process alive, and a +x memfd image execs under the
+# guest (or answers clean -EACCES under a host memfd_noexec policy).
+cat > "$TD/exit7.c" <<EOF
+$PRELUDE
+void _start(void){ sc6(94,7,0,0,0,0,0); for(;;){} }
+EOF
+build_probe exit7 "$TD/exit7.c"
+cp "$TD/exit7" "$ROOT/exit7"; chmod 755 "$ROOT/exit7"
+cp "$TD/exit7" "$ROOT/noexec7"; chmod 644 "$ROOT/noexec7"
+set +e
+"$FP" --clean-env -r "$ROOT" /noexec7 >"$TD/out.txt" 2>"$TD/err.txt"; rc=$?
+set -e 2>/dev/null || true
+[ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] ||
+    fail "wave1 exec 0644: rc=$rc want clean reject"
+grep -q "fastproot:" "$TD/err.txt" || fail "wave1 exec 0644: stderr lacks fastproot: prefix"
+ok "wave1 exec 0644 clean reject"
+cat > "$TD/neg_w1_execfd.c" <<EOF
+$PRELUDE
+static char buf[16384];
+void _start(void){
+ char *av[]={0};
+ long fd=sc6(56,-100,(long)"/exit7",0,0,0,0);
+ if(fd<0) ex(2);
+ long r=sc6(281,fd,(long)"",(long)av,0,0x1000,0);
+ if(r!=-13) ex(3);
+ long mf=sc6(279,(long)"x7",0,0,0,0,0);
+ if(mf<0) ex(4);
+ long off=0;
+ while(off<16000){
+  long n=sc6(63,fd,(long)(buf+off),16000-off,0,0,0);
+  if(n<0) ex(5);
+  if(n==0) break;
+  off+=n;
+ }
+ long w=0;
+ while(w<off){ long n=sc6(64,mf,(long)(buf+w),off-w,0,0,0); if(n<=0) ex(6); w+=n; }
+ if(sc6(52,mf,0755,0,0,0,0)!=0) ex(7);
+ r=sc6(281,mf,(long)"",(long)av,0,0x1000,0);
+ if(r!=-13) ex(8);
+ ex(0);
+}
+EOF
+build_probe neg_w1_execfd "$TD/neg_w1_execfd.c"
+cp "$TD/neg_w1_execfd" "$ROOT/neg_w1_execfd"
+set +e
+"$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_execfd >"$TD/out.txt" 2>"$TD/err.txt"; rc=$?
+set -e 2>/dev/null || true
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 7 ]; then
+    echo "negative_runtime: FAIL wave1 execfd: rc=$rc want 0 (memfd_noexec) or 7 (exec)" >&2
+    sed 's/^/  stderr: /' "$TD/err.txt" >&2
+    exit 1
+fi
+ok "wave1 execfd 0644 EACCES + memfd exec"
+# exec after chroot into a subtree without /proc works the same.
+mkdir -p "$ROOT/noproc"
+cp "$TD/exit7" "$ROOT/noproc/exit7"; chmod 755 "$ROOT/noproc/exit7"
+cat > "$TD/neg_w1_chroot.c" <<EOF
+$PRELUDE
+void _start(void){
+ if(sc6(51,(long)"/noproc",0,0,0,0,0)!=0) ex(2);
+ char *av[]={0};
+ sc6(221,(long)"/exit7",(long)av,0,0,0,0);
+ ex(3);
+}
+EOF
+build_probe neg_w1_chroot "$TD/neg_w1_chroot.c"
+cp "$TD/neg_w1_chroot" "$ROOT/neg_w1_chroot"
+expect_rc "wave1 exec after chroot without proc" 7 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_chroot
+
+# clone(CLONE_SETTLS) churn reusing one TPIDR buffer under --overlay:
+# each dead thread's slot must invalidate and be reclaimed cleanly.
+LCW="$TD/lowerw1c"; UCW="$TD/upperw1c"
+mkdir -p "$LCW" "$UCW"
+cat > "$TD/neg_w1_clonechurn.c" <<EOF
+$PRELUDE
+static unsigned char stk[65536] __attribute__((aligned(16)));
+static unsigned long tlsbuf[64] __attribute__((aligned(16)));
+static volatile long done_v;
+static volatile long err_v;
+static char curpath[64];
+static void done_inc(void){
+ long old, news, status;
+ __asm__ volatile("1: ldxr %0,[%3]\n\tadd %1,%0,#1\n\tstxr %w2,%1,[%3]\n\tcbnz %w2,1b\n\t"
+   : "=&r"(old),"=&r"(news),"=&r"(status) : "r"(&done_v) : "memory");
+ (void)old; (void)news; (void)status;
+}
+static void thread_main(void){
+ long fd=sc6(56,-100,(long)curpath,0101,0644,0,0);
+ if(fd<0) err_v=fd;
+ else {
+  if(sc6(64,fd,(long)"c",1,0,0,0)!=1) err_v=-1000;
+  sc6(57,fd,0,0,0,0,0);
+ }
+ done_inc();
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+static long clone_one(void){
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(stk + 65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)tlsbuf, x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+ if(x0==0){ thread_main(); for(;;){} }
+ return x0;
+}
+void _start(void){
+ long ts2[2]; ts2[0]=0; ts2[1]=1000000;
+ for(int it=0;it<60;it++){
+  char *p=curpath;
+  const char *pre="/churn"; long n=0;
+  while(pre[n]){p[n]=pre[n];n++;}
+  p[n++]=(char)('0'+(it/10)%10);
+  p[n++]=(char)('0'+it%10);
+  p[n]=0;
+  done_v=0; err_v=0;
+  if(clone_one()<0) ex(77);
+  long spin=0;
+  while(done_v<1){
+   __asm__ volatile("" ::: "memory");
+   if(++spin>200000L) ex(72);
+   sc6(101,(long)ts2,0,0,0,0,0);
+  }
+  if(err_v) ex(73);
+ }
+ ex(0);
+}
+EOF
+build_probe neg_w1_clonechurn "$TD/neg_w1_clonechurn.c"
+cp "$TD/neg_w1_clonechurn" "$LCW/neg_w1_clonechurn"
+expect_rc "wave1 clone settls churn under overlay" 0 \
+    "$FP" --clean-env --overlay="$UCW" -0 -k 6.6.0-fastproot -r "$LCW" /neg_w1_clonechurn
+nchurn=$(find "$UCW" -maxdepth 1 -name 'churn*' | wc -l)
+[ "$nchurn" -eq 60 ] || fail "wave1 clone churn: $nchurn/60 upper files"
+ok "wave1 clone churn upper files=60"
+
 # ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do
     case "$name" in

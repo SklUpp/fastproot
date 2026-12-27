@@ -376,11 +376,36 @@ static int validate_elf_fd(long fd, FpScratch *s) {
      * before parsing any ELF bytes. */
     if (!FP_S_ISREG(fst.st_mode))
         return -FP_EACCES;
+    /* No execute bit anywhere: EACCES for every caller, root included
+     * (kernel MAY_EXEC semantics), decided from fstat alone so exec
+     * does not depend on /proc being mounted. */
+    if ((fst.st_mode & 0111) == 0)
+        return -FP_EACCES;
     {
         char fdlink[48];
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%ld", fd);
-        if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, 1 /* X_OK */) != 0)
-            return -FP_EACCES;
+        long fr = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, 1 /* X_OK */);
+        if (fr != 0) {
+            /* /proc/self/fd missing or SELinux-denied (ENOENT/ENOTDIR/
+             * EACCES): fall back to the mode-bit ownership check
+             * against our real ids instead of failing every exec.
+             * A genuine denial lands here too, where the mode check
+             * reproduces its verdict per owner/group/other class. */
+            uint32_t mode = (uint32_t)fst.st_mode;
+            int ok;
+            if (fr != -FP_ENOENT && fr != -FP_ENOTDIR && fr != -FP_EACCES)
+                return -FP_EACCES;
+            if (g_cfg && g_cfg->real_uid == 0)
+                ok = 1; /* any execute bit (checked above) suffices */
+            else if (g_cfg && fst.st_uid == g_cfg->real_uid)
+                ok = (mode & 0100) != 0;
+            else if (g_cfg && fst.st_gid == g_cfg->real_gid)
+                ok = (mode & 0010) != 0;
+            else
+                ok = (mode & 0001) != 0;
+            if (!ok)
+                return -FP_EACCES;
+        }
     }
     Elf64_Ehdr eh;
     if (fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0) != (long)sizeof(eh))
@@ -728,6 +753,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                        * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
                       + exec_guest_len + fp_strlen(g_cfg_file) + 480;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
+    /* +16 slack: align_adj below can reach 15 when blk is not 16-aligned,
+     * which otherwise turned an exact-fit block into a false -E2BIG. */
+    blk_sz += 16;
     /* The block must live on the stack for the common case: execve() reads
      * argv/envp after the scratch slot is released (a slot could be reused by
      * another thread mid-exec).  The stack cap fits the runtime's 128 KiB
@@ -737,7 +765,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         fp_scratch_release_restore(s, prev);
         return -FP_E2BIG;
     }
-    char stack_blk[blk_sz <= FP_EXEC_BLOCK_MAX ? blk_sz : 1];
+    char stack_blk[blk_sz <= FP_EXEC_BLOCK_MAX ? blk_sz : 1] __attribute__((aligned(16)));
     char *blk = stack_blk;
     int heap_blk = 0;
     if (blk_sz > FP_EXEC_BLOCK_MAX) {

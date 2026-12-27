@@ -13,6 +13,7 @@
 #define FP_OV_THREAD_SLOTS 512
 #define FP_OV_OWNER_INIT (1ULL << 63)
 #define FP_OV_OWNER_UNKNOWN (1ULL << 62)
+#define FP_OV_OWNER_TOMB (FP_OV_OWNER_INIT | FP_OV_OWNER_UNKNOWN)
 struct fp_ov_thread_slot {
     volatile uint64_t key;
     volatile uint64_t stamp;
@@ -100,19 +101,38 @@ void fp_overlay_invalidate_tls_key(uint64_t tp) {
     uint64_t key = tp ^ (tp >> 32);
     if (!key) key = 1;
     long my_tgid = fp_sc0(FP_NR_getpid);
+    long my_tid = fp_sc0(FP_NR_gettid);
+    /* Calibrate tgkill first: under a guest seccomp filter that fakes
+     * ESRCH, ov_owner_dead would call live owners dead and stealing
+     * their slot here would corrupt a running thread's mode word. */
+    if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0) return;
     for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
         if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_ACQUIRE) != key)
             continue;
         uint64_t own = __atomic_load_n(&g_ov_threads[i].owner, __ATOMIC_ACQUIRE);
         if (!own || !ov_owner_dead(own, my_tgid)) return;
+        /* Claim the slot with owner=INIT before touching any field:
+         * freeing owner first let a claimant publish its fields and
+         * then have this loop zero them.  While INIT is held no other
+         * path can claim or reclaim the slot (0/tombstone CASes do not
+         * match, ov_owner_dead sees a zero base).  Key is unpublished
+         * first, mirroring ov_claim_slot; owner stays nonzero
+         * throughout, so probe chains never see a hole.  The final
+         * INIT|UNKNOWN tombstone value is the only state slow-path
+         * reclaim may take over. */
         uint64_t exp = own;
-        if (__atomic_compare_exchange_n(&g_ov_threads[i].owner, &exp, 0, 0,
+        if (__atomic_compare_exchange_n(&g_ov_threads[i].owner, &exp,
+                                        FP_OV_OWNER_INIT, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_ov_threads[i].key, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_ov_threads[i].tid, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[i].tgid, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[i].mode, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[i].scratch, NULL, __ATOMIC_RELAXED);
+            uint64_t exp2 = FP_OV_OWNER_INIT;
+            __atomic_compare_exchange_n(&g_ov_threads[i].owner, &exp2,
+                                        FP_OV_OWNER_TOMB, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
         return;
     }
@@ -142,6 +162,7 @@ static volatile int *ov_mode_slot(void) {
     uint64_t my_init = my_owner | FP_OV_OWNER_INIT;
     for (int attempt = 0; attempt < 4; attempt++) {
         size_t empty_idx = (size_t)-1;
+        size_t tomb_idx = (size_t)-1;
         int own_claiming = 0;
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
             size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
@@ -161,6 +182,10 @@ static volatile int *ov_mode_slot(void) {
                 if (empty_idx == (size_t)-1) empty_idx = idx;
                 continue;
             }
+            if (own == FP_OV_OWNER_TOMB) {
+                if (tomb_idx == (size_t)-1) tomb_idx = idx;
+                continue;
+            }
             /* Initializing live owners are never candidates for eviction. */
         }
         if (own_claiming)
@@ -171,6 +196,18 @@ static volatile int *ov_mode_slot(void) {
                                             my_init, 0, __ATOMIC_ACQ_REL,
                                             __ATOMIC_RELAXED))
                 return ov_claim_slot(empty_idx, key, my_owner, 0,
+                                     (uint64_t)my_tid, (uint64_t)my_tgid);
+            continue; /* another thread took it; retry */
+        }
+        if (tomb_idx != (size_t)-1) {
+            /* Invalidated dead-owner slot: fields are already cleared
+             * and the tombstone owner keeps probe chains intact until
+             * this CAS reclaims the slot. */
+            uint64_t exp = FP_OV_OWNER_TOMB;
+            if (__atomic_compare_exchange_n(&g_ov_threads[tomb_idx].owner, &exp,
+                                            my_init, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED))
+                return ov_claim_slot(tomb_idx, key, my_owner, FP_OV_OWNER_TOMB,
                                      (uint64_t)my_tid, (uint64_t)my_tgid);
             continue; /* another thread took it; retry */
         }

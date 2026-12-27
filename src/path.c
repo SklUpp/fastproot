@@ -1251,6 +1251,15 @@ static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
     }
     return -2;
 }
+/* Stage a guest pathname into a loader-owned buffer without ever
+ * dereferencing the guest pointer in-process: predicates in trap.c
+ * (fake-proc leaves, clean-component fast paths, magic-link scans)
+ * run on this copy, so a bad guest pointer answers -1 (EFAULT)
+ * instead of faulting the loader.  Returns the string length, -1 on
+ * a copy fault, -2 when no NUL fits in dst_sz. */
+long fp_copy_guest_path(const char *user_path, char *dst, size_t dst_sz) {
+    return path_copy_user(user_path, dst, dst_sz);
+}
 
 /* readlink("/proc/self/fd/N") appends " (deleted)" for an unlinked
  * object; strip it so detranslation sees the guest identity again.
@@ -1373,7 +1382,11 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             if (n < 0)
                 return (int)n;
             s->scratch2[n] = '\0';
-            (void)path_strip_deleted(s->scratch2);
+            /* A deleted dirfd's name may already denote a new directory:
+             * walking by name would silently switch objects.  Fail
+             * closed instead of substituting the recreated directory. */
+            if (path_strip_deleted(s->scratch2))
+                return -FP_ENOENT;
             if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
                 /* Not under the rootfs and not a bind host: only compat
                  * namespaces (guest spelling == host spelling, or /dev/shm)
@@ -1599,19 +1612,21 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                             return -FP_EACCES;
                         }
                     }
-                    else if (was_deleted && is_final && !trailing_slash &&
-                             (flags & FP_XLATE_FD_REOPEN)) {
-                        /* The name is unlinked: reopen through the magic
-                         * link itself, not the (gone) detranslated path. */
-                        struct fp_stat fst;
-                        if (fp_sc2(FP_NR_fstat, fdnum, (long)&fst) == 0 &&
-                            !FP_S_ISDIR(fst.st_mode)) {
+                    if (was_deleted) {
+                        /* The descriptor names an unlinked inode: the
+                         * detranslated/compat guest spelling may already
+                         * denote a different, new object.  Only the magic
+                         * link still denotes this descriptor's own inode,
+                         * and only as the final component; a deleted
+                         * directory mid-path cannot be walked by name. */
+                        if (is_final && !trailing_slash) {
                             fp_snprintf(cur_host, FP_PATH_MAX,
                                         "/proc/self/fd/%ld", fdnum);
                             fp_strcpy(host_out, cur_host);
                             if (guest_out) fp_strcpy(guest_out, cur_guest);
                             return 0;
                         }
+                        return -FP_ENOENT;
                     }
                     continue;
                 }

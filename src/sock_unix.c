@@ -350,7 +350,10 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
                       addrlen);
     if (nr == FP_NR_connect) {
         long ab = abstract_autobind(sockfd);
-        if (ab < 0) return ab;
+        if (ab < 0) {
+            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+            return ab;
+        }
     }
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);

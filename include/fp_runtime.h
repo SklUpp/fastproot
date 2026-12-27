@@ -49,6 +49,11 @@ typedef struct {
      * host_out alias (e.g. resolve_exec_target's ov_guest must survive a
      * nested validate translate). */
     char upath[FP_PATH_MAX];
+    /* Staging buffer for synthetic dirent emission (handle_getdents64):
+     * one reclen is 19 + 255 + 1 rounded up, well under 512.  Entries are
+     * built here and published with copy_to_guest, never written straight
+     * into the guest buffer. */
+    char dent_stage[512];
 } FpScratch;
 _Static_assert(offsetof(FpScratch, stack_pad) % 16 == 0,
                "stack_pad (altstack ss_sp) must be 16-byte aligned");
@@ -119,6 +124,7 @@ int fp_relocate_extra_context(char *resv, size_t resv_len,
 #define FP_XLATE_FD_REOPEN   0x8U  /* open may follow an external fd/N magic link */
 #define FP_XLATE_NO_MAGICLINKS 0x10U
 int fp_path_has_magiclink(const char *path);
+long fp_copy_guest_path(const char *user_path, char *dst, size_t dst_sz);
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s);

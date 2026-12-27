@@ -563,6 +563,20 @@ static long emit_guest_dirent(char *buf, size_t off, uint64_t ino, int64_t doff,
     return 0;
 }
 
+/* Build one dirent in the scratch staging buffer and publish it with
+ * copy_to_guest: a guest buffer whose later pages are unmapped answers
+ * -EFAULT (or a short partial count) instead of faulting the loader. */
+static long emit_dirent_to_guest(void *buf, size_t off, FpScratch *s,
+                                 uint64_t ino, int64_t doff, uint16_t reclen,
+                                 uint8_t dtype, const char *name, size_t nlen) {
+    long er = emit_guest_dirent(s->dent_stage, 0, ino, doff, reclen, dtype,
+                                name, nlen);
+    if (er < 0) return er;
+    return copy_to_guest((char *)buf + off, s->dent_stage, reclen) < 0
+               ? -FP_EFAULT
+               : 0;
+}
+
 struct fp_seen_ent { const char *p; size_t n; };
 
 /* Overlay directory merge is kept out of handle_getdents64's own frame:
@@ -675,11 +689,15 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             }
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if (*out_off + reclen > sz) { *truncated = 1; break; }
-            long er = emit_guest_dirent(buf, *out_off, d2->d_ino,
-                                        (int64_t)(FP_SYNTH_BASE + 0x100000 + *cursor),
-                                        (uint16_t)reclen,
-                                        d2->d_type ? d2->d_type : 0, nm, nlen);
-            if (er < 0) { fp_sc1(FP_NR_close, ofd); return er; }
+            long er = emit_dirent_to_guest(buf, *out_off, s, d2->d_ino,
+                                           (int64_t)(FP_SYNTH_BASE + 0x100000 + *cursor),
+                                           (uint16_t)reclen,
+                                           d2->d_type ? d2->d_type : 0, nm, nlen);
+            if (er < 0) {
+                if (er == -FP_EFAULT && *out_off > 0) { *truncated = 1; break; }
+                fp_sc1(FP_NR_close, ofd);
+                return er;
+            }
             *out_off += reclen;
             (*cursor)++;
             next_off = cur_off;
@@ -787,44 +805,6 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
         vdir_store(fd, emitted, 1, 0, eof_pos, ov_off);
     }
 
-    /* Synthetic entries are written straight to the guest buffer, so first
-     * fault-check that range through the kernel.  Without a guest seccomp
-     * filter one multi-iovec process_vm_writev of a static zero page
-     * validates the whole probe range (any unmapped page EFAULTs the
-     * single call) -- no /dev/zero open/read/close per call.  With a
-     * guest filter process_vm_* may be blocked, so keep the /dev/zero
-     * read probe there. */
-    if (sz > 0) {
-        size_t probe = sz < 65536 ? sz : 65536;
-        if (!fp_guest_seccomp_active()) {
-            static const char zeros[4096];
-            struct { void *base; size_t len; } liov[16], riov[16];
-            size_t left = probe, off = 0;
-            int nio = 0;
-            while (left && nio < 16) {
-                size_t c = left < sizeof(zeros) ? left : sizeof(zeros);
-                liov[nio].base = (void *)zeros;
-                liov[nio].len = c;
-                riov[nio].base = (char *)buf + off;
-                riov[nio].len = c;
-                left -= c;
-                off += c;
-                nio++;
-            }
-            long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
-            if (pid == 0) pid = fp_sc0(FP_NR_getpid);
-            long zr = fp_sc6(FP_NR_process_vm_writev, pid, (long)liov, nio,
-                             (long)riov, nio, 0);
-            if (zr != (long)probe) return zr < 0 ? zr : -FP_EFAULT;
-        } else {
-            int zfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/dev/zero",
-                                  FP_O_RDONLY | FP_O_CLOEXEC, 0);
-            if (zfd < 0) return zfd;
-            long zr = fp_sc3(FP_NR_read, zfd, (long)buf, (long)probe);
-            (void)fp_sc1(FP_NR_close, zfd);
-            if (zr != (long)probe) return zr < 0 ? zr : -FP_EFAULT;
-        }
-    }
 
     size_t dlen = fp_strlen(dir_guest);
     size_t out_off = 0;
@@ -834,6 +814,18 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
 
     uint32_t idx = 0, cursor = emitted;
     int truncated = 0;
+    /* Synthetic entries are built in s->dent_stage and published one by
+     * one with copy_to_guest (see emit_dirent_to_guest): no up-front
+     * zero-fill probe of the guest buffer, and a buffer that faults
+     * part-way answers -EFAULT or a partial count, never a loader
+     * SIGSEGV.  The slot is taken before the dots loop for the same
+     * reason. */
+    FpScratch *sprev = NULL;
+    FpScratch *s = fp_scratch_acquire_save(&sprev);
+    if (!s) return -FP_ENOMEM;
+    char *cand_guest = s->scratch;
+    char *cand_rootfs = s->host2;
+    seen = (struct fp_seen_ent *)s->guest1;
 
     if (is_syn) {
         static const char *dots[2] = { ".", ".." };
@@ -842,23 +834,19 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if (idx++ < emitted) continue;
             if (out_off + reclen > sz) { truncated = 1; break; }
-            long er = emit_guest_dirent((char *)buf, out_off, (uint64_t)(d + 1),
-                                        (int64_t)(d + 1), (uint16_t)reclen, 4,
-                                        dots[d], nlen);
-            if (er < 0) return er;
+            long er = emit_dirent_to_guest(buf, out_off, s, (uint64_t)(d + 1),
+                                           (int64_t)(d + 1), (uint16_t)reclen, 4,
+                                           dots[d], nlen);
+            if (er < 0) {
+                if (er == -FP_EFAULT && out_off > 0) { truncated = 1; break; }
+                fp_scratch_release_restore(s, sprev);
+                return er;
+            }
             out_off += reclen;
             cursor++;
         }
     }
 
-    /* The synthetic pass needs two FP_PATH_MAX paths; pay for them only here,
-     * after a real kernel listing came back empty. */
-    FpScratch *sprev = NULL;
-    FpScratch *s = fp_scratch_acquire_save(&sprev);
-    if (!s) return -FP_ENOMEM;
-    char *cand_guest = s->scratch;
-    char *cand_rootfs = s->host2;
-    seen = (struct fp_seen_ent *)s->guest1;
 
     uint32_t total_items = g_cfg->nbinds + (g_cfg->android_compat ? 1U : 0U);
     for (uint32_t i = 0; i < total_items && !truncated; i++) {
@@ -915,10 +903,14 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
         size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
         if (idx++ < emitted) continue;
         if (out_off + reclen > sz) { truncated = 1; break; }
-        long er = emit_guest_dirent((char *)buf, out_off, 0x46500000ULL + i,
-                                    (int64_t)(FP_SYNTH_BASE + i + 1),
-                                    (uint16_t)reclen, 4, sub, nlen);
-        if (er < 0) { fp_scratch_release_restore(s, sprev); return er; }
+        long er = emit_dirent_to_guest(buf, out_off, s, 0x46500000ULL + i,
+                                       (int64_t)(FP_SYNTH_BASE + i + 1),
+                                       (uint16_t)reclen, 4, sub, nlen);
+        if (er < 0) {
+            if (er == -FP_EFAULT && out_off > 0) { truncated = 1; break; }
+            fp_scratch_release_restore(s, sprev);
+            return er;
+        }
         out_off += reclen;
         cursor++;
     }
@@ -1003,12 +995,16 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
             size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
             if (idx++ < emitted) continue;
             if (out_off + reclen > sz) { truncated = 1; break; }
-            long er = emit_guest_dirent((char *)buf, out_off, 0x46510000ULL + (uint64_t)di,
-                                        (int64_t)(FP_SYNTH_BASE + total_items + di + 1),
-                                        (uint16_t)reclen,
-                                        dirent_type_from_mode((unsigned)st.st_mode),
-                                        name, nlen);
-            if (er < 0) { fp_scratch_release_restore(s, sprev); return er; }
+            long er = emit_dirent_to_guest(buf, out_off, s, 0x46510000ULL + (uint64_t)di,
+                                           (int64_t)(FP_SYNTH_BASE + total_items + di + 1),
+                                           (uint16_t)reclen,
+                                           dirent_type_from_mode((unsigned)st.st_mode),
+                                           name, nlen);
+            if (er < 0) {
+                if (er == -FP_EFAULT && out_off > 0) { truncated = 1; break; }
+                fp_scratch_release_restore(s, sprev);
+                return er;
+            }
             out_off += reclen;
             cursor++;
         }
@@ -1522,6 +1518,31 @@ long copy_from_guest(void *dst, const void *src, size_t len) {
                     (long)&remote, 1, 0);
     if (r == (long)len) return 0;
     return r < 0 ? r : -FP_EFAULT;
+}
+
+/* Stage a guest pathname into s->scratch without dereferencing the guest
+ * pointer in-process: every predicate below (fake-proc leaves, clean
+ * fast paths, magic-link/empty checks, preload spelling) runs on this
+ * copy, so a bad pointer answers -EFAULT (or -ENAMETOOLONG past
+ * FP_PATH_MAX) instead of faulting the loader.  The staged copy is
+ * predicate-only: callers keep the original guest pointer for
+ * translate/native calls, because helpers on those paths (the
+ * clean-fd attempt, the walker) borrow s->scratch as a work buffer
+ * and would clobber a staged copy handed to them as the path. */
+static long stage_guest_path(const char *upath, FpScratch *s, const char **out) {
+    long n = fp_copy_guest_path(upath, s->scratch, FP_PATH_MAX);
+    if (n == -2) return -FP_ENAMETOOLONG;
+    if (n < 0) return -FP_EFAULT;
+    *out = s->scratch;
+    return 0;
+}
+
+/* Empty-string probe for AT_EMPTY_PATH branches: 1 empty, 0 nonempty,
+ * -FP_EFAULT on a bad pointer.  One kernel-mediated byte, no staging. */
+static long guest_path_empty(const char *upath) {
+    char c = 0;
+    if (copy_from_guest(&c, upath, 1) != 0) return -FP_EFAULT;
+    return c == '\0';
 }
 
 static long host_statx(int dirfd, const char *path, int flags, uint32_t mask,
@@ -2066,8 +2087,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const char *upath = (const char *)a1;
         if (a2 && dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
             !fp_in_vfork_child() &&
-            __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
-            is_clean_single_component(upath) && !is_proc_leaf(upath)) {
+            __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1) {
+            /* Predicates run on a staged copy: a bad guest pointer falls
+             * through to the slow path's -EFAULT, never faults here. */
+            FpScratch *fprev = NULL;
+            int fowned = 0;
+            FpScratch *fs = trap_scratch_get(&fprev, &fowned);
+            const char *supath = NULL;
+            if (fs && stage_guest_path(upath, fs, &supath) == 0 &&
+                is_clean_single_component(supath) && !is_proc_leaf(supath)) {
             /* Native branch.  NOFOLLOW writes straight into the guest
              * buffer (kernel EFAULT semantics).  A following stat uses a
              * local buffer first: the probe is lstat, so a dangling
@@ -2087,28 +2115,45 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     gp->st_uid = guest_owner_uid(gp->st_uid);
                     gp->st_gid = guest_owner_gid(gp->st_gid);
                     if (follow_req &&
-                        copy_to_guest((void *)a2, gp, sizeof(*gp)) < 0)
+                        copy_to_guest((void *)a2, gp, sizeof(*gp)) < 0) {
+                        trap_scratch_put(fs, fprev, fowned);
                         return -FP_EFAULT;
+                    }
                 }
+                trap_scratch_put(fs, fprev, fowned);
                 return r;
             }
+            }
+            if (fs) trap_scratch_put(fs, fprev, fowned);
         }
         break;
     }
 
     case FP_NR_statx: {
-        if (a4 && fake_proc_meta((const char *)a1)) {
-            struct fp_statx tmp;
-            fake_proc_fill_statx((const char *)a1, &tmp);
-            return copy_to_guest((void *)a4, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-        }
         int dfd = (int)a0;
         const char *upath = (const char *)a1;
         int fl = (int)a2;
+        FpScratch *fprev = NULL;
+        int fowned = 0;
+        FpScratch *fs = NULL;
+        const char *supath = NULL;
+        int staged = 0;
+        if (a4) {
+            /* fake-proc and clean-component predicates run on a staged
+             * copy; a bad pointer breaks to the slow path's -EFAULT. */
+            fs = trap_scratch_get(&fprev, &fowned);
+            staged = fs && stage_guest_path(upath, fs, &supath) == 0;
+            if (staged && fake_proc_meta(supath)) {
+                struct fp_statx tmp;
+                fake_proc_fill_statx(supath, &tmp);
+                trap_scratch_put(fs, fprev, fowned);
+                return copy_to_guest((void *)a4, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+            }
+        }
         if (a4 && fp_have(FP_FEAT_STATX) && dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
-            is_clean_single_component(upath)) {
+            staged && is_clean_single_component(supath) && !is_proc_leaf(supath)) {
             /* Local buffer: a fallthrough to the slow path must not
              * leave lstat data in the guest buffer when the slow path
              * then fails (the kernel writes nothing on error). */
@@ -2126,12 +2171,16 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 if (r == 0) {
                     gp->stx_uid = guest_owner_uid(gp->stx_uid);
                     gp->stx_gid = guest_owner_gid(gp->stx_gid);
-                    if (copy_to_guest((void *)a4, gp, sizeof(*gp)) < 0)
+                    if (copy_to_guest((void *)a4, gp, sizeof(*gp)) < 0) {
+                        trap_scratch_put(fs, fprev, fowned);
                         return -FP_EFAULT;
+                    }
                 }
+                trap_scratch_put(fs, fprev, fowned);
                 return r;
             }
         }
+        if (fs) trap_scratch_put(fs, fprev, fowned);
         break;
     }
     case FP_NR_clone: {
@@ -2432,9 +2481,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             res = -FP_EINVAL;
             break;
         }
-        long fake = fake_proc_open(upath, fl, s);
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        long fake = fake_proc_open(supath, fl, s);
         if (fake >= 0) { res = fake; break; }
-        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
             if (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
                 res = -FP_EROFS;
                 break;
@@ -2504,8 +2558,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             res = -FP_EINVAL;
             break;
         }
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
         if ((resf & (FP_RESOLVE_NO_MAGICLINKS | FP_RESOLVE_NO_SYMLINKS)) &&
-            fp_path_has_magiclink(upath)) {
+            fp_path_has_magiclink(supath)) {
             res = -FP_ELOOP;
             break;
         }
@@ -2520,7 +2579,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (scope) {
             int gr = guest_dirfd_guest((int)a0, s->xhost1, FP_PATH_MAX, s);
             if (gr < 0) { res = gr; break; }
-            int cr = open2_compose(s->xhost1, upath, (resf & FP_RESOLVE_IN_ROOT) != 0,
+            int cr = open2_compose(s->xhost1, supath, (resf & FP_RESOLVE_IN_ROOT) != 0,
                                    s->xguest1, FP_PATH_MAX);
             if (cr < 0) { res = cr; break; }
             path = s->xguest1;
@@ -2542,9 +2601,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved);
             if (chk == -FP_EXDEV) { res = -FP_EXDEV; break; }
         }
-        long fake = fake_proc_open(path, (int)how->flags, s);
+        long fake = fake_proc_open(scope ? path : supath, (int)how->flags, s);
         if (fake >= 0) { res = fake; break; }
-        if (path && g_cfg->preload_path[0] && fp_strcmp(path, FP_PRELOAD_GUEST_PATH) == 0) {
+        if (g_cfg->preload_path[0] && fp_strcmp(scope ? path : supath, FP_PRELOAD_GUEST_PATH) == 0) {
             if (how->flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
                 res = -FP_EROFS;
                 break;
@@ -2578,9 +2637,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_newfstatat: {
         const char *upath = (const char *)a1;
-        if (a2 && fake_proc_meta(upath)) {
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        if (a2 && fake_proc_meta(supath)) {
             struct fp_stat tmp;
-            fake_proc_fill_stat(upath, &tmp);
+            fake_proc_fill_stat(supath, &tmp);
             res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
             break;
         }
@@ -2589,12 +2653,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * branches needing a whole-struct swap (link2symlink NOFOLLOW
          * target, cached stat, synthetic fills) keep the local buffer
          * and the single copy_to_guest publish. */
+        int l2s_empty_fd = 0;
         struct fp_stat lst;
         struct fp_stat *sp = &lst;
         int direct = a2 && !(g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW));
-        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, (long)&lst, a3);
-        } else if ((a3 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+        } else if ((a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
+            l2s_empty_fd = 1;
             fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
             res = fp_sc4(FP_NR_newfstatat, a0, a1,
                          (long)(direct ? (struct fp_stat *)a2 : &lst), a3);
@@ -2664,8 +2730,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (res == 0) {
             if (g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
                 FP_S_ISLNK(sp->st_mode) && special == FP_SPECIAL_NONE) {
-                long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                                (long)s->scratch, FP_PATH_MAX - 1);
+                /* AT_EMPTY_PATH: /proc/self/fd/N readlink yields the
+                 * symlink's own pathname, never its .fp.l2s.* target text;
+                 * readlinkat(fd, "") yields the target text itself. */
+                long n = l2s_empty_fd
+                    ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
+                             (long)s->scratch, FP_PATH_MAX - 1)
+                    : fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                             (long)s->scratch, FP_PATH_MAX - 1);
                 if (n > 0) {
                     s->scratch[n] = '\0';
                     if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
@@ -2701,17 +2773,24 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_statx: {
         const char *upath = (const char *)a1;
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
         /* Native branches statx straight into the guest buffer and patch
          * uid/gid/nlink in place; swap/synthetic branches keep the local
          * buffer + single copy_to_guest (see newfstatat). */
+        int l2s_empty_fd = 0;
         struct fp_statx lstx;
         struct fp_statx *spx = &lstx;
         int direct = a4 && fp_have(FP_FEAT_STATX) &&
                      !(g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW));
-        if (upath && g_cfg->preload_path[0] && fp_strcmp(upath, FP_PRELOAD_GUEST_PATH) == 0) {
+        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
                              (uint32_t)a3, &lstx);
-        } else if ((a2 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+        } else if ((a2 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
+            l2s_empty_fd = 1;
             fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
             res = direct ? host_statx_guest((int)a0, (const char *)a1, (int)a2,
                                             (uint32_t)a3, (struct fp_statx *)a4)
@@ -2786,8 +2865,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (res == 0) {
             if (g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW) &&
                 FP_S_ISLNK(spx->stx_mode) && special == FP_SPECIAL_NONE) {
-                long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                                (long)s->scratch, FP_PATH_MAX - 1);
+                long n = l2s_empty_fd
+                    ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
+                             (long)s->scratch, FP_PATH_MAX - 1)
+                    : fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                             (long)s->scratch, FP_PATH_MAX - 1);
                 if (n > 0) {
                     s->scratch[n] = '\0';
                     if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
@@ -2827,16 +2909,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             break;
         }
         if (!upath) { res = -FP_EFAULT; break; }
-        if (upath[0] == '\0' && !(flags & FP_AT_EMPTY_PATH)) {
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        if (supath[0] == '\0' && !(flags & FP_AT_EMPTY_PATH)) {
             res = -FP_ENOENT;
             break;
         }
-        if (fake_proc_meta(upath) && !(flags & FP_AT_EMPTY_PATH)) {
+        if (fake_proc_meta(supath) && !(flags & FP_AT_EMPTY_PATH)) {
             /* synthesized files are regular 0444: readable, not writable/exec */
             res = ((int)a2 & (2 | 1)) ? -FP_EACCES : 0;
             break;
         }
-        if ((flags & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+        if ((flags & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
             if (a0 < 0) { res = -FP_EBADF; break; }
             if (use2) {
                 res = fp_sc4(FP_NR_faccessat2, a0, a1, a2, a3);
@@ -2870,13 +2957,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_readlinkat: {
         const char *upath = (const char *)a1;
-        if (upath && upath[0] == '\0') {
+        {
+            long ee = upath ? guest_path_empty(upath) : 0;
+            if (ee < 0) { res = (int)ee; break; }
+            if (ee) {
             long n = fp_sc4(FP_NR_readlinkat, a0, a1, (long)s->scratch, FP_PATH_MAX - 1);
             if (n < 0) { res = n; break; }
             s->scratch[n] = '\0';
             const char *g = host_link_to_guest(s->scratch, (int)a0, s);
             res = write_readlink_str(g ? g : s->scratch, (char *)a2, (size_t)a3);
             break;
+            }
         }
         int rc = fp_translate_path((int)a0, upath, 0, s->host1, s->guest1, &special, s);
         if (rc < 0) { res = rc; break; }
@@ -3359,7 +3450,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         static volatile uint32_t g_l2s_seq = 0;
         /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
          * fd: the old path is a bare fd, so translate only the new path. */
-        if ((a4 & FP_AT_EMPTY_PATH) && a1 && ((const char *)a1)[0] == '\0') {
+        int linkat_empty = 0;
+        if ((a4 & FP_AT_EMPTY_PATH) && a1) {
+            long ee = guest_path_empty((const char *)a1);
+            if (ee < 0) { res = (int)ee; break; }
+            linkat_empty = ee != 0;
+        }
+        if (linkat_empty) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
                 int ov = fd_overlay_upper_path(a0, s, 1);
@@ -3558,11 +3655,16 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             break;
         }
         if (!upath) { res = -FP_EFAULT; break; }
-        if (upath[0] == '\0' && !(flags & FP_AT_EMPTY_PATH)) {
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        if (supath[0] == '\0' && !(flags & FP_AT_EMPTY_PATH)) {
             res = -FP_ENOENT;
             break;
         }
-        if ((flags & FP_AT_EMPTY_PATH) && upath[0] == '\0') {
+        if ((flags & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
             if (a0 < 0) { res = -FP_EBADF; break; }
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
@@ -3612,7 +3714,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
     case FP_NR_fchownat: {
         const char *upath = (const char *)a1;
-        if ((a4 & FP_AT_EMPTY_PATH) && upath && upath[0] == '\0') {
+        int chown_empty = 0;
+        if ((a4 & FP_AT_EMPTY_PATH) && upath) {
+            long ee = guest_path_empty(upath);
+            if (ee < 0) { res = (int)ee; break; }
+            chown_empty = ee != 0;
+        }
+        if (chown_empty) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
                 int ov = fd_overlay_upper_path(a0, s, 1);
@@ -3647,7 +3755,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_utimensat: {
         const char *upath = (const char *)a1;
-        if (!upath || ((a3 & FP_AT_EMPTY_PATH) && upath[0] == '\0')) {
+        int utim_empty = 0;
+        if (upath && (a3 & FP_AT_EMPTY_PATH)) {
+            long ee = guest_path_empty(upath);
+            if (ee < 0) { res = (int)ee; break; }
+            utim_empty = ee != 0;
+        }
+        if (!upath || utim_empty) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
                 /* futimens(fd) passes a NULL pathname: an O_PATH fd must
