@@ -3206,6 +3206,155 @@ for want in "M d" "D d/child" "M f" "A f/child"; do
 done
 ok "overlay diff lists children on file<->dir type change"
 
+# ---------------------------------------------------------- round 15 tests
+# P1: fake set*gid privilege is euid==0, not egid==0.
+cat > "$TD/neg_r15_cred.c" <<EOF
+$PRELUDE
+void _start(void){
+ if(sc6(175,0,0,0,0,0,0)!=0) ex(40);
+ if(sc6(177,0,0,0,0,0,0)!=0) ex(41);
+ /* euid==0, egid!=0: privileged setgid must succeed. */
+ if(sc6(149,1000,1000,1000,0,0,0)!=0) ex(42);
+ if(sc6(144,2000,0,0,0,0,0)!=0) ex(20);
+ if(sc6(177,0,0,0,0,0,0)!=2000) ex(21);
+ /* restore egid==0 while still euid==0, then drop euid. */
+ if(sc6(149,0,0,0,0,0,0)!=0) ex(43);
+ if(sc6(147,1000,1000,1000,0,0,0)!=0) ex(44);
+ /* euid!=0, egid==0: setgid/setresgid/setfsgid must not be privileged. */
+ if(sc6(144,2000,0,0,0,0,0)!=-1) ex(10);
+ if(sc6(149,-1,2000,-1,0,0,0)!=-1) ex(11);
+ (void)sc6(152,2000,0,0,0,0,0);
+ if(sc6(152,-1,0,0,0,0,0)!=0) ex(12);
+ ex(0);
+}
+EOF
+build_probe neg_r15_cred "$TD/neg_r15_cred.c"
+cp "$TD/neg_r15_cred" "$LOWER/neg_r15_cred"
+expect_rc "fake setgid privilege follows euid" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r15_cred
+
+# P1: unix bind() honours ro binds and overlay upper (mode 10), existing
+# lower object reports EADDRINUSE, and a new socket never lands in lower.
+cat > "$TD/neg_r15_bindro.c" <<EOF
+$PRELUDE
+struct { unsigned short fam; char path[108]; } sa;
+void _start(void){
+ long fd=sc6(198,1,1,0,0,0,0);
+ if(fd<0) ex(90);
+ sa.fam=1; const char *p="/ro/sock15"; long i=0;
+ while(p[i]){ sa.path[i]=p[i]; i++; }
+ sa.path[i]=0;
+ long r=sc6(200,fd,(long)&sa,2+i+1,0,0,0);
+ if(r!=-30) ex(100-r);
+ ex(0);
+}
+EOF
+build_probe neg_r15_bindro "$TD/neg_r15_bindro.c"
+cp "$TD/neg_r15_bindro" "$LOWER/neg_r15_bindro"
+mkdir -p "$TD/ro15"
+expect_rc "unix bind denied on ro bind" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" -b "$TD/ro15:/ro:ro" /neg_r15_bindro
+[ ! -e "$TD/ro15/sock15" ] || fail "unix bind created socket inside ro bind host dir"
+
+L15="$TD/lower15"; U15="$TD/upper15"
+mkdir -p "$L15" "$U15"
+printf 'x\n' > "$L15/exist15"
+cat > "$TD/neg_r15_bindov.c" <<EOF
+$PRELUDE
+struct { unsigned short fam; char path[108]; } sa;
+static long dobind(long fd,const char*p){
+ sa.fam=1; long i=0;
+ while(p[i]){ sa.path[i]=p[i]; i++; }
+ sa.path[i]=0;
+ return sc6(200,fd,(long)&sa,2+i+1,0,0,0);
+}
+void _start(void){
+ long fd=sc6(198,1,1,0,0,0,0);
+ if(fd<0) ex(90);
+ if(dobind(fd,"/exist15")!=-98) ex(10);
+ long fd2=sc6(198,1,1,0,0,0,0);
+ if(fd2<0) ex(91);
+ if(dobind(fd2,"/s15")!=0) ex(11);
+ ex(0);
+}
+EOF
+build_probe neg_r15_bindov "$TD/neg_r15_bindov.c"
+cp "$TD/neg_r15_bindov" "$L15/neg_r15_bindov"
+expect_rc "unix bind creates overlay socket in upper" 0 \
+    "$FP" --clean-env --overlay="$U15" -0 -k 6.6.0-fastproot -r "$L15" /neg_r15_bindov
+[ -S "$U15/s15" ] || fail "overlay bind did not create upper socket"
+[ ! -e "$L15/s15" ] || fail "overlay bind created socket in lower"
+
+# P1: trailing "/./" on a file is ENOTDIR (compact fast path must defer to
+# the walker), and reopening a deleted file through /proc/self/fd/N works.
+cat > "$TD/neg_r15_deleted.c" <<EOF
+$PRELUDE
+static char buf[8192]; static char pbuf[64];
+void _start(void){
+ long fd=sc6(56,-100,(long)"/victim15",66,420,0,0);
+ if(fd<0) ex(2);
+ if(sc6(64,fd,(long)"hello",5,0,0,0)!=5) ex(3);
+ long t=sc6(56,-100,(long)"/victim15/./",0,0,0,0);
+ if(t!=-20){ if(t>=0) sc6(57,t,0,0,0,0,0); ex(30); }
+ if(sc6(62,fd,0,0,0,0,0)!=0) ex(4);
+ if(sc6(35,-100,(long)"/victim15",0,0,0,0)!=0) ex(5);
+ const char *pre="/proc/self/fd/"; long n=0;
+ while(pre[n]){ pbuf[n]=pre[n]; n++; }
+ long v=fd, d0=n;
+ char rev[24]; long rn=0;
+ if(v==0) rev[rn++]='0';
+ while(v>0){ rev[rn++]=(char)('0'+(v%10)); v/=10; }
+ while(rn>0){ pbuf[n++]=rev[--rn]; }
+ pbuf[n]=0; (void)d0;
+ long fd2=sc6(56,-100,(long)pbuf,0,0,0,0);
+ if(fd2<0) ex(100-fd2);
+ long r=sc6(63,fd2,(long)buf,5,0,0,0);
+ if(r!=5) ex(6);
+ if(buf[0]!='h'||buf[4]!='o') ex(7);
+ ex(0);
+}
+EOF
+build_probe neg_r15_deleted "$TD/neg_r15_deleted.c"
+cp "$TD/neg_r15_deleted" "$ROOT/neg_r15_deleted"
+expect_rc "deleted fd reopen and trailing dot-slash" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_r15_deleted
+
+# P1: close_range(CLOSE_RANGE_CLOEXEC) must not drop vdir/dircache state.
+L15C="$TD/lower15c"; U15C="$TD/upper15c"
+mkdir -p "$L15C" "$U15C"
+printf 'x\n' > "$L15C/loweronly15"
+cat > "$TD/neg_r15_crcloexec.c" <<EOF
+$PRELUDE
+static char buf[8192];
+void _start(void){
+ long fd=sc6(56,-100,(long)"/",0x84000,0,0,0);
+ if(fd<0) ex(2);
+ const char *w="loweronly15"; long wl=11;
+ /* First call returns the kernel (upper) phase and registers the vdir;
+  * the merged (lower) phase follows on later calls.  A CLOEXEC-only
+  * close_range here must not drop that registration. */
+ long n0=sc6(61,fd,(long)buf,4096,0,0,0);
+ if(n0<0) ex(5);
+ if(sc6(436,fd,fd,4,0,0,0)<0) ex(3);
+ long found=0;
+ for(int k=0;k<8 && !found;k++){
+  long n=sc6(61,fd,(long)buf,4096,0,0,0);
+  if(n<0) ex(5);
+  if(n==0) break;
+  for(long i=0;i+wl<=n;i++){
+   long j=0; while(j<wl && buf[i+j]==w[j]) j++;
+   if(j==wl){ found=1; break; }
+  }
+ }
+ if(!found) ex(6);
+ ex(0);
+}
+EOF
+build_probe neg_r15_crcloexec "$TD/neg_r15_crcloexec.c"
+cp "$TD/neg_r15_crcloexec" "$L15C/neg_r15_crcloexec"
+expect_rc "close_range cloexec keeps merged vdir" 0 \
+    "$FP" --clean-env --overlay="$U15C" -0 -k 6.6.0-fastproot -r "$L15C" /neg_r15_crcloexec
+
 # ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do
     case "$name" in

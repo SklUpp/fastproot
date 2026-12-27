@@ -89,8 +89,7 @@ static void t_compact(void)
     EXPECT(compact_path(NULL, "/a/../b", out) == 0); /* ..: walker */
     EXPECT(compact_path(NULL, "/../x", out) == 0);
     EXPECT(compact_path(NULL, "/a/.", out) == 0); /* dot tail: walker */
-    EXPECT(compact_path(NULL, "/a/./", out) > 0);
-    EXPECT_STREQ(out, "/a");
+    EXPECT(compact_path(NULL, "/a/./", out) == 0); /* trailing slash after dot: walker */
     EXPECT(compact_path("/x/y", "a/b", out) > 0);
     EXPECT_STREQ(out, "/x/y/a/b");
     EXPECT(compact_path("/", "a", out) > 0);

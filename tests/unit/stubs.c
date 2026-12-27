@@ -24,6 +24,18 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz)
     (void)fd; (void)out; (void)out_sz;
     return 0;
 }
+long copy_from_guest(void *dst, const void *src, size_t len)
+{
+    if (!dst || !src) return -FP_EFAULT;
+    fp_memcpy(dst, src, len);
+    return 0;
+}
+long copy_to_guest(void *dst, const void *src, size_t len)
+{
+    if (!dst || !src) return -FP_EFAULT;
+    fp_memcpy(dst, src, len);
+    return 0;
+}
 
 /* ---- minimal fp_snprintf: %s %d/%i %u %ld/%li %lu %% ---- */
 static void sn_put(char *buf, size_t size, size_t *pos, int *total, char c)

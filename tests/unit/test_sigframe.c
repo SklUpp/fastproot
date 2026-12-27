@@ -22,7 +22,7 @@ static uint64_t get64(const unsigned char *p, size_t off)
 
 int main(void)
 {
-    unsigned char resv[4096], dst[128], payload[24];
+    unsigned char resv[4096], dst[128], payload[24] __attribute__((aligned(16)));
     for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(0xa0 + i);
 
     CASE("relocates only the real extra_context record");
@@ -61,15 +61,22 @@ int main(void)
     put32(resv, 0, 0x45585401U);
     put32(resv, 4, 4U); /* size below header */
     EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
-                                     (char *)dst, sizeof(dst)) == 0);
+                                     (char *)dst, sizeof(dst)) == -1);
     memset(resv, 0, sizeof(resv));
     put32(resv, 0, 0x45585401U);
     put32(resv, 4, 32U);
     put64(resv, 8, (uint64_t)(uintptr_t)payload);
     put32(resv, 16, (uint32_t)sizeof(payload));
     EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
-                                     (char *)dst, 8) == 0);
+                                     (char *)dst, 8) == -1);
     EXPECT(get64(resv, 8) == (uint64_t)(uintptr_t)payload);
+    put64(resv, 8, (uint64_t)(uintptr_t)(payload + 1)); /* unaligned datap */
+    EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
+                                     (char *)dst, sizeof(dst)) == -1);
+    put64(resv, 8, (uint64_t)(uintptr_t)payload);
+    put32(resv, 16, 70000U); /* oversized payload */
+    EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
+                                     (char *)dst, sizeof(dst)) == -1);
     ENDCASE();
 
     SUMMARY("sigframe");
