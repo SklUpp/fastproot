@@ -1026,19 +1026,23 @@ static int remove_tree(const char *path) {
     (void)chmod(path, 0700);
     DIR *d = opendir(path);
     if (!d) return -1;
+    /* Heap path buffer: PATH_MAX on the stack per level overflows small
+     * ulimits on deep trees. */
+    char *p = malloc(PATH_MAX);
+    if (!p) { closedir(d); return -1; }
     int failed = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
-        char p[PATH_MAX];
-        if (snprintf(p, sizeof(p), "%s/%s", path, de->d_name) >= (int)sizeof(p)) {
+        if (snprintf(p, PATH_MAX, "%s/%s", path, de->d_name) >= PATH_MAX) {
             failed = 1;
             continue;
         }
         if (remove_tree(p) != 0) failed = 1;
     }
     closedir(d);
+    free(p);
     if (failed) return -1;
     return rmdir(path) == 0 ? 0 : -1;
 }
@@ -1046,19 +1050,21 @@ static int remove_tree(const char *path) {
 static int clear_directory_children(const char *path) {
     DIR *d = opendir(path);
     if (!d) return -1;
+    char *p = malloc(PATH_MAX);
+    if (!p) { closedir(d); return -1; }
     int failed = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
-        char p[PATH_MAX];
-        if (snprintf(p, sizeof(p), "%s/%s", path, de->d_name) >= (int)sizeof(p)) {
+        if (snprintf(p, PATH_MAX, "%s/%s", path, de->d_name) >= PATH_MAX) {
             failed = 1;
             continue;
         }
         if (remove_tree(p) != 0) failed = 1;
     }
     closedir(d);
+    free(p);
     return failed ? -1 : 0;
 }
 
@@ -1356,28 +1362,40 @@ static int path_join3(const char *root, const char *rel, const char *name,
 }
 
 static void diff_list_side(const char *root, const char *rel, const char *tag) {
-    char rp[PATH_MAX];
-    if (path_join3(root, rel, NULL, rp, sizeof(rp)) != 0) return;
+    /* Heap buffers: three PATH_MAX stack arrays cost ~12 KiB per
+     * recursion level and overflow small ulimits on deep trees
+     * (90+ levels); depth is bounded by allocation, not stack. */
+    char *rp = malloc(PATH_MAX), *nr = malloc(PATH_MAX), *child = malloc(PATH_MAX);
+    if (!rp || !nr || !child) {
+        free(rp); free(nr); free(child);
+        return;
+    }
+    if (path_join3(root, rel, NULL, rp, PATH_MAX) != 0) {
+        free(rp); free(nr); free(child);
+        return;
+    }
     DIR *d = opendir(rp);
-    if (!d) return;
+    if (!d) {
+        free(rp); free(nr); free(child);
+        return;
+    }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        char nr[PATH_MAX];
         if (rel[0]) {
-            if (snprintf(nr, sizeof(nr), "%s/%s", rel, de->d_name) >= (int)sizeof(nr))
+            if (snprintf(nr, PATH_MAX, "%s/%s", rel, de->d_name) >= PATH_MAX)
                 continue;
-        } else if (snprintf(nr, sizeof(nr), "%s", de->d_name) >= (int)sizeof(nr)) {
+        } else if (snprintf(nr, PATH_MAX, "%s", de->d_name) >= PATH_MAX) {
             continue;
         }
         printf("%s %s\n", tag, nr);
-        char child[PATH_MAX];
         struct stat st;
-        if (path_join3(root, nr, NULL, child, sizeof(child)) == 0 &&
+        if (path_join3(root, nr, NULL, child, PATH_MAX) == 0 &&
             lstat(child, &st) == 0 && S_ISDIR(st.st_mode))
             diff_list_side(root, nr, tag);
     }
     closedir(d);
+    free(rp); free(nr); free(child);
 }
 
 static void diff_tree(const char *rel, const char *orig, const char *snap) {
@@ -1687,7 +1705,7 @@ static void usage(FILE *out) {
         "Usage: fastproot [options] [--] [command [args...]]\n"
         "\nCore:\n"
         "  -r, --rootfs=PATH          Guest rootfs directory (default /)\n"
-        "  -b, --bind=HOST[:GUEST[:ro]]  Bind host path into guest (ro = EROFS)\n"
+        "  -b, --bind=HOST[:GUEST[:ro|:rw]]  Bind host path into guest (ro = EROFS)\n"
         "  -w, --pwd=PATH, --cwd=PATH Initial guest working directory (default /)\n"
         "  -0, --root-id              Emulate uid/gid 0\n"
         "  -i, --change-id=UID[:GID]  Emulate uid/gid (gid defaults to uid)\n"
@@ -1956,6 +1974,9 @@ int main(int argc, char **argv) {
             } else if (grawlen > 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
                 graw[grawlen - 3] = '\0';
                 b->ro = 1;
+            } else if (grawlen > 3 && strcmp(graw + grawlen - 3, ":rw") == 0) {
+                /* HOST:GUEST:rw explicit form of the default. */
+                graw[grawlen - 3] = '\0';
             }
             normalize_path(hraw, b->host, sizeof(b->host));
             normalize_guest_path(graw, b->guest, sizeof(b->guest));

@@ -91,6 +91,20 @@ void vdir_clear(int fd) {
     vdir_lock_release();
 }
 
+/* Range clear under one lock acquisition: close_range used to read
+ * slot fds unlocked and re-enter the lock per fd through vdir_clear. */
+void vdir_clear_range(uint32_t first, uint32_t last) {
+    if (fp_in_vfork_child()) return;
+    if (!vdir_lock_acquire()) return;
+    for (int i = 0; i < FP_MAX_VDIRS; i++) {
+        if (!g_vdirs[i].used) continue;
+        int fd = g_vdirs[i].fd;
+        if (fd >= 0 && (uint32_t)fd >= first && (uint32_t)fd <= last)
+            vdir_clear_slot_unlocked(i);
+    }
+    vdir_lock_release();
+}
+
 /* Fork child is single-threaded and inherits a by-value copy of the
  * table.  Rebuild mask/high-count from the slots that survived whole;
  * a slot caught mid-clear/mid-register at fork (used=1 with fd<0 or an
@@ -248,9 +262,14 @@ int vdir_snapshot(int fd, char *dir_guest, size_t dir_guest_sz,
  * and bound-parent directories. */
 int fp_vdir_guest(int fd, char *out, size_t out_sz) {
     if (fd < 0) return 0;
-    if (fd < 64 && !((__atomic_load_n(&g_vdir_mask, __ATOMIC_ACQUIRE) >> fd) & 1U) &&
-        __atomic_load_n(&g_vdir_high_count, __ATOMIC_ACQUIRE) == 0)
+    /* Fast reject per class: a low fd with no mask bit, or any high fd
+     * while no high slot exists, cannot have a vdir entry. */
+    if (fd < 64) {
+        if (!((__atomic_load_n(&g_vdir_mask, __ATOMIC_ACQUIRE) >> fd) & 1U))
+            return 0;
+    } else if (__atomic_load_n(&g_vdir_high_count, __ATOMIC_ACQUIRE) == 0) {
         return 0;
+    }
     uint64_t dev = 0, ino = 0;
     if (vdir_fd_identity(fd, &dev, &ino, NULL) != 0) return 0;
     if (!vdir_lock_acquire()) return 0;
@@ -299,8 +318,23 @@ void vdir_alias(int oldfd, int newfd) {
         }
     }
     vdir_clear_unlocked(newfd);
+    int reg_ok = 1;
     if (found && new_ok && guest)
-        vdir_register_unlocked(newfd, guest, syn, new_dev, new_ino);
+        reg_ok = vdir_register_unlocked(newfd, guest, syn, new_dev, new_ino);
+    if (!reg_ok) {
+        /* Full table: evict one dead slot and retry once, mirroring
+         * vdir_register.  The evictor takes the lock itself, so release
+         * ours first; guest[] lives in the caller's scratch, untouched
+         * by the eviction probes. */
+        vdir_lock_release();
+        if (vdir_evict_one_dead() && vdir_lock_acquire()) {
+            vdir_clear_unlocked(newfd);
+            vdir_register_unlocked(newfd, guest, syn, new_dev, new_ino);
+            vdir_lock_release();
+        }
+        trap_scratch_put(ss, prev, owned);
+        return;
+    }
     vdir_lock_release();
     trap_scratch_put(ss, prev, owned);
 }

@@ -1325,6 +1325,50 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
     ov_guard_release(&g, s);
     return r;
 }
+
+/* Merged-view emptiness for rename conflict pre-checks: any visible
+ * child in upper (besides ./../.fp-wh) or in lower (not hidden by a
+ * whiteout).  Errors answer 0 so the host kernel decides. */
+int fp_overlay_dir_has_visible_children(const char *guest, FpScratch *s) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' || !s) return 0;
+    char *up = s->ov_tmp1;
+    char *dbuf = s->ov_data;
+    if (ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest)) {
+        long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)up,
+                          FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+        if (dfd >= 0) {
+            int found = 0;
+            long rn;
+            while (!found &&
+                   (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
+                                (long)FP_PATH_MAX)) > 0) {
+                for (long off = 0;
+                     off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
+                    struct fp_linux_dirent64 *de =
+                        (struct fp_linux_dirent64 *)(dbuf + off);
+                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                        off + (long)de->d_reclen > rn)
+                        break;
+                    if (fp_strcmp(de->d_name, ".") != 0 &&
+                        fp_strcmp(de->d_name, "..") != 0 &&
+                        fp_strcmp(de->d_name, ".fp-wh") != 0)
+                        found = 1;
+                    off += (long)de->d_reclen;
+                }
+            }
+            fp_sc1(FP_NR_close, dfd);
+            if (found) return 1;
+        }
+    }
+    /* ov_lo, not ov_tmp1: the _s preamble's marker checks borrow ov_tmp1
+     * as their path buffer and would clobber the lower path before the
+     * openat (caller path buffers ov_up/ov_lo are documented untouched).
+     * The direct _s variant also avoids the guard wrapper's
+     * assume-visible answer when it cannot acquire a slot. */
+    char *lo = s->ov_lo;
+    if (!ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest)) return 0;
+    return ov_lower_dir_visible_s(guest, lo, s) > 0 ? 1 : 0;
+}
 /* Delete a lower-only object without copying it up first: the whiteout is
  * the deletion.  Returns 1 when handled, 0 to let the host syscall on the
  * upper path proceed (upper exists or object is simply missing). */
@@ -1502,6 +1546,19 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         had_wh = 1;
     }
     int r;
+    if (mode == 12) {
+        /* fd-based mutation (fchmod/utimensat/linkat on an open
+         * descriptor): the object exists through the fd even when
+         * whiteouted for pathname lookup.  Copy the lower file up --
+         * the stale marker stays but upper shadows it -- and operate
+         * on the copy instead of answering -ENOENT for a live fd. */
+        if (!ue && le) {
+            r = ov_copy_up(lo, up, &sl, s);
+            if (r < 0) return r;
+        }
+        fp_strcpy(host_out, up);
+        return 1;
+    }
     if (mode == 7) {  /* rmdir: lower children are part of the merged view */
         if (le && !((sl.st_mode & 0170000U) == 0040000U)) {
             if (!ue) return -FP_ENOTDIR;
@@ -1510,12 +1567,10 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
             if (vis < 0) return vis;
             if (vis) return -FP_ENOTEMPTY;
         }
-        if (!ue && le) {
-            r = ov_copy_up(lo, up, &sl, s);
-            if (r < 0) return r;
-        } else if (!ue && !le) {
-            /* Let the kernel report ENOENT (or ENOTDIR for a bad parent). */
-        }
+        /* No copy-up: fp_overlay_delete_lower whiteouts a lower-only
+         * directory directly.  Copying it up first left an empty upper
+         * directory behind on every successful lower rmdir. */
+        /* !ue && !le: let the kernel report ENOENT (or ENOTDIR). */
         fp_strcpy(host_out, up);
         return 1;
     }
@@ -1528,6 +1583,13 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     if (mode == 4) {  /* open for write without O_CREAT */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le) {
+            if (((sl.st_mode & 0170000U) == 0040000U)) {
+                /* Directory: hand the kernel the lower path and let it
+                 * answer EISDIR itself -- no copy-up mutation for a
+                 * failing (or read-only) open. */
+                fp_strcpy(host_out, lo);
+                return 1;
+            }
             r = ov_copy_up(lo, up, &sl, s);
             if (r < 0) return r;
         }
@@ -1551,6 +1613,13 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     if (mode == 3) {  /* O_CREAT without O_EXCL */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le && !had_wh) {
+            if (((sl.st_mode & 0170000U) == 0040000U)) {
+                /* Existing directory: O_CREAT is a no-op for the kernel
+                 * on the lower path (EISDIR for write opens); avoid the
+                 * copy-up side effect. */
+                fp_strcpy(host_out, lo);
+                return 1;
+            }
             r = ov_copy_up(lo, up, &sl, s);
             if (r < 0) return r;
             fp_strcpy(host_out, up);

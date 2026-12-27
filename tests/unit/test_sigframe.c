@@ -22,7 +22,9 @@ static uint64_t get64(const unsigned char *p, size_t off)
 
 int main(void)
 {
-    unsigned char resv[4096], dst[128], payload[24] __attribute__((aligned(16)));
+    unsigned char resv[4096] __attribute__((aligned(16)));
+    unsigned char dst[128] __attribute__((aligned(16)));
+    unsigned char payload[32] __attribute__((aligned(16)));
     for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(0xa0 + i);
 
     CASE("relocates only the real extra_context record");
@@ -73,6 +75,13 @@ int main(void)
     put64(resv, 8, (uint64_t)(uintptr_t)(payload + 1)); /* unaligned datap */
     EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
                                      (char *)dst, sizeof(dst)) == -1);
+    put64(resv, 8, (uint64_t)(uintptr_t)payload);
+    put32(resv, 16, 24U); /* extra_size not 16-byte aligned */
+    EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
+                                     (char *)dst, sizeof(dst)) == -1);
+    put32(resv, 16, (uint32_t)sizeof(payload));
+    EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
+                                     (char *)(dst + 1), sizeof(dst) - 1) == -1); /* unaligned dst */
     put64(resv, 8, (uint64_t)(uintptr_t)payload);
     put32(resv, 16, 70000U); /* oversized payload */
     EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),

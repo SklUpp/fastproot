@@ -1607,12 +1607,17 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
         fp_virtual_root_set(root_env);
 
     const char *exe_env = find_env_val(envp, "__FP_EXE");
-    fp_strcpy(g_state.guest_exe, (exe_env && exe_env[0]) ? exe_env : guest_target);
+    /* Bounded: __FP_EXE comes from the launcher env, which a guest exec
+     * chain can in principle stuff with an over-long (but < ARG_MAX)
+     * value; truncation fails later execs cleanly instead of smashing
+     * the adjacent FpProcState fields. */
+    fp_snprintf(g_state.guest_exe, sizeof(g_state.guest_exe), "%s",
+                (exe_env && exe_env[0]) ? exe_env : guest_target);
 
     const char *cwd_env = find_env_val(envp, "__FP_CWD");
     g_state.guest_cwd_cur = 0;
     if (cwd_env && cwd_env[0] == '/') {
-        fp_strcpy(g_state.guest_cwd[0], cwd_env);
+        fp_snprintf(g_state.guest_cwd[0], sizeof(g_state.guest_cwd[0]), "%s", cwd_env);
     } else {
         /* Detranslate kernel cwd */
         char *host_cwd = s->xhost1;
@@ -1654,6 +1659,47 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     }
 }
 
+/* Bottom of the kernel [stack] VMA containing sp, from /proc/self/maps,
+ * or 0 when unavailable.  Only the address arithmetic is used; the
+ * buffer is BSS so the loader frame limit (-Wframe-larger-than=2048)
+ * is unaffected. */
+static uintptr_t stack_vma_bottom(uintptr_t sp) {
+    static char buf[16384];
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                     FP_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    long total = 0;
+    while (total < (long)sizeof(buf) - 1) {
+        long n = fp_sc3(FP_NR_read, fd, (long)(buf + total),
+                        sizeof(buf) - 1 - (size_t)total);
+        if (n <= 0) break;
+        total += n;
+    }
+    fp_sc1(FP_NR_close, fd);
+    buf[total] = '\0';
+    char *p = buf;
+    while (*p) {
+        char *eol = p;
+        while (*eol && *eol != '\n') eol++;
+        if ((size_t)(eol - p) >= 8 && fp_strcmp(eol - 8, " [stack]") == 0) {
+            uintptr_t lo = 0, hi = 0;
+            const char *q = p;
+            while (*q >= '0' && *q <= '9') { lo = (lo << 4) + (uintptr_t)(*q - '0'); q++; }
+            while (*q >= 'a' && *q <= 'f') { lo = (lo << 4) + (uintptr_t)(*q - 'a' + 10); q++; }
+            if (*q == '-') {
+                q++;
+                while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f')) {
+                    hi = (hi << 4) + (uintptr_t)(*q >= 'a' ? *q - 'a' + 10 : *q - '0');
+                    q++;
+                }
+                if (sp >= lo && sp < hi) return lo;
+            }
+            return 0;
+        }
+        p = *eol ? eol + 1 : eol;
+    }
+    return 0;
+}
 void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *self_dyn) {
     /* orig_sp points at argc; envp starts after argv[argc]+1 later, but the
      * probe path and exec already pass an envp; init lazily below instead. */
@@ -1746,8 +1792,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (fd_env && fd_env[0])
         exec_fd = (int)parse_dec(fd_env);
     if (exec_fd >= 0) {
-        fp_strcpy(canon_guest, raw_target);
-        fp_strcpy(host_target, raw_target);
+        fp_snprintf(canon_guest, FP_PATH_MAX, "%s", raw_target);
+        fp_snprintf(host_target, FP_PATH_MAX, "%s", raw_target);
     } else {
         int search_path = (find_env_val(orig_envp, "__FP_EXE") == NULL);
         int rc = resolve_exec_target(raw_target, FP_AT_FDCWD, search_path, raw_argv, orig_envp,
@@ -1776,7 +1822,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
             guest_argv[guest_argc++] = raw_argv[i];
     }
     guest_argv[guest_argc] = NULL;
-    fp_strcpy(g_state.guest_exe, canon_guest);
+    fp_snprintf(g_state.guest_exe, sizeof(g_state.guest_exe), "%s", canon_guest);
 
     /* LoadedElf pair (4 KiB interp each) lives in one anonymous mmap:
      * two stack copies alone blew the loader frame limit.  The macros
@@ -1839,8 +1885,23 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         }
     }
 
-    /* Place guest stack on the real kernel [stack] VMA safely below loader frames */
-    uintptr_t sp_top = ((uintptr_t)orig_sp - 65536ULL) & ~15ULL;
+    /* Place guest stack on the real kernel [stack] VMA safely below
+     * loader frames.  The reserve covers the pointer arrays built below
+     * (argc + envc + auxv + slack) with a 16 KiB floor -- a fixed 64 KiB
+     * step crosses the VMA bottom on hosts with a small stack rlimit
+     * (ulimit -s 64 leaves no 64 KiB of headroom under orig_sp).  When
+     * /proc/self/maps is readable the result is clamped inside the
+     * stack VMA. */
+    int env_count = 0;
+    while (orig_envp[env_count]) env_count++;
+    size_t stack_reserve = ((size_t)(orig_argc + env_count + 96) * sizeof(char *)) + 8192;
+    stack_reserve = (stack_reserve + 15) & ~(size_t)15;
+    if (stack_reserve < 16384) stack_reserve = 16384;
+    uintptr_t sp_top = ((uintptr_t)orig_sp - (uintptr_t)stack_reserve) & ~15ULL;
+    {
+        uintptr_t vlo = stack_vma_bottom((uintptr_t)orig_sp);
+        if (vlo && sp_top < vlo + 4096) sp_top = vlo + 4096;
+    }
     /* Place AT_EXECFN string at top of stack (guest view: chroot prefix stripped) */
     char *execfn_guest = s->ov_tmp1;
     fp_vroot_strip(canon_guest, execfn_guest, FP_PATH_MAX);

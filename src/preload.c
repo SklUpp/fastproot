@@ -439,6 +439,16 @@ int dup3(int oldfd, int newfd, int flags) {
     return dup3_host(oldfd, newfd, flags);
 }
 
+int fchmod(int fd, unsigned int mode) {
+    return ret_int(fp_call(FP_NR_fchmod, fd, (long)mode, 0, 0, 0, 0));
+}
+
+/* Cancellation note: the blocking wrappers in this file (open family,
+ * accept family, connect, send and recv families) dispatch straight
+ * through the gate and hence do
+ * not observe pthread cancellation points like the libc originals -- a
+ * cancelled thread remains in the trapped syscall until it returns.
+ * (See LIMITATIONS.md.) */
 int dup2(int oldfd, int newfd) {
     if (oldfd == newfd) {
         long r = fp_call(FP_NR_fcntl, oldfd, FP_F_GETFD, 0, 0, 0, 0);
@@ -482,6 +492,13 @@ long recvmsg(int fd, void *msg, int flags) {
 long recvfrom(int fd, void *buf, size_t len, int flags, void *addr, unsigned int *addrlen) {
     return ret_long(fp_call(FP_NR_recvfrom, fd, (long)buf, (long)len, flags, (long)addr, (long)addrlen));
 }
+int sendmmsg(int fd, void *msgvec, unsigned int vlen, int flags) {
+    return ret_int(fp_call(FP_NR_sendmmsg, fd, (long)msgvec, (long)vlen, flags, 0, 0));
+}
+
+int recvmmsg(int fd, void *msgvec, unsigned int vlen, int flags, void *timeout) {
+    return ret_int(fp_call(FP_NR_recvmmsg, fd, (long)msgvec, (long)vlen, flags, (long)timeout, 0));
+}
 
 int accept(int fd, void *addr, unsigned int *len) {
     return ret_int(fp_call(FP_NR_accept, fd, (long)addr, (long)len, 0, 0, 0));
@@ -523,6 +540,13 @@ int removexattr(const char *path, const char *name) {
 
 int lremovexattr(const char *path, const char *name) {
     return ret_int(fp_call(FP_NR_lremovexattr, (long)path, (long)name, 0, 0, 0, 0));
+}
+int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags) {
+    return ret_int(fp_call(FP_NR_fsetxattr, fd, (long)name, (long)value, (long)size, flags, 0));
+}
+
+int fremovexattr(int fd, const char *name) {
+    return ret_int(fp_call(FP_NR_fremovexattr, fd, (long)name, 0, 0, 0, 0));
 }
 
 /* ---------- misc ---------- */

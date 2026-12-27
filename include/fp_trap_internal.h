@@ -81,6 +81,7 @@ int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s);
 extern uint8_t g_dirfd_safe[FP_DIRFD_SAFE_SZ];
 extern uint8_t g_vdir_probed[FP_DIRFD_SAFE_SZ];
 void vdir_clear(int fd);
+void vdir_clear_range(uint32_t first, uint32_t last);
 void vdir_after_fork(void);
 
 /* scratch.c bounds + lock primitives (defined in scratch.c) */

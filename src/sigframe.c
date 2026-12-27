@@ -28,7 +28,10 @@ int fp_relocate_extra_context(char *resv, size_t resv_len,
             uint32_t xsz = 0;
             fp_memcpy(&datap, resv + off + 8, sizeof(datap));
             fp_memcpy(&xsz, resv + off + 16, sizeof(xsz));
-            if (!datap || (datap & 15U) || !xsz || xsz > 65536U ||
+            /* parse_user_sigframe: both extra_datap and extra_size must
+             * be 16-byte aligned, and so must our relocation target. */
+            if (!datap || (datap & 15U) || !xsz || (xsz & 15U) ||
+                ((uintptr_t)dst & 15U) || xsz > 65536U ||
                 (size_t)xsz > dst_avail)
                 return -1;
             fp_memcpy(dst, (const void *)(uintptr_t)datap, (size_t)xsz);

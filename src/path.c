@@ -150,9 +150,15 @@ void fp_locks_reset_after_fork(void) {
         uint32_t cidx = __atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_RELAXED) & 1U;
         if (n > 0 && fp_detranslate_path(host, guest) == 0) {
             fp_strcpy(g_state.guest_cwd[cidx], guest);
-        } else {
-            fp_memcpy(g_state.guest_cwd[cidx], "/", 2);
+        } else if (n > 0 && fp_compat_guest_for_host(host, guest, sizeof(guest))) {
+            /* Compat spelling (/dev/shm alias, identity roots): still a
+             * real translation of the host cwd. */
+            fp_strcpy(g_state.guest_cwd[cidx], guest);
         }
+        /* else: leave the active buffer untouched.  The interrupted
+         * writer was copying into the inactive slot; the active slot
+         * still holds the last committed cwd, and guessing "/" would
+         * silently re-root the child. */
         __atomic_store_n(&g_cwd_word, (uint64_t)((cs & ~1U) + 2U),
                          __ATOMIC_RELEASE);
     }
@@ -224,6 +230,7 @@ void fp_cwd_set(const char *cwd) {
     const uint64_t owner = (uint64_t)my_tid << 32;
     uint64_t seen = __atomic_load_n(&g_cwd_pending_seq, __ATOMIC_ACQUIRE);
     int copied = 0;
+    int cwd_spin = 0;
     for (;;) {
         for (;;) {
             uint64_t s = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
@@ -242,7 +249,22 @@ void fp_cwd_set(const char *cwd) {
                 return;
             }
             /* A live foreign owner always releases; wait rather than
-             * overwriting its in-progress copy. */
+             * overwriting its in-progress copy.  The wait is bounded:
+             * after FP_SEQ_SPIN rounds, steal only from a provably dead
+             * owner (tgkill ESRCH) via CAS on the exact observed word --
+             * a thread killed mid-copy must not wedge every later chdir
+             * in the process forever. */
+            if (++cwd_spin >= FP_SEQ_SPIN) {
+                cwd_spin = 0;
+                long otid = (long)(uint32_t)(s >> 32);
+                if (otid > 0 &&
+                    fp_sc3(FP_NR_tgkill, fp_sc0(FP_NR_getpid), otid, 0) == -FP_ESRCH) {
+                    uint64_t exp = s;
+                    __atomic_compare_exchange_n(&g_cwd_word, &exp,
+                                                (uint64_t)((cwd_word_seq(s) + 1U) & ~1U), 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                }
+            }
             fp_cpu_relax();
         }
         int wrote = 0;
@@ -1526,6 +1548,12 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         continue;
                     }
                 } else if (same && fp_strcmp(what, "root") == 0) {
+                    /* RESOLVE_BENEATH: /proc/self/root is the process
+                     * root, outside any dirfd scope -- EXDEV now, before
+                     * the vroot substitution below can escape it.  (IN_ROOT
+                     * scopes legitimately re-root at the dirfd.) */
+                    if (scope_base_guest && !(flags & FP_XLATE_IN_ROOT))
+                        return -FP_EXDEV;
                     if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
                     if (is_final && !follow_final && !trailing_slash) {
                         if (special_out) *special_out = FP_SPECIAL_PROC_ROOT;

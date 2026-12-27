@@ -434,10 +434,13 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     /* aarch64 fchmod(2): apply to the open descriptor, so no path is
      * re-resolved in a shared tmp_dir (and no registry row is needed for a
      * loader-internal call). */
-    fp_sc3(52, fd, 0600, 0);
+    fp_sc3(FP_NR_fchmod, fd, 0600, 0);
     fp_sc1(FP_NR_close, fd);
     if (wrote < 0) { fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0); return -1; }
-    long ro = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp, FP_O_RDONLY | cloexec, 0);
+    /* NOFOLLOW on the reopen: the tmp path was just created by us, and a
+     * raced symlink swap must not redirect the synthesized fd. */
+    long ro = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
+                     FP_O_RDONLY | cloexec | FP_O_NOFOLLOW, 0);
     fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
     return ro;
 }
@@ -477,7 +480,22 @@ void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
     fp_memset(st, 0, sizeof(*st));
     st->st_mode = 0100444; /* S_IFREG | 0444 */
     st->st_nlink = 1;
-    st->st_size = fp_strcmp(upath, "/proc/stat") == 0 ? 180 : 64;
+    /* Self/pid leaves under /proc report st_size 0 like real
+     * procfs: utilities that read exactly st_size bytes would otherwise
+     * truncate synthesized content (maps, status) at 64 bytes. */
+    {
+        int self_leaf = fp_strncmp(upath, "/proc/self/", 11) == 0 ||
+                        fp_strncmp(upath, "/proc/thread-self/", 18) == 0;
+        if (!self_leaf && fp_strncmp(upath, "/proc/", 6) == 0) {
+            const char *p = upath + 6;
+            if (*p >= '0' && *p <= '9') {
+                while (*p >= '0' && *p <= '9') p++;
+                self_leaf = *p == '/';
+            }
+        }
+        st->st_size = fp_strcmp(upath, "/proc/stat") == 0 ? 180
+                        : (self_leaf ? 0 : 64);
+    }
     st->st_blksize = (int)g_page_size;
     st->st_blocks = 1;
 }

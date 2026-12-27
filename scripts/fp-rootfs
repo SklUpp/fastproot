@@ -563,7 +563,7 @@ cmd_restore() {
     local tmp
     tmp=$(mktemp -d "$ROOTDIR/.restore.XXXXXX") || die "cannot create restore temp directory"
     RESTORE_TMP=$tmp
-    (umask 000; tar -xf "$file" -C "$tmp") || die "restore extract failed"
+    extract_archive "$file" "$tmp" 0 || die "restore extract failed"
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] || die "backup is not a rootfs"
     ensure_runtime_dirs "$tmp" || die "cannot prepare rootfs directories"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
@@ -620,10 +620,17 @@ sync_tree() {
         s=$entry
         d=$dst/$base
         if [ -L "$s" ]; then
+            # ln -sfn onto an existing directory would create the link
+            # INSIDE it instead of replacing it.
+            if [ -d "$d" ] && [ ! -L "$d" ]; then
+                rm -rf -- "$d" || { shopt -u nullglob dotglob; return 1; }
+            fi
             [ -L "$d" ] && [ "$(readlink -- "$s")" = "$(readlink -- "$d")" ] ||
                 ln -sfn -- "$(readlink -- "$s")" "$d" || { shopt -u nullglob dotglob; return 1; }
         elif [ -d "$s" ]; then
-            [ -e "$d" ] && [ ! -d "$d" ] && rm -f -- "$d"
+            # [ -e ] is false for a dangling symlink: test -L too or the
+            # recursive mkdir below fails on the stale link.
+            { [ -e "$d" ] || [ -L "$d" ]; } && [ ! -d "$d" ] && rm -f -- "$d"
             sync_tree "$s" "$d" "$checksum" || { shopt -u nullglob dotglob; return 1; }
             chmod --reference="$s" "$d" 2>/dev/null || :
             touch -r "$s" "$d" 2>/dev/null || :
@@ -638,6 +645,11 @@ sync_tree() {
                 fi
             fi
             if [ "$need" = 1 ]; then
+                # mv -f onto an existing directory would move the staged
+                # file INSIDE it instead of replacing it.
+                if [ -d "$d" ] && [ ! -L "$d" ]; then
+                    rm -rf -- "$d" || { shopt -u nullglob dotglob; return 1; }
+                fi
                 cp --preserve=mode,timestamps -- "$s" "$d.fp-sync.$$" &&
                 mv -f -- "$d.fp-sync.$$" "$d" || { shopt -u nullglob dotglob; return 1; }
             fi

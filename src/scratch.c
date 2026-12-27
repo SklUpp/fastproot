@@ -79,8 +79,14 @@ int fp_scratch_init(void) {
         return 0;
     }
     /* Page-size mismatch: make the whole reservation usable, unpacked
-     * layout.  Slots still fit FP_SCRATCH_SLOTS times (sz is larger). */
-    (void)fp_sc3(FP_NR_mprotect, p, (long)sz, FP_PROT_READ | FP_PROT_WRITE);
+     * layout.  Slots still fit FP_SCRATCH_SLOTS times (sz is larger).
+     * A failed mprotect leaves the pool PROT_NONE -- every later slot
+     * touch would fault -- so fail init instead of ignoring it. */
+    long mr = fp_sc3(FP_NR_mprotect, p, (long)sz, FP_PROT_READ | FP_PROT_WRITE);
+    if (mr < 0) {
+        fp_sc2(FP_NR_munmap, p, (long)sz);
+        return (int)mr;
+    }
     g_scratch_stride = sizeof(FpScratch);
     g_scratch_pool = (FpScratch *)p;
     return 0;

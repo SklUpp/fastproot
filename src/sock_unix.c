@@ -416,6 +416,8 @@ long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
     uint32_t orig_len = 0;
     if (copy_from_guest(&orig_len, addrlen, sizeof(orig_len)) < 0)
         return -FP_EFAULT;
+    /* move_addr_to_kernel: a negative length is EINVAL before any copy. */
+    if ((int32_t)orig_len < 0) return -FP_EINVAL;
     struct fp_sockaddr_storage kaddr;
     kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
@@ -438,6 +440,7 @@ long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, 
     if (uaddr && copy_from_guest(&orig_len, (void *)uaddrlen,
                                  sizeof(orig_len)) < 0)
         return -FP_EFAULT;
+    if (uaddr && (int32_t)orig_len < 0) return -FP_EINVAL;
     if (!uaddr)
         r = (nr == FP_NR_accept4) ? fp_sc4(nr, sockfd, 0, 0, flags)
                                   : fp_sc3(nr, sockfd, 0, 0);
@@ -462,14 +465,18 @@ long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
     if (!uaddr)
         return fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, 0, 0);
     if (!uaddrlen) return -FP_EFAULT;
+    /* Read and validate the length BEFORE consuming the datagram: a bad
+     * uaddrlen pointer or a negative length must leave the datagram
+     * queued (the kernel validates via move_addr_to_kernel first). */
+    uint32_t orig_len = 0;
+    if (copy_from_guest(&orig_len, (void *)uaddrlen, sizeof(orig_len)) < 0)
+        return -FP_EFAULT;
+    if ((int32_t)orig_len < 0) return -FP_EINVAL;
     struct fp_sockaddr_storage kaddr;
     kaddr.ss_family = 0;
     uint32_t klen = sizeof(kaddr);
     long r = fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, (long)&kaddr, (long)&klen);
     if (r >= 0) {
-        uint32_t orig_len = 0;
-        if (copy_from_guest(&orig_len, (void *)uaddrlen, sizeof(orig_len)) < 0)
-            return -FP_EFAULT;
         if (copy_out_sock_addr((void *)uaddr, orig_len, (uint32_t *)uaddrlen,
                                &kaddr, klen, s) < 0)
             return -FP_EFAULT;

@@ -242,6 +242,7 @@ int fp_overlay_mark_opaque(const char *guest);
 int fp_overlay_clear_opaque(const char *guest);
 int fp_overlay_is_opaque(const char *guest);
 int fp_overlay_delete_lower(const char *guest, int flags);
+int fp_overlay_dir_has_visible_children(const char *guest, FpScratch *s);
 void fp_guest_seccomp_restore(int active);
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx);
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc);

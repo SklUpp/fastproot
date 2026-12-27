@@ -1525,17 +1525,24 @@ try:
 except Exception:
     sys.exit(0)' "$LOWER/fdtest/file" \
   || { echo "FAIL: lower xattr mutated via fd"; exit 1; }
-[ "$(stat -c %a "$UPPER/fdtest/file")" = "600" ] || { echo "FAIL: upper mode not 600"; exit 1; }
-[ "$(stat -c %Y "$UPPER/fdtest/file")" = "1000000000" ] || { echo "FAIL: upper mtime wrong"; exit 1; }
+# With -L hardlink emulation the upper source may be an .fp.l2s.* symlink
+# (guest-absolute target text): resolve it under UPPER for host-side checks.
+_upfile="$UPPER/fdtest/file"
+if [ -L "$_upfile" ]; then
+    _uptgt=$(readlink "$_upfile")
+    case "$_uptgt" in /*) _upfile="$UPPER$_uptgt" ;; esac
+fi
+[ "$(stat -c %a "$_upfile")" = "600" ] || { echo "FAIL: upper mode not 600"; exit 1; }
+[ "$(stat -c %Y "$_upfile")" = "1000000000" ] || { echo "FAIL: upper mtime wrong"; exit 1; }
 python3 -c 'import os,sys
 try:
     sys.exit(0 if os.getxattr(sys.argv[1],"user.fpmark")==b"V1" else 1)
 except AttributeError:
     sys.exit(0)
 except OSError:
-    sys.exit(1)' "$UPPER/fdtest/file" \
+    sys.exit(1)' "$_upfile" \
   || { echo "FAIL: upper xattr missing"; exit 1; }
-[ "$(stat -c %i "$LOWER/fdtest/file")" != "$(stat -c %i "$UPPER/fdtest/linked")" ] \
+[ "$(stat -c %i "$LOWER/fdtest/file")" != "$(stat -c %i "$_upfile")" ] \
   || { echo "FAIL: linkat linked lower inode into upper"; exit 1; }
 cat > "$TD/neg_fdmut2.c" <<EOF
 $PRELUDE
@@ -3669,6 +3676,152 @@ nchurn=$(find "$UCW" -maxdepth 1 -name 'churn*' | wc -l)
 [ "$nchurn" -eq 60 ] || fail "wave1 clone churn: $nchurn/60 upper files"
 ok "wave1 clone churn upper files=60"
 
+# ---------------------------------------------------------------- wave-2 audit
+# prctl(PR_SET_SECCOMP) installs through the same latch as seccomp();
+# a NULL program is EFAULT and strict mode is EINVAL.
+cat > "$TD/neg_w2_prctl.c" <<EOF
+$PRELUDE
+struct sock_filter { unsigned short code; unsigned char jt, jf; unsigned int k; };
+struct sock_fprog { unsigned short len; struct sock_filter *filter; };
+static struct sock_filter allow_all[] = { { 0x06, 0, 0, 0x7fff0000U } };
+void _start(void){
+ struct sock_fprog p; p.len = 1; p.filter = allow_all;
+ long r = sc6(167, 22, 2, 0, 0, 0, 0);
+ if (r != -14) ex(12);
+ r = sc6(167, 22, 1, (long)&p, 0, 0, 0);
+ if (r != -22) ex(13);
+ r = sc6(167, 22, 2, (long)&p, 0, 0, 0);
+ if (r != 0) ex(14);
+ if (sc6(172, 0, 0, 0, 0, 0, 0) <= 0) ex(15);
+ long fd = sc6(56, -100, (long)"/work", 040000, 0, 0, 0);
+ if (fd < 0) ex(16);
+ ex(0);
+}
+EOF
+build_probe neg_w2_prctl "$TD/neg_w2_prctl.c"
+cp "$TD/neg_w2_prctl" "$ROOT/neg_w2_prctl"
+expect_rc "wave2 prctl SET_SECCOMP installs" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w2_prctl
+
+# recvfrom validates uaddrlen before consuming the datagram; negative
+# socklen_t values are EINVAL in recvfrom/getsockname.
+cat > "$TD/neg_w2_recvfrom.c" <<EOF
+$PRELUDE
+static int sv[2];
+static char buf[16];
+static char abuf[64];
+void _start(void){
+ if (sc6(199, 1, 2, 0, (long)sv, 0, 0) != 0) ex(2);
+ if (sc6(206, sv[1], (long)"hello", 5, 0, 0, 0) != 5) ex(3);
+ unsigned int neg = 0xffffffffU;
+ long r = sc6(207, sv[0], (long)buf, 5, 0, (long)abuf, (long)&neg);
+ if (r != -22) ex(4);
+ r = sc6(207, sv[0], (long)buf, 5, 0, (long)abuf, 1);
+ if (r != -14) ex(5);
+ unsigned int good = sizeof(abuf);
+ r = sc6(207, sv[0], (long)buf, 5, 0, (long)abuf, (long)&good);
+ if (r != 5) ex(6);
+ if (buf[0] != 'h' || buf[4] != 'o') ex(7);
+ r = sc6(204, sv[0], (long)abuf, (long)&neg, 0, 0, 0);
+ if (r != -22) ex(8);
+ ex(0);
+}
+EOF
+build_probe neg_w2_recvfrom "$TD/neg_w2_recvfrom.c"
+cp "$TD/neg_w2_recvfrom" "$ROOT/neg_w2_recvfrom"
+expect_rc "wave2 recvfrom uaddrlen prevalidation" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w2_recvfrom
+
+# fchmod/utimensat on an open-but-whiteouted lower fd under --overlay
+# operate on a copy-up in upper, never ENOENT, and the lower file's
+# mode stays untouched.
+LR2="$TD/lowerw2"; UR2="$TD/upperw2"
+mkdir -p "$LR2/work" "$UR2"
+printf 'data\n' > "$LR2/work/rofd"
+chmod 644 "$LR2/work/rofd"
+cat > "$TD/neg_w2_rofd.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd = sc6(56, -100, (long)"/work/rofd", 0, 0, 0, 0);
+ if (fd < 0) ex(2);
+ if (sc6(35, -100, (long)"/work/rofd", 0, 0, 0, 0) != 0) ex(3);
+ struct { long sec, nsec; } ts[2];
+ ts[0].sec = 100000000; ts[0].nsec = 0; ts[1].sec = 100000000; ts[1].nsec = 0;
+ long r = sc6(88, fd, (long)"", (long)ts, 0x1000, 0, 0);
+ if (r != 0) ex(4);
+ r = sc6(52, fd, 0600, 0, 0, 0, 0);
+ if (r != 0) ex(5);
+ char c = 0;
+ if (sc6(63, fd, (long)&c, 1, 0, 0, 0) != 1 || c != 'd') ex(6);
+ ex(0);
+}
+EOF
+build_probe neg_w2_rofd "$TD/neg_w2_rofd.c"
+cp "$TD/neg_w2_rofd" "$LR2/neg_w2_rofd"
+expect_rc "wave2 whiteouted fd fchmod/utimensat" 0 \
+    "$FP" --clean-env --overlay="$UR2" -0 -k 6.6.0-fastproot -r "$LR2" /neg_w2_rofd
+[ "$(stat -c '%a' "$LR2/work/rofd")" = "644" ] ||
+    fail "wave2 rofd: lower mode mutated ($(stat -c '%a' "$LR2/work/rofd") != 644)"
+[ "$(stat -c '%a' "$UR2/work/rofd")" = "600" ] ||
+    fail "wave2 rofd: upper copy mode wrong ($(stat -c '%a' "$UR2/work/rofd") != 600)"
+ok "wave2 rofd lower untouched, upper 600"
+
+# 90-level deep tree: --diff listing and ephemeral remove_tree must not
+# depend on stack depth (ulimit -s 512).
+cat > "$TD/neg_w2_deep.c" <<EOF
+$PRELUDE
+static char path[512];
+void _start(void){
+ long n = 0;
+ const char *pre = "/deep";
+ while (pre[n]) { path[n] = pre[n]; n++; }
+ path[n] = 0;
+ if (sc6(34, -100, (long)path, 0755, 0, 0, 0) != 0) ex(2);
+ for (int i = 0; i < 90; i++) {
+  path[n++] = '/'; path[n++] = 'a'; path[n] = 0;
+  if (sc6(34, -100, (long)path, 0755, 0, 0, 0) != 0) ex(3);
+ }
+ const char *leaf = "/leaf";
+ for (long i = 0; leaf[i]; i++) path[n++] = leaf[i];
+ path[n] = 0;
+ long fd = sc6(56, -100, (long)path, 0101, 0644, 0, 0);
+ if (fd < 0) ex(4);
+ sc6(64, fd, (long)"x", 1, 0, 0, 0);
+ sc6(57, fd, 0, 0, 0, 0, 0);
+ ex(0);
+}
+EOF
+build_probe neg_w2_deep "$TD/neg_w2_deep.c"
+cp "$TD/neg_w2_deep" "$ROOT/neg_w2_deep"
+set +e
+( ulimit -s 512; exec "$FP" --clean-env --ephemeral --diff -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w2_deep ) >"$TD/out.txt" 2>"$TD/err.txt"; rc=$?
+set -e 2>/dev/null || true
+[ "$rc" -eq 0 ] || fail "wave2 deep diff: rc=$rc"
+deepcount=$(grep -c '^A ' "$TD/out.txt")
+[ "$deepcount" -ge 90 ] || fail "wave2 deep diff: only $deepcount A-lines"
+ok "wave2 deep diff under ulimit -s 512 ($deepcount lines)"
+
+# HOST:GUEST:rw explicit suffix is stripped and writable.
+printf 'rw\n' > "$TD/bindrwfile"
+cat > "$TD/neg_w2_bindrw.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd = sc6(56, -100, (long)"/mnt/bf", 2, 0, 0, 0);
+ if (fd < 0) ex(2);
+ if (sc6(64, fd, (long)"R", 1, 0, 0, 0) != 1) ex(3);
+ sc6(57, fd, 0, 0, 0, 0, 0);
+ ex(0);
+}
+EOF
+build_probe neg_w2_bindrw "$TD/neg_w2_bindrw.c"
+cp "$TD/neg_w2_bindrw" "$ROOT/neg_w2_bindrw"
+mkdir -p "$ROOT/mnt"
+expect_rc "wave2 bind HOST:/guest:rw writable" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" -b "$TD/bindrwfile:/mnt/bf:rw" /neg_w2_bindrw
+[ "$(head -c 1 "$TD/bindrwfile")" = "R" ] || fail "wave2 bindrw: host file not written"
+ok "wave2 bind :rw suffix stripped + writable"
+
+# ---------------------------------------------------------------- ELF negatives
 # ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do
     case "$name" in

@@ -307,16 +307,50 @@ static int thr_alt_owner_dead(long tg, long t, long my_tgid) {
     return r == -FP_ESRCH || (r == -FP_EPERM && tg != my_tgid);
 }
 
+/* Calibrate tgkill against ourselves before trusting ESRCH/EPERM
+ * verdicts from it: a guest seccomp filter that fakes tgkill errors
+ * must never make live altstack owners look dead. */
+static int thr_alt_kill_ok(long my_tgid) {
+    long my_tid = fp_sc0(FP_NR_gettid);
+    return fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) == 0;
+}
+
+/* Release one unpooled slot: claim it (tid -> -1), unmap its altstack
+ * and publish it empty.  Aborted/forked slots used to keep asp != NULL
+ * with tid == 0, which neither claim nor track would ever reuse. */
+static void unpooled_slot_release(int i) {
+    long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
+    if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    unsigned char *a = g_unpooled_alts[i].asp;
+    if (a) {
+        fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
+        g_unpooled_alts[i].asp = NULL;
+    }
+    __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
+}
+
 static void thr_altstack_track_unpooled(unsigned char *asp, long child_tid,
                                         long child_tgid) {
     if (!asp) return;
+    long my_tgid = fp_sc0(FP_NR_getpid);
+    int kill_ok = 0;
     for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
-        if (g_unpooled_alts[i].asp) continue;
-        long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_RELAXED);
-        if (t != 0) continue;
+        long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
+        if (t < 0) continue;
+        if (t > 0) {
+            if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
+            if (!kill_ok) continue;
+            long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
+            if (!thr_alt_owner_dead(tg, t, my_tgid)) continue;
+        }
         if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
+        unsigned char *old = g_unpooled_alts[i].asp;
+        if (old) fp_sc2(FP_NR_munmap, (long)old, FP_RUNTIME_ALTSTACK_SIZE);
         g_unpooled_alts[i].asp = asp;
         __atomic_store_n(&g_unpooled_alts[i].tgid, child_tgid, __ATOMIC_RELAXED);
         __atomic_store_n(&g_unpooled_alts[i].tid, child_tid, __ATOMIC_RELEASE);
@@ -327,6 +361,7 @@ static void thr_altstack_track_unpooled(unsigned char *asp, long child_tid,
 static unsigned char *thr_altstack_claim(int *slot_out) {
     *slot_out = -1;
     long my_tgid = fp_sc0(FP_NR_getpid);
+    int kill_ok = 0;
     for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
         long t = __atomic_load_n(&g_thr_alts[i].tid, __ATOMIC_ACQUIRE);
         if (t == 0) {
@@ -334,8 +369,9 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 continue;
         } else if (t > 0) {
+            if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
             long tg = __atomic_load_n(&g_thr_alts[i].tgid, __ATOMIC_RELAXED);
-            if (!thr_alt_owner_dead(tg, t, my_tgid))
+            if (!kill_ok || !thr_alt_owner_dead(tg, t, my_tgid))
                 continue; /* live, unknown, or seccomp-denied probe */
             if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -361,17 +397,26 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
     }
     /* Pool full of live owners: reclaim a dead tracked unpooled mapping
      * (slot encodes FP_THR_ALT_SLOTS + index) instead of leaking a fresh
-     * 128 KiB mapping per extra thread. */
+     * 128 KiB mapping per extra thread.  Ownerless burned slots
+     * (tid == 0 with a mapping left by an abort/fork) are reused
+     * directly -- the frame copy overwrites the stale contents. */
     for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
         unsigned char *a = g_unpooled_alts[i].asp;
         if (!a) continue;
         long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
-        if (t <= 0) continue;
-        long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
-        if (!thr_alt_owner_dead(tg, t, my_tgid)) continue;
-        if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            continue;
+        if (t < 0) continue;
+        if (t > 0) {
+            if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
+            long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
+            if (!kill_ok || !thr_alt_owner_dead(tg, t, my_tgid)) continue;
+            if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                continue;
+        } else {
+            if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                continue;
+        }
         *slot_out = FP_THR_ALT_SLOTS + i;
         return a;
     }
@@ -396,11 +441,10 @@ static void thr_altstack_abort(int slot) {
         __atomic_store_n(&g_thr_alts[slot].tid, 0L, __ATOMIC_RELEASE);
     } else if (slot >= FP_THR_ALT_SLOTS &&
                slot < FP_THR_ALT_SLOTS + FP_UNPOOLED_ALT_SLOTS) {
-        int i = slot - FP_THR_ALT_SLOTS;
-        __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
+        /* Unmap and clear: leaving asp set with tid == 0 burned the
+         * slot for both claim and track forever. */
+        unpooled_slot_release(slot - FP_THR_ALT_SLOTS);
     }
-
 }
 static void thr_altstack_after_fork(void) {
     for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
@@ -408,6 +452,11 @@ static void thr_altstack_after_fork(void) {
         __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
     }
     for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
+        unsigned char *a = g_unpooled_alts[i].asp;
+        if (a) {
+            fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
+            g_unpooled_alts[i].asp = NULL;
+        }
         __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
         __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
     }
@@ -619,6 +668,11 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         else *ov_off = 0;
     }
     uint64_t next_off = use_off ? *ov_off : 0;
+    /* Continuation pass: idx must carry the previously emitted total,
+     * not just this pass's synth entries -- otherwise the /dev
+     * whitelist loop after this merge skips entries that were never
+     * emitted (idx < emitted stays true for the first items). */
+    if (use_off) *idx += emitted;
     char *dbuf = s->ov_data;
     int done = 0;
     int lower_eof = 0;
@@ -1745,6 +1799,81 @@ static int open2_compose(const char *base, const char *path, int in_root,
 
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask);
 
+static volatile uint32_t g_l2s_seq;
+
+/* -L hardlink emulation for a regular source file: move the source to a
+ * .fp.l2s.<pid>.<seq> sibling, then point both the source name and the
+ * destination at the tag's guest path as symlinks, so stat NOFOLLOW on
+ * either name swaps to the target (l2s postprocessing) and the pair
+ * reads as one regular file with nlink >= 2.  Preflights the
+ * destination directory with a probe symlink before mutating the
+ * source; rolls the conversion back if the final link cannot be
+ * created.  Returns 0 on success, -1 when the conversion could not be
+ * performed (callers keep their original errno). */
+static int l2s_convert_and_link(FpScratch *s) {
+    const char *hsl = fp_strrchr(s->host1, '/');
+    const char *gsl = fp_strrchr(s->guest1, '/');
+    const char *tsl = fp_strrchr(s->host2, '/');
+    if (!hsl || !gsl || !tsl) return -1;
+    uint32_t seq = __atomic_add_fetch(&g_l2s_seq, 1U, __ATOMIC_RELAXED);
+    long pid = fp_sc0(FP_NR_getpid);
+    size_t hdlen = (size_t)(hsl - s->host1);
+    size_t gdlen = (size_t)(gsl - s->guest1);
+    size_t tdlen = (size_t)(tsl - s->host2);
+    char tag[64], probe[96];
+    fp_snprintf(tag, sizeof(tag), ".fp.l2s.%ld.%u", pid, seq);
+    fp_snprintf(probe, sizeof(probe), ".fp.l2s.probe.%ld.%u", pid, seq);
+    /* Preflight the target directory before mutating the source: a
+     * permission error on link(2) must not turn the source into an l2s
+     * symlink when the target directory cannot accept the replacement. */
+    size_t td_ok = 0;
+    if (tdlen + 1 + fp_strlen(probe) < FP_PATH_MAX) {
+        fp_memcpy(s->scratch, s->host2, tdlen);
+        if (tdlen == 0) {
+            s->scratch[0] = '/';
+            td_ok = 1;
+        } else {
+            s->scratch[tdlen] = '/';
+            td_ok = 1;
+        }
+        fp_strcpy(s->scratch + tdlen + td_ok, probe);
+        if (fp_sc3(FP_NR_symlinkat, (long)"x", FP_AT_FDCWD,
+                   (long)s->scratch) == 0) {
+            fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch, 0);
+        } else {
+            td_ok = 0;
+        }
+    }
+    if (!td_ok || hdlen + 1 + fp_strlen(tag) >= FP_PATH_MAX ||
+        gdlen + 1 + fp_strlen(tag) >= FP_PATH_MAX)
+        return -1;
+    fp_memcpy(s->scratch, s->host1, hdlen);
+    s->scratch[hdlen] = '/';
+    fp_strcpy(s->scratch + hdlen + 1, tag);
+    fp_memcpy(s->scratch2, s->guest1, gdlen);
+    s->scratch2[gdlen] = '/';
+    fp_strcpy(s->scratch2 + gdlen + 1, tag);
+    if (fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
+               FP_AT_FDCWD, (long)s->scratch) != 0)
+        return -1;
+    if (fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
+               FP_AT_FDCWD, (long)s->host1) != 0) {
+        (void)fp_sc4(FP_NR_renameat, FP_AT_FDCWD,
+                     (long)s->scratch, FP_AT_FDCWD, (long)s->host1);
+        return -1;
+    }
+    if (fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
+               FP_AT_FDCWD, (long)s->host2) != 0) {
+        /* Roll back the source conversion when the final link cannot
+         * be created. */
+        (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, 0);
+        (void)fp_sc4(FP_NR_renameat, FP_AT_FDCWD,
+                     (long)s->scratch, FP_AT_FDCWD, (long)s->host1);
+        return -1;
+    }
+    return 0;
+}
+
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
@@ -1814,22 +1943,23 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         uint32_t c_first = (uint32_t)a0;
         uint32_t c_last = (uint32_t)a1;
         int in_vfork = fp_in_vfork_child();
+        /* Kernel validates flags and range before closing anything:
+         * unknown flag bits and first > last are EINVAL and must not
+         * disturb fd tracking -- a rejected close_range leaves every
+         * descriptor open, so range-keyed caches stay valid. */
+        if ((a2 & ~5L) != 0 || c_first > c_last) return -FP_EINVAL;
         /* CLOSE_RANGE_CLOEXEC (4) only sets FD_CLOEXEC: fds stay open,
          * so vdir/dircache/dircache-safe tracking must survive. */
-        if (!in_vfork && !(a2 & 4) && c_first <= c_last) {
+        if (!in_vfork && !(a2 & 4)) {
             if (c_last >= FP_FD_CACHE_MIN)
                 fp_dircache_drop_all_fds();
-            if (c_first <= c_last) {
-                for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
-                    if ((uint32_t)i >= c_first && (uint32_t)i <= c_last)
-                        __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
-                }
-                for (int i = 0; i < FP_MAX_VDIRS; i++) {
-                    int vfd = __atomic_load_n(&g_vdirs[i].fd, __ATOMIC_RELAXED);
-                    if (vfd >= 0 && (uint32_t)vfd >= c_first && (uint32_t)vfd <= c_last)
-                        vdir_clear(vfd);
+            for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
+                if ((uint32_t)i >= c_first && (uint32_t)i <= c_last) {
+                    __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_vdir_probed[i], 0, __ATOMIC_RELAXED);
                 }
             }
+            vdir_clear_range(c_first, c_last);
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
         if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
@@ -1920,8 +2050,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             return g_state.dumpable;
         if (a0 == FP_PR_GET_SECCOMP)
             return 0;
-        if (a0 == FP_PR_SET_SECCOMP)
-            return -FP_EINVAL;
+        if (a0 == FP_PR_SET_SECCOMP) {
+            /* prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER=2, &prog) is the
+             * classic filter-install path (no listener flag exists
+             * there); run it through seccomp(SET_MODE_FILTER) with the
+             * same pending/installed latch as the seccomp() case so
+             * the trap copy paths keep their safe fallback meanwhile. */
+            if (a1 != 2) return -FP_EINVAL;
+            if (!a2) return -FP_EFAULT;
+            __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+            long r = fp_sc3(FP_NR_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, 0, a2);
+            if (r >= 0)
+                __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+            return r;
+        }
         return fp_sc5(nr, a0, a1, a2, a3, a4);
 
     case FP_NR_seccomp: {
@@ -3197,6 +3340,79 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 if (!FP_S_ISDIR(pst.st_mode)) { res = -FP_ENOTDIR; break; }
             }
         }
+        if (g_cfg->overlay_lower[0] && (rflags & 4U) == 0) {
+            /* Fail-before-copy-up verdicts in read mode: the mode-8
+             * source translation below copies the lower tree up, so
+             * mountpoint/missing/RO/conflict answers the kernel would
+             * give anyway are taken here first, against the merged
+             * view, without mutating upper.  The post-translation
+             * checks below re-run identically on the mode-8/11 paths. */
+            int ov_saved_pre = fp_overlay_mode();
+            fp_overlay_set_write(0);
+            int pre_err = 0;
+            struct fp_stat pre_src_st, pre_dst_st;
+            int have_src = 0, have_dst = 0;
+            int prc_pre = fp_translate_path((int)a0, (const char *)a1, 0,
+                                            s->host1, s->guest1, NULL, s);
+            if (prc_pre == 0 && fp_is_mountpoint(s->guest1))
+                pre_err = -FP_EBUSY;
+            if (!pre_err && prc_pre == 0) {
+                /* Park the source paths: the destination translate below
+                 * borrows host1/guest1 as walker cursors and would
+                 * clobber them before the source stat. */
+                fp_strcpy(s->xhost1, s->host1);
+                fp_strcpy(s->xguest1, s->guest1);
+                int prc_pre2 = fp_translate_path((int)a2, (const char *)a3, 0,
+                                                 s->host2, s->guest2, NULL, s);
+                if (prc_pre2 == 0 && fp_is_mountpoint(s->guest2))
+                    pre_err = -FP_EBUSY;
+                if (!pre_err && prc_pre2 == 0) {
+                    if (fp_overlay_gone(s->xguest1)) {
+                        pre_err = -FP_ENOENT;
+                    } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->xhost1,
+                                      (long)&pre_src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                        have_src = 1;
+                    } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                           g_cfg->overlay_lower, s->xguest1) < FP_PATH_MAX &&
+                               fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                                      (long)&pre_src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                        have_src = 1;
+                    } else {
+                        pre_err = -FP_ENOENT;
+                    }
+                    if (!pre_err) {
+                        long ro_pre = ro_deny(s->xguest1);
+                        if (!ro_pre) ro_pre = ro_deny(s->guest2);
+                        if (ro_pre) pre_err = (int)ro_pre;
+                    }
+                    if (!pre_err && !fp_overlay_gone(s->guest2)) {
+                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                   (long)&pre_dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                            have_dst = 1;
+                        } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                               g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX &&
+                                   fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                                          (long)&pre_dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                            have_dst = 1;
+                        }
+                    }
+                    if (!pre_err && (rflags & 1U) && have_dst) pre_err = -FP_EEXIST;
+                    if (!pre_err && (rflags & 2U) && have_src && !have_dst) pre_err = -FP_ENOENT;
+                    if (!pre_err && have_src && have_dst && (rflags & 3U) == 0 &&
+                        fp_strcmp(s->xguest1, s->guest2) != 0) {
+                        int src_dir = FP_S_ISDIR(pre_src_st.st_mode) != 0;
+                        int dst_dir = FP_S_ISDIR(pre_dst_st.st_mode) != 0;
+                        if (!src_dir && dst_dir) pre_err = -FP_EISDIR;
+                        else if (src_dir && !dst_dir) pre_err = -FP_ENOTDIR;
+                        else if (src_dir && dst_dir &&
+                                 fp_overlay_dir_has_visible_children(s->guest2, s))
+                            pre_err = -FP_ENOTEMPTY;
+                    }
+                }
+            }
+            fp_overlay_set_write(ov_saved_pre);
+            if (pre_err) { res = pre_err; break; }
+        }
         /* Overlay rename source must be copied up first (mode 8): a
          * read-mode translation would hand the kernel the lower path and
          * rename (or fail on) the lower object instead of the upper copy. */
@@ -3447,7 +3663,6 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_linkat: {
-        static volatile uint32_t g_l2s_seq = 0;
         /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
          * fd: the old path is a bare fd, so translate only the new path. */
         int linkat_empty = 0;
@@ -3481,16 +3696,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                  FP_AT_FDCWD, (long)s->host2,
                                  a4 & FP_AT_SYMLINK_FOLLOW);
                     if ((res == -FP_EACCES || res == -FP_EPERM) &&
-                        g_cfg->link2symlink) {
-                        /* Same emulation as the path-form branch: Android
-                         * storage refuses hardlinks, guest-visible result
-                         * is a symlink to the (upper) source guest path. */
-                        struct fp_stat st_old;
-                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                                   (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                            FP_S_ISREG(st_old.st_mode))
-                            res = fp_sc3(FP_NR_symlinkat, (long)s->guest1,
-                                         FP_AT_FDCWD, (long)s->host2);
+                        g_cfg->link2symlink && !fp_guest_is_ro_bind(s->guest1)) {
+                        /* Same .fp.l2s.* conversion as the path-form
+                         * branch: a plain symlink to the source guest
+                         * path would stat as a symlink, not as the shared
+                         * regular file hardlink semantics require. */
+                        struct fp_stat st_old, st_dst;
+                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                   (long)&st_dst, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                            res = -FP_EEXIST;
+                        } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                                          (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                   FP_S_ISREG(st_old.st_mode)) {
+                            if (l2s_convert_and_link(s) == 0) res = 0;
+                        }
                     }
                     if (res == 0) {
                         fp_dircache_invalidate();
@@ -3566,74 +3785,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
                     }
                 } else if (FP_S_ISREG(st_old.st_mode)) {
-                    const char *hsl = fp_strrchr(s->host1, '/');
-                    const char *gsl = fp_strrchr(s->guest1, '/');
-                    const char *tsl = fp_strrchr(s->host2, '/');
-                    if (hsl && gsl && tsl) {
-                        uint32_t seq = __atomic_add_fetch(&g_l2s_seq, 1U, __ATOMIC_RELAXED);
-                        long pid = fp_sc0(FP_NR_getpid);
-                        size_t hdlen = (size_t)(hsl - s->host1);
-                        size_t gdlen = (size_t)(gsl - s->guest1);
-                        size_t tdlen = (size_t)(tsl - s->host2);
-                        char tag[64], probe[96];
-                        fp_snprintf(tag, sizeof(tag), ".fp.l2s.%ld.%u", pid, seq);
-                        fp_snprintf(probe, sizeof(probe), ".fp.l2s.probe.%ld.%u",
-                                    pid, seq);
-                        /* Preflight the target directory before mutating the
-                         * source: a permission error on link(2) must not turn
-                         * the source into an l2s symlink when the target
-                         * directory cannot accept the replacement symlink. */
-                        size_t td_ok = 0;
-                        if (tdlen + 1 + fp_strlen(probe) < FP_PATH_MAX) {
-                            fp_memcpy(s->scratch, s->host2, tdlen);
-                            if (tdlen == 0) {
-                                s->scratch[0] = '/';
-                                td_ok = 1;
-                            } else {
-                                s->scratch[tdlen] = '/';
-                                td_ok = 1;
-                            }
-                            fp_strcpy(s->scratch + tdlen + td_ok, probe);
-                            if (fp_sc3(FP_NR_symlinkat, (long)"x", FP_AT_FDCWD,
-                                       (long)s->scratch) == 0) {
-                                fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD,
-                                       (long)s->scratch, 0);
-                            } else {
-                                td_ok = 0;
-                            }
-                        }
-                        if (td_ok &&
-                            hdlen + 1 + fp_strlen(tag) < FP_PATH_MAX &&
-                            gdlen + 1 + fp_strlen(tag) < FP_PATH_MAX) {
-                            fp_memcpy(s->scratch, s->host1, hdlen);
-                            s->scratch[hdlen] = '/';
-                            fp_strcpy(s->scratch + hdlen + 1, tag);
-                            fp_memcpy(s->scratch2, s->guest1, gdlen);
-                            s->scratch2[gdlen] = '/';
-                            fp_strcpy(s->scratch2 + gdlen + 1, tag);
-                            if (fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
-                                       FP_AT_FDCWD, (long)s->scratch) == 0) {
-                                if (fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
-                                           FP_AT_FDCWD, (long)s->host1) == 0) {
-                                    res = fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
-                                                 FP_AT_FDCWD, (long)s->host2);
-                                    if (res != 0) {
-                                        /* Roll back the source conversion when
-                                         * the final link cannot be created. */
-                                        (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD,
-                                                     (long)s->host1, 0);
-                                        (void)fp_sc4(FP_NR_renameat, FP_AT_FDCWD,
-                                                     (long)s->scratch, FP_AT_FDCWD,
-                                                     (long)s->host1);
-                                    }
-                                } else {
-                                    (void)fp_sc4(FP_NR_renameat, FP_AT_FDCWD,
-                                                 (long)s->scratch, FP_AT_FDCWD,
-                                                 (long)s->host1);
-                                }
-                            }
-                        }
-                    }
+                    if (l2s_convert_and_link(s) == 0) res = 0;
                 } else {
                     res = -FP_EPERM;
                 }

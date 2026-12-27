@@ -500,7 +500,11 @@ static int is_single_threaded(void) {
     char buf[512];
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/stat",
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return 0;
+    /* No /proc/self/stat (unmounted proc, SELinux denial): do not disable
+     * Tier B wholesale.  The only caller is fp_svc_patch_elf from
+     * fp_loader_main before guest entry, and execve guarantees exactly
+     * one thread in this process at that point. */
+    if (fd < 0) return 1;
     long n = fp_sc3(FP_NR_read, fd, (long)buf, sizeof(buf) - 1);
     fp_sc1(FP_NR_close, fd);
     if (n <= 0) return 0;

@@ -295,7 +295,9 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
     }
     fp_memcpy(s->guest1, s->host1 + llen, (size_t)n - llen + 1);
     int saved = fp_overlay_mode();
-    fp_overlay_set_write(1);
+    /* Mode 12: like mode 1, plus resurrect-copy-up for an object that
+     * is whiteouted by name but alive through this descriptor. */
+    fp_overlay_set_write(12);
     int rc = fp_overlay_map_guest(s->guest1, s->host1, s);
     fp_overlay_set_write(saved);
     if (rc < 0) return rc;
