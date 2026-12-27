@@ -8,10 +8,10 @@
  *   trap.c       - fail-closed ENOSYS policy and its diagnostics
  *   features.c   - runtime availability probe list
  *
- * Row order is significant for the BPF program: rows carrying
- * FP_TIER_BPF_TRACED are emitted in table order, so the hot-first order is
- * preserved by keeping the existing sequence.  Tier 0 rows come first only
- * so their relative order is preserved too.
+ * Row order is significant for part of the BPF program: Tier 0 rows are
+ * emitted in table order (hot-first).  Traced rows are nr-sorted at
+ * install time for the binary-search dispatch in fastproot.c, so their
+ * table position matters only for readability.
  *
  * Each nr appears exactly once.  tests/unit/test_registry.c enforces that,
  * plus the tier/condition combinations.

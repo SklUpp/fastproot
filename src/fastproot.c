@@ -264,6 +264,32 @@ static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint3
     b->insns[b->len++] = (struct sock_filter){ code, jt, jf, k };
 }
 
+/* Emit a binary-search tree over sorted traced nrs into the BPF program.
+ * Two insns per node: JGE selects the side (nr < key falls into the left
+ * subtree), JEQ takes an exact match to check_gate (jt patched by the
+ * caller once check_gate's index is known) and everything greater into
+ * the right subtree.  Falling off the tree reaches the prctl block and
+ * then ret_allow, exactly like the linear chain.  Jump offsets are
+ * validated against the 8-bit BPF field; -1 aborts installation instead
+ * of emitting a truncated jump. */
+static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
+                         int *patch, int *npatch) {
+    if (lo > hi) return 0;
+    int mid = lo + (hi - lo) / 2;
+    bpf_emit(b, BPF_JMP | BPF_JGE | BPF_K, 0, 1, (uint32_t)srt[mid]);
+    int jeq_idx = (int)b->len;
+    bpf_emit(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, (uint32_t)srt[mid]);
+    if (*npatch >= 128) return -1;
+    patch[(*npatch)++] = jeq_idx;
+    int left_start = (int)b->len;
+    if (emit_bt_range(b, srt, lo, mid - 1, patch, npatch) < 0) return -1;
+    int left_size = (int)b->len - left_start;
+    if (left_size > 255) return -1;
+    /* jf lands on the first right-subtree insn: jeq_idx + 1 + jf. */
+    b->insns[jeq_idx].jf = (uint8_t)left_size;
+    return emit_bt_range(b, srt, mid + 1, hi, patch, npatch);
+}
+
 static int install_seccomp(const FpConfig *cfg) {
     /* Tier 0 fast-allow and traced arrays derive from the single registry. */
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
@@ -314,6 +340,19 @@ static int install_seccomp(const FpConfig *cfg) {
         traced[n_traced++] = d->nr;
     }
 
+    /* The traced dispatch below is a binary search, which needs
+     * nr-sorted keys; the registry itself stays hot-first (fast-allow
+     * emission below preserves table order).  Insertion sort: n <= 128,
+     * runs once per launch. */
+    for (int i = 1; i < n_traced; i++) {
+        int v = traced[i], j = i - 1;
+        while (j >= 0 && traced[j] > v) {
+            traced[j + 1] = traced[j];
+            j--;
+        }
+        traced[j + 1] = v;
+    }
+
     BpfBuilder b = {0};
 
     /* 0..2: Check arch == AUDIT_ARCH_AARCH64 */
@@ -325,27 +364,36 @@ static int install_seccomp(const FpConfig *cfg) {
     bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, nr));
 
     int early_sendto_insns = 6;
-    int early_clone_insns = 4;
+    int early_clone_insns = 1;
     int early_fcntl_insns = 5;
     int early_ioctl_insns = 8;
     int prctl_insns = 6;
     /* Distance from the first fast_allow insn to ret_allow */
-    int after_fast_to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns +
-                              early_ioctl_insns + n_traced + prctl_insns;
-    if (after_fast_to_allow + n_fast_allow - 1 > 255) {
-        fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-        return -1;
-    }
-    /* Hot native Tier 0 allow list (early exit in <=15 insns) */
+    int dispatch_insns = 2 * n_traced;
+    /* Hot native Tier 0 allow list (early exit in <=15 insns).  Matches
+     * jump to a one-instruction JA trampoline right after the chain: a
+     * direct jump to ret_allow would exceed the 8-bit offset once the
+     * traced dispatch below is a binary tree.  The last JEQ skips the
+     * trampoline on fallthrough via jf=1. */
     for (int i = 0; i < n_fast_allow; i++) {
         int rem = n_fast_allow - 1 - i;
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(rem + after_fast_to_allow), 0, (uint32_t)fast_allow[i]);
+        uint8_t jf = (i == n_fast_allow - 1) ? 1 : 0;
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)rem, jf, (uint32_t)fast_allow[i]);
+    }
+    if (n_fast_allow > 0) {
+        int to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns +
+                       early_ioctl_insns + dispatch_insns + prctl_insns;
+        if (to_allow > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
+        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
 
     /* Early sendto check (6 insns): if dest_addr == NULL, allow natively */
     {
-        int to_allow = 1 + early_clone_insns + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
-        int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns + 1;
+        int to_allow = 1 + early_clone_insns + early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns;
+        int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_sendto);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
@@ -353,26 +401,26 @@ static int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
     }
-    /* Early clone check (4 insns): every clone is gated.  Non-thread clones
+    /* Early clone check (1 insn): every clone is gated.  Non-thread clones
      * need post-clone state isolation; CLONE_THREAD clones are gated too so
      * the loader can hand each new thread a private altstack (kernels >= 6.x
      * inherit the parent's altstack across clone(CLONE_THREAD), so native
      * threads would share g_runtime_altstack and corrupt each other's SIGSYS
-     * frames under concurrent trapped syscalls).  insn 2 is an unconditional
-     * jump to check_gate (it used to allow CLONE_THREAD natively). */
+     * frames under concurrent trapped syscalls).  The equality jump lands
+     * directly on check_gate; non-clone nrs fall through to fcntl. */
     {
-        int to_allow_from_js = 1 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
-        int to_gate = early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns + 1;
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 3, FP_NR_clone);                      /* 0 */
-        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0])); /* 1 */
-        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)(to_allow_from_js + 1));         /* 2 */
-        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);                        /* 3 */
+        int to_gate = early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns + 1;
+        if (to_gate > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_clone);
     }
 
     /* Early fcntl check (5 insns): only trap F_DUPFD / F_DUPFD_CLOEXEC to clear g_dirfd_safe/vdir */
     {
-        int to_allow = early_ioctl_insns + n_traced + prctl_insns;
-        int to_gate = early_ioctl_insns + n_traced + prctl_insns + 1;
+        int to_allow = early_ioctl_insns + dispatch_insns + prctl_insns;
+        int to_gate = early_ioctl_insns + dispatch_insns + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, FP_NR_fcntl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 2), 0, FP_F_DUPFD);
@@ -382,8 +430,8 @@ static int install_seccomp(const FpConfig *cfg) {
     /* Early ioctl check (8 insns): only the termios2/TIOCGSID requests Android
      * refuses on app ptys reach the gate; GPU and other ioctls stay native. */
     {
-        int to_allow = n_traced + prctl_insns;
-        int to_gate = n_traced + prctl_insns + 1;
+        int to_allow = dispatch_insns + prctl_insns;
+        int to_gate = dispatch_insns + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_ioctl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 5), 0, FP_TCGETS2);
@@ -393,10 +441,15 @@ static int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 1), 0, FP_TIOCGSID);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
-    for (int i = 0; i < n_traced; i++) {
-        int rem_traced = n_traced - 1 - i;
-        int to_gate = rem_traced + prctl_insns + 1;
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, (uint32_t)traced[i]);
+    /* Traced dispatch: binary search over the sorted nr set (2 insns per
+     * node: JGE selects the side, JEQ takes matching nrs to check_gate).
+     * Equality jumps are patched once check_gate's index is known; every
+     * patched offset is validated against the 8-bit jump field. */
+    int bt_patch[128];
+    int n_bt_patch = 0;
+    if (emit_bt_range(&b, traced, 0, n_traced - 1, bt_patch, &n_bt_patch) < 0) {
+        fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+        return -1;
     }
     /* prctl block (6 insns): dumpable + virtualized PR_GET_SECCOMP / PR_SET_SECCOMP */
     bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_prctl);
@@ -407,7 +460,18 @@ static int install_seccomp(const FpConfig *cfg) {
     bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, FP_PR_SET_SECCOMP);
 
     /* ret_allow: */
-    bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    {
+        int gate_idx = (int)b.len + 1; /* first check_gate insn */
+        bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+        for (int i = 0; i < n_bt_patch; i++) {
+            int jt = gate_idx - bt_patch[i] - 1;
+            if (jt < 0 || jt > 255) {
+                fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+                return -1;
+            }
+            b.insns[bt_patch[i]].jt = (uint8_t)jt;
+        }
+    }
 
     /* check_gate (7 insns) */
     uint32_t hi = (uint32_t)(cfg->gate_addr >> 32);
