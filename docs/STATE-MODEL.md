@@ -117,8 +117,9 @@ across exec. *Loader restart* — the loader is entered again through
 - **Directory caches.** `g_dircache` is 512 two-way seqlock entries with a
   2-second `cntvct_el0` TTL; vfork children refuse writes; fork repair fixes odd
   sequences and invalidates broken entries. `g_dirfd_safe[4096]` marks clean
-  dirfds fast paths and is cleared by traced invalidation, `close_range`,
-  `chroot` and `guest_fd_forget`; it is bypassed in a vfork child.
+  dirfds fast paths and is cleared by traced invalidation, closing
+  `close_range` (not `CLOSE_RANGE_CLOEXEC`-only), `chroot` and
+  `guest_fd_forget`; it is bypassed in a vfork child.
   `g_fdcache` has 64 `O_PATH|O_DIRECTORY|O_CLOEXEC` pins at fds `>= 8192`
   (`F_DUPFD_CLOEXEC`), refcounted, non-blocking locks; poisoned slots are
   orphaned, never closed. `close(2)` is Tier 0 unless `--track-close` (H5).
@@ -141,8 +142,11 @@ across exec. *Loader restart* — the loader is entered again through
   `getdents64` on an untracked fd `<4096` reconstructs metadata from
   `/proc/self/fd`. Fds `>= FP_DIRFD_SAFE_SZ` (4096) always route through
   `handle_getdents64` and reconstruct metadata the same way; only tmp-dir-backed
-  synthetic bind parents still bypass reconstruction (H7). `close_range` clears
-  `g_dirfd_safe`/`g_vdirs`.
+  synthetic bind parents still bypass reconstruction (H7). A closing
+  `close_range` clears `g_dirfd_safe`/`g_vdirs`; a `CLOSE_RANGE_CLOEXEC`-only
+  range leaves both intact. `vdir_after_fork()` rebuilds `g_vdir_mask` /
+  `g_vdir_high_count` from surviving slots in a fork child and drops
+  inconsistent slots (used with `fd < 0` or an empty guest path).
 - **`brk` emulation.** Reserves 256 MiB lazily and commits/reclaims pages with
   `mprotect`/`madvise`; `g_brk_word` is owner-tagged. Self-reentry or timeout
   returns the current break unchanged (H10); state is per-image and not
@@ -384,7 +388,10 @@ this table before merge.
     slot only when `tgkill(tgid, tid, 0)` answers `-ESRCH` or `-EPERM` for a
     foreign group; `-ENOSYS`/own-group `-EPERM` are treated as alive. `tgid` is
     `getpid()` for CLONE_THREAD and the child's own pid for raw CLONE_VM; mmap
-    happens only when no free or dead slot exists. Abort/fork clear `tgid`
+    happens only when no free or dead slot exists. When all 256 pool slots
+    are live, fresh mappings are tracked in a 128-entry unpooled registry
+    and reclaimed by the same tgkill rule, so extra concurrent threads do
+    not leak one 128 KiB mapping each. Abort/fork clear `tgid`
     before releasing `tid`. Without pooling, every pthread_create leaked 128 KiB
     of VA/RSS.
   - Cross-tier scratch isolation: see `data_busy` under **Scratch pool**; a
@@ -489,6 +496,32 @@ this table before merge.
   Overlay slot claims/reclaims CAS the packed owner identity (with INIT) before
   writing fields, publish `key` last, and clear INIT last; live owners are never
   evicted and no age-only odd-lock reclaim exists.
+
+### Review-15 invariants
+
+- `fp_relocate_extra_context()` returns `-1` when an `extra_context`
+  record is present but cannot be relocated (invalid or 16-byte-unaligned
+  `datap`, oversized payload, undersized destination); the clone path
+  refuses the clone with `-ENOMEM` instead of letting the child
+  `rt_sigreturn` through a pointer into the parent's stack.
+- Path translation copies the incoming `user_path` through
+  `copy_from_guest()` in page-bounded chunks before any dereference: a bad
+  guest pointer answers `-EFAULT` and an overlong string `-ENAMETOOLONG`.
+  `compact_path()` defers a trailing `/./` to the component walker.
+- `readlink("/proc/self/fd/N")` results have a trailing `" (deleted)"`
+  stripped before detranslation; a final `FP_XLATE_FD_REOPEN` of a deleted
+  non-directory resolves to the magic link itself.
+- Unix `bind()` is a creation operation: it does not follow the final
+  symlink, honours read-only binds (`-EROFS`), materialises overlay
+  parents in upper (mode 10) with `-EADDRINUSE` for an existing lower
+  object, and clears the whiteout on success. Fake `set*gid` privilege
+  is `euid == 0`, never `egid == 0`.
+- `clone(CLONE_SETTLS)` invalidates a dead overlay slot whose key matches
+  the supplied TPIDR before the child runs, and slot claims unpublish the
+  stale key (release) before resetting fields, so a reused TPIDR never
+  fast-paths into an initializing slot.
+- `validate_elf_fd()` rejects non-regular or non-executable descriptors
+  with `-EACCES` before parsing ELF bytes (execveat `AT_EMPTY_PATH`).
 - No `FP_STRICT` runtime assertions are implemented; behavioral suites are
   listed in [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).
 
