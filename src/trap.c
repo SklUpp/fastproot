@@ -2166,7 +2166,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
      * instead of two, so preempted threads cannot exhaust the 128-slot pool
      * at ~64 concurrent trapped syscalls.  Other paths (SIGSYS on the guest
      * or runtime altstack) acquire their own slot as before. */
-    FpScratch *s = fp_scratch_from_sp();
+    /* Only the svc dispatcher (uc == NULL) owns the slot whose stack_pad is
+     * our stack.  A SIGSYS handler runs on an altstack: in a vfork child
+     * that altstack is the parent's snapshot slot's stack_pad, whose string
+     * fields hold the frozen parent's cwd/vroot/dirfd snapshot — reusing it
+     * as scratch would overwrite the snapshot before vfork_restore(). */
+    FpScratch *s = uc ? NULL : fp_scratch_from_sp();
     int s_owned = 0;
     if (s) {
         fp_overlay_bind_scratch(s);

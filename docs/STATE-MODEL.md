@@ -318,9 +318,13 @@ this table before merge.
 - Review-11 invariants (one owner per rule):
   - Scratch slots: `fp_svc_dispatch` owns one pool slot per in-flight syscall;
     `dispatch_syscall_inner` reuses the slot whose `stack_pad` holds its
-    dispatch stack (`fp_scratch_from_sp`) instead of acquiring a second one,
-    and `exit`/`exit_group` leave before any slot is taken. `FP_SCRATCH_SLOTS`
-    and `FP_OV_THREAD_SLOTS` are 256 (power of two for the overlay mask).
+    dispatch stack (`fp_scratch_from_sp`) instead of acquiring a second one —
+    only on the svc path (`uc == NULL`); a SIGSYS handler runs on an altstack
+    (in a vfork child: the parent's snapshot slot's `stack_pad`) and must
+    allocate its own slot so the frozen parent's cwd/vroot/dirfd snapshot in
+    `vs->guest1/host1/scratch` survives until `vfork_restore`. `exit`/
+    `exit_group` leave before any slot is taken. `FP_SCRATCH_SLOTS` and
+    `FP_OV_THREAD_SLOTS` are 256 (power of two for the overlay mask).
   - Overlay copy-up through 0555/0500 parents: the direct upper parent is
     widened with `|0200` before create/copy and restored on every exit path
     (epilogue, rc or not). Directory copy-up widens the upper root and every
