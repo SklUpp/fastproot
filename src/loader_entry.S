@@ -33,6 +33,21 @@ fp_gate_code:
     br      x16
     .p2align 3
 1:  .quad   0
+    /* Offset 80 (FP_GATE_CLONE_OFF): clone child-start gate.  The caller
+     * passes x1 = private stack block with [entry, arg] at its top.  The
+     * kernel gives the child SP = x1; the child loads entry/arg, moves SP to
+     * the block top (fresh private stack) and branches to the C/asm resume
+     * helper, never touching the parent's handler stack.  The parent sees
+     * x0 = pid > 0 and returns through x30. */
+    mov     x8, x6
+    svc     #0
+    cbnz    x0, 1f
+    ldr     x16, [sp]
+    ldr     x17, [sp, #8]
+    add     sp, sp, #16
+    mov     x0, x17
+    br      x16
+1:  ret
 fp_gate_code_end:
 .p2align 4
 .global fp_rt_sigreturn_trampoline
@@ -40,6 +55,15 @@ fp_gate_code_end:
 fp_rt_sigreturn_trampoline:
     mov     x8, #139
     svc     #0
+
+.p2align 4
+.global fp_clone_child_resume
+.type fp_clone_child_resume, %function
+fp_clone_child_resume:
+    /* x0 = copied rt_sigframe (128-byte siginfo + ucontext) on the child's
+     * private stack; rt_sigreturn reads the frame at SP. */
+    mov     sp, x0
+    b       fp_rt_sigreturn_trampoline
 
 .p2align 4
 .global fp_jump_to_guest

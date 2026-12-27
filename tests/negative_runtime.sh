@@ -1865,6 +1865,7 @@ static unsigned char *stacks;
 static unsigned long tlsbuf[NTHR][8] __attribute__((aligned(16)));
 static volatile long done_count;
 static volatile long errs[NTHR];
+static unsigned long altsp[NTHR];
 static void done_inc(void){
  long old, news, status;
  __asm__ volatile("1: ldxr %0,[%3]\n\tadd %1,%0,#1\n\tstxr %w2,%1,[%3]\n\tcbnz %w2,1b\n\t"
@@ -1872,6 +1873,11 @@ static void done_inc(void){
  (void)old; (void)news; (void)status;
 }
 static void thread_main(long tid){
+ { struct { void *sp; int flags; unsigned long size; } ss;
+   ss.sp=0; ss.flags=0; ss.size=0;
+   long sr=sc6(132,0,(long)&ss,0,0,0,0);
+   if(sr!=0 || ss.sp==0 || ss.size!=131072 || (ss.flags&2)){ errs[tid]=4000; }
+   else altsp[tid]=(unsigned long)ss.sp; }
  for(long it=0; it<6 && !errs[tid]; it++){
    char p[40];
    p[0]='/'; p[1]='m'; p[2]='t'; p[3]='1'; p[4]='6'; p[5]='0'; p[6]='/'; p[7]='t';
@@ -1922,6 +1928,10 @@ void _start(void){
      if(++spin>30000) ex(92);
    } }
  for(long t=0;t<NTHR;t++) if(errs[t]) ex(100+(errs[t]%100));
+ for(long t=0;t<NTHR;t++){
+  if(!altsp[t]) ex(96);
+  for(long u=0;u<t;u++) if(altsp[u]==altsp[t]) ex(97);
+ }
  ex(0);
 }
 EOF

@@ -342,6 +342,21 @@ this table before merge.
     the child-private `vs->stack_pad`). Any helper call on that path could
     spill onto the parent's frozen handler/dispatch frames and corrupt the
     parent's return address (observed as parent SIGSEGV at pc=0).
+  - Shared-VM clone children (`CLONE_THREAD`, and raw `CLONE_VM` without
+    `CLONE_VFORK`): the seccomp filter gates **every** `clone(220)` (no
+    native `CLONE_THREAD` fast allow) because kernels >= 6.x inherit the
+    parent's altstack across `clone(CLONE_THREAD)`, so native threads share
+    `g_runtime_altstack` and overwrite each other's SIGSYS frames under
+    concurrent trapped syscalls. The loader prebuilds a copied guest signal
+    frame on a private 128 KiB mapping (siginfo + ucontext + the trailing
+    fpsimd context records — a frame without the fpsimd record is rejected
+    by `rt_sigreturn` with `-EINVAL`, delivered as a synthetic SIGSEGV after
+    the registers were already restored) and calls clone through the gate's
+    child-start entry (`FP_GATE_CLONE_OFF`, x1 = private stack block holding
+    `[fp_clone_child_resume, frame_ptr]`). The child switches to that private
+    stack and `rt_sigreturn`s directly with x0=0, SP=requested child stack
+    (or the frame's SP when 0) and `uc_stack` = its private 128 KiB altstack.
+    `clone` with `uc == NULL` (svc path) answers `-ENOSYS` for `CLONE_VM`.
   - Overlay thread slots: liveness (`kill(tid,0)==-ESRCH`) is probed only
     after every slot is occupied; the hot path never issues a syscall.
   - fd mutations under overlay (`fchmod*`, `fchown*`, `utimensat`, xattr) pass

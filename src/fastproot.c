@@ -353,18 +353,19 @@ static int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
     }
-    /* Early clone check (4 insns): every non-thread clone is gated so
-     * fork/vfork and glibc posix_spawn's explicit-stack CLONE_VM|CLONE_VFORK
-     * child get post-clone state isolation.  CLONE_THREAD pthreads stay
-     * native.  Previously explicit-stack clones bypassed the gate, leaving
-     * posix_spawn children sharing the parent's fd cache and vroot state. */
+    /* Early clone check (4 insns): every clone is gated.  Non-thread clones
+     * need post-clone state isolation; CLONE_THREAD clones are gated too so
+     * the loader can hand each new thread a private altstack (kernels >= 6.x
+     * inherit the parent's altstack across clone(CLONE_THREAD), so native
+     * threads would share g_runtime_altstack and corrupt each other's SIGSYS
+     * frames under concurrent trapped syscalls).  insn 2 is an unconditional
+     * jump to check_gate (it used to allow CLONE_THREAD natively). */
     {
         int to_allow_from_js = 1 + early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns;
         int to_gate = early_fcntl_insns + early_ioctl_insns + n_traced + prctl_insns + 1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 3, FP_NR_clone);                      /* 0 */
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0])); /* 1 */
-        bpf_emit(&b, BPF_JMP | BPF_JSET | BPF_K, (uint8_t)to_allow_from_js, 0,
-                 FP_CLONE_THREAD);                                                       /* 2 */
+        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)(to_allow_from_js + 1));         /* 2 */
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);                        /* 3 */
     }
 

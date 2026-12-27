@@ -242,6 +242,7 @@ unsigned fp_svc_cache_gen(void);
 /* Assembly entry points (loader_entry.S) */
 extern char fp_gate_code[];
 extern char fp_gate_code_end[];
+extern char fp_clone_child_resume[];
 void fp_rt_sigreturn_trampoline(void);
 void fp_jump_to_guest(uint64_t entry_pc, uint64_t guest_sp) __attribute__((noreturn));
 void fp_svc_entry(void);

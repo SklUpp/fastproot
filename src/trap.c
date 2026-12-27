@@ -2047,6 +2047,45 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             uc->uc_stack.ss_flags = 0;
             uc->uc_stack.ss_size = sizeof(vs->stack_pad);
         }
+        /* Shared-VM child (CLONE_THREAD or raw CLONE_VM): the child must not
+         * resume on the parent's handler stack (shared mm, concurrent use).
+         * Prebuild a copy of the signal frame on a private mapping and call
+         * clone through the gate's child-start entry: the child loads the
+         * continuation from that private stack, switches SP, and rt_sigreturns
+         * straight into the guest with x0=0, SP=orig_child_stack and its own
+         * altstack (asp).  This also keeps every thread's SIGSYS frame off the
+         * parent's altstack on kernels that inherit the altstack across
+         * clone(CLONE_THREAD). */
+        if (is_clone_vm && !is_vfork) {
+            if (!uc) return -FP_ENOSYS;
+            long asp = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
+                              FP_PROT_READ | FP_PROT_WRITE,
+                              FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+            if (asp <= 0) return (int)(asp == 0 ? -FP_ENOMEM : asp);
+            char *fbuf = (char *)asp;
+            /* Copy the whole signal frame tail too: rt_sigreturn requires the
+             * fpsimd_context record right after struct ucontext (a frame with
+             * only the 584-byte siginfo+ucontext part is rejected with
+             * -EINVAL and turned into a synthetic SIGSEGV after the regs have
+             * already been restored).  1024 bytes cover the first context
+             * record + terminator; the rest of asp is zero. */
+            fp_memcpy(fbuf, (const char *)uc - 128, 128 + sizeof(*uc) + 1024);
+            struct fp_ucontext *cuc = (struct fp_ucontext *)(fbuf + 128);
+            cuc->regs[0] = 0;
+            if (orig_child_stack != 0) cuc->sp = orig_child_stack;
+            cuc->uc_stack.ss_sp = (void *)asp;
+            cuc->uc_stack.ss_flags = 0;
+            cuc->uc_stack.ss_size = FP_RUNTIME_ALTSTACK_SIZE;
+            uintptr_t *top = (uintptr_t *)(fbuf + FP_RUNTIME_ALTSTACK_SIZE - 16);
+            top[0] = (uintptr_t)fp_clone_child_resume;
+            top[1] = (uintptr_t)asp;
+            long (*cg)(long, long, long, long, long, long, long) =
+                (void *)(FP_GATE_ADDR + FP_GATE_CLONE_OFF);
+            long r = cg(cflags, (long)top, a2, a3, a4, 0, FP_NR_clone);
+            if (r < 0)
+                (void)fp_sc2(FP_NR_munmap, asp, FP_RUNTIME_ALTSTACK_SIZE);
+            return (int)r;
+        }
         uint64_t child_sp = (orig_child_stack != 0 && !(cflags & FP_CLONE_THREAD))
                                 ? orig_child_stack : 0;
         long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
@@ -2077,37 +2116,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                      "r"(fsp),
                                      "r"(fp_rt_sigreturn_trampoline) : "memory");
             }
-            if (!is_vfork) {
-                if (is_clone_vm) {
-                    long asp = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
-                                      FP_PROT_READ | FP_PROT_WRITE,
-                                      FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-                    if (asp > 0) {
-                        runtime_altstack_install((void *)asp, FP_RUNTIME_ALTSTACK_SIZE);
-                        /* rt_sigreturn reinstalls uc_stack: point the child's
-                         * frame at its private stack or the new mapping is
-                         * orphaned and both threads share the parent stack. */
-                        if (uc) {
-                            uc->uc_stack.ss_sp = (void *)asp;
-                            uc->uc_stack.ss_size = FP_RUNTIME_ALTSTACK_SIZE;
-                            uc->uc_stack.ss_flags = 0;
-                        }
-                    }
-                } else {
-                    runtime_altstack_install(g_runtime_altstack,
-                                             sizeof(g_runtime_altstack));
-                }
-            }
-            if (!is_vfork && is_clone_vm && !(cflags & FP_CLONE_SIGHAND)) {
-                /* No vfork handshake carries uc_stack: keep this clone child
-                 * off the parent's shared altstack. */
-                struct fp_k_sigaction sa;
-                fp_memset(&sa, 0, sizeof(sa));
-                sa.sa_handler_fn = (void *)fp_sigsys_handler;
-                sa.sa_flags = FP_SA_SIGINFO | FP_SA_NODEFER | FP_SA_RESTORER;
-                sa.sa_restorer = (void *)fp_rt_sigreturn_trampoline;
-                fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&sa, 0, 8);
-            }
+            runtime_altstack_install(g_runtime_altstack,
+                                     sizeof(g_runtime_altstack));
             if (!(cflags & FP_CLONE_VM)) {
                 g_proc_pid = (int)fp_sc0(FP_NR_getpid);
                 __atomic_store_n(&g_vfork_active, 0U, __ATOMIC_RELEASE);

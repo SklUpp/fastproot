@@ -10,6 +10,7 @@
 #define FP_MAX_BINDS    128
 #define FP_GATE_ADDR    0x4000000000ULL
 #define FP_GATE_DISPATCH_OFF 64U
+#define FP_GATE_CLONE_OFF    80U
 #define FP_TRAP_TAG     0x4650U
 #define FP_DIR_CACHE_SZ 512
 #define FP_FD_CACHE_SZ  64
