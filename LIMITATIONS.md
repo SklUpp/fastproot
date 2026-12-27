@@ -134,9 +134,10 @@ where it exists; `--` options are accepted only as documented.
   are pruned on the next launch. If a daemon no longer carries `FP_CFG_FILE` or
   `/proc` cannot be inspected, stale trees are retained conservatively.
 - **`vdir` (dirfd) slots.** 64 guest directories are tracked concurrently.
-  Inherited fds `< 4096` are re-probed on their first `getdents64` after exec
-  and reconstruct bind-parent/`/dev` entries from `/proc/self/fd`. Fds `>= 4096`
-  and synthetic tmp-dir-backed bind parents are not reconstructed after exec.
+  Inherited fds are re-probed on their first `getdents64` after exec and
+  reconstruct bind-parent/`/dev` entries from `/proc/self/fd`; fds
+  `>= FP_DIRFD_SAFE_SZ` (4096) route through the same reconstruction path.
+  Only synthetic tmp-dir-backed bind parents are not reconstructed after exec.
 - **`close(2)` bookkeeping.** Tier 0 by default. `--track-close` traps close
   and invalidates guest fd/vdir/pin state. Without it, a long-lived guest that
   closes and reuses a tracked fd can see stale cache hints until the next

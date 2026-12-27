@@ -46,7 +46,7 @@ across exec. *Loader restart* — the loader is entered again through
 | scratch pool + `FpScratch` | trap | slot CAS | new pool | leased slot ownership |
 | `g_dircache`, `g_dir_epoch`, `g_cntfrq` | path | seqlock/atomics | lost | child writes refused |
 | `g_fdcache`, `g_dirfd_safe` | path/trap | non-blocking/atomic | lost; pins `CLOEXEC` | child writes refused |
-| `g_vdirs`, `g_vdir_mask`, `g_vdir_word`, `g_vdir_probed` | trap | owner-tagged lock | lost; inherited fds `<4096` re-probed | child mutators refused |
+| `g_vdirs`, `g_vdir_mask`, `g_vdir_word`, `g_vdir_probed` | trap | owner-tagged lock | lost; inherited fds re-probed on first `getdents64` | child mutators refused |
 | `g_brk_*` | trap | owner-tagged lock | lost | not snapshotted |
 | `g_cwd_*`, `g_vroot_*` | path | owner-tagged seqlock/ring + double buffer | `__FP_CWD`/`__FP_ROOT` | child repairs/reads host cwd |
 | `g_vfork_active`, `g_proc_pid` | trap | atomic/read | re-init (`getpid`) | inherited counter; pid differs |
@@ -103,11 +103,14 @@ across exec. *Loader restart* — the loader is entered again through
   and one store to release; no malloc/blocking. Fields valid through the
   issuing syscall: `host1/guest1/host2/guest2`, `scratch/scratch2`,
   `xhost1/xguest1`, `l2s_hit`, `stack_pad` (128 KiB), `in_use`, plus
-  `data_busy`: the svc dispatcher (uc == NULL) claims the slot whose
-  `stack_pad` backs its stack only via a `data_busy` 0→1 CAS; a nested
-  no-SA_ONSTACK signal handler on the same stack fails the CAS, gets a fresh
-  slot via `fp_scratch_acquire_save`, and releases/restores the outer binding
-  instead of aliasing live path buffers (exit clears `data_busy`). Compile-time
+  `data_busy`: slots are acquired with `data_busy = 1`; only
+  `fp_svc_dispatch()` clears it on its own stack slot before
+  `fp_dispatch_on_stack`, and the svc dispatcher (uc == NULL) claims that
+  slot only via a `data_busy` 0→1 CAS. A nested no-SA_ONSTACK signal handler
+  on the same stack (or any other acquired slot such as the vfork snapshot
+  slot) fails the CAS, gets a fresh slot via `fp_scratch_acquire_save`, and
+  releases/restores the outer binding instead of aliasing live path buffers
+  (exit clears `data_busy`). Compile-time
   assertions pin slot count, vfork/header sizes and stack/altstack coverage. A
   true vfork child keeps its vfork/dispatch slot leased until the parent
   resumes. Exhaustion returns `-ENOMEM` (H11).
@@ -376,17 +379,19 @@ this table before merge.
     `uc_stack` = its private 128 KiB altstack. `clone` with `uc == NULL` (svc
     path) answers `-ENOSYS` for `CLONE_VM`.
   - Thread altstack pool: `g_thr_alts[256]` maps one 128 KiB altstack per
-    concurrent shared-VM child and records the child tid returned by clone
-    (state 0 free, -1 claim, >0 owner). A later claim reuses a slot whose
-    owner answers `kill(tid,0) == -ESRCH`; mmap happens only when no free or
-    dead slot exists. Fork children reset the pool (tids are meaningless in
-    the child). Without pooling, every pthread_create leaked 128 KiB of VA/RSS.
+    concurrent shared-VM child and records `(tgid, tid)` returned/derived at
+    clone commit (state 0 free, -1 claim, >0 owner). A later claim reuses a
+    slot whose owner answers `tgkill(tgid, tid, 0) != 0` (tgid is
+    `g_proc_pid` for CLONE_THREAD and the child's own pid for raw CLONE_VM);
+    mmap happens only when no free or dead slot exists. Fork children reset
+    the pool (tids are meaningless in the child). Without pooling, every
+    pthread_create leaked 128 KiB of VA/RSS.
   - Cross-tier scratch isolation: see `data_busy` under **Scratch pool**; a
     nested Tier A/B dispatch from a signal handler on a Tier B `stack_pad`
     must acquire a fresh slot with saved/restored binding instead of reusing
     the interrupted dispatcher's `host1/guest1/scratch` buffers.
-  - Overlay thread slots: liveness (`kill(tid,0)==-ESRCH`) is probed only
-    after every slot is occupied; the hot path never issues a syscall.
+  - Overlay thread slots: liveness (`tgkill(tgid, tid, 0) != 0`) is probed
+    only after every slot is occupied; the hot path never issues a syscall.
   - fd mutations under overlay (`fchmod*`, `fchown*`, `utimensat`, xattr) pass
     `allow_path` to `fd_overlay_upper_path`: O_PATH-only callers keep native
     EBADF, `fchmodat2` on an O_PATH symlink is `-EOPNOTSUPP`, and `futimens`
@@ -423,6 +428,28 @@ this table before merge.
 - `--overlay=DIR -w /dir` falls back to `chdir(overlay_lower + dir)` when the
   directory exists only in lower; loader guest cwd still comes from
   `__FP_CWD`.
+### Review-13 invariants
+
+- `FpScratch` slots are acquired with `data_busy = 1`; only
+  `fp_svc_dispatch()` clears `data_busy` on its own stack slot before
+  `fp_dispatch_on_stack`, so only the svc dispatcher on that exact stack can
+  claim it via `fp_scratch_from_sp()` (CAS 0→1).  A vfork snapshot slot `vs`
+  or a nested handler slot is never claimable through the SP path.
+- `fp_svc_dispatch()` and the `fp_scratch_from_sp()` branch in
+  `dispatch_syscall_inner()` both save/restore `bound_scratch`
+  (`fp_scratch_acquire_save` / `fp_scratch_release_restore`,
+  `fp_overlay_bind_scratch(s_prev)`), and `fp_scratch_release_restore()`
+  clears `data_busy` alongside `in_use`.
+- Shared-VM altstack pool slots store `(tgid, tid)`; liveness is
+  `tgkill(tgid, tid, 0)`. Overlay thread slots also store `tgid` and use
+  `tgkill` in the eviction scan, and guard the freshness check with
+  `st <= seq_now` before the unsigned `seq_now - st` comparison.
+- The copied arm64 `rt_sigframe` relocates an `extra_context`
+  (`EXTRA_MAGIC` 0x45585401) payload to just past the frame so SVE VL > 512 /
+  SME contexts never point back to the parent's stack.
+- `renameat(2)` answers `-ENOENT` for an empty old or new pathname before
+  validating `newdirfd`; `fp_guest_to_host()` fails closed with `-ENOMEM`
+  when overlay mapping needs a scratch slot and none is available.
 - Fork children reset `g_ro_seen_n = 0; g_ro_scan_off = 0` together with
   `g_ro_global_lock` (`ro_global_after_fork`) so an interrupted mirror sync
   cannot duplicate records in the child.
