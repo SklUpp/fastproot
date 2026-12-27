@@ -1926,7 +1926,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * clone_args layout (kernel UAPI): flags, pidfd, child_tid,
          * parent_tid, exit_signal, stack, stack_size, tls, set_tid,
          * set_tid_size, cgroup -- 64 bytes through tls (VER0 minimum). */
-        unsigned long ca[11] = {0};
+        unsigned long ca[11];
+        for (int i = 0; i < 11; i++) ca[i] = 0;
         long cpy = a1 < 88 ? a1 : 88;
         if (cpy < 64) return -FP_EINVAL;
         if (copy_from_guest(ca, (void *)a0, (size_t)cpy) < 0)
