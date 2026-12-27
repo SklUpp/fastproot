@@ -2990,8 +2990,8 @@ void _start(void){
  struct { void *h; unsigned long fl; void *rs; unsigned long mk; } act =
    { (void*)sigusr, 0x04000000UL, (void*)r14_restorer, 0 };
  if(sc6(134,10,(long)&act,0,8,0,0)!=0) ex(1);
- ddir=sc6(56,-100,(long)"/",0x10000,0,0,0);
- if(ddir<0) ex(100 - ddir);
+ ddir=sc6(56,-100,(long)"/",0x4000,0,0,0);
+ if(ddir<0) ex(2);
  long p=sc6(222,0,65536,3,0x22,-1,0);
  if(p<=0) ex(90);
  sstack=(unsigned char*)p;
