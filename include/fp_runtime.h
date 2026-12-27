@@ -104,6 +104,8 @@ void fp_scratch_unbusy(FpScratch *s);
 void fp_scratch_release(FpScratch *s);
 FpScratch *fp_scratch_acquire_save(FpScratch **prev_out);
 void fp_scratch_release_restore(FpScratch *s, FpScratch *prev);
+int fp_relocate_extra_context(char *resv, size_t resv_len,
+                              char *dst, size_t dst_avail);
 
 /* Path translation (path.c) */
 #define FP_XLATE_NO_SYMLINKS 0x1U

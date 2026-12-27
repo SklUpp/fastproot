@@ -1636,7 +1636,8 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
         }
         goto done;
     }
-    int changed = (ls.st_mode & S_IFMT) != (us.st_mode & S_IFMT) ||
+    int type_changed = (ls.st_mode & S_IFMT) != (us.st_mode & S_IFMT);
+    int changed = type_changed ||
                   (ls.st_mode & 07777) != (us.st_mode & 07777) ||
                   (S_ISREG(ls.st_mode) &&
                    (ls.st_size != us.st_size ||
@@ -1644,7 +1645,10 @@ static void ov_diff_tree(const char *rel, const char *lower, const char *upper,
                     ls.st_mtim.tv_nsec != us.st_mtim.tv_nsec)) ||
                   (S_ISLNK(ls.st_mode) && !same_symlink_target(lp, up));
     if (changed) printf("M %s\n", rel[0] ? rel : "/");
-    if (S_ISDIR(ls.st_mode) && S_ISDIR(us.st_mode)) {
+    if (type_changed) {
+        if (S_ISDIR(us.st_mode)) diff_list_side(upper, rel, "A");
+        if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
+    } else if (S_ISDIR(ls.st_mode) && S_ISDIR(us.st_mode)) {
         /* A shadowed .wh on an existing upper dir hides its lower
          * children exactly like .opaque; parent coverage propagates. */
         int opaque = parent_opaque ||
@@ -2300,6 +2304,7 @@ int main(int argc, char **argv) {
         }
         snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
         char overlay_root[PATH_MAX];
+        int overlay_created = 0;
         if (overlay_temp) {
             /* Ephemeral overlay: fresh temp upper in the private runtime
              * dir, discarded on exit like the snapshot ephemeral. */
@@ -2315,6 +2320,7 @@ int main(int argc, char **argv) {
                 snprintf(overlay_root, sizeof(overlay_root), "%s", resolved);
             snprintf(snapshot_root, sizeof(snapshot_root), "%s", overlay_root);
             snapshot_ephemeral = 1;
+            overlay_created = 1;
             snprintf(g_ephemeral_cleanup, sizeof(g_ephemeral_cleanup), "%s", snapshot_root);
             atexit(cleanup_ephemeral_atexit);
         } else if (canonicalize_new_path(overlay_dir, overlay_root, sizeof(overlay_root)) != 0) {
@@ -2340,9 +2346,18 @@ int main(int argc, char **argv) {
                         overlay_root, strerror(errno));
                 return 2;
             }
+            overlay_created = 1;
         } else if (!overlay_temp && !S_ISDIR(ost.st_mode)) {
             fprintf(stderr, "fastproot: overlay is not a directory: %s\n", overlay_root);
             return 2;
+        }
+        if (overlay_created) {
+            struct stat rst;
+            if (stat(orig_rootfs, &rst) == 0) {
+                (void)chmod(overlay_root, rst.st_mode & 07777);
+                struct timespec rts[2] = { rst.st_atim, rst.st_mtim };
+                (void)utimensat(AT_FDCWD, overlay_root, rts, 0);
+            }
         }
         snprintf(cfg.overlay_lower, sizeof(cfg.overlay_lower), "%s", orig_rootfs);
         snprintf(cfg.rootfs, sizeof(cfg.rootfs), "%s", overlay_root);

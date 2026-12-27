@@ -10,121 +10,162 @@
  * other's copy-up decision.  TLS is unavailable in the freestanding loader, so
  * keep a small open-addressed table keyed by TPIDR_EL0 (the same thread token
  * trap.c uses for its locks).  Callers save/restore around nested dispatch. */
-#define FP_OV_THREAD_SLOTS 256
+#define FP_OV_THREAD_SLOTS 512
+#define FP_OV_OWNER_INIT (1ULL << 63)
+#define FP_OV_OWNER_UNKNOWN (1ULL << 62)
 struct fp_ov_thread_slot {
     volatile uint64_t key;
     volatile uint64_t stamp;
-    volatile uint64_t tid;    /* owner tid, recorded at claim (eviction guard) */
-    volatile uint64_t tgid;   /* owner thread group id (tgkill liveness) */
+    /* Owner identity is published atomically before any field/key update:
+     * (tgid << 32) | tid (tgid < 2^30), bit 62 = getpid/gettid unavailable
+     * token, bit 63 = initializing (fields/key not published yet). */
+    volatile uint64_t owner;
+    volatile uint64_t tid;
+    volatile uint64_t tgid;
     volatile int mode;
     FpScratch *scratch;   /* slot bound by fp_scratch_acquire (trap.c) */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
 static volatile int g_ov_mode_fallback;
-/* Key-only slots, no generation tag: a slot is claimed exclusively by
- * CAS 0 -> key in the probe loop, so two threads can never both win the
- * same slot (the old stale-generation steal let a second thread CAS a
- * just-claimed slot away).  After fork the child is single-threaded and
- * memsets the whole table, so inherited/dead keys never leak.  Only when
- * every slot is occupied does the LRU entry get evicted by CAS; a live
- * owner re-registers on next access. */
+/* Slots are claimed/reclaimed by a single CAS on the owner word; the owner word
+ * itself carries the claimant's live identity, so a thread that dies at any
+ * point during initialization leaves a slot reclaimable by liveness rather
+ * than an age-only lock.  After fork the child is single-threaded and memsets
+ * the whole table, so inherited owners/keys never leak.  Live owners are never
+ * evicted; when all slots are occupied only dead owners are reclaimed, else
+ * the shared fallback mode is used. */
 static volatile uint64_t g_ov_seq;
 
 void fp_overlay_after_fork(void) {
     fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
 }
 
-static volatile int *ov_claim_slot(size_t idx, uint64_t tid, uint64_t tgid) {
-    __atomic_store_n(&g_ov_threads[idx].tgid, tgid, __ATOMIC_RELAXED);
+static uint64_t ov_thread_key(void) {
+    uint64_t tp = 0;
+    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
+    uint64_t key = tp ^ (tp >> 32);
+    return key ? key : 1ULL;
+}
+
+static uint64_t ov_owner_pack(long tgid, long tid, uint64_t key) {
+    if (tgid <= 0 || tid <= 0 || tgid >= (1L << 30) || tid > 0xffffffffL) {
+        uint64_t tok = FP_OV_OWNER_UNKNOWN | (key & ((1ULL << 62) - 1));
+        return tok ? tok : FP_OV_OWNER_UNKNOWN;
+    }
+    return ((uint64_t)(uint32_t)tgid << 32) | (uint32_t)tid;
+}
+
+static int ov_owner_dead(uint64_t owner, long my_tgid) {
+    uint64_t base = owner & ~FP_OV_OWNER_INIT;
+    if (!base || (base & FP_OV_OWNER_UNKNOWN))
+        return 0;
+    uint64_t tg = base >> 32;
+    uint64_t tid = base & 0xffffffffULL;
+    if (!tg || !tid)
+        return 0;
+    long r = fp_sc3(FP_NR_tgkill, (long)tg, (long)tid, 0);
+    return r == -FP_ESRCH || (r == -FP_EPERM && (long)tg != my_tgid);
+}
+
+static volatile int *ov_claim_slot(size_t idx, uint64_t key,
+                                   uint64_t owner, uint64_t old_owner,
+                                   uint64_t tid, uint64_t tgid) {
+    (void)old_owner; /* the owner CAS already reserved this slot */
     __atomic_store_n(&g_ov_threads[idx].tid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ov_threads[idx].tgid, tgid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
-    g_ov_threads[idx].scratch = NULL;
+    __atomic_store_n(&g_ov_threads[idx].scratch, NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].stamp,
                      __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                      __ATOMIC_RELAXED);
+    /* Publish the key with release after all fields; while owner still has
+     * INIT set no idle/LRU scanner can reclaim this slot.  Clear INIT after
+     * the key is visible. */
+    __atomic_store_n(&g_ov_threads[idx].key, key, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ov_threads[idx].owner, owner, __ATOMIC_RELEASE);
     return &g_ov_threads[idx].mode;
 }
 
 static volatile int *ov_mode_slot(void) {
-    uint64_t tp = 0;
-    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
-    uint64_t key = tp ^ (tp >> 32);
-    if (!key) key = 1;
+    uint64_t key = ov_thread_key();
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
+    /* Hot path: own slot was published with the key, so one probe-chain
+     * scan and no syscall. */
+    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
+        uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_ACQUIRE);
+        if (cur == key) {
+            __atomic_store_n(&g_ov_threads[idx].stamp,
+                             __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+            return &g_ov_threads[idx].mode;
+        }
+        if (!cur &&
+            !__atomic_load_n(&g_ov_threads[idx].owner, __ATOMIC_RELAXED))
+            break; /* free slot: take the allocator slow path */
+    }
+    long my_tid = fp_sc0(FP_NR_gettid);
+    long my_tgid = fp_sc0(FP_NR_getpid);
+    uint64_t my_owner = ov_owner_pack(my_tgid, my_tid, key);
+    uint64_t my_init = my_owner | FP_OV_OWNER_INIT;
     for (int attempt = 0; attempt < 4; attempt++) {
-        size_t lru_idx = 0;
-        uint64_t lru_stamp = UINT64_MAX, lru_key = 0;
+        size_t empty_idx = (size_t)-1;
+        int own_claiming = 0;
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
             size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
-            uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
+            uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_ACQUIRE);
+            uint64_t own = __atomic_load_n(&g_ov_threads[idx].owner, __ATOMIC_RELAXED);
             if (cur == key) {
                 __atomic_store_n(&g_ov_threads[idx].stamp,
                                  __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                                  __ATOMIC_RELAXED);
                 return &g_ov_threads[idx].mode;
             }
-            if (!cur) {
-                /* Stamp before publishing the key: an unstamped slot would
-                 * look like the LRU victim to a concurrent scanner. */
-                __atomic_store_n(&g_ov_threads[idx].stamp,
-                                 __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                                 __ATOMIC_RELAXED);
-                uint64_t want = key;
-                /* Fetch tid before publishing key: after the CAS a concurrent
-                 * kill-scan must never see this slot with a stale dead tid. */
-                uint64_t my_tid = (uint64_t)fp_sc0(FP_NR_gettid);
-                uint64_t my_tgid = (uint64_t)fp_sc0(FP_NR_getpid);
-                if (__atomic_compare_exchange_n(&g_ov_threads[idx].key, &cur, want, 0,
-                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                    return ov_claim_slot(idx, my_tid, my_tgid);
-                continue;
-            }
-            /* Hot path stays syscall-free: just remember the LRU entry in
-             * case every slot turns out to be occupied. */
-            uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
-            if (st < lru_stamp) { lru_stamp = st; lru_idx = idx; lru_key = cur; }
-        }
-        /* Every slot is occupied.  Prefer a slot whose owner thread has
-         * exited: kill(tid, 0) through the normal gate answers -ESRCH
-         * (a zero tid means a claim in progress and is skipped).  Only
-         * when all FP_OV_THREAD_SLOTS owners are still alive do we evict
-         * the LRU slot. */
-        size_t victim = lru_idx;
-        uint64_t vkey = lru_key;
-        if (!vkey)
-            return &g_ov_mode_fallback;
-        uint64_t seq_now = __atomic_load_n(&g_ov_seq, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
-            size_t idx = (size_t)((lru_idx + i) & (FP_OV_THREAD_SLOTS - 1));
-            uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED);
-            uint64_t tid = __atomic_load_n(&g_ov_threads[idx].tid, __ATOMIC_RELAXED);
-            uint64_t tg = __atomic_load_n(&g_ov_threads[idx].tgid, __ATOMIC_RELAXED);
-            uint64_t st = __atomic_load_n(&g_ov_threads[idx].stamp, __ATOMIC_RELAXED);
-            /* Freshly stamped slots may be mid-claim between the key CAS and
-             * the owner-tid store: never treat their old tid as dead.  A
-             * concurrent stamp can land after seq_now was loaded, so guard
-             * against unsigned wrap (seq_now - st would be huge). */
-            if (cur && tid && st <= seq_now &&
-                (seq_now - st) >= FP_OV_THREAD_SLOTS &&
-                (tg ? fp_sc3(FP_NR_tgkill, (long)tg, (long)tid, 0) != 0
-                    : fp_sc2(FP_NR_kill, (long)tid, 0) == -FP_ESRCH)) {
-                victim = idx;
-                vkey = cur;
+            if (own && (own & ~FP_OV_OWNER_INIT) == my_owner) {
+                own_claiming = 1; /* nested signal during our claim */
                 break;
             }
+            if (!own) {
+                if (empty_idx == (size_t)-1) empty_idx = idx;
+                continue;
+            }
+            /* Initializing live owners are never candidates for eviction. */
         }
-        uint64_t want = key;
-        uint64_t cur = vkey;
-        /* Stamp the victim before CAS steals it (see empty-slot case). */
-        __atomic_store_n(&g_ov_threads[victim].stamp,
-                         __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
-                         __ATOMIC_RELAXED);
-        /* Fetch tid before the CAS (never between CAS and ov_claim_slot). */
-        uint64_t my_tid = (uint64_t)fp_sc0(FP_NR_gettid);
-        uint64_t my_tgid = (uint64_t)fp_sc0(FP_NR_getpid);
-        if (__atomic_compare_exchange_n(&g_ov_threads[victim].key, &cur, want, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            return ov_claim_slot(victim, my_tid, my_tgid);
+        if (own_claiming)
+            return &g_ov_mode_fallback;
+        if (empty_idx != (size_t)-1) {
+            uint64_t exp = 0;
+            if (__atomic_compare_exchange_n(&g_ov_threads[empty_idx].owner, &exp,
+                                            my_init, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED))
+                return ov_claim_slot(empty_idx, key, my_owner, 0,
+                                     (uint64_t)my_tid, (uint64_t)my_tgid);
+            continue; /* another thread took it; retry */
+        }
+        /* Every slot is occupied.  Reclaim only dead owners (including a
+         * dead thread whose claim was left initializing); never evict a live
+         * owner's slot, so its published key/mode pointer cannot be stolen.
+         * Calibrate tgkill first: a guest seccomp filter faking ESRCH must
+         * disable dead-owner reclaim instead of making live threads look
+         * dead. */
+        if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0)
+            return &g_ov_mode_fallback;
+        for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+            size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
+            uint64_t own = __atomic_load_n(&g_ov_threads[idx].owner, __ATOMIC_RELAXED);
+            if (!own) continue;
+            if ((own & ~FP_OV_OWNER_INIT) == my_owner)
+                return &g_ov_mode_fallback;
+            if (ov_owner_dead(own, my_tgid)) {
+                uint64_t exp = own;
+                if (__atomic_compare_exchange_n(&g_ov_threads[idx].owner, &exp,
+                                                my_init, 0, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_RELAXED))
+                    return ov_claim_slot(idx, key, my_owner, own,
+                                         (uint64_t)my_tid, (uint64_t)my_tgid);
+            }
+        }
+        return &g_ov_mode_fallback;
     }
     return &g_ov_mode_fallback;
 }
@@ -147,15 +188,12 @@ int fp_overlay_mode(void) {
 }
 
 static struct fp_ov_thread_slot *ov_find_my_slot(void) {
-    uint64_t tp = 0;
-    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
-    uint64_t key = tp ^ (tp >> 32);
-    if (!key) key = 1;
+    uint64_t key = ov_thread_key();
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
     /* Same hash probe order ov_mode_slot claims in: typically 1 probe. */
     for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
         size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
-        if (__atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_RELAXED) == key)
+        if (__atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_ACQUIRE) == key)
             return &g_ov_threads[idx];
     }
     return NULL;
@@ -166,7 +204,7 @@ static struct fp_ov_thread_slot *ov_find_my_slot(void) {
 FpScratch *fp_overlay_bound_scratch(void) {
     if (!ov_active()) return NULL;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
-    return sl ? sl->scratch : NULL;
+    return sl ? __atomic_load_n(&sl->scratch, __ATOMIC_ACQUIRE) : NULL;
 }
 
 void fp_overlay_bind_scratch(FpScratch *s) {
@@ -176,7 +214,7 @@ void fp_overlay_bind_scratch(FpScratch *s) {
         (void)ov_mode_slot();   /* materialize this thread's slot */
         sl = ov_find_my_slot();
     }
-    if (sl) sl->scratch = s;
+    if (sl) __atomic_store_n(&sl->scratch, s, __ATOMIC_RELEASE);
 }
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
@@ -896,6 +934,10 @@ static int ov_copy_up(const char *lower, const char *upper,
                 long r = fp_sc3(FP_NR_symlinkat, (long)tgt, FP_AT_FDCWD, (long)upper);
                 rc = r == 0 || r == -FP_EEXIST ? 0 : (int)r;
             }
+        } else if ((st->st_mode & 0170000U) == 0010000U) {
+            long r = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)upper,
+                            (long)(st->st_mode & 0177777U), (long)st->st_rdev);
+            rc = r == 0 || r == -FP_EEXIST ? 0 : (int)r;
         }
     }
     /* Unconditional epilogue: restore widened/created ancestors whether the
@@ -1347,12 +1389,12 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
 int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     if (!g_cfg->overlay_lower[0] || guest[0] != '/') return 0;
     if (fp_strcmp(guest, "/") == 0) {
-        /* Keep the merged root listed from the lower tree; writes still build
-         * their upper path directly. */
-        if (g_cfg->overlay_lower[0]) {
-            fp_strcpy(host_out, g_cfg->overlay_lower);
-            return 1;
-        }
+        /* Keep "/" (reads, O_CREAT opens, chmod/chown/utimensat, getdents)
+         * on the same upper inode as every other merged path.  A fresh
+         * upper root's metadata is seeded from the lower root by the
+         * launcher, so stat("/") matches until a root mutation occurs. */
+        fp_strcpy(host_out, g_cfg->rootfs);
+        return 1;
     }
     int mode = fp_overlay_mode();
     char *up = s->ov_up, *lo = s->ov_lo;
