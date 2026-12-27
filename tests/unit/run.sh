@@ -56,6 +56,7 @@ run_one test_path "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_path.c"
 run_one test_registry "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_registry.c"
 run_one test_nr_policy "$ROOT/tests/unit/test_nr_policy.c"
 run_one test_abi "$ROOT/tests/unit/test_abi.c"
+run_one test_sigframe "$ROOT/tests/unit/test_sigframe.c"
 
 # Source-level registry wiring that a compiled test cannot see: every SVC row
 # must have a dispatcher case, and the ENOSYS policy must be table-driven.
