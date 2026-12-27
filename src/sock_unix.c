@@ -293,17 +293,27 @@ long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
     return rc < 0 ? rc : 1;
 }
 
+/* Copy a guest sockaddr into handler-local storage before any field is
+ * read.  Validates the pointer even when addrlen exceeds sizeof(*kua): a
+ * bad pointer must answer -EFAULT, never fault the loader.  Only the
+ * first sizeof(*kua) bytes are copied; callers that pass oversized
+ * addresses through to the kernel keep the original pointer. */
+int sock_addr_localize(const struct fp_sockaddr_un *addr, long addrlen,
+                       struct fp_sockaddr_un *kua) {
+    if (!addr || addrlen <= 0) return 0;
+    fp_memset(kua, 0, sizeof(*kua));
+    size_t cpy = addrlen < (long)sizeof(*kua) ? (size_t)addrlen : sizeof(*kua);
+    return copy_from_guest(kua, addr, cpy) < 0 ? -FP_EFAULT : 0;
+}
+
 long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
                                   long addrlen, FpScratch *s) {
-    /* Prepare reads the guest sockaddr field by field: when it fits a
-     * sockaddr_un, work on a checked local copy (bad pointer -> EFAULT);
-     * oversized/foreign families keep the pass-through to the kernel. */
+    const struct fp_sockaddr_un *orig = addr;
     struct fp_sockaddr_un kua;
     int have_local = 0;
-    if (addr && addrlen > 0 && addrlen <= (long)sizeof(kua)) {
-        fp_memset(&kua, 0, sizeof(kua));
-        if (copy_from_guest(&kua, addr, (size_t)addrlen) < 0)
-            return -FP_EFAULT;
+    if (addr && addrlen > 0) {
+        int cr = sock_addr_localize(addr, addrlen, &kua);
+        if (cr < 0) return cr;
         addr = &kua;
         have_local = 1;
     }
@@ -316,7 +326,10 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s);
     if (tr < 0) return tr;
     if (tr == 0)
-        return fp_sc3(nr, sockfd, have_local ? (long)&kua : (long)addr, addrlen);
+        return fp_sc3(nr, sockfd,
+                      (have_local && addrlen <= (long)sizeof(kua))
+                          ? (long)&kua : (long)orig,
+                      addrlen);
     if (nr == FP_NR_connect) {
         long ab = abstract_autobind(sockfd);
         if (ab < 0) return ab;
@@ -482,14 +495,21 @@ void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
 
 /* Hide internal .fp.l2s.* backing files from directory listings when -L is
  * active (prevents tools like git gc/fsck from tripping over backing files). */
-long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s) {
-    /* umsg and its sockaddr live in guest memory: copy both in first. */
+long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
+                      int umsg_local) {
+    /* umsg lives in guest memory, except for sendmmsg which passes a
+     * handler-local struct: never route local memory through
+     * copy_from_guest. */
     struct fp_msghdr lumsg;
-    const struct fp_msghdr *umsg = &lumsg;
-    if (umsg_ptr && copy_from_guest(&lumsg, (const void *)umsg_ptr,
-                                    sizeof(lumsg)) < 0)
+    if (!umsg_ptr)
+        return fp_sc3(FP_NR_sendmsg, fd, umsg_ptr, flags);
+    if (umsg_local)
+        lumsg = *(const struct fp_msghdr *)umsg_ptr;
+    else if (copy_from_guest(&lumsg, (const void *)umsg_ptr,
+                             sizeof(lumsg)) < 0)
         return -FP_EFAULT;
-    if (umsg_ptr && lumsg.msg_name) {
+    const struct fp_msghdr *umsg = &lumsg;
+    if (lumsg.msg_name) {
         struct fp_sockaddr_un kua;
         fp_memset(&kua, 0, sizeof(kua));
         size_t cpy = lumsg.msg_namelen < (uint32_t)sizeof(kua)
@@ -524,11 +544,13 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
     struct fp_msghdr *orig_umsg = (struct fp_msghdr *)umsg_ptr;
     if (!orig_umsg)
         return fp_sc3(FP_NR_recvmsg, fd, umsg_ptr, flags);
-    /* Work on a handler-local copy: the guest msghdr (and, for the
-     * recvmmsg caller, the stack struct naming guest buffers) is only
-     * ever touched through copy_from_guest/copy_to_guest. */
+    /* Work on a handler-local copy.  For recvmmsg (umsg_local) orig_umsg
+     * is already our stack struct, so assign it directly; guest memory
+     * only ever goes through copy_from_guest/copy_to_guest. */
     struct fp_msghdr lumsg;
-    if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)
+    if (umsg_local)
+        lumsg = *orig_umsg;
+    else if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)
         return -FP_EFAULT;
     struct fp_msghdr *umsg = &lumsg;
     uint32_t orig_ncap = umsg->msg_name ? umsg->msg_namelen : 0;
@@ -579,9 +601,12 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
                               sizeof(kmsg.msg_flags)) < 0)
                 return -FP_EFAULT;
         } else {
-            /* The kernel wrote the real controllen into guest memory;
-             * refresh the local copy before scanning SCM_RIGHTS. */
-            if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)
+            /* The kernel wrote the real controllen/flags into the msghdr
+             * it received; refresh the local copy before scanning
+             * SCM_RIGHTS (directly for a local recvmmsg struct). */
+            if (umsg_local)
+                lumsg = *orig_umsg;
+            else if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)
                 return -FP_EFAULT;
             sock_rights_forget(&lumsg, s);
         }

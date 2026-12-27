@@ -14,7 +14,7 @@
 #define FP_DIR_CACHE_SZ 512
 #define FP_FD_CACHE_SZ  64
 #define FP_FD_CACHE_MIN 8192
-#define FP_SCRATCH_SLOTS 128
+#define FP_SCRATCH_SLOTS 256
 #define FP_PRELOAD_GUEST_PATH "/.fp/libfp_preload.so"
 
 /* Launcher -> loader launch ABI.  The launcher exports __FP_ABI in the

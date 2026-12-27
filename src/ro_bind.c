@@ -45,7 +45,10 @@ static int g_ro_file_on;
  * shrink (truncation/recreation) resets the mirror.  Own writes are
  * not cached directly: the next sync parses them exactly once, which
  * keeps concurrent appends from being skipped. */
-static uint64_t g_ro_seen[2 * 65536];
+volatile uint64_t g_ro_global_lock;
+/* Lazily mmap'd mirror of the registry file (only when any RO bind exists),
+ * so the common no-RO configuration does not carry 1 MiB of BSS. */
+static uint64_t *g_ro_seen;
 static uint32_t g_ro_seen_n;
 static uint64_t g_ro_scan_off;
 static uint64_t g_ro_file_sz;
@@ -82,10 +85,18 @@ void fp_ro_registry_init(void) {
     g_ro_scan_off = 0;
     g_ro_file_sz = 0;
     g_ro_sentinel = 0;
+    if (any_ro && !g_ro_seen) {
+        long p = fp_sc6(FP_NR_mmap, 0,
+                        (long)(2 * FP_RO_GLOBAL_MAX * sizeof(uint64_t)),
+                        FP_PROT_READ | FP_PROT_WRITE,
+                        FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if (p > 0)
+            g_ro_seen = (uint64_t *)p;
+    }
 }
 
 static void ro_global_sync(void) {
-    if (!g_ro_file_on) return;
+    if (!g_ro_file_on || !g_ro_seen) return;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (fd < 0) return;
@@ -117,6 +128,10 @@ static void ro_global_sync(void) {
                 g_ro_seen[2 * g_ro_seen_n] = rec[0];
                 g_ro_seen[2 * g_ro_seen_n + 1] = rec[1];
                 g_ro_seen_n++;
+            } else {
+                /* Mirror capacity reached: fail closed instead of
+                 * silently dropping the tail of the registry. */
+                g_ro_sentinel = 1;
             }
         }
         /* Advance over whole records only: a partial tail record (peer
@@ -127,14 +142,24 @@ static void ro_global_sync(void) {
     fp_sc1(FP_NR_close, fd);
 }
 
-static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
-    if (!g_ro_file_on) return 0;
+/* Caller holds g_ro_global_lock. */
+static int ro_global_has_stat_locked(uint64_t dev, uint64_t ino) {
     ro_global_sync();
     if (g_ro_sentinel) return 1;
     for (uint32_t i = 0; i < g_ro_seen_n; i++)
         if (g_ro_seen[2 * i] == dev && g_ro_seen[2 * i + 1] == ino)
             return 1;
     return 0;
+}
+
+static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
+    if (!g_ro_file_on) return 0;
+    if (!g_ro_seen) return 1; /* mirror unavailable: fail closed */
+    if (!tid_lock_acquire(&g_ro_global_lock, fp_thread_token()))
+        return 1; /* concurrent holder interrupted by our signal: fail closed */
+    int r = ro_global_has_stat_locked(dev, ino);
+    tid_lock_release(&g_ro_global_lock);
+    return r;
 }
 
 static void ro_global_write_rec(uint64_t dev, uint64_t ino) {
@@ -150,15 +175,23 @@ static void ro_global_write_rec(uint64_t dev, uint64_t ino) {
 }
 
 static void ro_global_add_stat(uint64_t dev, uint64_t ino) {
-    if (!g_ro_file_on) return;
-    if (ro_global_has_stat(dev, ino)) return;
-    /* Bound growth; once full, publish the all-ones sentinel and fail
-     * closed.  g_ro_file_sz was refreshed by the sync inside
-     * ro_global_has_stat (plus our own writes since). */
-    if (g_ro_file_sz >= FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC)
-        ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
-    else
-        ro_global_write_rec(dev, ino);
+    if (!g_ro_file_on || !g_ro_seen) return;
+    if (!tid_lock_acquire(&g_ro_global_lock, fp_thread_token()))
+        return;
+    if (!ro_global_has_stat_locked(dev, ino)) {
+        if (g_ro_seen_n >= FP_RO_GLOBAL_MAX ||
+            g_ro_file_sz >= FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC) {
+            /* Bound growth; once full, publish the all-ones sentinel
+             * once and fail closed for every later writer. */
+            if (!g_ro_sentinel) {
+                g_ro_sentinel = 1;
+                ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
+            }
+        } else {
+            ro_global_write_rec(dev, ino);
+        }
+    }
+    tid_lock_release(&g_ro_global_lock);
 }
 
 int ro_ino_has(long fd) {

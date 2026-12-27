@@ -41,7 +41,7 @@ esac
 [ -x "$FP" ] || { echo "negative_runtime: missing fastproot: $FP" >&2; exit 2; }
 TD=$(mktemp -d "$PROOT_TMP_DIR/fp-neg.XXXXXX") ||
     { echo "negative_runtime: cannot create run dir under $PROOT_TMP_DIR" >&2; exit 2; }
-trap 'rm -rf "$TD"' EXIT
+trap 'chmod -R u+w "$TD" 2>/dev/null || true; rm -rf "$TD"' EXIT
 
 CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
 [ -n "$CC" ] || { echo "negative_runtime: no C compiler for probes" >&2; exit 2; }
@@ -1698,6 +1698,297 @@ expect_rc "badptr native kernel" 0 \
     "$FP" --clean-env -r "$LOWER" /neg_badptr
 expect_rc "badptr fake-id0 handlers" 0 \
     "$FP" --clean-env -0 -r "$LOWER" /neg_badptr
+
+# ---------------------------------------------------------------- neg_r11
+# Revision-11 regressions:
+#  * copy-up through a 0555 lower/upper directory (rename + sequential
+#    writes), with the parent mode restored afterwards;
+#  * fchmodat2(AT_EMPTY_PATH) on an O_PATH lower fd, O_PATH invariants;
+#  * sockaddr guest-pointer validation in sendto/bind/connect;
+#  * ftruncate(O_RDONLY lower fd) leaves upper absent;
+#  * getdents64 on a dup'd fd >= FP_DIRFD_SAFE_SZ filters whiteouts;
+#  * 160 concurrent threads under --overlay (slot churn).
+mkdir -p "$LOWER/rodir" "$LOWER/rpdir" "$LOWER/opq" "$LOWER/ftr" "$LOWER/vd2" "$LOWER/mt160"
+printf 'one\n' > "$LOWER/rodir/f1"
+printf 'two\n' > "$LOWER/rodir/f2"
+chmod 555 "$LOWER/rodir"
+printf 'one\n' > "$LOWER/rpdir/f1"
+printf 'two\n' > "$LOWER/rpdir/f2"
+mkdir -p "$UPPER/rpdir"
+chmod 555 "$UPPER/rpdir"
+printf 'orig\n' > "$LOWER/opq/file"
+chmod 644 "$LOWER/opq/file"
+printf 'tgt\n' > "$LOWER/opq/target"
+ln -s target "$LOWER/opq/lnk" 2>/dev/null || true
+printf 'keep\n' > "$LOWER/ftr/f"
+printf 'a\n' > "$LOWER/vd2/a"
+printf 'b\n' > "$LOWER/vd2/b"
+printf 'b\n' > "$LOWER/mt160/base"
+
+cat > "$TD/neg_r11_rodir.c" <<EOF
+$PRELUDE
+static unsigned char g_st[256];
+static long app(const char*p,char c){
+ long fd=sc6(56,-100,(long)p,0x401,0,0,0);
+ if(fd<0) return fd;
+ long r=sc6(64,fd,(long)&c,1,0,0,0);
+ sc6(57,fd,0,0,0,0,0);
+ return r==1?0:-1;
+}
+void _start(void){
+ if(sc6(38,-100,(long)"/rodir",-100,(long)"/rodir2",0,0)!=0) ex(10);
+ if(app("/rodir2/f1",'1')) ex(11);
+ if(app("/rodir2/f2",'2')) ex(12);
+ if(app("/rpdir/f1",'1')) ex(13);
+ if(app("/rpdir/f2",'2')) ex(14);
+ if(sc6(79,-100,(long)"/rpdir",(long)g_st,0,0,0)!=0) ex(15);
+ if((*(unsigned int*)(g_st+16) & 07777)!=0555) ex(16);
+ if(sc6(79,-100,(long)"/rodir2",(long)g_st,0,0,0)!=0) ex(17);
+ if((*(unsigned int*)(g_st+16) & 07777)!=0555) ex(18);
+ ex(0);
+}
+EOF
+build_probe neg_r11_rodir "$TD/neg_r11_rodir.c"
+cp "$TD/neg_r11_rodir" "$LOWER/neg_r11_rodir"
+expect_rc "copy-up through 0555 lower/upper dirs" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_rodir
+[ "$(stat -c %a "$UPPER/rpdir" 2>/dev/null)" = "555" ] ||
+    fail "rpdir upper mode not restored to 555 (got $(stat -c %a "$UPPER/rpdir" 2>/dev/null))"
+[ "$(stat -c %a "$UPPER/rodir2" 2>/dev/null)" = "555" ] ||
+    fail "rodir2 upper mode not 555 (got $(stat -c %a "$UPPER/rodir2" 2>/dev/null))"
+[ "$(cat "$UPPER/rpdir/f1" 2>/dev/null)" = "$(printf 'one\n1')" ] ||
+    fail "rpdir/f1 content wrong after copy-up"
+[ "$(cat "$UPPER/rpdir/f2" 2>/dev/null)" = "$(printf 'two\n2')" ] ||
+    fail "rpdir/f2 content wrong after copy-up"
+[ "$(cat "$UPPER/rodir2/f1" 2>/dev/null)" = "$(printf 'one\n1')" ] ||
+    fail "rodir2/f1 content wrong after rename"
+[ "$(cat "$LOWER/rodir/f1")" = "$(printf 'one\n')" ] ||
+    fail "lower rodir/f1 mutated under overlay"
+
+cat > "$TD/neg_r11_opq.c" <<EOF
+$PRELUDE
+static unsigned char g_st[256];
+static long g_ts[4] = {1000000000,0,1000000000,0};
+void _start(void){
+ long fd=sc6(56,-100,(long)"/opq/file",0x200000,0,0,0);
+ if(fd<0) ex(10);
+ if(sc6(452,fd,(long)"",0600,0x1000,0,0)!=0) ex(11);
+ if(sc6(79,-100,(long)"/opq/file",(long)g_st,0,0,0)!=0) ex(12);
+ if((*(unsigned int*)(g_st+16) & 07777)!=0600) ex(13);
+ if(sc6(52,fd,0644,0,0,0,0)!=-9) ex(14);
+ if(sc6(88,fd,0,(long)g_ts,0,0,0)!=-9) ex(15);
+ sc6(57,fd,0,0,0,0,0);
+ long lfd=sc6(56,-100,(long)"/opq/lnk",0x200000|0x8000,0,0,0);
+ if(lfd<0) ex(16);
+ if(sc6(452,lfd,(long)"",0600,0x1000,0,0)!=-95) ex(17);
+ sc6(57,lfd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_r11_opq "$TD/neg_r11_opq.c"
+cp "$TD/neg_r11_opq" "$LOWER/neg_r11_opq"
+expect_rc "fchmodat2 AT_EMPTY_PATH on O_PATH lower fd" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_opq
+[ "$(stat -c %a "$LOWER/opq/file")" = "644" ] ||
+    fail "lower opq/file mode mutated via O_PATH fd"
+[ "$(stat -c %a "$UPPER/opq/file" 2>/dev/null)" = "600" ] ||
+    fail "upper opq/file mode not 600 (got $(stat -c %a "$UPPER/opq/file" 2>/dev/null))"
+
+cat > "$TD/neg_r11_sock.c" <<EOF
+$PRELUDE
+static char g_ch='x';
+static unsigned char g_rb[4];
+void _start(void){
+ int sv[2];
+ if(sc6(199,1,2,0,(long)sv,0,0)!=0) ex(10);
+ if(sc6(206,sv[0],(long)&g_ch,1,0,0,0)!=1) ex(11);
+ if(sc6(63,sv[1],(long)g_rb,1,0,0,0)!=1) ex(12);
+ if(sc6(206,sv[0],(long)&g_ch,1,0,(long)1,16)!=-14) ex(13);
+ if(sc6(206,sv[0],(long)&g_ch,1,0,(long)1,128)!=-14) ex(14);
+ if(sc6(206,sv[0],(long)&g_ch,1,0,0,0)!=1) ex(15);
+ long s=sc6(198,1,2,0,0,0,0);
+ if(s<0) ex(16);
+ if(sc6(200,s,(long)1,128,0,0,0)!=-14) ex(17);
+ if(sc6(200,s,(long)1,16,0,0,0)!=-14) ex(18);
+ if(sc6(203,s,(long)1,110,0,0,0)!=-14) ex(19);
+ ex(0);
+}
+EOF
+build_probe neg_r11_sock "$TD/neg_r11_sock.c"
+cp "$TD/neg_r11_sock" "$LOWER/neg_r11_sock"
+expect_rc "sendto/bind/connect bad sockaddr EFAULT" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_sock
+
+cat > "$TD/neg_r11_misc.c" <<EOF
+$PRELUDE
+struct de { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
+static char g_dbuf[4096];
+void _start(void){
+ long fd=sc6(56,-100,(long)"/ftr/f",0,0,0,0);
+ if(fd<0) ex(10);
+long tr=sc6(46,fd,0,0,0,0,0);
+ if(tr>=0) ex(11);
+ sc6(57,fd,0,0,0,0,0);
+ long dfd=sc6(56,-100,(long)"/vd2",0x84000,0,0,0);
+ if(dfd<0) ex(12);
+ long hfd=sc6(25,dfd,0,4200,0,0,0);
+ if(hfd<4200) ex(13);
+ if(sc6(35,-100,(long)"/vd2/b",0,0,0,0)!=0) ex(14);
+ { int saw_a=0, saw_b=0; long n;
+   while((n=sc6(61,hfd,(long)g_dbuf,4096,0,0,0))>0){
+     long off=0;
+     while(off+19<=n){ struct de*d=(struct de*)(g_dbuf+off);
+       if(d->reclen<19||off+d->reclen>n) break;
+       if(d->name[0]=='a'&&d->name[1]==0) saw_a=1;
+       if(d->name[0]=='b'&&d->name[1]==0) saw_b=1;
+       off+=d->reclen; } }
+   if(!saw_a||saw_b) ex(15);
+ }
+ sc6(57,hfd,0,0,0,0,0);
+ sc6(57,dfd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_r11_misc "$TD/neg_r11_misc.c"
+cp "$TD/neg_r11_misc" "$LOWER/neg_r11_misc"
+expect_rc "ftruncate rdonly lower + high-fd getdents filter" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_misc
+[ ! -e "$UPPER/ftr/f" ] ||
+    fail "ftruncate on O_RDONLY lower fd copied up to upper: $UPPER/ftr/f"
+[ "$(cat "$LOWER/ftr/f")" = "keep" ] ||
+    fail "ftruncate on O_RDONLY lower fd mutated lower"
+
+cat > "$TD/neg_r11_thr160.c" <<EOF
+$PRELUDE
+#define NTHR 160
+static unsigned char *stacks;
+static unsigned long tlsbuf[NTHR][8] __attribute__((aligned(16)));
+static volatile long done_count;
+static volatile long errs[NTHR];
+static void done_inc(void){
+ long old, news, status;
+ __asm__ volatile("1: ldxr %0,[%3]\n\tadd %1,%0,#1\n\tstxr %w2,%1,[%3]\n\tcbnz %w2,1b\n\t"
+   : "=&r"(old),"=&r"(news),"=&r"(status) : "r"(&done_count) : "memory");
+ (void)old; (void)news; (void)status;
+}
+static void thread_main(long tid){
+ for(long it=0; it<6 && !errs[tid]; it++){
+   char p[40];
+   p[0]='/'; p[1]='m'; p[2]='t'; p[3]='1'; p[4]='6'; p[5]='0'; p[6]='/'; p[7]='t';
+   long k=8, v=tid;
+   char rev[8]; long rn=0;
+   if(v==0) rev[rn++]='0';
+   while(v>0){ rev[rn++]=(char)('0'+v%10); v/=10; }
+   while(rn) p[k++]=rev[--rn];
+   p[k++]='_';
+   v=it; rn=0; if(v==0) rev[rn++]='0';
+   while(v>0){ rev[rn++]=(char)('0'+v%10); v/=10; }
+   while(rn) p[k++]=rev[--rn];
+   p[k]=0;
+   long fd=sc6(56,-100,(long)p,0x241,0644,0,0);
+   if(fd<0){ errs[tid]=1000-fd; break; }
+   char c='x';
+   { long wr=sc6(64,fd,(long)&c,1,0,0,0); if(wr!=1){ errs[tid]=2000-wr; sc6(57,fd,0,0,0,0,0); break; } }
+   sc6(57,fd,0,0,0,0,0);
+   if(rd1("/mt160/base")!='b'){ errs[tid]=3000+it; break; }
+ }
+ done_inc();
+ sc6(93,0,0,0,0,0,0); for(;;){}
+}
+static long clone_thread(long tid){
+ unsigned char *stk = stacks + tid*65536;
+ *(volatile long *)(stk + 65536 - 8) = tid;
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(stk + 65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)&tlsbuf[tid], x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+ if(x0==0){
+  long t; __asm__ volatile("ldr %0,[sp,#-8]":"=r"(t));
+  thread_main(t); for(;;){}
+ }
+ return x0;
+}
+void _start(void){
+ long p=sc6(222,0,NTHR*65536,3,0x22,-1,0);
+ if(p<=0) ex(90);
+ stacks=(unsigned char*)p;
+ for(long t=0; t<NTHR; t++)
+  if(clone_thread(t)<0){ if(t==0) ex(77); ex(91); }
+ long spin=0;
+ { long ts2[2]; ts2[0]=0; ts2[1]=2000000;
+   while(done_count<NTHR){
+     sc6(101,(long)ts2,0,0,0,0,0);
+     if(++spin>30000) ex(92);
+   } }
+ for(long t=0;t<NTHR;t++) if(errs[t]) ex(100+(errs[t]%100));
+ ex(0);
+}
+EOF
+build_probe neg_r11_thr160 "$TD/neg_r11_thr160.c"
+cp "$TD/neg_r11_thr160" "$LOWER/neg_r11_thr160"
+set +e
+"$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_thr160 >"$TD/out.txt" 2>"$TD/err.txt"
+rc=$?
+set -e 2>/dev/null || true
+if [ "$rc" -eq 77 ]; then
+    if [ -n "${CI:-}" ]; then
+        fail "overlay 160-thread churn: CLONE_THREAD unavailable (probe rc77) in CI"
+    fi
+    echo "neg: skip overlay 160-thread churn (CLONE_THREAD unavailable, probe rc77; fails in CI)"
+elif [ "$rc" -ne 0 ]; then
+    sed 's/^/  stderr: /' "$TD/err.txt" >&2
+    fail "overlay 160-thread churn: rc=$rc"
+else
+    ok "overlay 160-thread churn"
+fi
+[ "$(cat "$LOWER/mt160/base")" = "b" ] ||
+    fail "160-thread churn mutated lower mt160/base"
+chmod 755 "$LOWER/rodir" "$UPPER/rpdir" "$UPPER/rodir2" 2>/dev/null || true
+
+# ---------------------------------------------------------- overlay vfork child
+# A vfork child shares the parent's mm: after the real clone it must resume
+# the guest straight from the saved sigframe instead of unwinding through the
+# parent's frozen handler/dispatch stack (a helper spilling there corrupted
+# the parent's saved return address and killed the parent after exec).
+cat > "$TD/neg_r11_vfork.c" <<EOF
+$PRELUDE
+static char p[]="/neg_r11_child";
+static char *av[]={p,0};
+static char *ev[]={0};
+void _start(void){
+ long pid=sc6(220,0x4111,0,0,0,0,0);
+ if(pid==0){
+  sc6(221,(long)p,(long)av,(long)ev,0,0,0);
+  ex(90);
+ }
+ if(pid<0) ex(91);
+ long st=0;
+ long w=sc6(260,pid,(long)&st,0,0,0,0);
+ if(w!=pid) ex(92);
+ if((st&0x7f)!=0) ex(93);
+ if(((st>>8)&0xff)!=42) ex(94);
+ if(sc6(172,0,0,0,0,0,0)<=0) ex(95);
+ ex(0);
+}
+EOF
+cat > "$TD/neg_r11_child.c" <<EOF
+$PRELUDE
+void _start(void){ ex(42); }
+EOF
+build_probe neg_r11_vfork "$TD/neg_r11_vfork.c"
+build_probe neg_r11_child "$TD/neg_r11_child.c"
+cp "$TD/neg_r11_vfork" "$TD/neg_r11_child" "$LOWER/"
+set +e
+"$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_vfork \
+    >"$TD/out.txt" 2>"$TD/err.txt"
+rc=$?
+set -e 2>/dev/null || true
+if [ "$rc" -ne 0 ]; then
+    sed 's/^/  stderr: /' "$TD/err.txt" >&2
+    fail "overlay vfork child exec: rc=$rc"
+fi
+ok "overlay vfork child exec"
 
 # ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF

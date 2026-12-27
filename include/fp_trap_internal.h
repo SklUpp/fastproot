@@ -26,6 +26,8 @@ void vdir_alias(int oldfd, int newfd);
 void guest_fd_forget(int fd);
 
 /* sock_unix.c */
+int sock_addr_localize(const struct fp_sockaddr_un *addr, long addrlen,
+                       struct fp_sockaddr_un *kua);
 long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *addr,
                            long addrlen, FpScratch *s);
 long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
@@ -35,7 +37,8 @@ long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags,
 long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
                      long uaddrlen, FpScratch *s);
 void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s);
-long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s);
+long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
+                      int umsg_local);
 long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
                       int umsg_local);
 
@@ -132,8 +135,9 @@ extern unsigned char g_runtime_altstack[FP_RUNTIME_ALTSTACK_SIZE];
 void runtime_altstack_install(void *sp, size_t size);
 void fp_scratch_reset_all(void);
 
-/* ro_bind.c lock word (fork reset needs it) */
+/* ro_bind.c lock words (fork reset needs them) */
 extern volatile uint64_t g_ro_lock;
+extern volatile uint64_t g_ro_global_lock;
 
 /* fake_proc.c / sock_unix.c helpers also used by trap.c dispatch */
 int is_proc_leaf(const char *p);

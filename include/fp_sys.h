@@ -91,6 +91,7 @@
 #define FP_NR_newfstatat        79
 #define FP_NR_fstat             80
 #define FP_NR_utimensat         88
+#define FP_NR_exit              93
 #define FP_NR_exit_group        94
 #define FP_NR_set_robust_list   99
 #define FP_NR_get_robust_list   100

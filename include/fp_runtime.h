@@ -94,6 +94,9 @@ int fp_features_format(char *buf, size_t size);
 /* Scratch slot pool (async-signal-safe, zero heap locks) */
 int fp_scratch_init(void);
 FpScratch *fp_scratch_acquire(void);
+/* The pool slot whose stack_pad currently backs this thread's dispatch
+ * stack, or NULL when running on an external stack. */
+FpScratch *fp_scratch_from_sp(void);
 void fp_scratch_release(FpScratch *s);
 FpScratch *fp_scratch_acquire_save(FpScratch **prev_out);
 void fp_scratch_release_restore(FpScratch *s, FpScratch *prev);

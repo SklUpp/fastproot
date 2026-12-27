@@ -85,6 +85,21 @@ int fp_scratch_init(void) {
     return 0;
 }
 
+FpScratch *fp_scratch_from_sp(void) {
+    if (!g_scratch_pool) return NULL;
+    uintptr_t sp;
+    __asm__ __volatile__("mov %0, sp" : "=r"(sp));
+    size_t pad = sizeof(((FpScratch *)0)->stack_pad);
+    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
+        uintptr_t lo = (uintptr_t)scratch_slot(i);
+        /* Touch no slot memory: lazy-guarded slots may still be PROT_NONE
+         * for other threads, only the address arithmetic matters. */
+        if (sp > lo && sp <= lo + pad)
+            return scratch_slot(i);
+    }
+    return NULL;
+}
+
 FpScratch *fp_scratch_acquire(void) {
     if (!g_scratch_pool) return NULL;
     for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {

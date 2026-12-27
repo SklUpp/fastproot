@@ -1591,6 +1591,13 @@ static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmas
 
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
+    if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
+        /* Never returns: exit without taking a scratch slot.  A dying
+         * thread used to leak its dispatcher slot; 128 threaded exits
+         * then made every sibling's trapped syscall fail with ENOMEM. */
+        (void)fp_sc1(nr, a0);
+        for (;;) __asm__ __volatile__("" ::: "memory");
+    }
     const char *enosys_label = NULL;
     if (fp_nr_fail_closed(nr, &enosys_label)) {
         enosys_warn(nr, enosys_label);
@@ -1735,7 +1742,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_getdents64:
         if ((a0 >= 0 && a0 < 64 &&
              (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << a0))) ||
-            (a0 >= 64 && __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0) ||
+            (a0 >= 64 && a0 < FP_DIRFD_SAFE_SZ &&
+             __atomic_load_n(&g_vdir_high_count, __ATOMIC_RELAXED) > 0) ||
+            a0 >= FP_DIRFD_SAFE_SZ ||
             (a0 >= 0 && a0 < FP_DIRFD_SAFE_SZ &&
              !__atomic_load_n(&g_vdir_probed[a0], __ATOMIC_RELAXED)))
             return handle_getdents64((int)a0, (void *)a1, (size_t)a2);
@@ -1881,7 +1890,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         FpScratch *fprev = NULL;
         FpScratch *fs = fp_scratch_acquire_save(&fprev);
         int ro = fd_guest_ro(a0, fs);
-        int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, nr == FP_NR_fchown) : 0;
+        /* fd-only callers: an O_PATH descriptor keeps native semantics
+         * (EBADF from fchmod/fchown itself); path-form fchownat handles
+         * O_PATH via its own empty-path branch. */
+        int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, 0) : 0;
         if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
         if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
         if (ov >= 1) {
@@ -1919,10 +1931,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             is_clean_single_component(upath) && !is_proc_leaf(upath)) {
-            /* Native branch: stat straight into the guest buffer (the
-             * kernel answers EFAULT itself) and patch ids in place;
-             * the link2symlink NOFOLLOW swap still falls through. */
-            struct fp_stat *gp = (struct fp_stat *)a2;
+            /* Native branch.  NOFOLLOW writes straight into the guest
+             * buffer (kernel EFAULT semantics).  A following stat uses a
+             * local buffer first: the probe is lstat, so a dangling
+             * symlink must not leave lstat data in the guest buffer
+             * before the slow path returns -ENOENT. */
+            int follow_req = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
+            struct fp_stat lst;
+            struct fp_stat *gp = follow_req ? &lst : (struct fp_stat *)a2;
             long r = fp_sc4(FP_NR_newfstatat, dfd, a1, (long)gp, a3 | FP_AT_SYMLINK_NOFOLLOW);
             int l2s_skip = (g_cfg->link2symlink && r == 0 && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
                             FP_S_ISLNK(gp->st_mode));
@@ -1933,6 +1949,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 if (r == 0) {
                     gp->st_uid = guest_owner_uid(gp->st_uid);
                     gp->st_gid = guest_owner_gid(gp->st_gid);
+                    if (follow_req &&
+                        copy_to_guest((void *)a2, gp, sizeof(*gp)) < 0)
+                        return -FP_EFAULT;
                 }
                 return r;
             }
@@ -2041,6 +2060,23 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
              * sharing for explicit-stack vfork. */
             if (uc && child_sp != 0)
                 uc->sp = child_sp;
+            if (is_vfork) {
+                /* vfork shares the parent's mm, so this call chain runs on
+                 * the parent's frozen handler/dispatch frames.  Unwinding
+                 * through them or calling any helper that spills to the
+                 * stack would clobber the parent's saved registers and return
+                 * address.  Resume the guest straight from the saved
+                 * sigframe (uc_stack already points at vs->stack_pad). */
+                uc->regs[0] = 0;
+                /* rt_sigreturn reads the frame from the current SP: arm64
+                 * rt_sigframe is { struct siginfo info; struct ucontext uc; }
+                 * with a 128-byte siginfo, so the frame starts 128 bytes
+                 * before uc. */
+                uintptr_t fsp = (uintptr_t)uc - 128;
+                __asm__ __volatile__("mov sp, %0\n\tbr %1" ::
+                                     "r"(fsp),
+                                     "r"(fp_rt_sigreturn_trampoline) : "memory");
+            }
             if (!is_vfork) {
                 if (is_clone_vm) {
                     long asp = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
@@ -2079,6 +2115,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 __atomic_store_n(&g_sigact_word, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_vdir_word, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_ro_lock, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_ro_global_lock, 0ULL, __ATOMIC_RELEASE);
                 fp_locks_reset_after_fork();
                 if (!is_vfork && g_cfg->overlay_lower[0])
                     fp_overlay_after_fork();
@@ -2124,7 +2161,19 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                   (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
     }
     }
-    FpScratch *s = fp_scratch_acquire();
+    /* Reuse the scratch slot whose stack_pad is our current dispatch stack
+     * (fp_svc_dispatch's altstack slot): one slot per in-flight syscall
+     * instead of two, so preempted threads cannot exhaust the 128-slot pool
+     * at ~64 concurrent trapped syscalls.  Other paths (SIGSYS on the guest
+     * or runtime altstack) acquire their own slot as before. */
+    FpScratch *s = fp_scratch_from_sp();
+    int s_owned = 0;
+    if (s) {
+        fp_overlay_bind_scratch(s);
+    } else {
+        s = fp_scratch_acquire();
+        s_owned = 1;
+    }
     if (!s) return -FP_ENOMEM;
 
     long res = -FP_ENOSYS;
@@ -2331,13 +2380,16 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (direct && res == 0) sp = (struct fp_stat *)a2;
         } else {
             int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
+            /* The cleaner stats with lstat; only a NOFOLLOW request may
+             * publish those bytes directly into the guest buffer. */
+            int stat_direct = direct && (a3 & FP_AT_SYMLINK_NOFOLLOW);
             struct fp_stat cached_st;
             int cached_ok = 0;
             int cached_rc = 0;
             int rc = fp_translate_path_stat((int)a0, upath, follow,
                                             s->host1, s->guest1, &special,
-                                            direct ? (struct fp_stat *)a2
-                                                   : (a2 ? &cached_st : NULL),
+                                            stat_direct ? (struct fp_stat *)a2
+                                                        : (a2 ? &cached_st : NULL),
                                             &cached_ok, &cached_rc, s);
             if (rc < 0) { res = rc; break; }
             if (a2 && fake_proc_meta(s->guest1)) {
@@ -2361,7 +2413,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (resolv_hit) {
                 res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
             } else if (cached_ok) {
-                if (direct && special == FP_SPECIAL_NONE) {
+                if (stat_direct && special == FP_SPECIAL_NONE) {
                     /* try_fast_clean already statted straight into the
                      * guest buffer (kernel copy-out, -EFAULT safe);
                      * resolv_hit is excluded by the else-if chain. */
@@ -3279,8 +3331,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (a0 < 0) { res = -FP_EBADF; break; }
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                int ov = fd_overlay_upper_path(a0, s, 0);
+                int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
+                if (ov == 2) { res = -FP_EOPNOTSUPP; break; }
                 if (ov == 1) {
                     if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
                         res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1,
@@ -3360,7 +3413,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (!upath || ((a3 & FP_AT_EMPTY_PATH) && upath[0] == '\0')) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                int ov = fd_overlay_upper_path(a0, s, 1);
+                /* futimens(fd) passes a NULL pathname: an O_PATH fd must
+                 * stay native and fail with -EBADF, so only the explicit
+                 * empty-path form enables path translation. */
+                int ov = fd_overlay_upper_path(a0, s, upath != NULL);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1) {
                     res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
@@ -3386,15 +3442,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
     case FP_NR_ftruncate: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-        /* A lower-layer fd (inherited or SCM_RIGHTS-passed) must copy up
-         * first, like every other fd mutation.  Reopen the upper file
-         * with the fd's own access mode so an O_RDONLY original still
-         * fails in the kernel.  O_PATH/symlink fds return 0 from the
-         * helper and stay on the native path. */
+        /* A read-only descriptor (including O_PATH, whose access mode
+         * bits read as O_RDONLY) can never truncate: answer natively
+         * (-EINVAL/-EBADF) before any copy-up side effect, so a mere
+         * ftruncate(rdonly_lower_fd) leaves upper untouched. */
+        long fl = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
+        if (fl >= 0 && (fl & FP_O_ACCMODE) == FP_O_RDONLY) {
+            res = fp_sc2(FP_NR_ftruncate, a0, a1);
+            break;
+        }
+        /* A lower-layer write fd (inherited or SCM_RIGHTS-passed) must
+         * copy up first, like every other fd mutation.  Reopen the upper
+         * file with the fd's own access mode. */
         int ov = fd_overlay_upper_path(a0, s, 0);
         if (ov < 0) { res = ov; break; }
         if (ov >= 1) {
-            long fl = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
             int acc = fl < 0 ? FP_O_RDWR : (int)(fl & FP_O_ACCMODE);
             long nfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
                               acc | FP_O_CLOEXEC, 0);
@@ -3606,13 +3668,24 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
 
     case FP_NR_sendto: {
         const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
+        const struct fp_sockaddr_un *orig = ua;
+        struct fp_sockaddr_un kua;
+        int have_local = 0;
+        if (ua && a5 > 0) {
+            int cr = sock_addr_localize(ua, a5, &kua);
+            if (cr < 0) { res = cr; break; }
+            ua = &kua;
+            have_local = 1;
+        }
         struct fp_sockaddr_un kaddr;
         uint32_t klen = 0;
         int pin_fd = -1;
         long tr = prepare_unix_sock_addr_any(ua, a5, &kaddr, &klen, &pin_fd, s);
         if (tr < 0) { res = tr; break; }
         if (tr == 0) {
-            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, a4, a5);
+            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3,
+                         (have_local && a5 <= (long)sizeof(kua))
+                             ? (long)&kua : (long)orig, a5);
             break;
         }
         long ab = abstract_autobind(a0);
@@ -3627,7 +3700,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_sendmsg:
-        res = sock_sendmsg_one(a0, a1, a2, s);
+        res = sock_sendmsg_one(a0, a1, a2, s, 0);
         break;
     case FP_NR_getsockname:
     case FP_NR_getpeername:
@@ -3657,7 +3730,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 res = i ? (long)i : -FP_EFAULT;
                 break;
             }
-            long r = sock_sendmsg_one(a0, (long)&lh, a3, s);
+            long r = sock_sendmsg_one(a0, (long)&lh, a3, s, 1);
             if (r < 0) { if (i == 0) res = r; break; }
             unsigned int ml = (unsigned int)r;
             if (copy_to_guest(&arr[i].msg_len, &ml, sizeof(ml)) < 0) {
@@ -3820,7 +3893,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         break;
     }
 
-    fp_scratch_release(s);
+    if (s_owned)
+        fp_scratch_release(s);
     return res;
 }
 
@@ -3901,6 +3975,12 @@ extern long fp_dispatch_on_stack_uc(long nr, long a0, long a1, long a2,
 
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
     (void)resume_pc;
+    if (regs[8] == (uint64_t)FP_NR_exit || regs[8] == (uint64_t)FP_NR_exit_group) {
+        /* Never returns; do not hold the altstack slot across exit or a
+         * dying thread leaks one slot per thread. */
+        (void)fp_sc1((long)regs[8], (long)regs[0]);
+        for (;;) __asm__ __volatile__("" ::: "memory");
+    }
     long r;
     FpScratch *stk = fp_scratch_acquire();
     if (stk) {

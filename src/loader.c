@@ -704,7 +704,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                const char *exec_guest, const char *cur_vroot,
                                char *shebang_prefix[], int shebang_cnt, int consume_argv0,
                                const char *cwd_buf, uint64_t exec_mask, int has_mask,
-                               int exec_fd, FpScratch *s) {
+                               int exec_fd, FpScratch *s, FpScratch *prev) {
     size_t ptrs_bytes = ((size_t)argc_orig + (size_t)envc_orig + 48) * sizeof(char *);
     size_t shebang_bytes = 0;
     for (int i = 0; i < shebang_cnt; i++)
@@ -723,7 +723,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
      * altstack; larger environments use a private mapping, which the kernel
      * still copies before replacing the address space. */
     if (blk_sz > FP_EXEC_BLOCK_HARD_MAX) {
-        fp_scratch_release(s);
+        fp_scratch_release_restore(s, prev);
         return -FP_E2BIG;
     }
     char stack_blk[blk_sz <= FP_EXEC_BLOCK_MAX ? blk_sz : 1];
@@ -734,7 +734,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                         FP_PROT_READ | FP_PROT_WRITE,
                         FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
         if (p < 0) {
-            fp_scratch_release(s);
+            fp_scratch_release_restore(s, prev);
             return -FP_ENOMEM;
         }
         blk = (char *)p;
@@ -744,7 +744,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     size_t align_adj = (size_t)((char *)new_argv - blk);
     if (align_adj + ptrs_bytes + str_need > blk_sz) {
         if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
-        fp_scratch_release(s);
+        fp_scratch_release_restore(s, prev);
         return -FP_E2BIG;
     }
     char **new_envp = new_argv + (argc_orig + 24);
@@ -834,14 +834,14 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                "__FP_SECCOMP=1");
     if (erc < 0) {
         if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
-        fp_scratch_release(s);
+        fp_scratch_release_restore(s, prev);
         return erc;
     }
     new_envp[ne] = NULL;
 
     /* The slot is not referenced by argv/envp: release it before execve so a
      * successful exec (which never returns) cannot leak it in a shared mm. */
-    fp_scratch_release(s);
+    fp_scratch_release_restore(s, prev);
     long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
     if (heap_blk)
         fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
@@ -850,19 +850,20 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags, uint64_t exec_mask, int has_mask) {
-    FpScratch *s = fp_scratch_acquire();
+    FpScratch *prev = NULL;
+    FpScratch *s = fp_scratch_acquire_save(&prev);
     if (!s) return -FP_ENOMEM;
     size_t plen = 0;
     if (user_path) {
         int pr = guest_string_check((uintptr_t)user_path, &plen,
                                       s->scratch, FP_PATH_MAX);
-        if (pr < 0) { fp_scratch_release(s); return pr; }
-        if (plen + 1 > FP_PATH_MAX) { fp_scratch_release(s); return -FP_ENAMETOOLONG; }
+        if (pr < 0) { fp_scratch_release_restore(s, prev); return pr; }
+        if (plen + 1 > FP_PATH_MAX) { fp_scratch_release_restore(s, prev); return -FP_ENAMETOOLONG; }
     }
     int avr = guest_vector_check((uintptr_t)argv, s->scratch, FP_PATH_MAX);
-    if (avr < 0) { fp_scratch_release(s); return avr; }
+    if (avr < 0) { fp_scratch_release_restore(s, prev); return avr; }
     int evr = guest_vector_check((uintptr_t)envp, s->scratch, FP_PATH_MAX);
-    if (evr < 0) { fp_scratch_release(s); return evr; }
+    if (evr < 0) { fp_scratch_release_restore(s, prev); return evr; }
     char *path_copy = s->ov_data;
     if (user_path) {
         fp_memcpy(path_copy, user_path, plen + 1);
@@ -901,7 +902,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
             if (!fd_elf) {
                 size_t glen = fp_strlen(s->guest2) + 1;
                 if (glen >= arg_pool_sz) {
-                    fp_scratch_release(s);
+                    fp_scratch_release_restore(s, prev);
                     return -FP_ENAMETOOLONG;
                 }
                 fp_memcpy(s->stack_pad, s->guest2, glen);
@@ -917,14 +918,14 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
              * spelling is only diagnostic here. */
             long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
             if (dup < 0) {
-                fp_scratch_release(s);
+                fp_scratch_release_restore(s, prev);
                 return dup;
             }
             exec_fd = (int)dup;
             fd_elf = 1;
             fp_snprintf(s->guest2, FP_PATH_MAX, "/proc/self/fd/%d", dirfd);
         } else {
-            fp_scratch_release(s);
+            fp_scratch_release_restore(s, prev);
             return n;
         }
     }
@@ -949,7 +950,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         fp_snprintf(d, sizeof(d), "guest=%s rc=%d",
                     user_path ? user_path : "(null)", (int)rc);
         fp_diag_debug("exec-resolve", d);
-        fp_scratch_release(s);
+        fp_scratch_release_restore(s, prev);
         return rc;
     }
 
@@ -966,7 +967,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
     long er = exec_build_and_run(argv, envp, argc_orig, envc_orig,
                               exec_guest, cur_vroot,
                               shebang_prefix, shebang_cnt, consume_argv0,
-                              s->scratch2, exec_mask, has_mask, exec_fd, s);
+                              s->scratch2, exec_mask, has_mask, exec_fd, s, prev);
     if (exec_fd >= 0) fp_sc1(FP_NR_close, exec_fd);
     return er;
 }

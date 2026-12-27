@@ -315,6 +315,48 @@ this table before merge.
 - `Makefile`: `LOADER_CFLAGS` carries `-Wframe-larger-than=2048` (build
   error over budget; large buffers live in `FpScratch`).
 - `src/svc_patch.c`: cache header layout size.
+- Review-11 invariants (one owner per rule):
+  - Scratch slots: `fp_svc_dispatch` owns one pool slot per in-flight syscall;
+    `dispatch_syscall_inner` reuses the slot whose `stack_pad` holds its
+    dispatch stack (`fp_scratch_from_sp`) instead of acquiring a second one,
+    and `exit`/`exit_group` leave before any slot is taken. `FP_SCRATCH_SLOTS`
+    and `FP_OV_THREAD_SLOTS` are 256 (power of two for the overlay mask).
+  - Overlay copy-up through 0555/0500 parents: the direct upper parent is
+    widened with `|0200` before create/copy and restored on every exit path
+    (epilogue, rc or not). Directory copy-up widens the upper root and every
+    pre-existing nested upper dir to `0700` by path *before* `openat(ufd/cu)`
+    (so 0500/0555/0000/0111 dirs are still readable/populatable), restores the
+    exact final mode after recursion or on any error return, and sets a fresh
+    dir's lower mode only after the subtree is populated; xattr carry-over
+    uses `ov_data` only (never `ov_tmp1`/`ov_up`, which hold the caller's
+    paths).
+  - vfork child resume: with `CLONE_VM|CLONE_VFORK` and a guest sigframe
+    (`uc != NULL`) the child must NOT return through the shared C stack —
+    `dispatch_syscall_inner` sets `uc->regs[0]=0` and jumps straight to
+    `rt_sigreturn` with SP moved to the arm64 sigframe base (`uc - 128`),
+    resuming the guest directly from the frame (`uc_stack` already points at
+    the child-private `vs->stack_pad`). Any helper call on that path could
+    spill onto the parent's frozen handler/dispatch frames and corrupt the
+    parent's return address (observed as parent SIGSEGV at pc=0).
+  - Overlay thread slots: liveness (`kill(tid,0)==-ESRCH`) is probed only
+    after every slot is occupied; the hot path never issues a syscall.
+  - fd mutations under overlay (`fchmod*`, `fchown*`, `utimensat`, xattr) pass
+    `allow_path` to `fd_overlay_upper_path`: O_PATH-only callers keep native
+    EBADF, `fchmodat2` on an O_PATH symlink is `-EOPNOTSUPP`, and `futimens`
+    (NULL pathname) never triggers path copy-up. `ftruncate` on an O_RDONLY /
+    O_PATH fd answers natively before any copy-up.
+  - `newfstatat` publishes to the guest buffer directly only for NOFOLLOW;
+    a following stat probes with lstat into a local buffer first (a dangling
+    symlink must not leak lstat bytes before `-ENOENT`).
+  - Guest sockaddr pointers in `bind`/`connect`/`sendto` are localized with
+    `sock_addr_localize` regardless of `addrlen` (oversized still validates
+    the pointer); `sendmsg`/`recvmsg` local `msghdr`s from `sendmmsg`/
+    `recvmmsg` are read directly, never via `copy_from_guest`.
+  - RO registry: `g_ro_global_lock` (fork-reset) guards sync/lookup/append;
+    mirror is lazily mmap'd only with RO binds; overflow sets the
+    fail-closed sentinel.
+  - `getdents64` fds `>= FP_DIRFD_SAFE_SZ` always take the `handle_getdents64`
+    route (no untracked filtering bypass).
 - No `FP_STRICT` runtime assertions are implemented; behavioral suites are
   listed in [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md).
 
