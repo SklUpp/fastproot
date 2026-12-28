@@ -167,6 +167,7 @@ struct FNode {
     const char *t;
 };
 static const struct FNode fnodes[] = {
+    {"/", 'd', 0},
     {"/r", 'd', 0},
     {"/r/a", 'd', 0}, {"/r/a/b", 'd', 0}, {"/r/b", 'd', 0}, {"/r/sub", 'd', 0},
     {"/r/d", 'd', 0}, {"/r/proc", 'd', 0}, {"/r/proc/self", 'd', 0},
@@ -329,6 +330,27 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         }
         return 0;
     }
+    case FP_NR_fstat: {
+        struct FFd *f = fd_by_num((int)a0);
+        if (!f)
+            return -FP_EBADF;
+        const struct FNode *nd = find_node(f->path);
+        if (!nd)
+            return -FP_ENOENT;
+        struct fp_stat *st = (struct fp_stat *)a1;
+        fp_memset(st, 0, sizeof(*st));
+        if (nd->k == 'd') {
+            st->st_mode = (unsigned int)(FP_S_IFDIR | 0755);
+            st->st_nlink = 2;
+        } else if (nd->k == 'f') {
+            st->st_mode = (unsigned int)(FP_S_IFREG | 0644);
+            st->st_nlink = 1;
+        } else {
+            st->st_mode = (unsigned int)(FP_S_IFLNK | 0777);
+            st->st_nlink = 1;
+        }
+        return 0;
+    }
     case FP_NR_readlinkat: {
         const char *p = (const char *)a1;
         char *out = (char *)a2;
@@ -375,8 +397,29 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         return (long)n;
     }
     case FP_NR_openat: {
+        char full[FP_PATH_MAX];
         const char *p = (const char *)a1;
         long flags = a2;
+        if (a0 != FP_AT_FDCWD) {
+            struct FFd *base = fd_by_num((int)a0);
+            if (!base)
+                return -FP_EBADF;
+            size_t bl = fp_strlen(base->path);
+            size_t pl = fp_strlen(p);
+            if (bl == 1 && base->path[0] == '/') {
+                if (1 + pl >= sizeof(full))
+                    return -FP_ENAMETOOLONG;
+                full[0] = '/';
+                fp_strcpy(full + 1, p);
+            } else {
+                if (bl + 1 + pl >= sizeof(full))
+                    return -FP_ENAMETOOLONG;
+                fp_memcpy(full, base->path, bl);
+                full[bl] = '/';
+                fp_strcpy(full + bl + 1, p);
+            }
+            p = full;
+        }
         if (fp_strstr(p, ".tmp.") != NULL) {
             if (mem_find(p))
                 return -FP_EEXIST;
