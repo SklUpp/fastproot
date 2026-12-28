@@ -29,9 +29,11 @@ fp_gate_code:
     ret
     .space  52, 0
     /* Offset 64 (FP_GATE_DISPATCH_OFF): patched at startup with fp_preload_dispatch.
-     * The 64/80 layout is asserted in C (loader.c static_assert on the
-     * fp_gate_dispatch_slot / fp_gate_clone_entry labels below): GNU as
-     * rejects `. - label` in .if, so the check cannot live here. */
+     * The 64/80 layout is verified at runtime in loader.c on the
+     * fp_gate_dispatch_slot / fp_gate_clone_entry labels: GNU as rejects
+     * `. - label` in .if, so the check cannot live here. */
+.global fp_gate_dispatch_slot
+fp_gate_dispatch_slot:
     ldr     x16, 1f
     br      x16
 1:  .quad   0
@@ -53,8 +55,6 @@ fp_gate_clone_entry:
     br      x16
 1:  ret
 fp_gate_code_end:
-.global fp_gate_dispatch_slot
-fp_gate_dispatch_slot = fp_gate_code + 64
 .p2align 4
 .global fp_rt_sigreturn_trampoline
 .type fp_rt_sigreturn_trampoline, %function
