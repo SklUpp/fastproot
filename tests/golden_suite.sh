@@ -2218,6 +2218,20 @@ if debian_ready; then
         fail "w6_shm_probe $sc failed: $out"
     done
     pass "SysV SHM preload scenarios (x11/pg)"
+    # Wave 3 races: shmdt vs IPC_RMID (rmid), maker/observer st_size
+    # window (get), dangling symlink on the backing path (symlink).
+    # mt stays standalone (concurrency-flaky like w6_shm_probe mt).
+    cp "$ROOT_DIR/tests/w6_shm_recheck2.c" "$SHMD/w6_shm_recheck2.c"
+    "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall -nostdlib \
+      -o /opt/shmprobe/w6_shm_recheck2 /opt/shmprobe/w6_shm_recheck2.c -lc -lgcc ||
+      fail "w6_shm_recheck2 guest build failed"
+    for sc in rmid get symlink; do
+      out=$("${HB[@]}" -b "$SHMD:/opt/shmprobe" \
+            -b "$SHMD/shm:/dev/shm" \
+            /opt/shmprobe/w6_shm_recheck2 "$sc" 2>&1) ||
+        fail "w6_shm_recheck2 $sc failed: $out"
+    done
+    pass "SysV SHM race scenarios (rmid/get/symlink)"
   else
     echo "  SKIP: SysV SHM scenarios (no Debian gcc)"
   fi

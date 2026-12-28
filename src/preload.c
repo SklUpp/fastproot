@@ -765,6 +765,13 @@ static void sysv_mark_deleted(const char *path) {
     if (sysv_deleted_marker(path, m, sizeof(m)) != 0) return;
     long fd = sysv_open(m, FP_O_WRONLY | FP_O_CREAT | FP_O_NOFOLLOW |
                            FP_O_CLOEXEC, 0600);
+    if (fd < 0 && -fd == FP_ELOOP) {
+        /* A dangling symlink pre-planted at the marker path: remove it and
+         * retry once, or the reap never fires and the file leaks. */
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)m, 0, 0, 0, 0);
+        fd = sysv_open(m, FP_O_WRONLY | FP_O_CREAT | FP_O_NOFOLLOW |
+                           FP_O_CLOEXEC, 0600);
+    }
     if (fd >= 0) sysv_close_fd(fd);
 }
 static void sysv_clear_deleted(const char *path) {
@@ -1237,7 +1244,14 @@ int shmctl(int shmid, int cmd, void *buf) {
          * the last attach detaches.  Write the marker first, then probe EX:
          * if the probe loses to a transient EX holder, that holder rechecks
          * the marker after releasing and completes the deletion. */
-        if (attached) return 0;
+        if (attached) {
+            /* The last detach may already have passed the marker check
+             * before the marker existed; reaping here is a no-op while
+             * the SH flock is held and completes the deletion if that
+             * detach already released it. */
+            sysv_reap_deleted(shmid, path);
+            return 0;
+        }
         int removed = 0;
         long unlink_err = 0;
         long fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
