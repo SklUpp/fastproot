@@ -2778,6 +2778,7 @@ int main(int argc, char **argv) {
             static const char *const internal_env[] = {
                 FP_PROBE_ENV, "__FP_MASK", "__FP_EXE", "__FP_EXE_FD",
                 "__FP_ROOT", "__FP_IDS", "__FP_ABI", "__FP_SECCOMP",
+                "__FP_FEATS",
                 "__FP_CWD", "FP_CFG_FD", "FP_CFG_FILE", FP_ABI_ENV,
             };
             for (size_t i = 0; i < sizeof(internal_env) / sizeof(internal_env[0]); i++)

@@ -215,6 +215,25 @@ static const char *find_env_val(char *const envp[], const char *key) {
     }
     return NULL;
 }
+/* Parse a __FP_FEATS hex mask: 1..8 hex digits and nothing else, with no
+ * bits beyond FP_FEAT_COUNT. Returns 1 on success. */
+static int parse_feats_hex(const char *s, uint32_t *out) {
+    if (!s || !*s) return 0;
+    uint64_t v = 0;
+    int digits = 0;
+    for (; *s; s++) {
+        int c = *s, d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return 0;
+        if (++digits > 8) return 0;
+        v = (v << 4) | (uint64_t)d;
+    }
+    if (v >> FP_FEAT_COUNT) return 0;
+    *out = (uint32_t)v;
+    return 1;
+}
 
 static int g_diag_enabled;
 static int g_diag_json;
@@ -843,7 +862,8 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                 fp_strncmp(envp[i], "__FP_MASK=", 10) == 0 ||
                 fp_strncmp(envp[i], "__FP_ABI=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_PROBE=", 11) == 0 ||
-                fp_strncmp(envp[i], "__FP_SECCOMP=", 14) == 0 ||
+                fp_strncmp(envp[i], "__FP_FEATS=", 11) == 0 ||
+                fp_strncmp(envp[i], "__FP_SECCOMP=", 13) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FILE=", 12) == 0)
                 continue;
@@ -885,6 +905,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_SECCOMP=%d",
                                fp_guest_seccomp_has_trap() ? 2 : 1);
+    if (!erc && !fp_guest_seccomp_active())
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_FEATS=%x", (unsigned)g_features);
     if (erc < 0) {
         if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
         fp_scratch_release_restore(s, prev);
@@ -1818,8 +1841,21 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     }
 
     /* Measure the host's syscall surface before any guest code runs; the
-     * translation layer routes emulation/fallback from this table. */
-    fp_features_probe();
+     * translation layer routes emulation/fallback from this table. Reuse
+     * the parent loader's cached mask across guest exec when the marker
+     * is well-formed and neither probe mode nor a guest seccomp filter is
+     * marked; otherwise measure fresh. */
+    {
+        const char *feats_env = find_env_val(orig_envp, "__FP_FEATS");
+        const char *probe_env = find_env_val(orig_envp, FP_PROBE_ENV);
+        const char *seccomp_env = find_env_val(orig_envp, "__FP_SECCOMP");
+        uint32_t cached_feats = 0;
+        if (feats_env && !probe_env && !seccomp_env &&
+            parse_feats_hex(feats_env, &cached_feats))
+            g_features = cached_feats;
+        else
+            fp_features_probe();
+    }
     if (g_cfg->verbose) fp_features_dump();
 
     if (probe_mode_requested(orig_envp)) {
@@ -2042,7 +2078,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_MASK=", 10) == 0 ||
                 fp_strncmp(ev, "__FP_ABI=", 9) == 0 ||
                 fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
-                fp_strncmp(ev, "__FP_SECCOMP=", 14) == 0 ||
+                fp_strncmp(ev, "__FP_FEATS=", 11) == 0 ||
+                fp_strncmp(ev, "__FP_SECCOMP=", 13) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FILE=", 12) == 0)
                 continue;
