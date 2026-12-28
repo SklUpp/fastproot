@@ -12,7 +12,7 @@ wrappers/libc interposition, SIGSYS trap). It is a containment model,
 **not** a security sandbox: the guest can reach the gate page and the
 loader's own files under the same UID. Hard platform boundaries are
 documented in `LIMITATIONS.md`, `README.md` and `docs/STATE-MODEL.md`
-(aarch64 only, kernel >= 4.14, SysV IPC unavailable on Android,
+(aarch64 only, kernel >= 4.4, SysV IPC unavailable on Android,
 userspace overlay instead of kernel mounts, fixed static slot limits).
 
 ## Completed hardening rounds

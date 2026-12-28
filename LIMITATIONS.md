@@ -6,6 +6,16 @@ where it exists; `--` options are accepted only as documented.
 
 ## Platform and seccomp
 
+- **Kernel floor and old-kernel fallbacks.** Supported minimum is Linux 4.4
+  (`arm64`); older kernels are out of scope. On 4.4–5.4, `openat2`, `statx`,
+  `close_range` and `copy_file_range` use the documented fallbacks. When
+  `process_vm_readv`/`process_vm_writev` are unavailable (`ENOSYS`, including
+  `CONFIG_CROSS_MEMORY_ATTACH=n`) or denied (`EPERM`/`EACCES`), guest↔loader
+  copies fall back to `/proc/self/maps` range validation, memfd kernel copies
+  when available, and direct host copies. `utimensat(AT_EMPTY_PATH)` requires
+  Linux 5.8+; older kernels reject the empty-path form, so use
+  `futimens(fd)`/`utimensat(fd, NULL, ...)`. `fastproot --doctor` warns when
+  the host kernel is older than 5.4 and `-k` is not set.
 - **Android app seccomp.** The platform filter blocks or kills `rseq`,
   `set_robust_list`, `get_robust_list`, `futex_waitv`, `clone3`, `open_tree`,
   `*_mount`, `io_uring_*` and real `setuid`/`setgid`. `rseq`, the robust
@@ -118,8 +128,10 @@ where it exists; `--` options are accepted only as documented.
   peers are not rewritable; this is not a same-UID security boundary.
 - **Long `AF_UNIX` pathnames.** Long host names use a short per-parent symlink
   alias in a private runtime directory outside rootfs and all bind sources
-  (`<unix_dir>/.fp-ux-<hash>/<basename>`), shared by processes and removed on
-  exit. `getsockname`/`getpeername`/`recvmsg` validate the alias hash and map it
+  (`<unix_dir>/u<11-char-base64url>/<basename>`, with the legacy
+  `.fp-ux-<16hex>` inner spelling still accepted on readback), shared by
+  processes and pruned on exit. `getsockname`/`getpeername`/`recvmsg` validate
+  the alias hash and map it
   back to the guest path. A fallback `O_PATH` pin (`/proc/self/fd/N/...`) is
   used if the private directory cannot be created or the alias does not fit
   108 bytes. The guest basename must still fit `sun_path`; without a private
@@ -141,11 +153,13 @@ where it exists; `--` options are accepted only as documented.
   subtree (recursive depth capped at 24). Modes/timestamps/xattrs/ownership are
   best-effort; sockets/devices are not materialized; the upper tree persists
   and is not garbage-collected.
-- **Runtime directory cleanup.** Private `.fp-rt-*` directories are removed on
-  normal/signal/fork-error exit. If a daemon descendant outlives the launcher,
-  the tree is kept while referenced and unreferenced trees older than 5 seconds
-  are pruned on the next launch. If a daemon no longer carries `FP_CFG_FILE` or
-  `/proc` cannot be inspected, stale trees are retained conservatively.
+- **Runtime directory cleanup.** Private `.fp-rt-*` and `.fp-ux-*` directories
+  are removed on normal/signal/fork-error exit. If a daemon descendant outlives
+  the launcher, the trees are kept while referenced (`.fp-rt-*` via
+  `FP_CFG_FILE`, `.fp-ux-*` via live config payloads) and unreferenced trees
+  older than 5 seconds are pruned on the next launch. If a daemon no longer
+  carries `FP_CFG_FILE` or `/proc` cannot be inspected, stale trees are
+  retained conservatively.
 - **`vdir` (dirfd) slots.** 64 guest directories are tracked concurrently.
   Inherited fds are re-probed on their first `getdents64` after exec and
   reconstruct bind-parent/`/dev` entries from `/proc/self/fd`; fds
@@ -211,8 +225,10 @@ where it exists; `--` options are accepted only as documented.
   `status` reports the guest executable name and fake-id0 `Uid`/`Gid`; `maps`
   rewrites host mappings under rootfs/binds back to guest paths. `cmdline`,
   `environ`, `auxv` and `mounts` are synthesized alongside them; other
-  `/proc/<pid>` process views remain host-backed. `/proc/self/mountinfo` and
-  `--shared-proc` are not implemented.
+  `/proc/<pid>` process views remain host-backed. With `-k` (or
+  `--distro`/`compat_uname`) `/proc/sys/kernel/osrelease` is synthesized from
+  the emulated release. `/proc/self/mountinfo` and `--shared-proc` are not
+  implemented.
 - **Runtime fallback coverage.** `tests/fallback_runtime.sh` installs a guest
   seccomp filter after the feature probe and verifies each documented fallback:
   `openat2` `ENOSYS` (plain/create/CACHED/BENEATH), `renameat2` `ENOSYS`

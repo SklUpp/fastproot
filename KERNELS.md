@@ -4,9 +4,12 @@
 Проверка выполняется скриптом [`tests/kernel_probe.sh`](./tests/kernel_probe.sh);
 сырой вывод не хранится в этом файле — его можно получить на целевом устройстве.
 
-Поддерживаемый минимум: **Linux 4.14 (`arm64`)**. Более старые ядра вне
-области поддержки. Легенда: ✓ доступно, — отсутствует (`ENOSYS`), **[I]** —
-вывод, не измеренный на конкретном устройстве.
+Поддерживаемый минимум: **Linux 4.4 (`arm64`)**. Более старые ядра вне
+области поддержки. На 4.4–5.4 без `openat2`, `statx`, `close_range`,
+`copy_file_range` и (при `CONFIG_CROSS_MEMORY_ATTACH=n`) `process_vm_readv`/
+`process_vm_writev` работают встроенные fallback-ветки. Легенда: ✓ доступно,
+— отсутствует (`ENOSYS`), **[I]** — вывод, не измеренный на конкретном
+устройстве.
 
 ## 1. Измеренная база
 
@@ -32,7 +35,8 @@ feature-probe поддержке ядра (`rseq`, robust list) или возв�
 
 | Ядро | Новые вызовы относительно предыдущей строки |
 |---|---|
-| 4.14 | `statx`, `memfd_create` |
+| 4.4 | базовый минимум: `memfd_create` (3.17), `process_vm_readv/writev` (3.2, при `CONFIG_CROSS_MEMORY_ATTACH=y`) |
+| 4.14 | `statx` (появился в 4.11) |
 | 4.19 | `rseq` |
 | 5.4 | `io_uring_setup`, `clone3`, `pidfd_open` (ещё нет `openat2`, `pidfd_getfd`, `faccessat2`) |
 | 5.10 | `openat2`, `pidfd_getfd`, `faccessat2` |
@@ -48,6 +52,16 @@ feature-probe поддержке ядра (`rseq`, robust list) или возв�
   `io_uring_setup` — в 5.1, `clone3` — в 5.3, `pidfd_open` — в 5.3.
 - `memfd_create` есть начиная с 3.17 во всех строках; `memfd_secret` (5.14)
   fastproot не использует.
+- `utimensat(AT_EMPTY_PATH)` поддержан ядром начиная с 5.8; на 4.4–5.7
+  пустой путь с `AT_EMPTY_PATH` пробрасывается нативно и может вернуть
+  ошибку. `futimens(fd)` / `utimensat(fd, NULL, ...)` работает на всех
+  поддерживаемых ядрах.
+- `process_vm_readv`/`process_vm_writev` на 4.4 могут отсутствовать
+  (`ENOSYS`, в частности при `CONFIG_CROSS_MEMORY_ATTACH=n`) или быть
+  запрещены (`EPERM`/`EACCES`). fastproot защёлкивает `g_pvm_unavailable` и
+  переводит копирование guest↔loader на проверку диапазона по
+  `/proc/self/maps`, memfd (если доступен) и прямой `memcpy`; при
+  установленном гостевом seccomp используется тот же безопасный порядок.
 - `map_shadow_stack` — функция x86 CET. Номер 453 добавлен в generic-таблицу
   6.8, но на `arm64` реализации нет, поэтому результат — `ENOSYS` на всех
   ядрах.
@@ -133,9 +147,9 @@ AOSP поддерживает userspace для 16 KiB начиная с лини
 
 Учтённые kernel-особенности:
 
-- `MAP_FIXED_NOREPLACE` появился в 4.17 и игнорируется на 4.14; `ET_EXEC` и
-  gate-маппинг проверяют фактический адрес (`base_res != min_va`), иначе
-  возвращается `ENOEXEC`.
+- `MAP_FIXED_NOREPLACE` появился в 4.17 и игнорируется на ядрах < 4.17
+  (включая 4.4/4.14); `ET_EXEC` и gate-маппинг проверяют фактический адрес
+  (`base_res != min_va`), иначе возвращается `ENOEXEC`.
 - Синтетические `stat`/`statx` отдают `st_blksize`/`stx_blksize` по
   `g_page_size`, а не фиксированные 4096.
 - 128 KiB `stack_pad` (и столько же runtime altstack), relay-стратегия

@@ -64,6 +64,11 @@ Override the loader or preload library.
 .B \-\-no\-svc\-patch, \-\-no\-preload, \-\-no\-android\-compat
 Disable the corresponding runtime tier.
 .TP
+.B \-\-wx\-so\-fallback
+Allow anonymous copy fallback for shared-library mappings when the host
+denies writable+executable file mapping (for example under Android SELinux
+\fBexecmod\fR restrictions). Off by default.
+.TP
 .B \-\-isolate\-abstract\-sockets, \-\-share\-abstract\-sockets
 Tag abstract AF_UNIX names per runtime view, or share the host namespace
 (the default).

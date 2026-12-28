@@ -374,7 +374,10 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     else if (fp_strcmp(upath, "/proc/self/status") == 0) kind = 8;
     else if (fp_strcmp(upath, "/proc/self/maps") == 0) kind = 9;
     int identity = kind >= 4;
-    if (!identity) {
+    if (!identity && g_cfg->compat_uname &&
+        fp_strcmp(upath, "/proc/sys/kernel/osrelease") == 0)
+        kind = 10;
+    if (!identity && !kind) {
         if (!g_cfg->fake_proc_stat) return -1;
         kind = fp_strcmp(upath, "/proc/uptime") == 0 ? 1
              : fp_strcmp(upath, "/proc/loadavg") == 0 ? 2
@@ -399,7 +402,9 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     if (!identity) {
         struct fp_timespec mono = {0, 0};
         fp_sc3(FP_NR_clock_gettime, 1, (long)&mono, 0);
-        if (kind == 1) {
+        if (kind == 10) {
+            n = fp_snprintf(b, FP_PATH_MAX, "%s\n", g_cfg->uts_release);
+        } else if (kind == 1) {
             n = fp_snprintf(b, FP_PATH_MAX, "%ld.00 0.00\n", mono.tv_sec);
         } else if (kind == 2) {
             long pid = fp_sc0(FP_NR_getpid);
@@ -500,6 +505,9 @@ static int fake_proc_meta_norm(const char *upath) {
         fp_strcmp(upath, "/proc/self/maps") == 0 ||
         fp_strcmp(upath, "/proc/mounts") == 0)
         return proc_resolves_to_host(upath);
+    if (g_cfg->compat_uname &&
+        fp_strcmp(upath, "/proc/sys/kernel/osrelease") == 0)
+        return upath[0] == '/' ? proc_resolves_to_host(upath) : 1;
     if (!g_cfg->fake_proc_stat) return 0;
     if (fp_strcmp(upath, "/proc/uptime") != 0 &&
         fp_strcmp(upath, "/proc/loadavg") != 0 &&

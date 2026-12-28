@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/ioctl.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
@@ -158,7 +159,8 @@ static void json_escape(char *out, size_t out_sz, const char *in) {
     out[o] = '\0';
 }
 
-static void normalize_path(const char *in, char *out, size_t out_sz) {
+static void __attribute__((noinline))
+normalize_path(const char *in, char *out, size_t out_sz) {
     char tmp[PATH_MAX];
     char inbuf[PATH_MAX];
     snprintf(inbuf, sizeof(inbuf), "%s", in ? in : "");
@@ -190,7 +192,8 @@ static int cmp_bind_desc(const void *a, const void *b) {
     return g != 0 ? g : strcmp(ba->host, bb->host);
 }
 
-static void find_loader_and_preload(const char *cli_loader, const char *cli_preload,
+static void __attribute__((noinline))
+find_loader_and_preload(const char *cli_loader, const char *cli_preload,
                                     char *loader_out, size_t lsz,
                                     char *preload_out, size_t psz) {
     loader_out[0] = '\0';
@@ -413,8 +416,9 @@ static int install_seccomp(const FpConfig *cfg) {
     int early_clone_insns = 1;
     int early_fcntl_insns = 5;
     int early_ioctl_insns = 8;
+    int tramp_insns = 2;
     int prctl_insns = 6;
-    /* Distance from the first fast_allow insn to ret_allow */
+    /* Traced binary tree size. */
     int dispatch_insns = 2 * n_traced;
     /* Hot native Tier 0 allow list (early exit in <=15 insns).  Matches
      * jump to a one-instruction JA trampoline right after the chain: a
@@ -427,19 +431,20 @@ static int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)rem, jf, (uint32_t)fast_allow[i]);
     }
     if (n_fast_allow > 0) {
+        /* 32-bit BPF_JA offset: not limited to the 8-bit jt/jf field. */
         int to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns +
-                       early_ioctl_insns + dispatch_insns + prctl_insns;
-        if (to_allow > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
+                       early_ioctl_insns + tramp_insns + dispatch_insns + prctl_insns;
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
 
-    /* Early sendto check (6 insns): if dest_addr == NULL, allow natively */
+    /* Early sendto check (6 insns): if dest_addr == NULL, allow natively.
+     * The JEQ jt targets the trampoline's ret_allow JA (8-bit safe); the
+     * JA targets check_gate directly with a 32-bit offset. */
     {
-        int to_allow = 1 + early_clone_insns + early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns;
-        int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns + 1;
+        int to_allow = 1 + early_clone_insns + early_fcntl_insns +
+                       early_ioctl_insns + 1; /* skip tramp_gate */
+        int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns +
+                      tramp_insns + dispatch_insns + prctl_insns + 1;
         if (to_allow > 255) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
@@ -457,9 +462,10 @@ static int install_seccomp(const FpConfig *cfg) {
      * inherit the parent's altstack across clone(CLONE_THREAD), so native
      * threads would share g_runtime_altstack and corrupt each other's SIGSYS
      * frames under concurrent trapped syscalls).  The equality jump lands
-     * directly on check_gate; non-clone nrs fall through to fcntl. */
+     * on the trampoline's check_gate JA; non-clone nrs fall through to
+     * fcntl. */
     {
-        int to_gate = early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns + 1;
+        int to_gate = early_fcntl_insns + early_ioctl_insns;
         if (to_gate > 255) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
@@ -469,36 +475,39 @@ static int install_seccomp(const FpConfig *cfg) {
 
     /* Early fcntl check (5 insns): only trap F_DUPFD / F_DUPFD_CLOEXEC to clear g_dirfd_safe/vdir */
     {
-        int to_allow = early_ioctl_insns + dispatch_insns + prctl_insns;
-        int to_gate = early_ioctl_insns + dispatch_insns + prctl_insns + 1;
-        if (to_gate + 2 > 255) {
+        int to_allow = early_ioctl_insns + tramp_insns + dispatch_insns + prctl_insns;
+        int to_gate_dup = 2 + early_ioctl_insns;
+        int to_gate_dup_cloexec = 1 + early_ioctl_insns;
+        if (to_gate_dup > 255) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
         }
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, FP_NR_fcntl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 2), 0, FP_F_DUPFD);
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 1), 0, FP_F_DUPFD_CLOEXEC);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate_dup, 0, FP_F_DUPFD);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate_dup_cloexec, 0, FP_F_DUPFD_CLOEXEC);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
     /* Early ioctl check (8 insns): only the termios2/TIOCGSID requests Android
-     * refuses on app ptys reach the gate; GPU and other ioctls stay native. */
+     * refuses on app ptys reach the gate; GPU and other ioctls stay native.
+     * The non-ioctl jf skips the 2-insn trampoline and enters the tree. */
     {
-        int to_allow = dispatch_insns + prctl_insns;
-        int to_gate = dispatch_insns + prctl_insns + 1;
-        if (to_gate + 5 > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_ioctl);
+        int to_allow = tramp_insns + dispatch_insns + prctl_insns;
+        int skip_block = 7 + tramp_insns;
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, (uint8_t)skip_block, FP_NR_ioctl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 5), 0, FP_TCGETS2);
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 4), 0, FP_TCSETS2);
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 3), 0, FP_TCSETSW2);
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 2), 0, FP_TCSETSF2);
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 1), 0, FP_TIOCGSID);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 5, 0, FP_TCGETS2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 4, 0, FP_TCSETS2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 3, 0, FP_TCSETSW2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 2, 0, FP_TCSETSF2);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, FP_TIOCGSID);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
+    /* 2-insn trampoline immediately before the binary tree: 8-bit early jt
+     * fields target these JAs; their 32-bit k offsets are patched below. */
+    int tramp_gate_idx = (int)b.len;
+    bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, 0);
+    bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, 0);
     /* Traced dispatch: binary search over the sorted nr set (2 insns per
      * node: JGE selects the side, JEQ takes matching nrs to check_gate).
      * Equality jumps are patched once check_gate's index is known; every
@@ -528,6 +537,10 @@ static int install_seccomp(const FpConfig *cfg) {
         int gate_idx = (int)b.len + 1; /* first check_gate insn */
         int allow_idx = (int)b.len;    /* the RET_ALLOW emitted next */
         bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+        b.insns[tramp_gate_idx].k =
+            (uint32_t)(gate_idx - (tramp_gate_idx + 1));
+        b.insns[tramp_gate_idx + 1].k =
+            (uint32_t)(allow_idx - (tramp_gate_idx + 2));
         for (int i = 0; i < n_bt_patch; i++) {
             int jt = gate_idx - bt_patch[i] - 1;
             if (jt < 0 || jt > 255) {
@@ -631,7 +644,7 @@ static void *map_gate_page(const FpConfig *cfg) {
     return gp;
 }
 
-/* Aggregate one per-pid svc stats file into the --probe totals. */
+/* Aggregate one numeric svc stats bucket file into the --probe totals. */
 static void probe_agg_stats_file(const char *path, unsigned *h, unsigned *m,
                                  unsigned *e) {
     int sfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -803,11 +816,27 @@ static int doctor_shell_ok(const char *root, const char *guest_path) {
     return lstat(host, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0;
 }
 
-static int doctor_report(FpConfig *cfg) {
+static int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     int fail = 0;
     char path[PATH_MAX];
     printf("fastproot doctor: aarch64 %s, ABI %u, page %llu\n",
            FP_GIT_HASH, (unsigned)FP_LAUNCH_ABI, (unsigned long long)cfg->page_size);
+    if (!cfg->compat_uname) {
+        struct utsname uts;
+        if (uname(&uts) == 0) {
+            unsigned maj = 0, min = 0;
+            const char *p = uts.release;
+            while (*p >= '0' && *p <= '9') maj = maj * 10 + (unsigned)(*p++ - '0');
+            if (*p == '.') {
+                p++;
+                while (*p >= '0' && *p <= '9') min = min * 10 + (unsigned)(*p++ - '0');
+            }
+            if ((*p == '.' || *p == '\0' || *p == '-') &&
+                (maj < 5 || (maj == 5 && min < 4)))
+                printf("warning: host kernel %s is older than 5.4; pass -k REL to emulate a newer release\n",
+                       uts.release);
+        }
+    }
 
     doctor_item("rootfs", cfg->rootfs[0] && access(cfg->rootfs, R_OK | X_OK) == 0,
                 cfg->rootfs, &fail);
@@ -1407,25 +1436,92 @@ static int runtime_dir_referenced(const char *dir) {
     return used;
 }
 
+/* Check whether a launcher config file names `dir` as its private unix
+ * alias directory. */
+static int cfg_file_has_unix_dir(const char *cfg_path, const char *dir) {
+    int fd = open(cfg_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    char buf[FP_PATH_MAX];
+    off_t off = (off_t)sizeof(FpCfgHeader) + (off_t)offsetof(FpConfig, unix_dir);
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, off);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return strcmp(buf, dir) == 0;
+}
+
+/* A live/daemon process references its unix_dir only through FP_CFG_FILE's
+ * payload, not through an environment marker (unlike .fp-rt-*).  Scan the
+ * visible processes' environs and consult each config payload. */
+static int unix_dir_referenced(const char *dir) {
+    DIR *p = opendir("/proc");
+    if (!p) return 1; /* cannot verify: keep */
+    struct dirent *de;
+    int used = 0;
+    while (!used && (de = readdir(p)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char ep[64];
+        snprintf(ep, sizeof(ep), "/proc/%s/environ", de->d_name);
+        int fd = open(ep, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char entry[FP_PATH_MAX];
+        char buf[4096];
+        size_t elen = 0;
+        int overflow = 0;
+        for (;;) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) break;
+            for (ssize_t i = 0; i < n && !used; i++) {
+                char c = buf[i];
+                if (c == '\0') {
+                    entry[elen] = '\0';
+                    if (!overflow && elen > 12 &&
+                        memcmp(entry, "FP_CFG_FILE=", 12) == 0 &&
+                        cfg_file_has_unix_dir(entry + 12, dir))
+                        used = 1;
+                    elen = 0;
+                    overflow = 0;
+                } else if (elen + 1 < sizeof(entry)) {
+                    entry[elen++] = c;
+                } else {
+                    overflow = 1;
+                }
+            }
+            if (used) break;
+        }
+        if (!used && !overflow && elen > 12) {
+            entry[elen] = '\0';
+            if (memcmp(entry, "FP_CFG_FILE=", 12) == 0 &&
+                cfg_file_has_unix_dir(entry + 12, dir))
+                used = 1;
+        }
+        close(fd);
+    }
+    closedir(p);
+    return used;
+}
+
 static void prune_stale_runtime_dirs(const char *base) {
     DIR *d = opendir(base);
     if (!d) return;
     struct dirent *de;
     time_t now = time(NULL);
     while ((de = readdir(d)) != NULL) {
-        if (strncmp(de->d_name, ".fp-rt-", 7) != 0) continue;
+        int is_rt = strncmp(de->d_name, ".fp-rt-", 7) == 0;
+        int is_ux = strncmp(de->d_name, ".fp-ux-", 7) == 0;
+        if (!is_rt && !is_ux) continue;
         char p[PATH_MAX];
         if (snprintf(p, sizeof(p), "%s/%s", base, de->d_name) >= (int)sizeof(p)) continue;
         struct stat st;
         if (lstat(p, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) continue;
         if (now - st.st_mtime < 5) continue;
-        if (runtime_dir_referenced(p)) continue;
+        if (is_rt ? runtime_dir_referenced(p) : unix_dir_referenced(p)) continue;
         (void)remove_tree(p);
     }
     closedir(d);
 }
 
-static int setup_private_runtime_dir(FpConfig *cfg) {
+static int __attribute__((noinline)) setup_private_runtime_dir(FpConfig *cfg) {
     if (cfg->rt_dir[0]) return 0;
     if (!cfg->tmp_dir[0]) return -1;
     char base[PATH_MAX];
@@ -1473,7 +1569,8 @@ static int setup_private_runtime_dir(FpConfig *cfg) {
     }
 }
 
-static void setup_unix_alias_dir(FpConfig *cfg, const char *orig_rootfs) {
+static void __attribute__((noinline))
+setup_unix_alias_dir(FpConfig *cfg, const char *orig_rootfs) {
     cfg->unix_dir[0] = '\0';
     if (!cfg->tmp_dir[0]) return;
     char base[PATH_MAX];
@@ -1922,6 +2019,7 @@ static void usage(FILE *out) {
         "      --no-svc-patch         Disable binary svc #0 patching (SIGSYS-only)\n"
         "      --no-preload           Disable Tier A glibc LD_PRELOAD fastpath\n"
         "      --no-android-compat    Disable virtual /linkerconfig, /dev, /proc, resolv.conf stubs\n"
+        "      --wx-so-fallback       Allow anonymous copy fallback for denied shared-library W+X mmap\n"
         "      --isolate-abstract-sockets\n"
         "                             Tag abstract AF_UNIX names per rootfs/config view\n"
         "      --share-abstract-sockets\n"
@@ -1942,6 +2040,250 @@ static void usage(FILE *out) {
         "  -v, --verbose              Verbose logging\n"
         "  -h, --help                 Show this help\n"
         "      --version              Print version and exit\n");
+}
+
+static int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
+    void *gp = map_gate_page(cfg);
+    int gate_ok = (gp != NULL);
+    if (gp) munmap(gp, (size_t)cfg->page_size);
+
+    /* Runtime features are only meaningful under the installed filter, so
+     * run the loader itself; it exits right after measuring.  A mismatch
+     * exits 126 with a diagnostic on stderr. */
+    char feats[512], stats[96];
+    int feat_ok = probe_measure_features(cfg, feats, sizeof(feats),
+                                         stats, sizeof(stats)) == 0;
+    int seccomp_ok = feat_ok;
+    unsigned svc_nrs = 0, cache_gen = 0;
+    if (feat_ok) sscanf(stats, "svc_nrs=%u cache_gen=%u", &svc_nrs, &cache_gen);
+
+    int ok = gate_ok && seccomp_ok && cfg->loader_path[0] != '\0';
+    unsigned chits = 0, cmisses = 0, cevict = 0, cfiles = 0;
+    DIR *cd = opendir(cfg->tmp_dir);
+    if (cd) {
+        struct dirent *de;
+        while ((de = readdir(cd)) != NULL) {
+            if (strcmp(de->d_name, ".fp-svc-stats") == 0) {
+                /* Fixed bucket stats directory (legacy per-pid names are
+                 * numeric too; temp+rename files are skipped in the loop). */
+                char subp[PATH_MAX + 32];
+                snprintf(subp, sizeof(subp), "%s/%s", cfg->tmp_dir, de->d_name);
+                DIR *sd = opendir(subp);
+                if (sd) {
+                    struct dirent *se;
+                    while ((se = readdir(sd)) != NULL) {
+                        int numeric = 1;
+                        for (const char *q = se->d_name; *q; q++)
+                            if (*q < '0' || *q > '9') { numeric = 0; break; }
+                        if (!numeric) continue;
+                        char stpath[PATH_MAX + 64];
+                        snprintf(stpath, sizeof(stpath), "%s/%s", subp, se->d_name);
+                        probe_agg_stats_file(stpath, &chits, &cmisses, &cevict);
+                    }
+                    closedir(sd);
+                }
+            } else if (strncmp(de->d_name, ".fp-svc-stats-", 14) == 0) {
+                /* Legacy flat stats files from older versions. */
+                char stpath[PATH_MAX + 32];
+                snprintf(stpath, sizeof(stpath), "%s/%s", cfg->tmp_dir, de->d_name);
+                probe_agg_stats_file(stpath, &chits, &cmisses, &cevict);
+            } else if (strncmp(de->d_name, ".fp-svc-", 8) == 0) {
+                cfiles++;
+            }
+        }
+        closedir(cd);
+    }
+    char esc_loader[PATH_MAX * 2 + 1], esc_preload[PATH_MAX * 2 + 1];
+    char esc_feats[1024];
+    json_escape(esc_loader, sizeof(esc_loader), cfg->loader_path);
+    json_escape(esc_preload, sizeof(esc_preload), cfg->preload_path);
+    json_escape(esc_feats, sizeof(esc_feats), feats);
+    printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
+           "\"pid\":%ld,\"ppid\":%ld,"
+           "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
+           "\"seccomp_ok\":%s,\"link2symlink\":%d,"
+           "\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
+           "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},"
+           "\"cache\":{\"hits\":%u,\"misses\":%u,\"evictions\":%u,"
+           "\"files\":%u,\"limit\":%u},\"features\":\"%s\"}\n",
+           ok ? "true" : "false",
+           (unsigned)FP_LAUNCH_ABI,
+           (unsigned long long)cfg->page_size,
+           (long)getpid(), (long)getppid(),
+           esc_loader,
+           esc_preload,
+           gate_ok ? "true" : "false",
+           seccomp_ok ? "true" : "false",
+           cfg->link2symlink ? 1 : 0,
+           cfg->preload_path[0] != '\0' ? 1 : 0,
+           cfg->svc_patch ? 1 : 0,
+           svc_nrs, cache_gen,
+           chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
+           esc_feats);
+    return ok ? 0 : 1;
+}
+
+static void __attribute__((noinline))
+run_child_exec(FpConfig *cfg, int cfd, int argc, char **argv, int cmd_idx,
+               const char *init_cwd, int clean_env, int diag_json,
+               const sigset_t *old_mask, int wx_so_fallback) {
+    struct sigaction sa_dfl;
+    memset(&sa_dfl, 0, sizeof(sa_dfl));
+    sa_dfl.sa_handler = SIG_DFL;
+    sigemptyset(&sa_dfl.sa_mask);
+    sigaction(SIGTERM, &sa_dfl, NULL);
+    sigaction(SIGINT, &sa_dfl, NULL);
+    sigaction(SIGHUP, &sa_dfl, NULL);
+    sigaction(SIGWINCH, &sa_dfl, NULL);
+    sigaction(SIGTTOU, &sa_dfl, NULL);
+    sigaction(SIGTTIN, &sa_dfl, NULL);
+    /* The launcher may be started by a runner/pipeline that inherited
+     * SIG_IGN for SIGPIPE; guests expect the normal default disposition. */
+    sigaction(SIGPIPE, &sa_dfl, NULL);
+    (void)sigprocmask(SIG_SETMASK, old_mask, NULL);
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    /* __FP_PROBE is launcher-internal: a value inherited from the caller
+     * must never turn a real launch into the loader's measurement mode. */
+    {
+        static const char *const internal_env[] = {
+            FP_PROBE_ENV, "__FP_MASK", "__FP_EXE", "__FP_EXE_FD",
+            "__FP_ROOT", "__FP_IDS", "__FP_ABI", "__FP_SECCOMP",
+            "__FP_FEATS", "__FP_WXSO",
+            "__FP_CWD", "FP_CFG_FD", "FP_CFG_FILE", FP_ABI_ENV,
+        };
+        for (size_t i = 0; i < sizeof(internal_env) / sizeof(internal_env[0]); i++)
+            unsetenv(internal_env[i]);
+    }
+    char fd_env[32], file_env[PATH_MAX + 16], cwd_env[PATH_MAX + 16];
+    char abi_env[16];
+    snprintf(fd_env, sizeof(fd_env), "%d", cfd);
+    snprintf(file_env, sizeof(file_env), "%s", cfg->cfg_file);
+    snprintf(cwd_env, sizeof(cwd_env), "%s", init_cwd);
+    snprintf(abi_env, sizeof(abi_env), "%u", (unsigned)FP_LAUNCH_ABI);
+    setenv("FP_CFG_FD", fd_env, 1);
+    setenv("FP_CFG_FILE", file_env, 1);
+    setenv(FP_ABI_ENV, abi_env, 1);
+    setenv("__FP_CWD", cwd_env, 1);
+    if (diag_json) setenv("FASTPROOT_DIAG", "json", 1);
+    if (wx_so_fallback) setenv("__FP_WXSO", "1", 1);
+    extern char **environ;
+    char *clean_envp[20];
+    char envbuf[3 * PATH_MAX + 512];
+    char **exec_envp = environ;
+    if (clean_env) {
+        size_t eoff = 0;
+        int ec = 0;
+        /* Allowlist only: host LD_*, PREFIX, TMPDIR etc. never leak in. */
+#define FP_EADD(key, val) do { \
+        int r_ = snprintf(envbuf + eoff, sizeof(envbuf) - eoff, \
+                          "%s=%s", (key), (val)); \
+        if (r_ > 0 && ec < (int)(sizeof(clean_envp) / sizeof(clean_envp[0])) - 1 && \
+            eoff + (size_t)r_ < sizeof(envbuf)) { \
+            clean_envp[ec++] = envbuf + eoff; \
+            eoff += (size_t)r_ + 1; \
+        } \
+    } while (0)
+        FP_EADD("FP_CFG_FD", fd_env);
+        FP_EADD("FP_CFG_FILE", cfg->cfg_file);
+        FP_EADD(FP_ABI_ENV, abi_env);
+        FP_EADD("__FP_CWD", init_cwd);
+        if (diag_json) FP_EADD("FASTPROOT_DIAG", "json");
+        if (wx_so_fallback) FP_EADD("__FP_WXSO", "1");
+        const char *df = getenv("FASTPROOT_DIAG_FILE");
+        if (df && df[0]) FP_EADD("FASTPROOT_DIAG_FILE", df);
+        const char *dbg = getenv("FASTPROOT_DEBUG");
+        if (dbg && dbg[0]) FP_EADD("FASTPROOT_DEBUG", dbg);
+        FP_EADD("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        FP_EADD("HOME", (cfg->fake_id0 && cfg->target_uid == 0) ? "/root" : "/");
+        const char *term = getenv("TERM");
+        FP_EADD("TERM", (term && term[0]) ? term : "xterm-256color");
+        static const char *const keep[] = {"COLORTERM", "LANG", "LC_ALL", "TZ"};
+        for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++) {
+            const char *v = getenv(keep[k]);
+            if (v && v[0]) FP_EADD(keep[k], v);
+        }
+#undef FP_EADD
+        clean_envp[ec] = NULL;
+        exec_envp = clean_envp;
+    }
+    /* Set host cwd to best matching host dir of init_cwd */
+    char host_cwd[PATH_MAX];
+    if (strcmp(cfg->rootfs, "/") == 0)
+        snprintf(host_cwd, sizeof(host_cwd), "%s", init_cwd);
+    else if (strcmp(init_cwd, "/") == 0)
+        snprintf(host_cwd, sizeof(host_cwd), "%s", cfg->rootfs);
+    else
+        snprintf(host_cwd, sizeof(host_cwd), "%s%s", cfg->rootfs, init_cwd);
+    for (uint32_t i = 0; i < cfg->nbinds; i++) {
+        size_t gl = cfg->binds[i].glen;
+        if (strncmp(init_cwd, cfg->binds[i].guest, gl) == 0 &&
+            (init_cwd[gl] == '\0' || init_cwd[gl] == '/')) {
+            const char *rest = init_cwd + gl;
+            snprintf(host_cwd, sizeof(host_cwd), "%s%s", cfg->binds[i].host, rest);
+            break;
+        }
+    }
+    if (chdir(host_cwd) != 0 && cfg->overlay_lower[0]) {
+        /* With --overlay=DIR the -w /cwd directory may exist only in
+         * the lower tree (not yet copied up into upper).  Fall back to
+         * the lower-mapped path so the loader's host cwd matches the
+         * guest cwd instead of silently staying on the launch dir. */
+        char ovcwd[PATH_MAX];
+        int n = (strcmp(init_cwd, "/") == 0)
+                    ? snprintf(ovcwd, sizeof(ovcwd), "%s", cfg->overlay_lower)
+                    : snprintf(ovcwd, sizeof(ovcwd), "%s%s",
+                               cfg->overlay_lower, init_cwd);
+        if (n > 0 && (size_t)n < sizeof(ovcwd))
+            (void)chdir(ovcwd);
+    }
+
+    const char *default_cmd = "/bin/sh";
+    if (cmd_idx >= argc && strcmp(cfg->rootfs, "/") == 0) {
+        const char *prefix = getenv("PREFIX");
+        const char *cands[3];
+        int nc = 0;
+        static char psh[PATH_MAX];
+        cands[nc++] = "/bin/sh";
+        if (prefix && prefix[0]) {
+            int pn = snprintf(psh, sizeof(psh), "%s/bin/sh", prefix);
+            if (pn > 0 && (size_t)pn < sizeof(psh)) cands[nc++] = psh;
+        }
+        cands[nc++] = "/system/bin/sh";
+        for (int i = 0; i < nc; i++)
+            if (access(cands[i], X_OK) == 0) { default_cmd = cands[i]; break; }
+    }
+    int guest_argc = (cmd_idx < argc) ? (argc - cmd_idx) : 1;
+    char **guest_argv = calloc((size_t)guest_argc + 4, sizeof(char *));
+    if (!guest_argv) _exit(126);
+
+    const char *target = (cmd_idx < argc) ? argv[cmd_idx] : default_cmd;
+    guest_argv[0] = cfg->loader_path;
+    guest_argv[1] = (char *)target;
+    if (cmd_idx < argc) {
+        for (int j = 0; j < guest_argc; j++)
+            guest_argv[2 + j] = argv[cmd_idx + j];
+    } else {
+        guest_argv[2] = (char *)default_cmd;
+    }
+    guest_argv[2 + guest_argc] = NULL;
+    void *gp = map_gate_page(cfg);
+    if (!gp) {
+        perror("fastproot: map gate");
+        _exit(126);
+    }
+    fp_gate_t gate = (fp_gate_t)gp;
+
+    if (cfg->set_umask)
+        umask((mode_t)cfg->guest_umask);
+
+    if (install_seccomp(cfg) != 0) {
+        _exit(126);
+    }
+
+    long er = gate((long)cfg->loader_path, (long)guest_argv, (long)exec_envp,
+                   0, 0, 0, FP_NR_execve);
+    (void)er;
+    gate(127, 0, 0, 0, 0, 0, FP_NR_exit_group);
 }
 
 int main(int argc, char **argv) {
@@ -1972,9 +2314,9 @@ int main(int argc, char **argv) {
     }
     strcpy(cfg.rootfs, "/");
     cfg.rootfs_len = 1;
-    char init_cwd[PATH_MAX] = "/";
-    char cli_loader[PATH_MAX] = "";
-    char cli_preload[PATH_MAX] = "";
+    static char init_cwd[PATH_MAX] = "/";
+    static char cli_loader[PATH_MAX] = "";
+    static char cli_preload[PATH_MAX] = "";
     const char *distro = NULL;
     int clean_env = 0;
     int diag_json = 0;
@@ -1988,6 +2330,7 @@ int main(int argc, char **argv) {
     const char *upper_dir = NULL;
     const char *overlay_dir = NULL;
     int overlay_temp = 0; /* bare --overlay: temporary upper in rt_dir */
+    int wx_so_fallback = 0;
     int cmd_idx = argc;
 
     for (int i = 1; i < argc; i++) {
@@ -2049,6 +2392,8 @@ int main(int argc, char **argv) {
             cfg.use_preload = 0;
         } else if (strcmp(arg, "--no-android-compat") == 0) {
             cfg.android_compat = 0;
+        } else if (strcmp(arg, "--wx-so-fallback") == 0) {
+            wx_so_fallback = 1;
         } else if (strcmp(arg, "--isolate-abstract-sockets") == 0) {
             cfg.isolate_abstract = 1;
         } else if (strcmp(arg, "--share-abstract-sockets") == 0) {
@@ -2153,7 +2498,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
             const char *col = strchr(val, ':');
-            char hraw[PATH_MAX], graw[PATH_MAX];
+            static char hraw[PATH_MAX], graw[PATH_MAX];
             if (col) {
                 size_t hl = (size_t)(col - val);
                 if (hl == 0 || hl >= sizeof(hraw)) { usage(stderr); return 2; }
@@ -2221,7 +2566,7 @@ int main(int argc, char **argv) {
         if (!have_rootfs) {
             const char *prefix = getenv("PREFIX");
             if (!prefix || !prefix[0]) prefix = "/data/data/com.termux/files/usr";
-            char path[PATH_MAX];
+            static char path[PATH_MAX];
             int pn = snprintf(path, sizeof(path),
                      "%s/var/lib/proot-distro/installed-rootfs/%s", prefix, distro);
             if (pn < 0 || (size_t)pn >= sizeof(path)) {
@@ -2277,7 +2622,7 @@ int main(int argc, char **argv) {
     if (!cfg.use_preload)
         cfg.preload_path[0] = '\0';
 
-    char rootfs_tmp[PATH_MAX];
+    static char rootfs_tmp[PATH_MAX];
     const char *tmp = getenv("FP_TMP_DIR");
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("PROOT_TMP_DIR");
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("TMPDIR");
@@ -2298,82 +2643,7 @@ int main(int argc, char **argv) {
     normalize_path(tmp, cfg.tmp_dir, sizeof(cfg.tmp_dir));
 
     if (do_doctor) return doctor_report(&cfg);
-    if (do_probe) {
-        void *gp = map_gate_page(&cfg);
-        int gate_ok = (gp != NULL);
-        if (gp) munmap(gp, (size_t)cfg.page_size);
-
-        /* Runtime features are only meaningful under the installed filter, so
-         * run the loader itself; it exits right after measuring.  A mismatch
-         * exits 126 with a diagnostic on stderr. */
-        char feats[512], stats[96];
-        int feat_ok = probe_measure_features(&cfg, feats, sizeof(feats),
-                                             stats, sizeof(stats)) == 0;
-        int seccomp_ok = feat_ok;
-        unsigned svc_nrs = 0, cache_gen = 0;
-        if (feat_ok) sscanf(stats, "svc_nrs=%u cache_gen=%u", &svc_nrs, &cache_gen);
-
-        int ok = gate_ok && seccomp_ok && cfg.loader_path[0] != '\0';
-        unsigned chits = 0, cmisses = 0, cevict = 0, cfiles = 0;
-        DIR *cd = opendir(cfg.tmp_dir);
-        if (cd) {
-            struct dirent *de;
-            while ((de = readdir(cd)) != NULL) {
-                if (strcmp(de->d_name, ".fp-svc-stats") == 0) {
-                    /* Per-pid stats directory (current layout). */
-                    char subp[PATH_MAX + 32];
-                    snprintf(subp, sizeof(subp), "%s/%s", cfg.tmp_dir, de->d_name);
-                    DIR *sd = opendir(subp);
-                    if (sd) {
-                        struct dirent *se;
-                        while ((se = readdir(sd)) != NULL) {
-                            if (se->d_name[0] < '0' || se->d_name[0] > '9') continue;
-                            char stpath[PATH_MAX + 64];
-                            snprintf(stpath, sizeof(stpath), "%s/%s", subp, se->d_name);
-                            probe_agg_stats_file(stpath, &chits, &cmisses, &cevict);
-                        }
-                        closedir(sd);
-                    }
-                } else if (strncmp(de->d_name, ".fp-svc-stats-", 14) == 0) {
-                    /* Legacy flat stats files from older versions. */
-                    char stpath[PATH_MAX + 32];
-                    snprintf(stpath, sizeof(stpath), "%s/%s", cfg.tmp_dir, de->d_name);
-                    probe_agg_stats_file(stpath, &chits, &cmisses, &cevict);
-                } else if (strncmp(de->d_name, ".fp-svc-", 8) == 0) {
-                    cfiles++;
-                }
-            }
-            closedir(cd);
-        }
-        char esc_loader[PATH_MAX * 2 + 1], esc_preload[PATH_MAX * 2 + 1];
-        char esc_feats[1024];
-        json_escape(esc_loader, sizeof(esc_loader), cfg.loader_path);
-        json_escape(esc_preload, sizeof(esc_preload), cfg.preload_path);
-        json_escape(esc_feats, sizeof(esc_feats), feats);
-        printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
-               "\"pid\":%ld,\"ppid\":%ld,"
-               "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
-               "\"seccomp_ok\":%s,\"link2symlink\":%d,"
-               "\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
-               "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},"
-               "\"cache\":{\"hits\":%u,\"misses\":%u,\"evictions\":%u,"
-               "\"files\":%u,\"limit\":%u},\"features\":\"%s\"}\n",
-               ok ? "true" : "false",
-               (unsigned)FP_LAUNCH_ABI,
-               (unsigned long long)cfg.page_size,
-               (long)getpid(), (long)getppid(),
-               esc_loader,
-               esc_preload,
-               gate_ok ? "true" : "false",
-               seccomp_ok ? "true" : "false",
-               cfg.link2symlink ? 1 : 0,
-               cfg.preload_path[0] != '\0' ? 1 : 0,
-               cfg.svc_patch ? 1 : 0,
-               svc_nrs, cache_gen,
-               chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
-               esc_feats);
-        return ok ? 0 : 1;
-    }
+    if (do_probe) return run_probe_mode(&cfg);
 
     struct sigaction sa_fwd, sa_ign;
     memset(&sa_fwd, 0, sizeof(sa_fwd));
@@ -2393,8 +2663,8 @@ int main(int argc, char **argv) {
      * the trap path engine single-rootfs while still giving copy-on-run
      * isolation and cheap reflink/copy_file_range initialization where the
      * host filesystem supports it. */
-    char orig_rootfs[PATH_MAX] = "";
-    char snapshot_root[PATH_MAX] = "";
+    static char orig_rootfs[PATH_MAX] = "";
+    static char snapshot_root[PATH_MAX] = "";
     int snapshot_ephemeral = 0;
     int snapshot_active = 0;
     if (ephemeral && upper_dir) {
@@ -2425,7 +2695,7 @@ int main(int argc, char **argv) {
         }
         snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
         {
-            char resolved_root[PATH_MAX];
+            static char resolved_root[PATH_MAX];
             if (!realpath(orig_rootfs, resolved_root)) {
                 fprintf(stderr, "fastproot: cannot resolve rootfs %s: %s\n",
                         orig_rootfs, strerror(errno));
@@ -2445,7 +2715,7 @@ int main(int argc, char **argv) {
                         cfg.rt_dir, strerror(errno));
                 return 2;
             }
-            char resolved[PATH_MAX];
+            static char resolved[PATH_MAX];
             if (realpath(snapshot_root, resolved))
                 snprintf(snapshot_root, sizeof(snapshot_root), "%s", resolved);
             snapshot_ephemeral = 1;
@@ -2531,7 +2801,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         snprintf(orig_rootfs, sizeof(orig_rootfs), "%s", cfg.rootfs);
-        char overlay_root[PATH_MAX];
+        static char overlay_root[PATH_MAX];
         int overlay_created = 0;
         if (overlay_temp) {
             /* Ephemeral overlay: fresh temp upper in the private runtime
@@ -2543,7 +2813,7 @@ int main(int argc, char **argv) {
                         cfg.rt_dir, strerror(errno));
                 return 2;
             }
-            char resolved[PATH_MAX];
+            static char resolved[PATH_MAX];
             if (realpath(overlay_root, resolved))
                 snprintf(overlay_root, sizeof(overlay_root), "%s", resolved);
             snprintf(snapshot_root, sizeof(snapshot_root), "%s", overlay_root);
@@ -2621,19 +2891,19 @@ int main(int argc, char **argv) {
             int copied = 0;
             const char *fp_dns = getenv("FP_DNS");
             if (fp_dns && fp_dns[0]) {
-                char dcopy[512];
+                static char dcopy[512];
                 snprintf(dcopy, sizeof(dcopy), "%s", fp_dns);
                 char *savep = NULL;
                 for (char *tok = strtok_r(dcopy, " ,;\t\n", &savep); tok;
                      tok = strtok_r(NULL, " ,;\t\n", &savep)) {
-                    char line[128];
+                    static char line[128];
                     int ln = snprintf(line, sizeof(line), "nameserver %s\n", tok);
                     if (ln > 0) { (void)write(rfd, line, (size_t)ln); copied = 1; }
                 }
             }
             if (!copied) {
                 const char *rc_env = getenv("FP_RESOLV_CONF");
-                char pbuf[PATH_MAX];
+                static char pbuf[PATH_MAX];
                 const char *src_path = (rc_env && rc_env[0]) ? rc_env : NULL;
                 if (!src_path) {
                     const char *prefix = getenv("PREFIX");
@@ -2646,7 +2916,7 @@ int main(int argc, char **argv) {
                 }
                 int hfd = open(src_path, O_RDONLY);
                 if (hfd >= 0) {
-                    char rbuf[1024];
+                    static char rbuf[1024];
                     ssize_t rn = read(hfd, rbuf, sizeof(rbuf));
                     if (rn > 0) { (void)write(rfd, rbuf, (size_t)rn); copied = 1; }
                     close(hfd);
@@ -2679,13 +2949,13 @@ int main(int argc, char **argv) {
                 int probed = 0;
                 for (int bi = 0; bi < 2 && !probed; bi++) {
                     if (!bases[bi] || !bases[bi][0]) continue;
-                    char gr[PATH_MAX];
+                    static char gr[PATH_MAX];
                     if (snprintf(gr, sizeof(gr), "%s/etc/resolv.conf", bases[bi]) >= (int)sizeof(gr))
                         continue;
                     int gfd = open(gr, O_RDONLY);
                     if (gfd < 0) continue;
                     probed = 1;
-                    char gbuf[2048];
+                    static char gbuf[2048];
                     ssize_t gn = read(gfd, gbuf, sizeof(gbuf) - 1);
                     close(gfd);
                     if (gn <= 0) {
@@ -2757,161 +3027,8 @@ int main(int argc, char **argv) {
         die("fork");
     }
     if (pid == 0) {
-        struct sigaction sa_dfl;
-        memset(&sa_dfl, 0, sizeof(sa_dfl));
-        sa_dfl.sa_handler = SIG_DFL;
-        sigemptyset(&sa_dfl.sa_mask);
-        sigaction(SIGTERM, &sa_dfl, NULL);
-        sigaction(SIGINT, &sa_dfl, NULL);
-        sigaction(SIGHUP, &sa_dfl, NULL);
-        sigaction(SIGWINCH, &sa_dfl, NULL);
-        sigaction(SIGTTOU, &sa_dfl, NULL);
-        sigaction(SIGTTIN, &sa_dfl, NULL);
-        /* The launcher may be started by a runner/pipeline that inherited
-         * SIG_IGN for SIGPIPE; guests expect the normal default disposition. */
-        sigaction(SIGPIPE, &sa_dfl, NULL);
-        (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-        /* __FP_PROBE is launcher-internal: a value inherited from the caller
-         * must never turn a real launch into the loader's measurement mode. */
-        {
-            static const char *const internal_env[] = {
-                FP_PROBE_ENV, "__FP_MASK", "__FP_EXE", "__FP_EXE_FD",
-                "__FP_ROOT", "__FP_IDS", "__FP_ABI", "__FP_SECCOMP",
-                "__FP_FEATS",
-                "__FP_CWD", "FP_CFG_FD", "FP_CFG_FILE", FP_ABI_ENV,
-            };
-            for (size_t i = 0; i < sizeof(internal_env) / sizeof(internal_env[0]); i++)
-                unsetenv(internal_env[i]);
-        }
-        char fd_env[32], file_env[PATH_MAX + 16], cwd_env[PATH_MAX + 16];
-        char abi_env[16];
-        snprintf(fd_env, sizeof(fd_env), "%d", cfd);
-        snprintf(file_env, sizeof(file_env), "%s", cfg.cfg_file);
-        snprintf(cwd_env, sizeof(cwd_env), "%s", init_cwd);
-        snprintf(abi_env, sizeof(abi_env), "%u", (unsigned)FP_LAUNCH_ABI);
-        setenv("FP_CFG_FD", fd_env, 1);
-        setenv("FP_CFG_FILE", file_env, 1);
-        setenv(FP_ABI_ENV, abi_env, 1);
-        setenv("__FP_CWD", cwd_env, 1);
-        if (diag_json) setenv("FASTPROOT_DIAG", "json", 1);
-        extern char **environ;
-        char *clean_envp[20];
-        char envbuf[3 * PATH_MAX + 512];
-        char **exec_envp = environ;
-        if (clean_env) {
-            size_t eoff = 0;
-            int ec = 0;
-            /* Allowlist only: host LD_*, PREFIX, TMPDIR etc. never leak in. */
-#define FP_EADD(key, val) do { \
-            int r_ = snprintf(envbuf + eoff, sizeof(envbuf) - eoff, \
-                              "%s=%s", (key), (val)); \
-            if (r_ > 0 && ec < (int)(sizeof(clean_envp) / sizeof(clean_envp[0])) - 1 && \
-                eoff + (size_t)r_ < sizeof(envbuf)) { \
-                clean_envp[ec++] = envbuf + eoff; \
-                eoff += (size_t)r_ + 1; \
-            } \
-        } while (0)
-            FP_EADD("FP_CFG_FD", fd_env);
-            FP_EADD("FP_CFG_FILE", cfg.cfg_file);
-            FP_EADD(FP_ABI_ENV, abi_env);
-            FP_EADD("__FP_CWD", init_cwd);
-            if (diag_json) FP_EADD("FASTPROOT_DIAG", "json");
-            const char *df = getenv("FASTPROOT_DIAG_FILE");
-            if (df && df[0]) FP_EADD("FASTPROOT_DIAG_FILE", df);
-            const char *dbg = getenv("FASTPROOT_DEBUG");
-            if (dbg && dbg[0]) FP_EADD("FASTPROOT_DEBUG", dbg);
-            FP_EADD("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-            FP_EADD("HOME", (cfg.fake_id0 && cfg.target_uid == 0) ? "/root" : "/");
-            const char *term = getenv("TERM");
-            FP_EADD("TERM", (term && term[0]) ? term : "xterm-256color");
-            static const char *const keep[] = {"COLORTERM", "LANG", "LC_ALL", "TZ"};
-            for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++) {
-                const char *v = getenv(keep[k]);
-                if (v && v[0]) FP_EADD(keep[k], v);
-            }
-#undef FP_EADD
-            clean_envp[ec] = NULL;
-            exec_envp = clean_envp;
-        }
-        /* Set host cwd to best matching host dir of init_cwd */
-        char host_cwd[PATH_MAX];
-        if (strcmp(cfg.rootfs, "/") == 0)
-            snprintf(host_cwd, sizeof(host_cwd), "%s", init_cwd);
-        else if (strcmp(init_cwd, "/") == 0)
-            snprintf(host_cwd, sizeof(host_cwd), "%s", cfg.rootfs);
-        else
-            snprintf(host_cwd, sizeof(host_cwd), "%s%s", cfg.rootfs, init_cwd);
-        for (uint32_t i = 0; i < cfg.nbinds; i++) {
-            size_t gl = cfg.binds[i].glen;
-            if (strncmp(init_cwd, cfg.binds[i].guest, gl) == 0 &&
-                (init_cwd[gl] == '\0' || init_cwd[gl] == '/')) {
-                const char *rest = init_cwd + gl;
-                snprintf(host_cwd, sizeof(host_cwd), "%s%s", cfg.binds[i].host, rest);
-                break;
-            }
-        }
-        if (chdir(host_cwd) != 0 && cfg.overlay_lower[0]) {
-            /* With --overlay=DIR the -w /cwd directory may exist only in
-             * the lower tree (not yet copied up into upper).  Fall back to
-             * the lower-mapped path so the loader's host cwd matches the
-             * guest cwd instead of silently staying on the launch dir. */
-            char ovcwd[PATH_MAX];
-            int n = (strcmp(init_cwd, "/") == 0)
-                        ? snprintf(ovcwd, sizeof(ovcwd), "%s", cfg.overlay_lower)
-                        : snprintf(ovcwd, sizeof(ovcwd), "%s%s",
-                                   cfg.overlay_lower, init_cwd);
-            if (n > 0 && (size_t)n < sizeof(ovcwd))
-                (void)chdir(ovcwd);
-        }
-
-        const char *default_cmd = "/bin/sh";
-        if (cmd_idx >= argc && strcmp(cfg.rootfs, "/") == 0) {
-            const char *prefix = getenv("PREFIX");
-            const char *cands[3];
-            int nc = 0;
-            static char psh[PATH_MAX];
-            cands[nc++] = "/bin/sh";
-            if (prefix && prefix[0]) {
-                int pn = snprintf(psh, sizeof(psh), "%s/bin/sh", prefix);
-                if (pn > 0 && (size_t)pn < sizeof(psh)) cands[nc++] = psh;
-            }
-            cands[nc++] = "/system/bin/sh";
-            for (int i = 0; i < nc; i++)
-                if (access(cands[i], X_OK) == 0) { default_cmd = cands[i]; break; }
-        }
-        int guest_argc = (cmd_idx < argc) ? (argc - cmd_idx) : 1;
-        char **guest_argv = calloc((size_t)guest_argc + 4, sizeof(char *));
-        if (!guest_argv) _exit(126);
-
-        const char *target = (cmd_idx < argc) ? argv[cmd_idx] : default_cmd;
-        guest_argv[0] = cfg.loader_path;
-        guest_argv[1] = (char *)target;
-        if (cmd_idx < argc) {
-            for (int j = 0; j < guest_argc; j++)
-                guest_argv[2 + j] = argv[cmd_idx + j];
-        } else {
-            guest_argv[2] = (char *)default_cmd;
-        }
-        guest_argv[2 + guest_argc] = NULL;
-        void *gp = map_gate_page(&cfg);
-        if (!gp) {
-            perror("fastproot: map gate");
-            _exit(126);
-        }
-        fp_gate_t gate = (fp_gate_t)gp;
-
-        if (cfg.set_umask)
-            umask((mode_t)cfg.guest_umask);
-
-        if (install_seccomp(&cfg) != 0) {
-            _exit(126);
-        }
-
-        long er = gate((long)cfg.loader_path, (long)guest_argv, (long)exec_envp,
-                       0, 0, 0, FP_NR_execve);
-        (void)er;
-        gate(127, 0, 0, 0, 0, 0, FP_NR_exit_group);
+        run_child_exec(&cfg, cfd, argc, argv, cmd_idx, init_cwd, clean_env,
+                       diag_json, &old_mask, wx_so_fallback);
     }
 
     g_child_pid = pid;
@@ -2922,17 +3039,6 @@ int main(int argc, char **argv) {
         if (errno != EINTR) break;
     }
     g_child_pid = -1;
-    /* The guest (same pid through the loader exec chain) published a
-     * per-pid svc stats file in tmp_dir; remove it now that the process is
-     * reaped so short-lived launches cannot accumulate thousands of files.
-     * --probe aggregates stats of still-running guests and its own
-     * measurement child, whose files this path does not touch. */
-    if (cfg.tmp_dir[0]) {
-        char stats_path[PATH_MAX + 48];
-        snprintf(stats_path, sizeof(stats_path), "%s/.fp-svc-stats/%ld",
-                 cfg.tmp_dir, (long)pid);
-        unlink(stats_path);
-    }
     if (kill_on_exit) kill_adopted_descendants();
     if (!kill_on_exit && adopted_descendants_alive()) {
         /* A background guest descendant still owns runtime state (cwd/fds,

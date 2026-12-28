@@ -8,10 +8,12 @@
 #include "fp_trap_internal.h"
 
 static const char unix_hex[] = "0123456789abcdef";
+static const char unix_b64u[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-static int unix_alias_prefix(char *out, size_t out_sz) {
+static int unix_alias_dir_prefix(char *out, size_t out_sz) {
     if (!g_cfg->unix_dir[0]) return -FP_ENOENT;
-    int n = fp_snprintf(out, out_sz, "%s/.fp-ux-", g_cfg->unix_dir);
+    int n = fp_snprintf(out, out_sz, "%s/", g_cfg->unix_dir);
     if (n < 0 || (size_t)n >= out_sz) return -FP_ENAMETOOLONG;
     return n;
 }
@@ -25,15 +27,38 @@ static uint64_t unix_parent_hash(const char *parent) {
     return h;
 }
 
-/* Ensure unix_dir/.fp-ux-<hash> is a symlink to parent; put its path in s->scratch. */
-static int unix_parent_alias(const char *parent, FpScratch *s) {
-    int pn = unix_alias_prefix(s->scratch, FP_PATH_MAX);
-    if (pn < 0) return pn;
-    if ((size_t)pn + 16 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
-    uint64_t h = unix_parent_hash(parent);
+/* Short alias component inside unix_dir: "u" + 11 base64url chars (64-bit
+ * hash, 2 zero pad bits).  12 bytes versus the legacy ".fp-ux-"+16-hex
+ * (23 bytes), saving 11 bytes of sun_path for the socket basename. */
+static void unix_hash_name_new(uint64_t h, char out[13]) {
+    out[0] = 'u';
+    for (int i = 0; i < 11; i++) {
+        int shift = 64 - 6 * (i + 1);
+        unsigned v = shift >= 0 ? (unsigned)((h >> shift) & 63U)
+                                : (unsigned)((h << (-shift)) & 63U);
+        out[1 + i] = unix_b64u[v];
+    }
+    out[12] = '\0';
+}
+
+/* Legacy alias component kept for parse compatibility with directories
+ * created by older processes. */
+static void unix_hash_name_old(uint64_t h, char out[24]) {
+    fp_memcpy(out, ".fp-ux-", 7);
     for (int i = 0; i < 16; i++)
-        s->scratch[pn + i] = unix_hex[(h >> (60 - 4 * i)) & 15ULL];
-    s->scratch[pn + 16] = '\0';
+        out[7 + i] = unix_hex[(h >> (60 - 4 * i)) & 15ULL];
+    out[23] = '\0';
+}
+
+/* Ensure unix_dir/u<hash> is a symlink to parent; put its path in s->scratch. */
+static int unix_parent_alias(const char *parent, FpScratch *s) {
+    int pn = unix_alias_dir_prefix(s->scratch, FP_PATH_MAX);
+    if (pn < 0) return pn;
+    if ((size_t)pn + 13 > FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    uint64_t h = unix_parent_hash(parent);
+    char name[13];
+    unix_hash_name_new(h, name);
+    fp_memcpy(s->scratch + pn, name, 13);
     struct fp_stat st;
     long lr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
                      (long)&st, FP_AT_SYMLINK_NOFOLLOW);
@@ -64,17 +89,18 @@ static int unix_parent_alias(const char *parent, FpScratch *s) {
 
 /* Map a bound alias path back to the long host path; returns 0 on success. */
 static int unix_alias_to_host(const char *path, FpScratch *s) {
-    int pn = unix_alias_prefix(s->scratch, FP_PATH_MAX);
+    int pn = unix_alias_dir_prefix(s->scratch, FP_PATH_MAX);
     if (pn < 0) return -1;
     if (fp_strncmp(path, s->scratch, (size_t)pn) != 0) return -1;
     const char *q = path + pn;
     const char *slash = q;
     while (*slash && *slash != '/') slash++;
-    if (*slash != '/' || (size_t)(slash - q) != 16) return -1;
-    for (int i = 0; i < 16; i++) {
-        char c = q[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -1;
-    }
+    if (*slash != '/') return -1;
+    size_t nlen = (size_t)(slash - q);
+    int legacy = 0;
+    if (nlen == 12 && q[0] == 'u') legacy = 0;
+    else if (nlen == 23 && fp_memcmp(q, ".fp-ux-", 7) == 0) legacy = 1;
+    else return -1;
     size_t alen = (size_t)(slash - path);
     if (alen >= FP_PATH_MAX) return -1;
     fp_memcpy(s->scratch, path, alen);
@@ -88,8 +114,14 @@ static int unix_alias_to_host(const char *path, FpScratch *s) {
      * symlink must fail closed rather than redirect bind/connect. */
     if (s->host2[0] != '/') return -1;
     uint64_t want = unix_parent_hash(s->host2);
-    for (int i = 0; i < 16; i++)
-        if (q[i] != unix_hex[(want >> (60 - 4 * i)) & 15ULL]) return -1;
+    char expect[24];
+    if (legacy) {
+        unix_hash_name_old(want, expect);
+        if (fp_memcmp(q, expect, 23) != 0) return -1;
+    } else {
+        unix_hash_name_new(want, expect);
+        if (fp_memcmp(q, expect, 12) != 0) return -1;
+    }
     size_t blen = (size_t)rl;
     size_t rest = fp_strlen(slash);
     if (blen + rest >= FP_PATH_MAX) return -1;
