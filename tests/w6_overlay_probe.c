@@ -74,7 +74,6 @@ struct OpenFd {
 };
 static struct OpenFd ofds[FDS_MAX];
 static int next_low_fd = 3;
-static int next_high_fd = FP_FD_CACHE_MIN;
 
 static int fs_find(const char *path)
 {
@@ -109,18 +108,14 @@ static struct OpenFd *ofd_find(int fd)
         if (ofds[i].used && ofds[i].fd == fd) return &ofds[i];
     return NULL;
 }
-static int ofd_alloc(int node, const char *link, int high)
+static int ofd_alloc(int node, const char *link)
 {
     for (int i = 0; i < FDS_MAX; i++) {
         if (ofds[i].used) continue;
         memset(&ofds[i], 0, sizeof(ofds[i]));
         ofds[i].used = 1;
         ofds[i].node = node;
-        if (high) {
-            ofds[i].fd = next_high_fd++;
-        } else {
-            ofds[i].fd = next_low_fd++;
-        }
+        ofds[i].fd = next_low_fd++;
         snprintf(ofds[i].link, sizeof(ofds[i].link), "%s", link);
         return ofds[i].fd;
     }
@@ -165,31 +160,34 @@ static long probe_gate(long a0, long a1, long a2, long a3, long a4,
                 (nodes[idx].mode & 0170000U) != 0040000U)
                 return -FP_ENOTDIR;
             if (flags & FP_O_TRUNC) nodes[idx].len = 0;
-            return ofd_alloc(idx, p, 0);
+            return ofd_alloc(idx, p);
         }
         if (!(flags & FP_O_CREAT)) return -FP_ENOENT;
         int nidx = fs_add(p, FP_S_IFREG | ((unsigned int)a3 & 07777));
         if (nidx < 0) return nidx;
-        return ofd_alloc(nidx, p, 0);
+        return ofd_alloc(nidx, p);
     }
     case FP_NR_fcntl: {
         if (a1 == FP_F_GETFL) return 0;
         if (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) {
             struct OpenFd *f = ofd_find((int)a0);
             if (!f) return -FP_EBADF;
-            int base = (int)a2;
-            for (int i = 0; i < FDS_MAX; i++) {
-                if (ofds[i].used) continue;
-                int fd = base + i;
-                if (fd < next_high_fd) fd = next_high_fd;
+            long base = a2;
+            unsigned long lim = test_cfg.rlim_nofile;
+            if (base < 0) return -FP_EINVAL;
+            if (lim && (unsigned long)base >= lim) return -FP_EINVAL;
+            for (long fd = base; !lim || (unsigned long)fd < lim; fd++) {
                 int taken = 0;
                 for (int j = 0; j < FDS_MAX; j++)
                     if (ofds[j].used && ofds[j].fd == fd) taken = 1;
                 if (taken) continue;
-                ofds[i] = *f;
-                ofds[i].fd = fd;
-                if (fd >= next_high_fd) next_high_fd = fd + 1;
-                return fd;
+                for (int i = 0; i < FDS_MAX; i++) {
+                    if (ofds[i].used) continue;
+                    ofds[i] = *f;
+                    ofds[i].fd = (int)fd;
+                    return (int)fd;
+                }
+                return -FP_EMFILE;
             }
             return -FP_EMFILE;
         }
@@ -485,6 +483,26 @@ int main(void)
         chk(fp_overlay_tmp_fd() == -1,
             "normal upper-path mapping clears fp_overlay_tmp_fd");
     (void)uc;
+
+    /* ---- RLIMIT_NOFILE <= FP_FD_CACHE_MIN fallback (rlim=1024) ---- */
+    fp_overlay_after_fork();
+    test_cfg.rlim_nofile = 1024;
+    int lowfd = ov_tmp_fd_get(&scratch_store);
+    chk(lowfd >= 0 && lowfd < 1024,
+        "ov_tmp_fd_get falls back below RLIMIT_NOFILE=1024");
+    chk(lowfd > 2 && ov_tmp_fd_get(&scratch_store) == lowfd,
+        "low tmp fd (< FP_FD_CACHE_MIN) still reused");
+    int lowl = fs_add("/l/lowrlim", FP_S_IFREG | 0644);
+    node_put("/l/lowrlim", "LOW", 3);
+    struct fp_stat lowst;
+    memset(&lowst, 0, sizeof(lowst));
+    lowst.st_dev = 7;
+    lowst.st_ino = nodes[lowl].ino;
+    lowst.st_mode = nodes[lowl].mode;
+    host_out[0] = '\0';
+    int lowm = ov_mode12_temp("/l/lowrlim", &lowst, 1, host_out, &scratch_store);
+    chk(lowm == 1 && fp_overlay_tmp_fd() == lowfd,
+        "mode-12 detached fd below RLIMIT floor stays exposed");
 
     printf("SUMMARY w6_overlay_probe: checks %d, failed %d\n", checks, fails);
     return fails ? 1 : 0;

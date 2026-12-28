@@ -31,7 +31,7 @@ struct fp_ov_thread_slot {
     volatile unsigned long fd_dev;
     volatile unsigned long fd_ino;
     volatile uint32_t tmp_id;
-    volatile int tmp_fd;  /* fd >= FP_FD_CACHE_MIN, stored as fd + 1 */
+    volatile int tmp_fd;  /* high fd when rlimit allows, stored as fd + 1 */
     volatile int tmp_detached; /* latest mode-12 map returned tmp_fd */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
@@ -1762,15 +1762,31 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
     return r;
 }
 
+/* Preferred duplication floor for the detached temp fd.  FP_FD_CACHE_MIN
+ * keeps it clear of guest-allocated descriptors, but a small RLIMIT_NOFILE
+ * (or a kernel rejecting that base with -EINVAL) needs a base below the
+ * limit.  rlim_nofile == 0 means the launcher did not record a limit. */
+static int ov_tmp_fd_min(void) {
+    uint32_t lim = g_cfg ? g_cfg->rlim_nofile : 0;
+    if (lim == 0 || lim > (uint32_t)FP_FD_CACHE_MIN)
+        return FP_FD_CACHE_MIN;
+    if (lim > (uint32_t)(FP_FD_CACHE_SZ + 8))
+        return (int)(lim - FP_FD_CACHE_SZ);
+    if (lim > 8)
+        return (int)(lim - 8);
+    return 0;
+}
+
 /* Return a per-thread detached regular file used as the target of fd-based
  * metadata syscalls when the named path must not be resurrected/mutated.
  * The temp is created under upper/.fp-cu (hidden alongside .fp-wh in guest
- * listings), unlinked immediately, and kept open at an fd >=
- * FP_FD_CACHE_MIN (FD_CLOEXEC) so callers can perform fd-direct metadata
- * operations (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr) without
- * passing a "/proc/self/fd/N" magic path through translation.  A guest
- * close_range() can close it; the next call revalidates the descriptor
- * target by its unique deleted-name tag before reuse. */
+ * listings), unlinked immediately, and kept open at a high fd (FD_CLOEXEC;
+ * >= FP_FD_CACHE_MIN when RLIMIT_NOFILE allows, else below the limit) so
+ * callers can perform fd-direct metadata operations
+ * (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr) without passing a
+ * "/proc/self/fd/N" magic path through translation.  A guest close_range()
+ * can close it; the next call revalidates the descriptor target by its
+ * unique deleted-name tag before reuse. */
 static int ov_tmp_fd_get(FpScratch *s) {
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     if (!sl) {
@@ -1789,7 +1805,7 @@ static int ov_tmp_fd_get(FpScratch *s) {
         fp_snprintf(link, FP_PATH_MAX, "/proc/self/fd/%d", fd);
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
                         (long)s->ov_data, FP_PATH_MAX - 1);
-        if (fd >= FP_FD_CACHE_MIN && n > 0 && n < FP_PATH_MAX) {
+        if (fd >= 0 && n > 0 && n < FP_PATH_MAX) {
             s->ov_data[n] = '\0';
             if (fp_strstr(s->ov_data, tag) != NULL)
                 return fd;
@@ -1814,9 +1830,17 @@ static int ov_tmp_fd_get(FpScratch *s) {
                       FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (raw < 0) return (int)raw;
     (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
-    long fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, FP_FD_CACHE_MIN);
-    fp_sc1(FP_NR_close, raw);
-    if (fd < 0) return (int)fd;
+    int min = ov_tmp_fd_min();
+    long fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, min);
+    if (fd == -FP_EINVAL && min != 0)
+        fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) {
+        /* No spare descriptor under the limit: keep the CLOEXEC temp fd
+         * itself instead of failing the pending mutation. */
+        fd = raw;
+        raw = -1;
+    }
+    if (raw >= 0) fp_sc1(FP_NR_close, raw);
     __atomic_store_n(&sl->tmp_id, id, __ATOMIC_RELAXED);
     __atomic_store_n(&sl->tmp_fd, (int)fd + 1, __ATOMIC_RELEASE);
     return (int)fd;
@@ -1840,7 +1864,8 @@ void fp_overlay_tmp_detached_clear(void) {
 /* Detached temp fd produced by the latest fp_overlay_map_guest() mode-12
  * call on this thread, or -1 when that mapping resolved to a normal upper
  * path (host_out holds that path).  For a detached temp host_out is left
- * empty and this accessor returns the fd (>= FP_FD_CACHE_MIN), owned by
+ * empty and this accessor returns the fd (high when RLIMIT_NOFILE allows,
+ * else below the limit), owned by
  * overlay.c per-thread cache: callers must not close it and must perform
  * fd-direct operations (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr/
  * fremovexattr) on it before the next fd mapping on this thread. */
@@ -1852,7 +1877,7 @@ int fp_overlay_tmp_fd(void) {
     int fd1 = __atomic_load_n(&sl->tmp_fd, __ATOMIC_ACQUIRE);
     if (fd1 <= 0) return -1;
     int fd = fd1 - 1;
-    return fd >= FP_FD_CACHE_MIN ? fd : -1;
+    return fd >= 0 ? fd : -1;
 }
 
 /* Mode 12 fallback: copy the lower object into the detached temp and mark it
