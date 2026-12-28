@@ -52,6 +52,12 @@ ensure_runtime_dirs() { # <root>: add missing dev/proc/sys/tmp without disturbin
     fi
     for d in dev proc sys tmp; do
         if [ -d "$root/$d" ]; then
+            # Archive-provided /tmp must still end up sticky-world-writable
+            # (host tools assume it); only widen, never on symlinks (the
+            # -d test follows them: require a real directory).
+            if [ "$d" = tmp ] && [ ! -L "$root/$d" ]; then
+                chmod 1777 -- "$root/$d" || { rc=1; break; }
+            fi
             continue
         fi
         if [ -e "$root/$d" ] || [ -L "$root/$d" ]; then
