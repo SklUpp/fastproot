@@ -659,6 +659,7 @@ _Static_assert(sizeof(struct fp_shmid64_ds) == 112, "shmid64_ds layout");
 static FpShmSeg g_shm_segs[FP_SYSV_MAX_SEGS];
 static FpShmMap g_shm_maps[FP_SYSV_MAX_MAPS];
 static unsigned int g_shm_priv_seq;
+static unsigned int g_shm_tmp_seq;
 static uint32_t g_shm_lock;
 
 /* One process-local spinlock protects the segment/map tables and the private
@@ -735,19 +736,6 @@ static long shm_flock(long fd, int op) {
     return fp_call(FP_SHM_NR_FLOCK, fd, op, 0, 0, 0, 0);
 }
 
-/* Probe for attachments held by other open file descriptions (other
- * processes, or same-process attachments not in our tables).  A fresh open()
- * gets a distinct file description, so an exclusive non-blocking flock fails
- * EAGAIN while any SH attachment lock is alive.  The probe fd is closed
- * immediately, which releases the probe lock if it succeeded. */
-static int sysv_foreign_attached(const char *path) {
-    long fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return 0;
-    long r = shm_flock(fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
-    sysv_close_fd(fd);
-    return r == -FP_EAGAIN;
-}
-
 /* IPC_RMID deletion is persisted as a "<path>.del" marker file: the
  * segment record's deleted flag is process-local, so without this the
  * last detach in a process that never issued RMID would abandon the
@@ -769,12 +757,14 @@ static int sysv_is_deleted(const char *path) {
     char m[FP_SYSV_PATH_MAX];
     struct fp_stat st;
     if (sysv_deleted_marker(path, m, sizeof(m)) != 0) return 0;
-    return fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)m, (long)&st, 0, 0, 0) == 0;
+    return fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)m, (long)&st,
+                   FP_AT_SYMLINK_NOFOLLOW, 0, 0) == 0;
 }
 static void sysv_mark_deleted(const char *path) {
     char m[FP_SYSV_PATH_MAX];
     if (sysv_deleted_marker(path, m, sizeof(m)) != 0) return;
-    long fd = sysv_open(m, FP_O_WRONLY | FP_O_CREAT | FP_O_CLOEXEC, 0600);
+    long fd = sysv_open(m, FP_O_WRONLY | FP_O_CREAT | FP_O_NOFOLLOW |
+                           FP_O_CLOEXEC, 0600);
     if (fd >= 0) sysv_close_fd(fd);
 }
 static void sysv_clear_deleted(const char *path) {
@@ -834,6 +824,144 @@ static int sysv_record_map(void *addr, unsigned long len, int shmid, long lock_f
     return -1;
 }
 
+static int sysv_append_uint(char *out, size_t cap, size_t *o, unsigned int v) {
+    char d[16];
+    int n = 0;
+    if (v == 0) d[n++] = '0';
+    while (v > 0) {
+        d[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    while (n > 0) {
+        if (*o + 1 >= cap) return -1;
+        out[(*o)++] = d[--n];
+    }
+    return 0;
+}
+
+static int sysv_tmp_path(const char *path, char *out, size_t cap,
+                         unsigned int pid, unsigned int seq) {
+    size_t o = 0;
+    for (const char *p = path; *p; p++) {
+        if (o + 1 >= cap) return -1;
+        out[o++] = *p;
+    }
+    if (o + 1 >= cap) return -1;
+    out[o++] = '.';
+    if (o + 1 >= cap) return -1;
+    out[o++] = 't';
+    if (sysv_append_uint(out, cap, &o, pid) != 0) return -1;
+    if (o + 1 >= cap) return -1;
+    out[o++] = '.';
+    if (sysv_append_uint(out, cap, &o, seq) != 0) return -1;
+    out[o] = '\0';
+    return 0;
+}
+
+/* Create the backing file fully sized and publish it atomically.  The
+ * final name never appears with st_size == 0, so a concurrent shmget()
+ * opening the same key can never observe a half-initialised segment. */
+static long sysv_create_published(const char *path, long size, unsigned int mode) {
+    char tmp[FP_SYSV_PATH_MAX];
+    long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+    if (pid < 0) pid = 0;
+    long tfd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        unsigned int seq = __atomic_fetch_add(&g_shm_tmp_seq, 1U, __ATOMIC_RELAXED);
+        if (sysv_tmp_path(path, tmp, sizeof(tmp), (unsigned int)pid, seq) != 0)
+            return -FP_ENAMETOOLONG;
+        tfd = sysv_open(tmp, FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_NOFOLLOW |
+                             FP_O_CLOEXEC, mode);
+        if (tfd >= 0) break;
+        if (-tfd == FP_EEXIST) continue;
+        return tfd;
+    }
+    if (tfd < 0) return -FP_EEXIST;
+    long tr = fp_call(FP_NR_ftruncate, tfd, size, 0, 0, 0, 0);
+    sysv_close_fd(tfd);
+    if (tr != 0) {
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0, 0, 0, 0);
+        return tr < 0 ? tr : -FP_EIO;
+    }
+    /* RENAME_NOREPLACE keeps creation exclusive without exposing the
+     * temporary file; fall back to a no-replace hardlink on filesystems
+     * whose renameat2 lacks the flag. */
+    long lr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD,
+                      (long)path, 1, 0);
+    if (lr == -FP_ENOSYS || lr == -FP_EINVAL || lr == -FP_EOPNOTSUPP) {
+        lr = fp_call(FP_NR_linkat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD,
+                     (long)path, 0, 0);
+        if (lr == 0)
+            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0, 0, 0, 0);
+    }
+    if (lr != 0) {
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0, 0, 0, 0);
+        return lr;
+    }
+    return 0;
+}
+
+static void sysv_seg_retired(int shmid) {
+    if (!shm_lock()) return;
+    FpShmSeg *seg = sysv_seg_find(shmid);
+    if (seg && seg->nattch == 0) {
+        seg->deleted = 1;
+        seg->used = 0;
+    }
+    shm_unlock();
+}
+
+/* Complete a deferred IPC_RMID once no attachment holds its SH flock.  The
+ * marker is checked while holding a short EX flock, then re-checked after
+ * release because IPC_RMID writes the marker before probing EX: an RMID
+ * whose probe lost to our transient EX lock expects us to notice its mark. */
+static void sysv_reap_deleted(int shmid, const char *path) {
+    for (int round = 0; round < 4; round++) {
+        if (!sysv_is_deleted(path)) return;
+        long fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+        if (fd < 0) {
+            if (-fd == FP_ENOENT) {
+                sysv_clear_deleted(path);
+                sysv_seg_retired(shmid);
+            }
+            return;
+        }
+        long lr = shm_flock(fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
+        if (lr == -FP_EAGAIN) {
+            sysv_close_fd(fd);
+            return;
+        }
+        int marker = sysv_is_deleted(path);
+        if (lr == 0) {
+            if (marker) {
+                long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path,
+                                  0, 0, 0, 0);
+                sysv_close_fd(fd);
+                if (ur == 0 || ur == -FP_ENOENT) {
+                    sysv_clear_deleted(path);
+                    sysv_seg_retired(shmid);
+                }
+                return;
+            }
+            sysv_close_fd(fd);
+            continue;
+        }
+        /* flock unavailable: fall back to marker-only deletion as HEAD did. */
+        if (marker) {
+            long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path,
+                              0, 0, 0, 0);
+            sysv_close_fd(fd);
+            if (ur == 0 || ur == -FP_ENOENT) {
+                sysv_clear_deleted(path);
+                sysv_seg_retired(shmid);
+            }
+            return;
+        }
+        sysv_close_fd(fd);
+        return;
+    }
+}
+
 int shmget(int key, size_t size, int shmflg) {
     char path[FP_SYSV_PATH_MAX];
     unsigned int mode = (unsigned int)shmflg & 0777U;
@@ -841,7 +969,6 @@ int shmget(int key, size_t size, int shmflg) {
         if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
         long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
         if (pid < 0) pid = 0;
-        long fd = -1;
         int shmid = 0;
         for (int tries = 0; tries < 256; tries++) {
             if (!shm_lock()) return shm_fail(FP_EBUSY);
@@ -853,17 +980,12 @@ int shmget(int key, size_t size, int shmflg) {
             int cand = (int)(v & 0x7fffffffU);
             if (sysv_path(cand, path, sizeof(path)) != 0)
                 return shm_fail(FP_ENAMETOOLONG);
-            fd = sysv_open(path, FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
-            if (fd >= 0) { shmid = cand; break; }
-            if (-fd != FP_EEXIST) return shm_fail((int)-fd);
+            long cr = sysv_create_published(path, (long)size, 0600);
+            if (cr == 0) { shmid = cand; break; }
+            if (cr == -FP_EEXIST) continue;
+            return shm_fail((int)cr);
         }
-        if (fd < 0) return shm_fail(FP_ENOSPC);
-        long tr = fp_call(FP_NR_ftruncate, fd, (long)size, 0, 0, 0, 0);
-        sysv_close_fd(fd);
-        if (tr != 0) {
-            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
-            return shm_fail(tr < 0 ? (int)-tr : FP_EIO);
-        }
+        if (!shmid) return shm_fail(FP_ENOSPC);
         if (!shm_lock()) {
             (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
             return shm_fail(FP_EBUSY);
@@ -880,57 +1002,67 @@ int shmget(int key, size_t size, int shmflg) {
     int shmid = sysv_key_to_shmid(key);
     if (sysv_path(shmid, path, sizeof(path)) != 0)
         return shm_fail(FP_ENAMETOOLONG);
-    long fd = sysv_open(path, FP_O_RDWR | FP_O_CLOEXEC, 0);
-    if (fd >= 0) {
-        if ((shmflg & FP_SHM_IPC_CREAT) && (shmflg & FP_SHM_IPC_EXCL)) {
+    /* Bounded retry: a racing creator or a removed leaf must never recurse
+     * through shmget() without limit (ELOOP for symlinked segment paths). */
+    for (int tries = 0; tries < 8; tries++) {
+        long fd = sysv_open(path, FP_O_RDWR | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+        if (fd >= 0) {
+            if ((shmflg & FP_SHM_IPC_CREAT) && (shmflg & FP_SHM_IPC_EXCL)) {
+                sysv_close_fd(fd);
+                return shm_fail(FP_EEXIST);
+            }
+            struct fp_stat st;
+            long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
             sysv_close_fd(fd);
-            return shm_fail(FP_EEXIST);
+            if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
+            if (size != 0 && (unsigned long)size > (unsigned long)st.st_size)
+                return shm_fail(FP_EINVAL);
+            if (!shm_lock()) return shm_fail(FP_EBUSY);
+            FpShmSeg *seg = sysv_seg_find(shmid);
+            if (!seg)
+                seg = sysv_seg_add(shmid, key, (unsigned long)st.st_size,
+                                   (unsigned int)st.st_mode & 0777U, st.st_uid,
+                                   st.st_gid, 0);
+            int ok = seg != NULL;
+            shm_unlock();
+            if (!ok) return shm_fail(FP_ENOSPC);
+            return shmid;
         }
-        struct fp_stat st;
-        long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
-        sysv_close_fd(fd);
-        if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
-        if (size != 0 && (unsigned long)size > (unsigned long)st.st_size)
-            return shm_fail(FP_EINVAL);
-        if (!shm_lock()) return shm_fail(FP_EBUSY);
-        FpShmSeg *seg = sysv_seg_find(shmid);
-        if (!seg)
-            seg = sysv_seg_add(shmid, key, (unsigned long)st.st_size,
-                               (unsigned int)st.st_mode & 0777U, st.st_uid,
-                               st.st_gid, 0);
-        int ok = seg != NULL;
-        shm_unlock();
-        if (!ok) return shm_fail(FP_ENOSPC);
-        return shmid;
+        int err = (int)-fd;
+        if (err == FP_ELOOP) return shm_fail(FP_ELOOP);
+        if (err != FP_ENOENT) return shm_fail(err);
+        if (!(shmflg & FP_SHM_IPC_CREAT)) return shm_fail(FP_ENOENT);
+        if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
+        long cr = sysv_create_published(path, (long)size, 0600);
+        if (cr == 0) {
+            long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+            if (!shm_lock()) {
+                (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+                return shm_fail(FP_EBUSY);
+            }
+            FpShmSeg *added = sysv_seg_add(shmid, key, (unsigned long)size, mode,
+                                           0, 0, pid > 0 ? (int)pid : 0);
+            shm_unlock();
+            if (!added) {
+                (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+                return shm_fail(FP_ENOSPC);
+            }
+            return shmid;
+        }
+        if (cr == -FP_ELOOP) return shm_fail(FP_ELOOP);
+        if (cr != -FP_EEXIST) return shm_fail((int)cr);
+        if (shmflg & FP_SHM_IPC_EXCL) {
+            long pf = sysv_open(path, FP_O_RDWR | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+            if (pf >= 0) {
+                sysv_close_fd(pf);
+                return shm_fail(FP_EEXIST);
+            }
+            if (-pf == FP_ELOOP) return shm_fail(FP_ELOOP);
+            if (-pf == FP_ENOENT) continue;
+            return shm_fail((int)-pf);
+        }
     }
-    if (-fd != FP_ENOENT) return shm_fail((int)-fd);
-    if (!(shmflg & FP_SHM_IPC_CREAT)) return shm_fail(FP_ENOENT);
-    if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
-    fd = sysv_open(path, FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
-    if (fd < 0) {
-        if (-fd == FP_EEXIST && !(shmflg & FP_SHM_IPC_EXCL))
-            return shmget(key, size, shmflg);
-        return shm_fail((int)-fd);
-    }
-    long tr = fp_call(FP_NR_ftruncate, fd, (long)size, 0, 0, 0, 0);
-    sysv_close_fd(fd);
-    if (tr != 0) {
-        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
-        return shm_fail(tr < 0 ? (int)-tr : FP_EIO);
-    }
-    long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
-    if (!shm_lock()) {
-        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
-        return shm_fail(FP_EBUSY);
-    }
-    FpShmSeg *added = sysv_seg_add(shmid, key, (unsigned long)size, mode, 0, 0,
-                                   pid > 0 ? (int)pid : 0);
-    shm_unlock();
-    if (!added) {
-        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
-        return shm_fail(FP_ENOSPC);
-    }
-    return shmid;
+    return shm_fail(FP_EEXIST);
 }
 
 void *shmat(int shmid, const void *shmaddr, int shmflg) {
@@ -958,7 +1090,8 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         set_err_int(FP_ENAMETOOLONG);
         return (void *)(uintptr_t)-1;
     }
-    int oflags = ((shmflg & FP_SHM_SHM_RDONLY) ? FP_O_RDONLY : FP_O_RDWR) | FP_O_CLOEXEC;
+    int oflags = ((shmflg & FP_SHM_SHM_RDONLY) ? FP_O_RDONLY : FP_O_RDWR) |
+                 FP_O_NOFOLLOW | FP_O_CLOEXEC;
     long fd = sysv_open(path, oflags, 0);
     if (fd < 0) {
         set_err_int((int)-fd);
@@ -975,7 +1108,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     /* Keep the attachment lock on a distinct open file description: the
      * mapping fd itself is closed after mmap, and dup() would share one
      * description rather than create a per-attachment flock owner. */
-    long lock_fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    long lock_fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
     if (lock_fd >= 0) {
         long lr = shm_flock(lock_fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
         /* A concurrent IPC_STAT probe holds LOCK_EX for a few instructions;
@@ -1062,36 +1195,28 @@ int shmdt(const void *shmaddr) {
     unsigned long len = m->len;
     int shmid = m->shmid;
     long lock_fd = m->lock_fd;
-    shm_unlock();
-    char path[FP_SYSV_PATH_MAX];
-    int have_path = sysv_path(shmid, path, sizeof(path)) == 0;
-    int marked = have_path && sysv_is_deleted(path);
-    long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
-    if (r < 0) return shm_fail((int)-r); /* entry stays: retryable */
-    /* Clear the map entry and balance nattch in ONE critical section: a
-     * second lock acquisition failing EBUSY here would lose both (the
-     * mapping is already gone, so the detach still reports failure and
-     * the caller may retry the whole shmdt). */
-    if (!shm_lock()) return shm_fail(FP_EBUSY);
+    /* Clear the slot under the same lock that authorized this detach: a
+     * concurrent shmdt(same addr) must observe EINVAL rather than a stale
+     * copy whose munmap can hit a later mapping at the same address. */
     m->addr = NULL;
     m->len = 0;
     m->shmid = 0;
     m->lock_fd = -1;
-    int unlink_now = 0;
     FpShmSeg *seg = sysv_seg_find(shmid);
     if (seg) {
         if (seg->nattch > 0) seg->nattch--;
-        if ((seg->deleted || marked) && seg->nattch == 0) {
+        if (seg->deleted && seg->nattch == 0) {
+            seg->deleted = 1;
             seg->used = 0;
-            unlink_now = 1;
         }
     }
     shm_unlock();
+    long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
     if (lock_fd >= 0) sysv_close_fd(lock_fd);
-    if (unlink_now && have_path && !sysv_foreign_attached(path)) {
-        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
-        sysv_clear_deleted(path);
-    }
+    char path[FP_SYSV_PATH_MAX];
+    if (sysv_path(shmid, path, sizeof(path)) == 0)
+        sysv_reap_deleted(shmid, path);
+    if (r < 0) return shm_fail((int)-r);
     return 0;
 }
 
@@ -1103,26 +1228,58 @@ int shmctl(int shmid, int cmd, void *buf) {
     if (cmd == FP_SHM_IPC_RMID) {
         if (!shm_lock()) return shm_fail(FP_EBUSY);
         FpShmSeg *seg = sysv_seg_find(shmid);
+        int had_seg = seg != NULL;
         if (seg) seg->deleted = 1;
         int attached = seg && seg->nattch > 0;
         shm_unlock();
+        sysv_mark_deleted(path);
         /* Live local attachments keep the backing file: unlink happens when
-         * the last attach detaches.  A foreign flock holder is likewise left
-         * alive rather than orphaned under a live mapping. */
-        if (attached || sysv_foreign_attached(path)) {
-            sysv_mark_deleted(path);
-            return 0;
+         * the last attach detaches.  Write the marker first, then probe EX:
+         * if the probe loses to a transient EX holder, that holder rechecks
+         * the marker after releasing and completes the deletion. */
+        if (attached) return 0;
+        int removed = 0;
+        long unlink_err = 0;
+        long fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+        if (fd >= 0) {
+            long lr = shm_flock(fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
+            if (lr == -FP_EAGAIN) {
+                /* Foreign attachment (or transient probe holder) keeps the
+                 * backing file alive under the marker. */
+                sysv_close_fd(fd);
+                return 0;
+            }
+            long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+            sysv_close_fd(fd);
+            if (ur == 0 || ur == -FP_ENOENT) {
+                sysv_clear_deleted(path);
+                removed = 1;
+            } else {
+                unlink_err = -ur;
+            }
+        } else {
+            int e = (int)-fd;
+            if (e == FP_ENOENT) {
+                sysv_clear_deleted(path);
+                removed = 1;
+            } else {
+                long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+                if (ur == 0 || ur == -FP_ENOENT) {
+                    sysv_clear_deleted(path);
+                    removed = 1;
+                } else {
+                    unlink_err = -ur;
+                }
+            }
         }
-        long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
-        sysv_clear_deleted(path);
         if (!shm_lock()) return shm_fail(FP_EBUSY);
         seg = sysv_seg_find(shmid);
-        if (seg && seg->nattch == 0) {
+        if (removed && seg && seg->nattch == 0) {
             seg->deleted = 1;
             seg->used = 0;
         }
         shm_unlock();
-        if (ur != 0 && ur != -FP_ENOENT && !seg) return shm_fail((int)-ur);
+        if (!removed && unlink_err && !had_seg) return shm_fail((int)unlink_err);
         return 0;
     }
     if (cmd == FP_SHM_IPC_SET) {
@@ -1136,7 +1293,7 @@ int shmctl(int shmid, int cmd, void *buf) {
     }
     if (cmd == FP_SHM_IPC_STAT) {
         if (!buf) return shm_fail(FP_EFAULT);
-        long fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        long fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
         if (fd < 0) {
             if (!shm_lock()) return shm_fail(FP_EBUSY);
             FpShmSeg *seg0 = sysv_seg_find(shmid);
@@ -1171,6 +1328,7 @@ int shmctl(int shmid, int cmd, void *buf) {
             if (lr == -FP_EAGAIN) nattch = 1;
         }
         sysv_close_fd(fd);
+        if (local == 0) sysv_reap_deleted(shmid, path);
         struct fp_shmid64_ds ds;
         fp_memset(&ds, 0, sizeof(ds));
         ds.key = (uint32_t)key;
