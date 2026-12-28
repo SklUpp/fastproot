@@ -10,6 +10,51 @@ FpProcState g_state;
 uint64_t g_gate_addr = FP_GATE_ADDR;
 uint64_t g_page_size = 4096;
 
+/* Per-fd link2symlink verdict cache for FP_NR_fstat.  `known` says the fd
+ * has been probed via /proc/self/fd/N, `is` records whether that path is an
+ * l2s backing; a hit skips readlink+strstr on every later fstat.  Every path
+ * that replaces/installs a descriptor clears the affected bits. */
+#define FP_L2S_FD_MAX 4096
+#define FP_L2S_FD_WORDS (FP_L2S_FD_MAX / 64)
+static uint64_t g_l2s_fd_known[FP_L2S_FD_WORDS];
+static uint64_t g_l2s_fd_is[FP_L2S_FD_WORDS];
+/* close(2) is Tier 0 unless --track-close, so a closed fd can be reused by
+ * an untrapped syscall before any clear hook runs: validate the cached
+ * verdict against the descriptor's (dev, ino) identity too. */
+static uint64_t g_l2s_fd_dev[FP_L2S_FD_MAX];
+static uint64_t g_l2s_fd_ino[FP_L2S_FD_MAX];
+
+static void l2s_fd_clear(long fd) {
+    if (fd < 0 || fd >= FP_L2S_FD_MAX) return;
+    uint32_t w = (uint32_t)fd >> 6;
+    uint64_t bit = 1ULL << ((uint32_t)fd & 63U);
+    __atomic_fetch_and(&g_l2s_fd_known[w], ~bit, __ATOMIC_RELAXED);
+    __atomic_fetch_and(&g_l2s_fd_is[w], ~bit, __ATOMIC_RELAXED);
+}
+
+static void l2s_fd_clear_range(uint32_t first, uint32_t last) {
+    if (first > last || first >= FP_L2S_FD_MAX) return;
+    if (last >= FP_L2S_FD_MAX) last = FP_L2S_FD_MAX - 1;
+    uint32_t w0 = first >> 6, w1 = last >> 6;
+    for (uint32_t w = w0; w <= w1; w++) {
+        uint64_t mask = ~0ULL;
+        if (w == w0) mask &= ~0ULL << (first & 63U);
+        if (w == w1) {
+            uint32_t hi = last & 63U;
+            if (hi != 63U) mask &= (1ULL << (hi + 1U)) - 1ULL;
+        }
+        __atomic_fetch_and(&g_l2s_fd_known[w], ~mask, __ATOMIC_RELAXED);
+        __atomic_fetch_and(&g_l2s_fd_is[w], ~mask, __ATOMIC_RELAXED);
+    }
+}
+
+static void l2s_fd_clear_all(void) {
+    for (uint32_t w = 0; w < FP_L2S_FD_WORDS; w++) {
+        __atomic_store_n(&g_l2s_fd_known[w], 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_l2s_fd_is[w], 0ULL, __ATOMIC_RELAXED);
+    }
+}
+
 /* Virtualized SIGSYS action for guest */
 static struct fp_k_sigaction g_guest_sigsys_act;
 /* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
@@ -2323,8 +2368,10 @@ static int l2s_convert_and_link(FpScratch *s) {
         (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, 0);
         (void)fp_sc4(FP_NR_renameat, FP_AT_FDCWD,
                      (long)s->scratch, FP_AT_FDCWD, (long)s->host1);
+        l2s_fd_clear_all();
         return -1;
     }
+    l2s_fd_clear_all();
     return 0;
 }
 
@@ -2551,6 +2598,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         if (r == 0 && a0 >= 0 && a0 < 0x7fffffffL)
             guest_fd_forget((int)a0);
+        if (r == 0) l2s_fd_clear(a0);
         return r;
     }
 
@@ -2565,6 +2613,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         /* Kernel-supported flags are CLOSE_RANGE_UNSHARE (2) and
          * CLOSE_RANGE_CLOEXEC (4); bit 0 is undefined and must be EINVAL. */
         if ((a2 & ~6L) != 0 || c_first > c_last) return -FP_EINVAL;
+        if (!(a2 & 4)) l2s_fd_clear_range(c_first, c_last);
         /* CLOSE_RANGE_CLOEXEC (4) only sets FD_CLOEXEC: fds stay open,
          * so vdir/dircache/dircache-safe tracking must survive. */
         if (!in_vfork && !(a2 & 4)) {
@@ -2663,6 +2712,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (r >= 0 && nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN)
                 safecopy_fd_replaced(a1);
         }
+        if (r >= 0) l2s_fd_clear(r);
         if (r >= 0 && !fp_in_vfork_child()) {
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
@@ -2673,6 +2723,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_fcntl: {
         long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
         if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) && !fp_in_vfork_child()) {
+            l2s_fd_clear(r);
             guest_fd_forget((int)r);
             vdir_alias((int)a0, (int)r);
         }
@@ -2885,20 +2936,59 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             struct fp_stat *st = (struct fp_stat *)a1;
             if (g_cfg->link2symlink && FP_S_ISREG(st->st_mode) &&
                 st->st_nlink == 1) {
-                FpScratch *fprev = NULL;
-                FpScratch *fs = fp_scratch_acquire_save(&fprev);
-                if (fs) {
-                    char fdlink[48];
-                    fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
-                    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
-                                    (long)fs->scratch, FP_PATH_MAX - 1);
-                    if (n > 0) {
-                        fs->scratch[n] = '\0';
-                        if (fp_strstr(fs->scratch, "/.fp.l2s.") != NULL)
-                            st->st_nlink = 2;
+                int cacheable = a0 >= 0 && a0 < FP_L2S_FD_MAX &&
+                                !fp_in_vfork_child();
+                uint32_t w = 0;
+                uint64_t bit = 0;
+                int known = 0, is_l2s = 0;
+                if (cacheable) {
+                    w = (uint32_t)a0 >> 6;
+                    bit = 1ULL << ((uint32_t)a0 & 63U);
+                    if (__atomic_load_n(&g_l2s_fd_known[w], __ATOMIC_ACQUIRE) &
+                        bit) {
+                        if (g_l2s_fd_dev[(uint32_t)a0] ==
+                                (uint64_t)st->st_dev &&
+                            g_l2s_fd_ino[(uint32_t)a0] ==
+                                (uint64_t)st->st_ino) {
+                            known = 1;
+                            is_l2s = (__atomic_load_n(&g_l2s_fd_is[w],
+                                                      __ATOMIC_RELAXED) &
+                                      bit) != 0;
+                        }
                     }
-                    fp_scratch_release_restore(fs, fprev);
                 }
+                if (!known) {
+                    int probed = 0;
+                    FpScratch *fprev = NULL;
+                    FpScratch *fs = fp_scratch_acquire_save(&fprev);
+                    if (fs) {
+                        char fdlink[48];
+                        fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d",
+                                    (int)a0);
+                        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                        (long)fdlink, (long)fs->scratch,
+                                        FP_PATH_MAX - 1);
+                        if (n > 0) {
+                            fs->scratch[n] = '\0';
+                            is_l2s = fp_strstr(fs->scratch, "/.fp.l2s.") != NULL;
+                            probed = 1;
+                        }
+                        fp_scratch_release_restore(fs, fprev);
+                    }
+                    if (cacheable && probed) {
+                        g_l2s_fd_dev[(uint32_t)a0] = (uint64_t)st->st_dev;
+                        g_l2s_fd_ino[(uint32_t)a0] = (uint64_t)st->st_ino;
+                        if (is_l2s)
+                            __atomic_fetch_or(&g_l2s_fd_is[w], bit,
+                                              __ATOMIC_RELAXED);
+                        else
+                            __atomic_fetch_and(&g_l2s_fd_is[w], ~bit,
+                                               __ATOMIC_RELAXED);
+                        __atomic_fetch_or(&g_l2s_fd_known[w], bit,
+                                          __ATOMIC_RELEASE);
+                    }
+                }
+                if (is_l2s) st->st_nlink = 2;
             }
             st->st_uid = guest_owner_uid(st->st_uid);
             st->st_gid = guest_owner_gid(st->st_gid);
@@ -3234,6 +3324,7 @@ clone_dispatch:;
          * guest mask through the loader instead of unblocking here (which
          * would let a nested SA_ONSTACK signal overwrite this frame). */
         uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
+        l2s_fd_clear_all();
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
                                      (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
         if (er == -FP_EFAULT) {
@@ -3249,6 +3340,7 @@ clone_dispatch:;
 
     case FP_NR_execveat: {
         uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
+        l2s_fd_clear_all();
         return fp_exec_in_process((const char *)a1, (char *const *)a2,
                                   (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
     }
@@ -5319,6 +5411,8 @@ clone_dispatch:;
         fp_overlay_bind_scratch(s_prev);
         fp_scratch_unbusy(s);
     }
+    if (res >= 0 && (nr == FP_NR_openat || nr == FP_NR_openat2))
+        l2s_fd_clear(res);
     return res;
 }
 
