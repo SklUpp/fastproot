@@ -231,8 +231,12 @@ static void run_root_clean(void) {
             if (reclen < 19 || off + reclen > n) ex(83);
             const char *name = (const char *)(g_io + off + 19);
             if (name[0] == '.' && name[1] == 'f' && name[2] == 'p' &&
-                name[3] == '-')
+                name[3] == '-') {
+                /* Diagnostic for CI-only placement regressions: name the
+                 * leaked entry (rt vs ux) on stderr before exiting. */
+                sc6(64, 2, (long)name, 24, 0, 0, 0);
                 ex(84);
+            }
             off += reclen;
         }
     }
