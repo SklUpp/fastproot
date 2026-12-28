@@ -1356,7 +1356,7 @@ static int dac_path_prefix(const char *prefix, const char *path) {
     return path[plen] == '\0' || path[plen] == '/';
 }
 
-static int dac_override_eligible(const char *host, const char *guest) {
+int dac_override_eligible(const char *host, const char *guest) {
     if (!g_cfg || !g_cfg->fake_id0 || g_state.euid != 0 || g_state.fsuid != 0)
         return 0;
     if (!host || !guest || host[0] != '/' || guest[0] != '/') return 0;
@@ -1375,8 +1375,8 @@ static int dac_override_eligible(const char *host, const char *guest) {
  * under -0 (CAP_DAC_OVERRIDE emulation for creations/deletions in 0555
  * directories).  Returns 1 when the mode changed; parent receives the
  * directory path and orig its original mode for dac_parent_restore(). */
-static int dac_parent_widen(const char *host, char *parent, size_t cap,
-                            uint32_t *orig) {
+int dac_parent_widen(const char *host, char *parent, size_t cap,
+                     uint32_t *orig) {
     const char *sl = fp_strrchr(host, '/');
     if (!sl) return 0;
     size_t plen = (size_t)(sl - host);
@@ -1402,7 +1402,7 @@ static int dac_parent_widen(const char *host, char *parent, size_t cap,
     return 1;
 }
 
-static void dac_parent_restore(const char *parent, uint32_t orig) {
+void dac_parent_restore(const char *parent, uint32_t orig) {
     (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)parent, (long)orig, 0);
 }
 
@@ -1502,6 +1502,60 @@ static long dac_mkdir_override(FpScratch *s, long res, long mode) {
         return res;
     long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, mode);
     dac_parent_restore(s->scratch, orig);
+    return r;
+}
+
+static long dac_symlink_override(long target, FpScratch *s, long res) {
+    if (res != -FP_EACCES || !dac_override_eligible(s->host1, s->guest1))
+        return res;
+    uint32_t orig = 0;
+    if (!dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig))
+        return res;
+    long r = fp_sc3(FP_NR_symlinkat, target, FP_AT_FDCWD, (long)s->host1);
+    dac_parent_restore(s->scratch, orig);
+    return r;
+}
+
+static long dac_mknod_override(FpScratch *s, long res, long mode, long dev) {
+    if (res != -FP_EACCES || !dac_override_eligible(s->host1, s->guest1))
+        return res;
+    uint32_t orig = 0;
+    if (!dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig))
+        return res;
+    long r = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, mode, dev);
+    dac_parent_restore(s->scratch, orig);
+    return r;
+}
+
+static long dac_link_override(FpScratch *s, long res, long src_fd,
+                              long src_path, long flags) {
+    if (res != -FP_EACCES || !dac_override_eligible(s->host2, s->guest2))
+        return res;
+    uint32_t orig = 0;
+    if (!dac_parent_widen(s->host2, s->scratch, FP_PATH_MAX, &orig))
+        return res;
+    long r = fp_sc5(FP_NR_linkat, src_fd, src_path, FP_AT_FDCWD,
+                    (long)s->host2, flags);
+    dac_parent_restore(s->scratch, orig);
+    return r;
+}
+
+static int l2s_convert_and_link(FpScratch *s);
+
+/* Link2symlink conversion creates backing files and symlinks in the
+ * source/destination parents; under fake-id0 those parents may be 0555.
+ * Parent paths live in ov_up/ov_lo (unused by l2s_convert_and_link) and
+ * are restored on every return from the conversion. */
+static long dac_l2s_convert(FpScratch *s) {
+    int w1 = 0, w2 = 0;
+    uint32_t o1 = 0, o2 = 0;
+    if (dac_override_eligible(s->host1, s->guest1))
+        w1 = dac_parent_widen(s->host1, s->ov_up, FP_PATH_MAX, &o1);
+    if (dac_override_eligible(s->host2, s->guest2))
+        w2 = dac_parent_widen(s->host2, s->ov_lo, FP_PATH_MAX, &o2);
+    long r = l2s_convert_and_link(s);
+    if (w2) dac_parent_restore(s->ov_lo, o2);
+    if (w1) dac_parent_restore(s->ov_up, o1);
     return r;
 }
 
@@ -3937,6 +3991,7 @@ clone_dispatch:;
         long ro = ro_deny(s->guest1);
         if (ro) { res = ro; break; }
         res = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        res = dac_mknod_override(s, res, a2, a3);
         if (res == 0) { fp_dircache_invalidate(); if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1); }
         break;
     }
@@ -4375,6 +4430,7 @@ clone_dispatch:;
         long ro = ro_deny(s->guest1);
         if (ro) { res = ro; break; }
         res = fp_sc3(FP_NR_symlinkat, a0, FP_AT_FDCWD, (long)s->host1);
+        res = dac_symlink_override(a0, s, res);
         if (res == 0) { fp_dircache_invalidate(); if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1); }
         break;
     }
@@ -4434,6 +4490,8 @@ clone_dispatch:;
                     res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1,
                                  FP_AT_FDCWD, (long)s->host2,
                                  a4 & FP_AT_SYMLINK_FOLLOW);
+                    res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1,
+                                            a4 & FP_AT_SYMLINK_FOLLOW);
                     if ((res == -FP_EACCES || res == -FP_EPERM) &&
                         g_cfg->link2symlink && !fp_guest_is_ro_bind(s->guest1)) {
                         /* Same .fp.l2s.* conversion as the path-form
@@ -4447,7 +4505,7 @@ clone_dispatch:;
                         } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
                                           (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
                                    FP_S_ISREG(st_old.st_mode)) {
-                            if (l2s_convert_and_link(s) == 0) res = 0;
+                            if (dac_l2s_convert(s) == 0) res = 0;
                         }
                     }
                     if (res == 0) {
@@ -4465,6 +4523,7 @@ clone_dispatch:;
             long ro = ro_deny(s->guest2);
             if (ro) { res = ro; break; }
             res = fp_sc5(FP_NR_linkat, a0, a1, FP_AT_FDCWD, (long)s->host2, a4);
+            res = dac_link_override(s, res, a0, a1, a4);
             if ((res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EPERM) &&
                 g_cfg->overlay_lower[0]) {
                 /* Unlinked/O_TMPFILE regular descriptors cannot be linked
@@ -4514,6 +4573,7 @@ clone_dispatch:;
             if (sr != 0) { res = (int)sr; break; }
         }
         res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
+        res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1, a4);
         if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
             /* Android app storage refuses hardlinks across its FUSE/SELinux
              * boundary; package managers then report a cryptic EACCES. */
@@ -4603,7 +4663,7 @@ clone_dispatch:;
                         res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
                     }
                 } else if (FP_S_ISREG(st_old.st_mode)) {
-                    if (l2s_convert_and_link(s) == 0) res = 0;
+                    if (dac_l2s_convert(s) == 0) res = 0;
                 } else {
                     res = -FP_EPERM;
                 }

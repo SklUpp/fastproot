@@ -39,6 +39,22 @@ int fp_overlay_clear_whiteout(const char *guest)
 
 void guest_fd_forget(int fd) { (void)fd; }
 
+int dac_override_eligible(const char *host, const char *guest)
+{
+    (void)host; (void)guest;
+    return 0;
+}
+int dac_parent_widen(const char *host, char *parent, size_t cap,
+                     uint32_t *orig)
+{
+    (void)host; (void)parent; (void)cap; (void)orig;
+    return 0;
+}
+void dac_parent_restore(const char *parent, uint32_t orig)
+{
+    (void)parent; (void)orig;
+}
+
 long ro_deny(const char *guest) { (void)guest; return 0; }
 void ro_ino_add(long fd) { (void)fd; }
 int fd_guest_ro(long fd, FpScratch *s) { (void)fd; (void)s; return 0; }

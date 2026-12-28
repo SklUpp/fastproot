@@ -10,6 +10,9 @@
  *               type/mode and nlink >= 2.
  *   l2s-fstat   -L (no -0): fstat(fd) on an open link2symlink name agrees
  *               with stat/lstat on st_nlink >= 2; a plain file keeps 1.
+ *   dac-create  -0: symlinkat, linkat, mknodat and AF_UNIX bind inside a
+ *               0555 parent succeed by temporarily widening it; the parent
+ *               mode is restored to 0555 on success and error retries.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -71,6 +74,11 @@ static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
 
 struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; };
 struct sock_fprog { u16 len; struct sock_filter *filter; };
+struct sockaddr_un_x { u16 sun_family; char sun_path[108]; };
+
+#define S_IFREG 0100000
+#define S_IFCHR 0020000
+#define S_IFLNK 0120000
 
 static unsigned char g_st[256];
 static unsigned char g_stx[256];
@@ -186,6 +194,59 @@ static void run_l2s_empty(void) {
     ex(0);
 }
 
+/* ------------------------------------------------------------------ W4.3 */
+static void check_dir_0555(const char *p) {
+    u32 mode = 0;
+    if (stat_at(p, &mode, 0) != 0) ex(60);
+    if ((mode & 07777U) != 0555U) ex(61);
+}
+static long bind_unix(const char *path) {
+    long fd = sc6(SYS_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    if (fd < 0) return fd;
+    struct sockaddr_un_x sa;
+    for (long i = 0; i < (long)sizeof(sa); i++) ((char *)&sa)[i] = 0;
+    sa.sun_family = AF_UNIX;
+    long n = 0;
+    while (path[n] && n < 107) { sa.sun_path[n] = path[n]; n++; }
+    sa.sun_path[n] = 0;
+    return sc6(SYS_bind, fd, (long)&sa, 2 + n + 1, 0, 0, 0);
+}
+static void run_dac_create(void) {
+    mkdir_ok("/work");
+    mkdir_ok("/work/w4d");
+    mkdir_ok("/work/w4d_dir");
+    if (make_file("/work/w4d/src", "SRC\n", 4) != 0) ex(62);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w4d", 0555, 0, 0, 0) != 0)
+        ex(63);
+    /* symlinkat in 0555 parent */
+    if (sc6(SYS_symlinkat, (long)"src", AT_FDCWD,
+            (long)"/work/w4d/sym", 0, 0, 0) != 0) ex(64);
+    check_dir_0555("/work/w4d");
+    u32 mode = 0;
+    if (stat_at("/work/w4d/sym", &mode, 0) != 0 ||
+        (mode & 0170000U) != S_IFLNK) ex(65);
+    /* linkat in 0555 parent (real hardlink succeeds after widen) */
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w4d/src",
+            AT_FDCWD, (long)"/work/w4d/hard", 0, 0) != 0) ex(66);
+    check_dir_0555("/work/w4d");
+    /* mknodat regular file in 0555 parent */
+    if (sc6(SYS_mknodat, AT_FDCWD, (long)"/work/w4d/node",
+            S_IFREG | 0644, 0, 0, 0) != 0) ex(67);
+    check_dir_0555("/work/w4d");
+    /* AF_UNIX bind in 0555 parent */
+    if (bind_unix("/work/w4d/sock") != 0) ex(68);
+    check_dir_0555("/work/w4d");
+    /* linkat error after widen (dir source -> EPERM) restores mode */
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w4d_dir",
+            AT_FDCWD, (long)"/work/w4d/dirl", 0, 0) != -1) ex(69);
+    check_dir_0555("/work/w4d");
+    /* mknodat error after widen (char device -> EPERM w/o CAP_MKNOD) */
+    if (sc6(SYS_mknodat, AT_FDCWD, (long)"/work/w4d/chr",
+            S_IFCHR | 0600, 0x103, 0, 0) != -1) ex(70);
+    check_dir_0555("/work/w4d");
+    ex(0);
+}
+
 /* ------------------------------------------------------------------ W4.2 */
 static void run_l2s_fstat(void) {
     mkdir_ok("/work");
@@ -223,6 +284,7 @@ void probe_main(long *sp) {
     const char *mode = argc > 1 ? argv[1] : "";
     if (eqs(mode, "l2s-empty")) run_l2s_empty();
     else if (eqs(mode, "l2s-fstat")) run_l2s_fstat();
+    else if (eqs(mode, "dac-create")) run_dac_create();
     else ex(2);
     ex(0);
 }
