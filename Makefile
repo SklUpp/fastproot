@@ -87,6 +87,17 @@ docs-check: bin/fastproot
 # deliberately excluded so ordinary sibling edits do not churn the baseline.
 # Only these exact findings are tolerated; anything else fails, and entries
 # should be deleted once the owning workstream fixes them.
+# Triage (2026-12, external-audit wave 4):
+# - fp_sys.h + loader.c FixedAddressDereference: INTENTIONAL.  Both are the
+#   gate-page setup writing the trampoline/dispatch pointers at the fixed
+#   FP_GATE_ADDR (ADR 0007 ABI); the address is the contract, not a bug.
+# - loader.c NullDereference ('argv') and path.c NullDereference ('out'):
+#   audited false positives under the CI clang analyzer (not reproduced by
+#   newer clang).  The dereferenced arrays are kernel-provided argv/envp
+#   (never NULL at loader entry; fp_exec_in_process NULL-checks argv) and
+#   caller-owned fixed scratch out-buffers (non-NULL by construction).
+#   Entries stay pinned: removing them risks lint failures on analyzer
+#   versions that still emit the findings, keeping them costs nothing.
 ANALYZE_BASELINE = \
 	"include/fp_sys.h:core.FixedAddressDereference:Array access (from variable 'd') results in a dereference of a fixed address" \
 	"src/loader.c:core.NullDereference:Array access (from variable 'argv') results in a null pointer dereference" \

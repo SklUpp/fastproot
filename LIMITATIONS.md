@@ -8,11 +8,19 @@ where it exists; `--` options are accepted only as documented.
 
 - **Android app seccomp.** The platform filter blocks or kills `rseq`,
   `set_robust_list`, `get_robust_list`, `futex_waitv`, `clone3`, `open_tree`,
-  `*_mount`, `io_uring_*` and real `setuid`/`setgid`. `rseq` and the robust
-  list calls forward natively only when the host feature probe says the
-  kernel answers (`fp_have` gate); everything else returns `ENOSYS`/`EPERM`
+  `*_mount`, `io_uring_*` and real `setuid`/`setgid`. `rseq`, the robust
+  list calls and `futex_waitv` forward natively only when the host feature
+  probe says the kernel answers (`fp_have` gate); `clone3` translates to
+  the clone path for plain shapes (no pidfd, set_tid array or cgroup) and
+  stays fail-closed otherwise; everything else returns `ENOSYS`/`EPERM`
   fail-closed so guests take legacy paths; fake-id0 owns
   `setuid`/`setgid`. Go/glibc work through Tier A/C.
+- **Preload blocking wrappers and pthread cancellation.** Tier A wrappers
+  (the open/accept/connect/send/recv families) dispatch straight through
+  the gate and do not observe pthread cancellation points like the libc
+  originals: a cancelled thread remains in the trapped syscall until it
+  returns. The freestanding preload cannot assume the guest libc's
+  cancellation predicate.
 - **Guest-installed seccomp.** A guest may install its own filter, which can
   block runtime helpers such as `process_vm_*`. The runtime tracks
   successful/failed installation (including a listener fd) and preserves the

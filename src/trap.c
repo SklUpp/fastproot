@@ -1945,9 +1945,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             a2 = (long)ca[3];
             a3 = (long)ca[7];
             a4 = (long)ca[2];
-            a5 = 0;
         }
-        nr = FP_NR_clone; /* the clone case forwards nr to the gate entry */
         goto clone_dispatch;
     }
     /* Namespace/mount, handle and uring mediation is not implemented: fail

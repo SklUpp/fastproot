@@ -438,7 +438,7 @@ static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) 
 }
 #define A_FDCWD   (-100)
 #define O_PATH    0x200000
-#define O_DIRECTORY 0x10000
+#define O_DIRECTORY 0x4000
 #define O_CREAT   0x40
 #define O_WRONLY  1
 #define RENAME_NOREPLACE 1

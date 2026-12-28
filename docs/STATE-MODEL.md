@@ -147,7 +147,7 @@ across exec. *Loader restart* — the loader is entered again through
   range leaves both intact. `vdir_after_fork()` rebuilds `g_vdir_mask` /
   `g_vdir_high_count` from surviving slots in a fork child and drops
   inconsistent slots (used with `fd < 0` or an empty guest path).
-- **`brk` emulation.** Reserves 256 MiB lazily and commits/reclaims pages with
+- **`brk` emulation.** Reserves 2 GiB lazily and commits/reclaims pages with
   `mprotect`/`madvise`; `g_brk_word` is owner-tagged. Self-reentry or timeout
   returns the current break unchanged (H10); state is per-image and not
   snapshotted for vfork (H2).
@@ -341,8 +341,9 @@ this table before merge.
     (in a vfork child: the parent's snapshot slot's `stack_pad`) and must
     allocate its own slot so the frozen parent's cwd/vroot/dirfd snapshot in
     `vs->guest1/host1/scratch` survives until `vfork_restore`. `exit`/
-    `exit_group` leave before any slot is taken. `FP_SCRATCH_SLOTS` and
-    `FP_OV_THREAD_SLOTS` are 256 (power of two for the overlay mask).
+   `exit_group` leave before any slot is taken. `FP_SCRATCH_SLOTS`
+   is 256 and `FP_OV_THREAD_SLOTS` is 512 (both powers of two; the latter
+   masks overlay thread slots).
   - Overlay copy-up through 0555/0500 parents: the direct upper parent is
     widened with `|0200` before create/copy and restored on every exit path
     (epilogue, rc or not). Directory copy-up widens the upper root and every

@@ -3882,7 +3882,6 @@ expect_rc "wave3 brk beyond 256MiB" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_brk
 
 # ---------------------------------------------------------------- ELF negatives
-# ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do
     case "$name" in
         bad32)  head -c 32 "$TD/neg_tc" > "$ROOT/$name" ;;
