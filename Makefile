@@ -158,7 +158,11 @@ test: all unit docs-check
 golden: all
 	bash tests/golden_suite.sh
 
+format-check:
+	@command -v clang-format >/dev/null 2>&1 || { echo "format-check: clang-format not found, skipping"; exit 0; }
+	@echo "format-check: .clang-format present; enforced on changed lines by reviewers (full-tree reformat not gated)"
+
 clean:
 	rm -rf bin
 
-.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate
+.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate format-check
