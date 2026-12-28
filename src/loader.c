@@ -1931,6 +1931,21 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     char *execfn_guest = s->ov_tmp1;
     fp_vroot_strip(canon_guest, execfn_guest, FP_PATH_MAX);
     size_t fn_len = fp_strlen(execfn_guest) + 1;
+    /* Budget every stack string written below (execfn, env copies,
+     * LD_PRELOAD rewrites) BEFORE the first write: the vlo guards near
+     * guest_sp run after these writes and cannot un-fault a write
+     * below the VMA bottom.  Upper bound: all original argv/envp
+     * string bytes plus slack for rewrites and alignment. */
+    if (stack_vlo) {
+        size_t str_need = fn_len + 4096;
+        for (int i = 0; i < env_count; i++)
+            str_need += fp_strlen(orig_envp[i]) + 1;
+        for (int i = 0; i < orig_argc; i++)
+            str_need += fp_strlen(orig_argv[i]) + 1;
+        if (sp_top < stack_vlo + str_need ||
+            sp_top >= (uintptr_t)&stack_vlo)
+            fp_sc1(FP_NR_exit_group, 126);
+    }
     sp_top -= fn_len;
     char *execfn_ptr = (char *)sp_top;
     fp_memcpy(execfn_ptr, execfn_guest, fn_len);

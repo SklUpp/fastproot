@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 /**
@@ -40,14 +41,17 @@ fun probe(context: Context): ProbeResult {
             redirectErrorStream(true)
         }.start()
         try {
-            proc.inputStream.bufferedReader()
-                .use { it.readText() }
-                .trim()
-                .lineSequence()
-                .last { it.startsWith("{") }
+            // Read on a separate thread with a deadline: a blocking
+            // readText() here could never be interrupted by the waitFor
+            // below if the probe wedged with stdout still open.
+            val text = CompletableFuture.supplyAsync {
+                proc.inputStream.bufferedReader().use { it.readText() }
+            }.get(10, TimeUnit.SECONDS)
+            text.trim().lineSequence().last { it.startsWith("{") }
         } finally {
             // Never leak the probe process (or hang the caller on it):
-            // reap within a bound, forcibly destroy past it.
+            // reap within a bound, forcibly destroy past it.  Destroying
+            // also closes the reader thread's stream on timeout.
             if (!proc.waitFor(10, TimeUnit.SECONDS)) proc.destroyForcibly()
         }
     }.getOrNull() ?: return ProbeResult(false, "unknown", 0, "", "", false, false, "")

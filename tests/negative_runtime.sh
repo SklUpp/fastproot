@@ -3959,6 +3959,40 @@ cp "$TD/neg_wa_openat2mode" "$ROOT/neg_wa_openat2mode"
 expect_rc "waveA openat2 mode with O_DIRECTORY" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_openat2mode
 
+# Raw prctl from JIT code (no svc site to patch) must still reach the
+# BPF prctl block: PR_GET_SECCOMP is virtualized to 0 by dispatch,
+# while the native call under fastproot's own filter would return 2.
+cat > "$TD/neg_wf_prctl_bpf.c" <<EOF
+$PRELUDE
+static const unsigned int stubw[4] = {
+    0xD28014E8U, /* movz x8, #167 (prctl) */
+    0xD28002A0U, /* movz x0, #21 (PR_GET_SECCOMP) */
+    0xD4000001U, /* svc #0 */
+    0xD65F03C0U, /* ret */
+};
+static void cache_flush(char *p){
+    __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+void _start(void){
+ if (sc6(167,21,0,0,0,0,0) != 0) ex(2); /* control: patched svc path */
+ long p = sc6(222,0,4096,7,0x22,-1,0); /* mmap PROT_READ|WRITE|EXEC, PRIVATE|ANON */
+ if (p <= 0) ex(3);
+ unsigned int *w = (unsigned int *)p;
+ for (int i = 0; i < 4; i++) w[i] = stubw[i];
+ cache_flush((char *)p);
+ long (*fn)(void) = (long (*)(void))p;
+ if (fn() != 0) ex(4); /* native would answer 2 */
+ ex(0);
+}
+EOF
+build_probe neg_wf_prctl_bpf "$TD/neg_wf_prctl_bpf.c"
+cp "$TD/neg_wf_prctl_bpf" "$ROOT/neg_wf_prctl_bpf"
+expect_rc "waveF raw prctl via BPF prctl block" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wf_prctl_bpf
+
 # Tight stack rlimit: launcher and loader must either run the guest or
 # exit cleanly (126) through their stack-floor guards -- never segfault
 # or misplace the guest stack.  96 KiB sits below both 128 KiB floors

@@ -274,7 +274,8 @@ static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint3
  * of emitting a truncated jump. */
 /* Binary-search emission over the sorted traced[] array.  A hit patches
  * the node's JEQ jt to check_gate (patch[]).  A miss that would enter
- * an empty subtree instead patches that branch straight to ret_allow:
+ * an empty subtree instead patches that branch straight to the prctl
+ * block (which non-prctl nrs fall out of into ret_allow):
  * for mid == lo the JGE jf (A < k, skips the JEQ) would land on the
  * right-sibling segment (patch_allow_jge), and for mid == hi the JEQ
  * jf (A > k, skips the left subtree) would land on whatever follows
@@ -421,6 +422,10 @@ static int install_seccomp(const FpConfig *cfg) {
     {
         int to_allow = 1 + early_clone_insns + early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns;
         int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns + dispatch_insns + prctl_insns + 1;
+        if (to_allow > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_sendto);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
@@ -448,6 +453,10 @@ static int install_seccomp(const FpConfig *cfg) {
     {
         int to_allow = early_ioctl_insns + dispatch_insns + prctl_insns;
         int to_gate = early_ioctl_insns + dispatch_insns + prctl_insns + 1;
+        if (to_gate + 2 > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, FP_NR_fcntl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 2), 0, FP_F_DUPFD);
@@ -459,6 +468,10 @@ static int install_seccomp(const FpConfig *cfg) {
     {
         int to_allow = dispatch_insns + prctl_insns;
         int to_gate = dispatch_insns + prctl_insns + 1;
+        if (to_gate + 5 > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 7, FP_NR_ioctl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)(to_gate + 5), 0, FP_TCGETS2);
@@ -505,10 +518,16 @@ static int install_seccomp(const FpConfig *cfg) {
             }
             b.insns[bt_patch[i]].jt = (uint8_t)jt;
         }
-        /* Empty-subtree misses land on ret_allow directly: JGE jf for
-         * below-segment misses, JEQ jf for above-segment misses. */
+        /* Empty-subtree misses land on the prctl block (allow_idx -
+         * prctl_insns): JGE jf for below-segment misses, JEQ jf for
+         * above-segment misses.  prctl is not in the traced set, and
+         * its virtualized options (dumpable, guest seccomp state)
+         * must stay reachable for raw (unpatched) prctl calls exactly
+         * as the old fallthrough reached the block; the block's first
+         * JEQ sends every non-prctl nr onward to ret_allow. */
+        int miss_idx = allow_idx - prctl_insns;
         for (int i = 0; i < n_bt_allow_jeq; i++) {
-            int jt = allow_idx - bt_allow_jeq[i] - 1;
+            int jt = miss_idx - bt_allow_jeq[i] - 1;
             if (jt < 0 || jt > 255) {
                 fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
                 return -1;
@@ -516,7 +535,7 @@ static int install_seccomp(const FpConfig *cfg) {
             b.insns[bt_allow_jeq[i]].jf = (uint8_t)jt;
         }
         for (int i = 0; i < n_bt_allow_jge; i++) {
-            int jt = allow_idx - bt_allow_jge[i] - 1;
+            int jt = miss_idx - bt_allow_jge[i] - 1;
             if (jt < 0 || jt > 255) {
                 fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
                 return -1;
