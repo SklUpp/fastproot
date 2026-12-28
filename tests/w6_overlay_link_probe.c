@@ -10,6 +10,11 @@
  *                Must not fail EROFS/EXDEV; succeeds where the host allows
  *                AT_EMPTY_PATH (CAP_DAC_READ_SEARCH, kernel < 6.9) or via the
  *                overlay materialization fallback.
+ *   link-removed - open /removed/src, unlink it and a whiteouted lower
+ *                destination /removed/dst, then linkat(srcfd, "",
+ *                AT_EMPTY_PATH).  Must materialize DATA with mode 0640 at the
+ *                destination, return EEXIST on a second link, keep the source
+ *                removed, and allow a fresh destination.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -42,6 +47,7 @@ static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
 #define EROFS 30
 #define EXDEV 18
 #define ENOENT 2
+#define EEXIST 17
 
 static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
 static int eqs(const char *a, const char *b) {
@@ -55,6 +61,21 @@ static int rd1(const char *p) {
     long n = sc6(63, fd, (long)&c, 1, 0, 0, 0);
     sc6(57, fd, 0, 0, 0, 0, 0);
     return n == 1 ? (unsigned char)c : -1000 - (int)n;
+}
+static int read_all(const char *p, char *out, int cap) {
+    long fd = sc6(56, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) return (int)fd;
+    long n = sc6(63, fd, (long)out, cap, 0, 0, 0);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    return (int)n;
+}
+static int mode_of(const char *p) {
+    unsigned char st[128];
+    long r = sc6(79 /*newfstatat*/, AT_FDCWD, (long)p, (long)st, 0, 0, 0);
+    if (r != 0) return (int)r;
+    unsigned int m;
+    __builtin_memcpy(&m, st + 16, 4);
+    return (int)(m & 07777);
 }
 static long open_otmp(void) {
     long dfd = sc6(56, AT_FDCWD, (long)"/otdir",
@@ -71,6 +92,37 @@ static void run_otmp_open(void) {
     long tfd = open_otmp();
     sc6(57, tfd, 0, 0, 0, 0, 0);
     if (rd1("/otdir/keep") != 'K') ex(5);
+}
+static void run_link_removed(void) {
+    long sfd = sc6(56, AT_FDCWD, (long)"/removed/src",
+                   O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (sfd < 0) ex(20);
+    if (sc6(35 /*unlinkat*/, AT_FDCWD, (long)"/removed/src", 0, 0, 0, 0) != 0)
+        ex(21);
+    if (sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC,
+            0, 0, 0) != -ENOENT) ex(22);
+    /* Whiteout an already-existing destination first: success must clear it. */
+    if (sc6(35, AT_FDCWD, (long)"/removed/dst", 0, 0, 0, 0) != 0) ex(23);
+    long rc = sc6(37 /*linkat*/, sfd, (long)"", AT_FDCWD,
+                  (long)"/removed/dst", AT_EMPTY_PATH, 0);
+    if (rc != 0) ex(24);
+    char b[16];
+    int n = read_all("/removed/dst", b, 16);
+    if (n != 4 || b[0] != 'D' || b[1] != 'A' || b[2] != 'T' || b[3] != 'A')
+        ex(25);
+    if (mode_of("/removed/dst") != 0640) ex(26);
+    rc = sc6(37, sfd, (long)"", AT_FDCWD,
+             (long)"/removed/dst", AT_EMPTY_PATH, 0);
+    if (rc != -EEXIST) ex(27);
+    rc = sc6(37, sfd, (long)"", AT_FDCWD,
+             (long)"/removed/other", AT_EMPTY_PATH, 0);
+    if (rc != 0) ex(28);
+    n = read_all("/removed/other", b, 16);
+    if (n != 4 || b[0] != 'D' || b[3] != 'A') ex(29);
+    if (mode_of("/removed/other") != 0640) ex(30);
+    if (sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC,
+            0, 0, 0) != -ENOENT) ex(31);
+    sc6(57, sfd, 0, 0, 0, 0, 0);
 }
 static void run_otmp_link(void) {
     long tfd = open_otmp();
@@ -101,6 +153,7 @@ void probe_main(long *sp) {
     const char *mode = argc > 1 ? argv[1] : "";
     if (eqs(mode, "otmp-open")) run_otmp_open();
     else if (eqs(mode, "otmp-link")) run_otmp_link();
+    else if (eqs(mode, "link-removed")) run_link_removed();
     else ex(99);
     ex(0);
 }

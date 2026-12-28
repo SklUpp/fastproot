@@ -4388,22 +4388,26 @@ clone_dispatch:;
                 int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1 && fp_overlay_tmp_fd() >= 0) {
-                    /* Detached temp: no host path exists.  Link it by fd
-                     * with AT_EMPTY_PATH semantics directly. */
-                    {
-                        int tfd = fp_overlay_tmp_fd();
-                        int ov_saved_e2 = fp_overlay_mode();
-                        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
-                        int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
-                        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
-                        if (rc2 < 0) { res = rc2; break; }
-                        long ro2 = ro_deny(s->guest2);
-                        if (ro2) { res = ro2; break; }
-                        res = fp_sc5(FP_NR_linkat, tfd, (long)"",
-                                     FP_AT_FDCWD, (long)s->host2,
-                                     FP_AT_EMPTY_PATH | (a4 & FP_AT_SYMLINK_FOLLOW));
-                        break;
+                    /* Detached temp: the source has no host name to hardlink
+                     * (and linkat AT_EMPTY_PATH on an unlinked inode needs
+                     * CAP_DAC_READ_SEARCH on kernels < 6.9).  Materialize its
+                     * content at the translated upper destination, then run
+                     * the same cache/whiteout epilogue as a path link. */
+                    int tfd = fp_overlay_tmp_fd();
+                    int ov_saved_e2 = fp_overlay_mode();
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+                    int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
+                    if (rc2 < 0) { res = rc2; break; }
+                    long ro2 = ro_deny(s->guest2);
+                    if (ro2) { res = ro2; break; }
+                    res = fp_overlay_link_fd(tfd, s->host2, s);
+                    if (res == 0) {
+                        fp_dircache_invalidate();
+                        if (g_cfg->overlay_lower[0])
+                            (void)fp_overlay_clear_whiteout(s->guest2);
                     }
+                    break;
                 }
                 if (ov >= 1) {
                     /* Link the upper copy, never the lower inode.  The
@@ -4455,6 +4459,16 @@ clone_dispatch:;
             long ro = ro_deny(s->guest2);
             if (ro) { res = ro; break; }
             res = fp_sc5(FP_NR_linkat, a0, a1, FP_AT_FDCWD, (long)s->host2, a4);
+            if ((res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EPERM) &&
+                g_cfg->overlay_lower[0]) {
+                /* Unlinked/O_TMPFILE regular descriptors cannot be linked
+                 * with AT_EMPTY_PATH without CAP_DAC_READ_SEARCH on kernels
+                 * < 6.9; materialize the content into upper instead. */
+                struct fp_stat st_src;
+                if (fp_sc2(FP_NR_fstat, a0, (long)&st_src) == 0 &&
+                    FP_S_ISREG(st_src.st_mode) && st_src.st_nlink == 0)
+                    res = fp_overlay_link_fd((int)a0, s->host2, s);
+            }
             if (res == 0) {
                 fp_dircache_invalidate();
                 if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);

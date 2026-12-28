@@ -3,8 +3,13 @@
  *    dual-read the legacy upper/.fp-wh/.cu location;
  *  - .fp-cu is hidden from merged-view directory visibility checks;
  *  - ov_tmp_fd_get dups the detached temp fd to >= FP_FD_CACHE_MIN via
- *    F_DUPFD_CLOEXEC; mode-12 temp mappings leave host_out empty and expose
- *    the fd through fp_overlay_tmp_fd().
+ *    F_DUPFD_CLOEXEC (or below RLIMIT_NOFILE when it is smaller); mode-12
+ *    temp mappings leave host_out empty and expose the fd through
+ *    fp_overlay_tmp_fd();
+ *  - two mode-12 copies on one cached temp rewind the offset after
+ *    ftruncate and stay byte-identical without FICLONE/copy_file_range;
+ *  - fp_overlay_link_fd materializes an unlinked/detached fd into upper with
+ *    strict no-replace publish and preserves mode/scratch fields.
  * Build/run:
  *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/w6_overlay_probe.c \
  *      -o /tmp/w6_overlay_probe && /tmp/w6_overlay_probe
@@ -15,9 +20,14 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Overlay accessor added by W6-B2; weak so the same probe also builds
- * against the pre-fix overlay.c to show the RED state. */
+#include "fp_runtime.h"
+
+/* Overlay accessors; weak so the same probe also builds against pre-fix
+ * overlay.c versions to show the RED state. */
 extern int fp_overlay_tmp_fd(void) __attribute__((weak));
+/* Wave-2 linkat AT_EMPTY_PATH materialization helper. */
+extern int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s)
+    __attribute__((weak));
 
 #include "../src/overlay.c"
 
@@ -214,6 +224,47 @@ static long probe_gate(long a0, long a1, long a2, long a3, long a4,
         int idx = fs_find((const char *)a1);
         if (idx < 0) return -FP_ENOENT;
         nodes[idx].linked = 0;
+        return 0;
+    }
+    case FP_NR_fstat: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        struct fp_stat st;
+        memset(&st, 0, sizeof(st));
+        st.st_dev = 7;
+        st.st_ino = nodes[f->node].ino;
+        st.st_mode = nodes[f->node].mode;
+        st.st_nlink = 1;
+        st.st_size = (long)nodes[f->node].len;
+        memcpy((void *)a1, &st, sizeof(st));
+        return 0;
+    }
+    case FP_NR_pread64: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        struct Node *nd = &nodes[f->node];
+        long off = (long)a3;
+        if (off < 0) return -FP_EINVAL;
+        if ((size_t)off >= nd->len) return 0;
+        size_t n = (size_t)a2;
+        if (n > nd->len - (size_t)off) n = nd->len - (size_t)off;
+        memcpy((void *)a1, nd->data + off, n);
+        return (long)n;
+    }
+    case FP_NR_renameat:
+    case FP_NR_renameat2: {
+        const char *src = (const char *)a1;
+        const char *dst = (const char *)a3;
+        int si = fs_find(src);
+        if (si < 0) return -FP_ENOENT;
+        int di = fs_find(dst);
+        if (nr == FP_NR_renameat2) {
+            if (a4 != 1) return -FP_EINVAL;
+            if (di >= 0) return -FP_EEXIST;
+        } else if (di >= 0) {
+            nodes[di].linked = 0;
+        }
+        snprintf(nodes[si].path, sizeof(nodes[si].path), "%s", dst);
         return 0;
     }
     case FP_NR_write: {
@@ -545,6 +596,43 @@ int main(void)
     long twon = fd_read_from_zero(twofd, twobuf, sizeof(twobuf));
     chk(m1 == 1 && m2 == 1 && twon == 5 && memcmp(twobuf, "BBBBB", 5) == 0,
         "two mode-12 copies rewind the temp offset (no FICLONE/CFR)");
+
+    /* ---- linkat AT_EMPTY_PATH detached fd materialization ---- */
+    int lk = fs_add("/l/linkme", FP_S_IFREG | 0640);
+    node_put("/l/linkme", "LINKED-CONTENT", 14);
+    struct fp_stat lkst;
+    memset(&lkst, 0, sizeof(lkst));
+    lkst.st_dev = 7;
+    lkst.st_ino = nodes[lk].ino;
+    lkst.st_mode = nodes[lk].mode;
+    host_out[0] = '\0';
+    int lkm = ov_mode12_temp("/l/linkme", &lkst, 1, host_out, &scratch_store);
+    int lktfd = fp_overlay_tmp_fd();
+    fp_strcpy(scratch_store.host2, "/u/keep-host2");
+    fp_strcpy(scratch_store.guest2, "/keep-guest2");
+    if (&fp_overlay_link_fd) {
+        int lr1 = fp_overlay_link_fd(lktfd, "/u/linked_out", &scratch_store);
+        char lkbuf[32];
+        int lkn = node_read("/u/linked_out", lkbuf, sizeof(lkbuf));
+        struct fp_stat ost;
+        int ostok = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                           (long)"/u/linked_out", (long)&ost,
+                           FP_AT_SYMLINK_NOFOLLOW) == 0;
+        chk(lkm == 1 && lr1 == 0 && lkn == 14 &&
+            memcmp(lkbuf, "LINKED-CONTENT", 14) == 0 &&
+            ostok && (ost.st_mode & 07777) == 0640,
+            "linkat AT_EMPTY_PATH materializes detached content+mode");
+        chk(strcmp(scratch_store.host2, "/u/keep-host2") == 0 &&
+            strcmp(scratch_store.guest2, "/keep-guest2") == 0,
+            "materialize preserves host2/guest2 scratch fields");
+        int lr2 = fp_overlay_link_fd(lktfd, "/u/linked_out", &scratch_store);
+        chk(lr2 == -FP_EEXIST &&
+            node_read("/u/linked_out", lkbuf, sizeof(lkbuf)) == 14 &&
+            memcmp(lkbuf, "LINKED-CONTENT", 14) == 0,
+            "materialize refuses to replace an existing destination");
+    } else {
+        chk(0, "fp_overlay_link_fd materializes detached link");
+    }
 
     printf("SUMMARY w6_overlay_probe: checks %d, failed %d\n", checks, fails);
     return fails ? 1 : 0;

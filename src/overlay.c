@@ -886,6 +886,38 @@ static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
     return (int)r;
 }
 
+/* Strict no-replace publish for linkat materialization: unlike
+ * ov_publish_noreplace(), an existing destination must surface as -EEXIST
+ * instead of being consumed as a lost race.  tmp is consumed on success and
+ * left for the caller to unlink on error. */
+static int ov_publish_link_strict(const char *tmp, const char *dst) {
+    long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
+                    FP_AT_FDCWD, (long)dst, 1);
+    if (r == 0) return 0;
+    if (r == -FP_EEXIST) return -FP_EEXIST;
+    if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP)
+        return (int)r;
+    r = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
+               FP_AT_FDCWD, (long)dst, 0);
+    if (r == 0) {
+        (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+        return 0;
+    }
+    if (r == -FP_EEXIST) return -FP_EEXIST;
+    if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV &&
+        r != -FP_EINVAL && r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
+        return (int)r;
+    /* No hardlinks and/or no RENAME_NOREPLACE (Android app storage): refuse
+     * an existing destination, then fall back to a plain rename. */
+    struct fp_stat st;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)dst, (long)&st,
+               FP_AT_SYMLINK_NOFOLLOW) == 0)
+        return -FP_EEXIST;
+    r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
+               FP_AT_FDCWD, (long)dst);
+    return (int)r;
+}
+
 static void ov_apply_times(int fd, const struct fp_stat *st) {
     struct fp_timespec ts[2];
     ts[0].tv_sec = st->fp_st_atime;
@@ -1912,6 +1944,98 @@ static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
     host_out[0] = '\0';
     ov_set_tmp_detached(1);
     return 1;
+}
+
+/* Materialize a link to the anonymous regular file `fd` at host upper path
+ * `dst` (already translated by the caller).  A detached temp or O_TMPFILE
+ * descriptor has no name to hardlink, and linkat(fd, "", ...,
+ * AT_EMPTY_PATH) is denied with ENOENT on kernels < 6.9 without
+ * CAP_DAC_READ_SEARCH; copy the content into a sibling temp (s->ov_tmp1)
+ * and publish it with strict no-replace semantics.  s->ov_data is the copy
+ * buffer (s->ov_tmp2 is only used if a write-only fd must be reopened
+ * read-only); s->host2/s->guest2 are left untouched.  Returns 0,
+ * -FP_EEXIST, or another negative errno. */
+int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
+    if (fd < 0 || !dst || !dst[0] || !s) return -FP_EINVAL;
+    struct fp_stat st;
+    long fr = fp_sc2(FP_NR_fstat, fd, (long)&st);
+    if (fr != 0) return (int)fr;
+    if (!FP_S_ISREG(st.st_mode)) return -FP_EINVAL;
+    const char *slash = fp_strrchr(dst, '/');
+    if (!slash) return -FP_EINVAL;
+    size_t plen = (size_t)(slash - dst);
+    if (plen >= FP_PATH_MAX - 32) return -FP_ENAMETOOLONG;
+    char *tmp = s->ov_tmp1;
+    if (plen > 0) fp_memcpy(tmp, dst, plen);
+    int tn;
+    if (plen == 0)
+        tn = fp_snprintf(tmp, FP_PATH_MAX, "/.fp-cu.%ld.%u",
+                         fp_sc0(FP_NR_getpid), ov_temp_seq());
+    else
+        tn = fp_snprintf(tmp + plen, FP_PATH_MAX - plen, "/.fp-cu.%ld.%u",
+                         fp_sc0(FP_NR_getpid), ov_temp_seq());
+    if (tn < 0 || (size_t)tn >= FP_PATH_MAX - plen)
+        return -FP_ENAMETOOLONG;
+    struct fp_stat dstst;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)dst, (long)&dstst,
+               FP_AT_SYMLINK_NOFOLLOW) == 0)
+        return -FP_EEXIST;
+    long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
+                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC,
+                      0600);
+    if (out < 0) return (int)out;
+    long src = fd;
+    int opened_src = 0;
+    long fl = fp_sc3(FP_NR_fcntl, fd, FP_F_GETFL, 0);
+    if (fl >= 0 && (fl & FP_O_ACCMODE) == FP_O_WRONLY) {
+        int sn = fp_snprintf(s->ov_tmp2, FP_PATH_MAX, "/proc/self/fd/%ld", src);
+        long rsrc = -FP_ENAMETOOLONG;
+        if (sn >= 0 && sn < FP_PATH_MAX)
+            rsrc = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->ov_tmp2,
+                          FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        if (rsrc < 0) {
+            fp_sc1(FP_NR_close, out);
+            (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+            return (int)rsrc;
+        }
+        src = rsrc;
+        opened_src = 1;
+    }
+    int err = 0;
+    long off = 0;
+    char *buf = s->ov_data;
+    for (;;) {
+        long r = fp_sc4(FP_NR_pread64, src, (long)buf, FP_PATH_MAX, off);
+        if (r == 0) break;
+        if (r < 0) {
+            if (r == -FP_EINTR) continue;
+            err = (int)r;
+            break;
+        }
+        long w = 0;
+        while (w < r) {
+            long n = fp_sc3(FP_NR_write, out, (long)(buf + w), r - w);
+            if (n < 0) {
+                if (n == -FP_EINTR) continue;
+                err = (int)n;
+                break;
+            }
+            w += n;
+        }
+        if (err) break;
+        off += r;
+    }
+    if (!err) {
+        long rc = fp_sc2(FP_NR_fchmod, out, (long)(st.st_mode & 07777));
+        if (rc != 0) err = (int)rc;
+    }
+    if (!err) ov_apply_times((int)out, &st);
+    if (!err) ov_copy_xattrs(src, out, s);
+    fp_sc1(FP_NR_close, out);
+    if (opened_src) fp_sc1(FP_NR_close, src);
+    if (!err) err = ov_publish_link_strict(tmp, dst);
+    if (err) (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+    return err;
 }
 
 

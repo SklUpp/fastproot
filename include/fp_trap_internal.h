@@ -59,6 +59,9 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path);
  * mapping's host path is empty: operate on this fd directly. */
 int fp_overlay_tmp_fd(void);
 void fp_overlay_tmp_detached_clear(void);
+/* Copy an anonymous/unlinked regular fd into upper `dst` without replacing
+ * an existing destination (linkat AT_EMPTY_PATH fallback). */
+int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s);
 int fd_guest_ro(long fd, FpScratch *s);
 
 /* cred.c */

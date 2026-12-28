@@ -4266,6 +4266,31 @@ expect_rc "wave2 overlay O_TMPFILE lower-dir open" 0 \
     fail "wave2 overlay O_TMPFILE: upper directory not materialized"
 [ "$(cat "$TD/w2ov-lower/otdir/keep")" = "K" ] ||
     fail "wave2 overlay O_TMPFILE: lower keep changed"
+
+# wave-2 linkat AT_EMPTY_PATH on a detached (unlinked lower source) fd: copy
+# content into upper, clear destination whiteout, keep source removed.
+mkdir -p "$TD/w2ov-lower/removed" "$TD/w2ov-rem-upper"
+printf 'DATA' > "$TD/w2ov-lower/removed/src"
+chmod 640 "$TD/w2ov-lower/removed/src"
+printf 'ORIG' > "$TD/w2ov-lower/removed/dst"
+expect_rc "wave2 overlay linkat AT_EMPTY_PATH detached" 0 \
+    "$FP" --clean-env --overlay="$TD/w2ov-rem-upper" -0 -k 6.6.0-fastproot \
+    -r "$TD/w2ov-lower" /w6_overlay_link_probe link-removed
+[ "$(cat "$TD/w2ov-rem-upper/removed/dst" 2>/dev/null)" = "DATA" ] ||
+    fail "wave2 linkat detached: upper dst content wrong"
+[ "$(stat -c '%a' "$TD/w2ov-rem-upper/removed/dst" 2>/dev/null)" = "640" ] ||
+    fail "wave2 linkat detached: upper dst mode wrong"
+[ ! -e "$TD/w2ov-rem-upper/.fp-wh/removed/dst.wh" ] ||
+    fail "wave2 linkat detached: destination whiteout not cleared"
+[ "$(cat "$TD/w2ov-lower/removed/src")" = "DATA" ] ||
+    fail "wave2 linkat detached: lower src mutated"
+[ "$(cat "$TD/w2ov-lower/removed/dst")" = "ORIG" ] ||
+    fail "wave2 linkat detached: lower dst mutated"
+[ ! -e "$TD/w2ov-lower/removed/other" ] ||
+    fail "wave2 linkat detached: link leaked into lower"
+left=$(find "$TD/w2ov-rem-upper/removed" -maxdepth 1 -name '.fp-cu.*' 2>/dev/null | wc -l)
+[ "$left" -eq 0 ] ||
+    fail "wave2 linkat detached: temp sibling left behind"
 [ ! -e "$TD/w2ov-lower/otdir/linked" ] ||
     fail "wave2 overlay O_TMPFILE: link leaked into lower"
 mkdir -p "$TD/w2ov-upper2"
