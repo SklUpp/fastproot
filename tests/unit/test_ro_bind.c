@@ -11,10 +11,12 @@
  */
 #include "unit.h"
 
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../../src/path.c"
 #include "../../src/ro_bind.c"
@@ -571,6 +573,48 @@ static void t_global_registry(void)
     ENDCASE();
 }
 
+static void t_global_partial_tail(void)
+{
+    CASE("global-partial-tail");
+    setup();
+    add_bind("/ro", "/ro", 1);
+    fp_ro_registry_init();
+    EXPECT(g_ro_file_on == 1 && g_ro_seen != NULL);
+
+    ro_global_add_stat(0x11, 0x22);
+    ro_global_add_stat(0x33, 0x44);
+    EXPECT(reg_len == 32);
+    unsigned char img[32];
+    memcpy(img, reg_buf, 32);
+
+    /* Peer crashed mid-write: 17-byte file (one whole record + 1 byte).
+     * Sync must consume the whole record and stop, not spin forever
+     * re-reading the partial tail at the same offset. alarm() turns a
+     * regression into a loud suite failure instead of a hang. */
+    memcpy(reg_buf, img, 17);
+    reg_len = 17;
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+    alarm(10);
+    EXPECT(ro_global_has_stat(0x11, 0x22) == 1);
+    EXPECT(ro_global_has_stat(0x33, 0x44) == 0);
+    alarm(0);
+    EXPECT(g_ro_seen_n == 1);
+    EXPECT(g_ro_scan_off == 16);
+
+    /* Peer completes the record: the next sync consumes it. */
+    memcpy(reg_buf, img, 32);
+    reg_len = 32;
+    alarm(10);
+    EXPECT(ro_global_has_stat(0x33, 0x44) == 1);
+    alarm(0);
+    EXPECT(g_ro_seen_n == 2);
+    EXPECT(g_ro_scan_off == 32);
+    ENDCASE();
+}
+
 static FpScratch *ts;
 
 static void t_fd_guest_ro(void)
@@ -751,6 +795,7 @@ int main(void)
     t_ino_table();
     t_registry_init();
     t_global_registry();
+    t_global_partial_tail();
     t_fd_guest_ro();
     t_fd_guest_ro_registry();
     t_fd_overlay_upper();
