@@ -1,0 +1,56 @@
+# ADR 0011: Run under targetSdk 34/35 W^X and execmod constraints
+
+- **Status:** Accepted
+- **Date:** 2026-12-28
+
+## Context
+
+The normal APK target is API 28. Raising `targetSdk` to 34/35 enables newer
+SELinux/seccomp/`execmem` restrictions: file-backed executable mappings from
+app-writable storage can be denied with `EACCES`/`EPERM`, and SELinux
+`execmod` denies execute access to a private file mapping once its pages have
+been modified (or the file is not labeled for execmod). The loader's
+`map_elf_fd()` maps guest binaries and their `PT_INTERP` interpreter both from
+files and, for shared-page/weird-geometry images, through an anonymous copy.
+On Android an ELF shared object loaded by the guest linker can hit the same
+W^X refusal, and the loader must not assume `/proc/self/fd/N` `faccessat` can
+prove execute permission when `/proc` is restricted.
+
+## Decision
+
+1. `map_elf_fd()` resets the reservation with anonymous
+   `mmap(base_res, span, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED)` at
+   the entry of the copy path, before copying bytes. Any half-finished
+   file-backed executable mapping from a failed mmap attempt is discarded, so
+   the copy path never leaves file-backed `PROT_EXEC` pages behind.
+2. The loader accepts an optional `--wx-so-fallback` launcher flag delivered
+   as the internal `__FP_WXSO=1` environment marker (no `FpConfig` field and
+   no `FP_LAUNCH_ABI` bump). The loader strips the marker from guest
+   environments and forwards it across in-process exec chains. When set, an
+   `ET_DYN` image without `PT_INTERP` (shared object / dynamic linker loaded
+   by the loader) is mapped through the anonymous copy path even if the host
+   allows the file mmap; the existing `EACCES`/`EPERM` retry through the copy
+   path remains unconditional for all images.
+3. Execute-permission validation in `loader.c` keeps the mode-bit check
+   against our real uid/gid from `fstat` as the authoritative fallback when
+   `faccessat(..., X_OK)` fails with `ENOENT`/`ENOTDIR`/`EACCES` (restricted
+   `/proc` or SELinux), and rejects non-regular files and files with no
+   execute bit before parsing ELF headers. `e_ident[EI_DATA]` must be
+   `ELFDATA2LSB` and PT_LOAD address arithmetic is checked against page
+   alignment overflow.
+4. `fp_exec_in_process()` retries an executable descriptor duplication with
+   `F_DUPFD, 3` when `F_DUPFD, 200` fails under a small `RLIMIT_NOFILE`.
+
+## Consequences
+
+- Positive: the copy path is free of SELinux `execmod` file mappings and the
+  loader works when `/proc/self/fd` execute checks are denied.
+- Positive: `--wx-so-fallback` avoids file-backed execute mappings for
+  loader-mapped shared objects on demand, without changing the launch ABI.
+- Negative: anonymous copies duplicate the ELF bytes in RAM and lose
+  file-backed per-page sharing; the copy path is slower and uses more memory.
+- Negative: the flag does not affect shared libraries mapped by the guest's
+  own dynamic linker after startup; those still rely on host policy or the
+  preload tier.
+- Neutral: `--wx-so-fallback` is opt-in; default behavior keeps file-backed
+  mappings for images the host permits.

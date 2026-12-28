@@ -46,6 +46,10 @@ static long bootstrap_gate(long a0, long a1, long a2, long a3, long a4, long a5,
 fp_gate_t g_fp_gate = bootstrap_gate;
 static int g_cfg_fd = -1;
 static char g_cfg_file[FP_PATH_MAX];
+/* --wx-so-fallback arrives as __FP_WXSO=1 (no FpConfig/ABI change):
+ * shared objects loaded through map_elf_fd use anonymous copy mappings so
+ * SELinux execmod never sees a file-backed executable mapping. */
+static int g_wx_so_fallback;
 static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     if (size == 0) return 0;
     size_t pos = 0;
@@ -370,18 +374,56 @@ static int guest_string_check(uintptr_t ptr, size_t *len_out,
     return -FP_E2BIG;
 }
 
-static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz) {
+static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
+                              int prefix_only) {
     if (!vec) return 0;
-    for (size_t i = 0; i < 131072; i++) {
+    size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
+    uintptr_t ptrs[64];
+    for (size_t i = 0; i < 131072; ) {
         uintptr_t slot = vec + i * sizeof(uintptr_t);
         if (slot < vec) return -FP_EFAULT;
-        char *s = NULL;
-        if (guest_read_mem(&s, slot, sizeof(s)) != 0)
+        size_t off = (size_t)(slot & (pagesz - 1));
+        size_t page_rem = pagesz - off;
+        size_t batch = 64;
+        if (page_rem < sizeof(uintptr_t)) {
+            /* One unaligned slot straddling the page end: read it alone;
+             * the kernel copy validates both pages. */
+            batch = 1;
+        } else {
+            size_t fit = page_rem / sizeof(uintptr_t);
+            if (batch > fit) batch = fit;
+            if (batch > 131072 - i) batch = 131072 - i;
+        }
+        if (guest_read_mem(ptrs, slot, batch * sizeof(uintptr_t)) != 0)
             return -FP_EFAULT;
-        if (!s) return 0;
-        size_t slen = 0;
-        int rc = guest_string_check((uintptr_t)s, &slen, chunk, chunk_sz);
-        if (rc < 0) return rc;
+        for (size_t j = 0; j < batch; j++) {
+            uintptr_t sp = ptrs[j];
+            if (!sp) return 0;
+            if (prefix_only) {
+                /* find_env_val/exec_build_and_run inspect only internal
+                 * markers and LD_PRELOAD= prefixes (<= 16 bytes); avoid
+                 * scanning megabyte-sized environment values fully. */
+                size_t total = 0;
+                int done = 0;
+                while (total < 16 && !done) {
+                    uintptr_t a = sp + total;
+                    if (a < sp) return -FP_EFAULT;
+                    size_t poff = (size_t)(a & (pagesz - 1));
+                    size_t want = pagesz - poff;
+                    if (want > 16 - total) want = 16 - total;
+                    if (guest_read_mem(chunk, a, want) != 0)
+                        return -FP_EFAULT;
+                    for (size_t k = 0; k < want; k++)
+                        if (chunk[k] == '\0') { done = 1; break; }
+                    total += want;
+                }
+            } else {
+                size_t slen = 0;
+                int rc = guest_string_check(sp, &slen, chunk, chunk_sz);
+                if (rc < 0) return rc;
+            }
+        }
+        i += batch;
     }
     return -FP_E2BIG;
 }
@@ -432,7 +474,9 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     Elf64_Ehdr eh;
     if (fp_sc4(FP_NR_pread64, fd, (long)&eh, sizeof(eh), 0) != (long)sizeof(eh))
         return -FP_ENOEXEC;
-    if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+    if (eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+        eh.e_machine != EM_AARCH64 ||
         (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
         eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
         eh.e_phnum > 64)
@@ -441,18 +485,30 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     uint64_t phbytes = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);
     if (phoff > (uint64_t)fst.st_size || phbytes > (uint64_t)fst.st_size - phoff)
         return -FP_ENOEXEC;
-    Elf64_Phdr ph;
+    if (phbytes > FP_PATH_MAX) return -FP_ENOEXEC;
+    /* Whole table in one pread into s->scratch (at most 64*56 = 3584 B);
+     * a short read falls back to a bounded per-entry pread loop. */
+    Elf64_Phdr *phdrs = (Elf64_Phdr *)s->scratch;
+    if (fp_sc4(FP_NR_pread64, fd, (long)phdrs, (long)phbytes, (long)phoff) != (long)phbytes) {
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            uint64_t off = phoff + (uint64_t)i * sizeof(Elf64_Phdr);
+            if (fp_sc4(FP_NR_pread64, fd, (long)&phdrs[i], sizeof(Elf64_Phdr),
+                       (long)off) != (long)sizeof(Elf64_Phdr))
+                return -FP_ENOEXEC;
+        }
+    }
     int have_load = 0;
+    int have_interp = 0;
+    uint64_t interp_off = 0, interp_sz = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        uint64_t off = phoff + (uint64_t)i * sizeof(ph);
-        if (fp_sc4(FP_NR_pread64, fd, (long)&ph, sizeof(ph), (long)off) != (long)sizeof(ph))
-            return -FP_ENOEXEC;
+        Elf64_Phdr ph = phdrs[i];
         if (ph.p_type == PT_LOAD) {
             /* BSS-only segments (p_filesz==0) may carry a page-aligned
              * p_offset past EOF; the kernel accepts them, so only
              * bounds-check the offset when file bytes are mapped. */
             if (ph.p_filesz > ph.p_memsz ||
-                ph.p_vaddr + ph.p_memsz < ph.p_vaddr)
+                ph.p_memsz > UINT64_MAX - ph.p_vaddr ||
+                ph.p_vaddr + ph.p_memsz > UINT64_MAX - (uint64_t)(g_page_size - 1))
                 return -FP_ENOEXEC;
             if (ph.p_filesz > 0 &&
                 (ph.p_offset > (uint64_t)fst.st_size ||
@@ -464,33 +520,31 @@ static int validate_elf_fd(long fd, FpScratch *s) {
                 ph.p_offset > (uint64_t)fst.st_size ||
                 ph.p_filesz > (uint64_t)fst.st_size - ph.p_offset)
                 return -FP_ENOEXEC;
-            /* These buffers live in FpScratch, not the loader stack: posix_spawn
-             * children may run the loader on a deliberately small stack. */
-            char *interp = s->xhost1;
-            char *ih = s->xguest1;
-            if (fp_sc4(FP_NR_pread64, fd, (long)interp, (long)ph.p_filesz,
-                       (long)ph.p_offset) != (long)ph.p_filesz)
-                return -FP_ENOEXEC;
-            interp[ph.p_filesz] = '\0';
-            if (interp[0] == '\0' || fp_strchr(interp, '\0') != interp + ph.p_filesz - 1)
-                return -FP_ENOEXEC;
-            int tr = fp_translate_path(FP_AT_FDCWD, interp, 1, ih, NULL, NULL, s);
-            if (tr < 0) return tr;
-            if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)ih, 1 /* X_OK */) != 0)
-                return -FP_ENOENT;
+            interp_off = ph.p_offset;
+            interp_sz = ph.p_filesz;
+            have_interp = 1;
         }
     }
-    return have_load ? 0 : -FP_ENOEXEC;
-}
-
-static int validate_elf_host(const char *host_path, const char *guest_path, FpScratch *s) {
-    (void)guest_path;
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host_path,
-                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return (int)fd;
-    int rc = validate_elf_fd(fd, s);
-    fp_sc1(FP_NR_close, fd);
-    return rc;
+    if (!have_load) return -FP_ENOEXEC;
+    if (have_interp) {
+        /* Interpreter checks run after the phdr scan: fp_translate_path
+         * borrows s->scratch, which holds the table above.  These buffers
+         * live in FpScratch, not the loader stack: posix_spawn children may
+         * run the loader on a deliberately small stack. */
+        char *interp = s->xhost1;
+        char *ih = s->xguest1;
+        if (fp_sc4(FP_NR_pread64, fd, (long)interp, (long)interp_sz,
+                   (long)interp_off) != (long)interp_sz)
+            return -FP_ENOEXEC;
+        interp[interp_sz] = '\0';
+        if (interp[0] == '\0' || fp_strchr(interp, '\0') != interp + interp_sz - 1)
+            return -FP_ENOEXEC;
+        int tr = fp_translate_path(FP_AT_FDCWD, interp, 1, ih, NULL, NULL, s);
+        if (tr < 0) return tr;
+        if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)ih, 1 /* X_OK */) != 0)
+            return -FP_ENOENT;
+    }
+    return 0;
 }
 
 /* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
@@ -587,16 +641,22 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
         if (fd < 0) return (int)fd;
         char hdr[256];
         long n = fp_sc3(FP_NR_read, fd, (long)hdr, sizeof(hdr) - 1);
-        fp_sc1(FP_NR_close, fd);
-        if (n < 4) return -FP_ENOEXEC;
+        if (n < 4) { fp_sc1(FP_NR_close, fd); return -FP_ENOEXEC; }
         hdr[n] = '\0';
 
         if (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') {
-            if ((size_t)n < sizeof(Elf64_Ehdr)) return -FP_ENOEXEC;
+            if ((size_t)n < sizeof(Elf64_Ehdr)) { fp_sc1(FP_NR_close, fd); return -FP_ENOEXEC; }
             const Elf64_Ehdr *eh = (const Elf64_Ehdr *)hdr;
-            if (eh->e_ident[EI_CLASS] != ELFCLASS64 || eh->e_machine != EM_AARCH64)
+            if (eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+                eh->e_ident[EI_DATA] != ELFDATA2LSB ||
+                eh->e_machine != EM_AARCH64) {
+                fp_sc1(FP_NR_close, fd);
                 return -FP_ENOEXEC;
-            int vr = validate_elf_host(cur_host, cur_guest, s);
+            }
+            /* Validate the already-open descriptor instead of reopening the
+             * host path a second time. */
+            int vr = validate_elf_fd(fd, s);
+            fp_sc1(FP_NR_close, fd);
             if (vr < 0) return vr;
             fp_strcpy(guest_out, cur_guest);
             fp_strcpy(host_out, cur_host);
@@ -609,6 +669,7 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
             }
             return 0;
         }
+        fp_sc1(FP_NR_close, fd);
 
         if (hdr[0] == '#' && hdr[1] == '!') {
             char *p = hdr + 2;
@@ -864,6 +925,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                 fp_strncmp(envp[i], "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(envp[i], "__FP_FEATS=", 11) == 0 ||
                 fp_strncmp(envp[i], "__FP_SECCOMP=", 13) == 0 ||
+                fp_strncmp(envp[i], "__FP_WXSO=", 10) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(envp[i], "FP_CFG_FILE=", 12) == 0)
                 continue;
@@ -908,6 +970,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     if (!erc && !fp_guest_seccomp_active())
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
                                "__FP_FEATS=%x", (unsigned)g_features);
+    if (!erc && g_wx_so_fallback)
+        erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
+                               "__FP_WXSO=1");
     if (erc < 0) {
         if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
         fp_scratch_release_restore(s, prev);
@@ -924,6 +989,15 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     return er;
 }
 
+/* Prefer a high executable fd so it cannot collide with guest fds; when
+ * RLIMIT_NOFILE is too small for F_DUPFD(200), fall back to the first free
+ * descriptor at 3. */
+static long dup_exec_fd(int fd) {
+    long d = fp_sc3(FP_NR_fcntl, fd, FP_F_DUPFD, 200);
+    if (d >= 0) return d;
+    return fp_sc3(FP_NR_fcntl, fd, FP_F_DUPFD, 3);
+}
+
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags, uint64_t exec_mask, int has_mask) {
     FpScratch *prev = NULL;
@@ -936,9 +1010,9 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         if (pr < 0) { fp_scratch_release_restore(s, prev); return pr; }
         if (plen + 1 > FP_PATH_MAX) { fp_scratch_release_restore(s, prev); return -FP_ENAMETOOLONG; }
     }
-    int avr = guest_vector_check((uintptr_t)argv, s->scratch, FP_PATH_MAX);
+    int avr = guest_vector_check((uintptr_t)argv, s->scratch, FP_PATH_MAX, 0);
     if (avr < 0) { fp_scratch_release_restore(s, prev); return avr; }
-    int evr = guest_vector_check((uintptr_t)envp, s->scratch, FP_PATH_MAX);
+    int evr = guest_vector_check((uintptr_t)envp, s->scratch, FP_PATH_MAX, 1);
     if (evr < 0) { fp_scratch_release_restore(s, prev); return evr; }
     char *path_copy = s->ov_data;
     if (user_path) {
@@ -967,7 +1041,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         if (n >= 0) {
             s->scratch[n] = '\0';
             if (is_elf) {
-                long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
+                long dup = dup_exec_fd((int)dirfd);
                 if (dup >= 0) {
                     exec_fd = (int)dup;
                     fd_elf = 1;
@@ -992,7 +1066,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
              * valid anonymous memfd.  Executing the ELF straight from the fd
              * keeps fexecve()/execveat(AT_EMPTY_PATH) working; the guest path
              * spelling is only diagnostic here. */
-            long dup = fp_sc3(FP_NR_fcntl, dirfd, FP_F_DUPFD, 200);
+            long dup = dup_exec_fd((int)dirfd);
             if (dup < 0) {
                 fp_scratch_release_restore(s, prev);
                 return dup;
@@ -1113,7 +1187,8 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
     }
     if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' ||
         eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
-        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_machine != EM_AARCH64 ||
         eh.e_phnum == 0 || eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
@@ -1151,6 +1226,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         if (ph.p_type == PT_LOAD) {
             if (ph.p_filesz > ph.p_memsz ||
                 ph.p_memsz > UINT64_MAX - ph.p_vaddr ||
+                ph.p_vaddr + ph.p_memsz > UINT64_MAX - (uint64_t)(g_page_size - 1) ||
                 (ph.p_filesz > 0 &&
                  (ph.p_offset > st_size || ph.p_filesz > st_size - ph.p_offset))) {
                 fp_sc1(FP_NR_close, fd);
@@ -1171,6 +1247,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
      * page, and a vaddr/offset pair congruent modulo p_align is not necessarily
      * congruent modulo the page.  The mmap path is only valid when every
      * segment keeps its own page window; otherwise copy the exact bytes. */
+    int is_pie = (eh.e_type == ET_DYN);
     int needs_copy = 0;
     for (uint16_t i = 0; i < eh.e_phnum && !needs_copy; i++) {
         Elf64_Phdr ph = out->phdrs[i];
@@ -1192,9 +1269,13 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
             }
         }
     }
+    /* --wx-so-fallback: shared objects (ET_DYN without PT_INTERP: ld.so or a
+     * dlopen'ed image mapped by the loader) bypass file-backed executable
+     * mappings entirely, so SELinux execmod never applies. */
+    if (g_wx_so_fallback && is_pie && !out->has_interp)
+        needs_copy = 1;
 
     size_t span = (size_t)(max_va - min_va);
-    int is_pie = (eh.e_type == ET_DYN);
     uintptr_t req = is_pie ? 0 : (uintptr_t)min_va;
     int mflags = FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | (is_pie ? 0 : FP_MAP_FIXED_NOREPLACE);
 
@@ -1219,6 +1300,18 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
 
 copy_path:;
     if (needs_copy) {
+        /* Reset the reservation to anonymous PROT_NONE before copying.  A
+         * file-mmap attempt that failed halfway left file-backed executable
+         * pages behind; re-mapping with MAP_FIXED drops them, which also
+         * keeps SELinux execmod from seeing any file-backed exec mapping. */
+        long rp = fp_sc6(FP_NR_mmap, (long)base_res, (long)span, FP_PROT_NONE,
+                         FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED, -1, 0);
+        if (rp != base_res) {
+            if (rp >= 0) fp_sc2(FP_NR_munmap, rp, (long)span);
+            else fp_sc2(FP_NR_munmap, base_res, (long)span);
+            fp_sc1(FP_NR_close, fd);
+            return rp < 0 ? (int)rp : -FP_ENOMEM;
+        }
         /* A page shared by two segments cannot be mapped from two file
          * offsets.  Copy the exact bytes into the anonymous reservation,
          * zero BSS, then restore the union protection per page. */
@@ -1645,6 +1738,9 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     fp_memset(&g_state, 0, sizeof(g_state));
     g_state.dumpable = 1;
 
+    const char *wxso_env = find_env_val(envp, "__FP_WXSO");
+    g_wx_so_fallback = wxso_env && wxso_env[0] == '1' && wxso_env[1] == '\0';
+
     /* Guest seccomp filters survive execve; carry the marker the previous
      * loader emitted so trap helpers stay on the guest-filter-safe path. */
     const char *seccomp_env = find_env_val(envp, "__FP_SECCOMP");
@@ -1911,6 +2007,10 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
             fp_exec_fail("cannot execute", raw_target, -rc);
         }
     }
+    /* The shebang pool is only referenced when an interpreter chain was
+     * expanded; release it for the common direct-exec path. */
+    if (shebang_cnt == 0)
+        fp_sc2(FP_NR_munmap, pool_p, FP_SHEBANG_POOL_MAX);
 
     int raw_argc = orig_argc - 2;
     size_t argv_blk_sz = ((size_t)raw_argc + (size_t)shebang_cnt + 4) * sizeof(char *);
@@ -2080,6 +2180,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(ev, "__FP_FEATS=", 11) == 0 ||
                 fp_strncmp(ev, "__FP_SECCOMP=", 13) == 0 ||
+                fp_strncmp(ev, "__FP_WXSO=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FILE=", 12) == 0)
                 continue;
@@ -2211,11 +2312,16 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         stk[w++] = new_auxv[i].a_un.a_val;
     }
     fp_guest_argc = (uint32_t)guest_argc;
-    fp_guest_argv_addr = (uintptr_t)guest_argv;
+    fp_guest_argv_addr = (uintptr_t)(stk + 1);
     fp_guest_envc = (uint32_t)guest_envc;
-    fp_guest_envp_addr = (uintptr_t)guest_envp;
+    fp_guest_envp_addr = (uintptr_t)(stk + 1 + (size_t)guest_argc + 1);
     fp_guest_auxv_addr = (uintptr_t)(stk + 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1);
     fp_guest_auxv_words = (uint32_t)(naux * 2);
+    /* The startup block now points straight into the guest stack; drop the
+     * temporary argv/envp pointer arrays. */
+    fp_sc2(FP_NR_munmap, argv_blk, (long)argv_blk_sz);
+    if (env_blk > 0)
+        fp_sc2(FP_NR_munmap, env_blk, (long)((size_t)(envc + 4) * sizeof(char *)));
 
     /* Update comm name from guest basename */
     const char *bname = fp_strrchr(canon_guest, '/');

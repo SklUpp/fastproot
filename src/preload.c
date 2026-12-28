@@ -478,6 +478,14 @@ int getpeername(int fd, void *addr, unsigned int *len) {
 
 long sendto(int fd, const void *buf, size_t len, int flags,
             const void *addr, unsigned int addrlen) {
+    if (!addr) {
+        /* Connected-socket sendto carries no sockaddr to rewrite: use the
+         * raw gate stub (mov x8,x6; svc #0) instead of the full trap
+         * dispatcher that every fp_call goes through. */
+        fp_dispatch_fn raw = (fp_dispatch_fn)(uintptr_t)FP_GATE_ADDR;
+        return ret_long(raw(fd, (long)buf, (long)len, flags, 0, (long)addrlen,
+                            FP_NR_sendto));
+    }
     return ret_long(fp_call(FP_NR_sendto, fd, (long)buf, (long)len, flags, (long)addr, (long)addrlen));
 }
 
@@ -566,4 +574,388 @@ unsigned int getegid(void) { return (unsigned int)fp_call(FP_NR_getegid, 0, 0, 0
 
 int uname(void *buf) {
     return ret_int(fp_call(FP_NR_uname, (long)buf, 0, 0, 0, 0, 0));
+}
+
+/* ---------- SysV shared memory (ADR 0010) ----------
+ * File-backed emulation for guests whose libc links shmget/shmat/shmdt/
+ * shmctl (PostgreSQL, X11 MIT-SHM).  Everything lives under the guest's
+ * /dev/shm view, which the loader translates to g_cfg->shm_dir/.fp-sysv-<id>
+ * (or the user's explicit /dev/shm bind).  Each call goes through the gate
+ * so path translation and the runtime temp directory are honoured; no host
+ * SysV IPC syscall is ever issued (Android's seccomp kills those).
+ *
+ * Limits (documented in ADR 0010): 64 live segments and 128 attachments per
+ * process; requested attach addresses are ignored; permissions are recorded
+ * in IPC_STAT but only 0600 host-file access is enforced; SHM_LOCK,
+ * SHM_INFO/IPC_INFO and key collisions modulo 2^31 are unsupported. */
+#define FP_SHM_IPC_CREAT   01000
+#define FP_SHM_IPC_EXCL    02000
+#define FP_SHM_IPC_RMID    0
+#define FP_SHM_IPC_SET     1
+#define FP_SHM_IPC_STAT    2
+#define FP_SHM_SHM_RDONLY  010000
+#define FP_SHM_SHM_RND     020000
+#define FP_SHM_SHM_REMAP   040000
+#define FP_SHM_EIDRM       43
+
+#define FP_SYSV_MAX_SEGS   64
+#define FP_SYSV_MAX_MAPS   128
+#define FP_SYSV_PATH_MAX   96
+#define FP_SYSV_PATH_PREFIX "/dev/shm/.fp-sysv-"
+
+typedef struct {
+    int used;
+    int shmid;
+    int key;
+    int cpid;
+    int deleted;
+    int nattch;
+    unsigned int mode;
+    unsigned int uid;
+    unsigned int gid;
+    unsigned long size;
+    long ctime;
+} FpShmSeg;
+
+typedef struct {
+    void *addr;
+    unsigned long len;
+    int shmid;
+} FpShmMap;
+
+/* 64-bit generic Linux shmid64_ds (musl and glibc both pass this ABI). */
+struct fp_shmid64_ds {
+    uint32_t key;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t cuid;
+    uint32_t cgid;
+    uint32_t mode;
+    uint16_t seq;
+    uint16_t pad2;
+    uint64_t unused1;
+    uint64_t unused2;
+    uint64_t segsz;
+    long atime;
+    long dtime;
+    long ctime;
+    int cpid;
+    int lpid;
+    unsigned long nattch;
+    unsigned long unused4;
+    unsigned long unused5;
+};
+_Static_assert(sizeof(struct fp_shmid64_ds) == 112, "shmid64_ds layout");
+
+static FpShmSeg g_shm_segs[FP_SYSV_MAX_SEGS];
+static FpShmMap g_shm_maps[FP_SYSV_MAX_MAPS];
+static unsigned int g_shm_priv_seq;
+
+static int shm_fail(int e) {
+    set_err_int(e);
+    return -1;
+}
+
+static void sysv_close_fd(long fd) {
+    (void)fp_call(FP_NR_close, fd, 0, 0, 0, 0, 0);
+}
+
+static long sysv_now(void) {
+    struct fp_timespec ts;
+    long r = fp_call(FP_NR_clock_gettime, 0, (long)&ts, 0, 0, 0, 0);
+    return r == 0 ? ts.tv_sec : 0;
+}
+
+static int sysv_path(int shmid, char *out, size_t cap) {
+    size_t o = 0;
+    for (const char *p = FP_SYSV_PATH_PREFIX; *p; p++) {
+        if (o + 1 >= cap) return -1;
+        out[o++] = *p;
+    }
+    if (shmid < 0) return -1;
+    char digits[16];
+    int n = 0;
+    unsigned int v = (unsigned int)shmid;
+    if (v == 0) digits[n++] = '0';
+    while (v > 0) {
+        digits[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    while (n > 0) {
+        if (o + 1 >= cap) return -1;
+        out[o++] = digits[--n];
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+static long sysv_open(const char *path, int flags, unsigned int mode) {
+    return fp_call(FP_NR_openat, FP_AT_FDCWD, (long)path, flags, (long)mode, 0, 0);
+}
+
+static FpShmSeg *sysv_seg_find(int shmid) {
+    for (int i = 0; i < FP_SYSV_MAX_SEGS; i++)
+        if (g_shm_segs[i].used && g_shm_segs[i].shmid == shmid)
+            return &g_shm_segs[i];
+    return NULL;
+}
+
+static FpShmSeg *sysv_seg_add(int shmid, int key, unsigned long size,
+                              unsigned int mode, unsigned int uid,
+                              unsigned int gid, int cpid) {
+    FpShmSeg *s = sysv_seg_find(shmid);
+    if (s) return s;
+    for (int i = 0; i < FP_SYSV_MAX_SEGS; i++) {
+        if (g_shm_segs[i].used) continue;
+        FpShmSeg *n = &g_shm_segs[i];
+        fp_memset(n, 0, sizeof(*n));
+        n->used = 1;
+        n->shmid = shmid;
+        n->key = key;
+        n->size = size;
+        n->mode = mode;
+        n->uid = uid;
+        n->gid = gid;
+        n->cpid = cpid;
+        n->ctime = sysv_now();
+        return n;
+    }
+    return NULL;
+}
+
+/* Named keys map deterministically to a positive shmid so separate
+ * processes that compute the same key find the same backing file and
+ * agree on the identifier passed through IPC. */
+static int sysv_key_to_shmid(int key) {
+    unsigned int u = (unsigned int)key & 0x7fffffffU;
+    if (u == 0) u = 1;
+    return (int)u;
+}
+
+static int sysv_record_map(void *addr, unsigned long len, int shmid) {
+    for (int i = 0; i < FP_SYSV_MAX_MAPS; i++) {
+        if (g_shm_maps[i].addr) continue;
+        g_shm_maps[i].addr = addr;
+        g_shm_maps[i].len = len;
+        g_shm_maps[i].shmid = shmid;
+        return 0;
+    }
+    return -1;
+}
+
+int shmget(int key, size_t size, int shmflg) {
+    char path[FP_SYSV_PATH_MAX];
+    unsigned int mode = (unsigned int)shmflg & 0777U;
+    if (key == 0) {
+        if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
+        long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+        if (pid < 0) pid = 0;
+        long fd = -1;
+        int shmid = 0;
+        for (int tries = 0; tries < 256; tries++) {
+            g_shm_priv_seq = (g_shm_priv_seq + 1U) & 0xfffU;
+            unsigned int v = 0x40000000U |
+                             (((unsigned int)pid & 0xffffU) << 12) |
+                             (g_shm_priv_seq & 0xfffU);
+            int cand = (int)(v & 0x7fffffffU);
+            if (sysv_path(cand, path, sizeof(path)) != 0)
+                return shm_fail(FP_ENAMETOOLONG);
+            fd = sysv_open(path, FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
+            if (fd >= 0) { shmid = cand; break; }
+            if (-fd != FP_EEXIST) return shm_fail((int)-fd);
+        }
+        if (fd < 0) return shm_fail(FP_ENOSPC);
+        long tr = fp_call(FP_NR_ftruncate, fd, (long)size, 0, 0, 0, 0);
+        sysv_close_fd(fd);
+        if (tr != 0) {
+            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+            return shm_fail(tr < 0 ? (int)-tr : FP_EIO);
+        }
+        if (!sysv_seg_add(shmid, 0, (unsigned long)size, mode, 0, 0, (int)pid)) {
+            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+            return shm_fail(FP_ENOSPC);
+        }
+        return shmid;
+    }
+
+    int shmid = sysv_key_to_shmid(key);
+    if (sysv_path(shmid, path, sizeof(path)) != 0)
+        return shm_fail(FP_ENAMETOOLONG);
+    long fd = sysv_open(path, FP_O_RDWR | FP_O_CLOEXEC, 0);
+    if (fd >= 0) {
+        if ((shmflg & FP_SHM_IPC_CREAT) && (shmflg & FP_SHM_IPC_EXCL)) {
+            sysv_close_fd(fd);
+            return shm_fail(FP_EEXIST);
+        }
+        struct fp_stat st;
+        long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+        sysv_close_fd(fd);
+        if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
+        if (size != 0 && (unsigned long)size > (unsigned long)st.st_size)
+            return shm_fail(FP_EINVAL);
+        if (!sysv_seg_find(shmid) &&
+            !sysv_seg_add(shmid, key, (unsigned long)st.st_size,
+                          (unsigned int)st.st_mode & 0777U, st.st_uid,
+                          st.st_gid, 0))
+            return shm_fail(FP_ENOSPC);
+        return shmid;
+    }
+    if (-fd != FP_ENOENT) return shm_fail((int)-fd);
+    if (!(shmflg & FP_SHM_IPC_CREAT)) return shm_fail(FP_ENOENT);
+    if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
+    fd = sysv_open(path, FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (-fd == FP_EEXIST && !(shmflg & FP_SHM_IPC_EXCL))
+            return shmget(key, size, shmflg);
+        return shm_fail((int)-fd);
+    }
+    long tr = fp_call(FP_NR_ftruncate, fd, (long)size, 0, 0, 0, 0);
+    sysv_close_fd(fd);
+    if (tr != 0) {
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        return shm_fail(tr < 0 ? (int)-tr : FP_EIO);
+    }
+    long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+    if (!sysv_seg_add(shmid, key, (unsigned long)size, mode, 0, 0,
+                      pid > 0 ? (int)pid : 0)) {
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        return shm_fail(FP_ENOSPC);
+    }
+    return shmid;
+}
+
+void *shmat(int shmid, const void *shmaddr, int shmflg) {
+    (void)shmaddr;  /* requested address is accepted but not honoured */
+    if (shmid < 0) {
+        set_err_int(FP_EINVAL);
+        return (void *)(uintptr_t)-1;
+    }
+    FpShmSeg *seg = sysv_seg_find(shmid);
+    if (seg && seg->deleted) {
+        set_err_int(FP_SHM_EIDRM);
+        return (void *)(uintptr_t)-1;
+    }
+    char path[FP_SYSV_PATH_MAX];
+    if (sysv_path(shmid, path, sizeof(path)) != 0) {
+        set_err_int(FP_ENAMETOOLONG);
+        return (void *)(uintptr_t)-1;
+    }
+    int oflags = ((shmflg & FP_SHM_SHM_RDONLY) ? FP_O_RDONLY : FP_O_RDWR) | FP_O_CLOEXEC;
+    long fd = sysv_open(path, oflags, 0);
+    if (fd < 0) {
+        set_err_int((int)-fd);
+        return (void *)(uintptr_t)-1;
+    }
+    struct fp_stat st;
+    long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+    if (fr != 0 || st.st_size <= 0) {
+        sysv_close_fd(fd);
+        set_err_int(fr != 0 ? (int)-fr : FP_EINVAL);
+        return (void *)(uintptr_t)-1;
+    }
+    unsigned long len = (unsigned long)st.st_size;
+    int prot = FP_PROT_READ | ((shmflg & FP_SHM_SHM_RDONLY) ? 0 : FP_PROT_WRITE);
+    long m = fp_call(FP_NR_mmap, 0, (long)len, prot, FP_MAP_SHARED, fd, 0);
+    sysv_close_fd(fd);
+    if (m < 0 && m >= -4095) {
+        set_err_int((int)-m);
+        return (void *)(uintptr_t)-1;
+    }
+    void *addr = (void *)(uintptr_t)m;
+    if (sysv_record_map(addr, len, shmid) != 0) {
+        (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        set_err_int(FP_ENOMEM);
+        return (void *)(uintptr_t)-1;
+    }
+    if (!seg) {
+        seg = sysv_seg_add(shmid, shmid, len, (unsigned int)st.st_mode & 0777U,
+                           st.st_uid, st.st_gid, 0);
+        if (!seg) {
+            (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            for (int i = 0; i < FP_SYSV_MAX_MAPS; i++)
+                if (g_shm_maps[i].addr == addr) g_shm_maps[i].addr = NULL;
+            set_err_int(FP_ENOSPC);
+            return (void *)(uintptr_t)-1;
+        }
+    }
+    seg->nattch++;
+    return addr;
+}
+
+int shmdt(const void *shmaddr) {
+    if (!shmaddr) return shm_fail(FP_EINVAL);
+    for (int i = 0; i < FP_SYSV_MAX_MAPS; i++) {
+        FpShmMap *m = &g_shm_maps[i];
+        if (!m->addr || m->addr != shmaddr) continue;
+        long r = fp_call(FP_NR_munmap, (long)(uintptr_t)m->addr, (long)m->len,
+                         0, 0, 0, 0);
+        if (r < 0) return shm_fail((int)-r);
+        int shmid = m->shmid;
+        m->addr = NULL;
+        m->len = 0;
+        m->shmid = 0;
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        if (seg) {
+            if (seg->nattch > 0) seg->nattch--;
+            if (seg->deleted && seg->nattch == 0) seg->used = 0;
+        }
+        return 0;
+    }
+    return shm_fail(FP_EINVAL);
+}
+
+int shmctl(int shmid, int cmd, void *buf) {
+    if (shmid < 0) return shm_fail(FP_EINVAL);
+    char path[FP_SYSV_PATH_MAX];
+    if (sysv_path(shmid, path, sizeof(path)) != 0)
+        return shm_fail(FP_ENAMETOOLONG);
+    if (cmd == FP_SHM_IPC_RMID) {
+        long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        if (ur != 0 && ur != -FP_ENOENT && !seg) return shm_fail((int)-ur);
+        if (seg) {
+            seg->deleted = 1;
+            if (seg->nattch == 0) seg->used = 0;
+        }
+        return 0;
+    }
+    if (cmd == FP_SHM_IPC_SET) {
+        if (!buf) return shm_fail(FP_EFAULT);
+        const struct fp_shmid64_ds *ds = (const struct fp_shmid64_ds *)buf;
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        if (seg) seg->mode = ds->mode & 0777U;
+        return 0;
+    }
+    if (cmd == FP_SHM_IPC_STAT) {
+        if (!buf) return shm_fail(FP_EFAULT);
+        long fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        if (fd < 0) {
+            FpShmSeg *seg0 = sysv_seg_find(shmid);
+            if (seg0 && seg0->deleted) return shm_fail(FP_SHM_EIDRM);
+            return shm_fail((int)-fd);
+        }
+        struct fp_stat st;
+        long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+        sysv_close_fd(fd);
+        if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        struct fp_shmid64_ds ds;
+        fp_memset(&ds, 0, sizeof(ds));
+        ds.key = seg ? (uint32_t)seg->key : (uint32_t)shmid;
+        ds.uid = st.st_uid;
+        ds.gid = st.st_gid;
+        ds.cuid = st.st_uid;
+        ds.cgid = st.st_gid;
+        ds.mode = (seg ? seg->mode : ((unsigned int)st.st_mode & 0777U));
+        ds.segsz = (uint64_t)st.st_size;
+        ds.atime = st.fp_st_atime;
+        ds.dtime = 0;
+        ds.ctime = seg && seg->ctime ? seg->ctime : st.fp_st_ctime;
+        ds.cpid = seg ? seg->cpid : 0;
+        ds.lpid = 0;
+        ds.nattch = seg ? (unsigned long)seg->nattch : 0;
+        *((struct fp_shmid64_ds *)buf) = ds;
+        return 0;
+    }
+    return shm_fail(FP_EINVAL);
 }

@@ -231,9 +231,10 @@ void fp_cwd_set(const char *cwd) {
     /* Stealing a dead owner's lock is only sound if tgkill itself
      * works here: calibrate with a self-probe first (as in overlay.c
      * and trap.c), otherwise a seccomp-denied tgkill could be
-     * misread as "owner dead". */
-    const long my_tgid = fp_sc0(FP_NR_getpid);
-    const int kill_ok = fp_sc3(FP_NR_tgkill, my_tgid, (long)my_tid, 0) == 0;
+     * misread as "owner dead".  Done lazily in the contended path so
+     * the common uncontended chdir pays no getpid/tgkill. */
+    long my_tgid = 0;
+    int kill_ok = 0;
     uint64_t seen = __atomic_load_n(&g_cwd_pending_seq, __ATOMIC_ACQUIRE);
     int copied = 0;
     int cwd_spin = 0;
@@ -262,6 +263,10 @@ void fp_cwd_set(const char *cwd) {
              * in the process forever. */
             if (++cwd_spin >= FP_SEQ_SPIN) {
                 cwd_spin = 0;
+                if (!my_tgid) {
+                    my_tgid = fp_sc0(FP_NR_getpid);
+                    kill_ok = fp_sc3(FP_NR_tgkill, my_tgid, (long)my_tid, 0) == 0;
+                }
                 long otid = (long)(uint32_t)(s >> 32);
                 if (kill_ok && otid > 0 &&
                     fp_sc3(FP_NR_tgkill, my_tgid, otid, 0) == -FP_ESRCH) {
@@ -1264,6 +1269,14 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
  * strings take the same kernel-mediated copy harmlessly. */
 static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
     if (!user_path || !dst || dst_sz == 0) return -1;
+    /* The caller already staged the string in dst (e.g. a path that is
+     * passed back through translate after stage_guest_path): only measure
+     * the existing bytes instead of copying them over themselves. */
+    if (user_path == dst) {
+        for (size_t i = 0; i < dst_sz; i++)
+            if (dst[i] == '\0') return (long)i;
+        return -2;
+    }
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
     /* Loader-owned strings (composed paths in scratch fields) live inside
      * the scratch pool: copy those directly instead of paying a
@@ -1275,9 +1288,13 @@ static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
     int internal = (uintptr_t)user_path >= g_scratch_lo &&
                    (uintptr_t)user_path < g_scratch_hi;
     size_t total = 0;
+    /* Cap the first copy at 256 bytes: most pathnames terminate well before
+     * a full page, and the previous code copied a whole page per call. */
+    size_t chunk_cap = 256;
     while (total < dst_sz) {
         size_t off = (size_t)((uintptr_t)user_path + total) & (pagesz - 1);
         size_t want = pagesz - off;
+        if (want > chunk_cap) want = chunk_cap;
         if (want > dst_sz - total) want = dst_sz - total;
         if (internal) {
             size_t remain = (size_t)(g_scratch_hi - (uintptr_t)(user_path + total));
@@ -1289,6 +1306,7 @@ static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
         for (size_t i = 0; i < want; i++)
             if (dst[total + i] == '\0') return (long)(total + i);
         total += want;
+        chunk_cap = pagesz;
     }
     return -2;
 }
