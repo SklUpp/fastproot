@@ -58,6 +58,7 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path);
  * this thread, or -1 for a normal upper-path mapping.  When >= 0 the
  * mapping's host path is empty: operate on this fd directly. */
 int fp_overlay_tmp_fd(void);
+void fp_overlay_tmp_detached_clear(void);
 int fd_guest_ro(long fd, FpScratch *s);
 
 /* cred.c */

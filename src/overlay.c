@@ -1830,6 +1830,13 @@ static void ov_set_tmp_detached(int on) {
         __atomic_store_n(&sl->tmp_detached, on, __ATOMIC_RELEASE);
 }
 
+/* Invalidate the detached-temp result: fd-based mappings that resolve to
+ * a normal upper path (ro_bind.c root shortcut) must not leave a stale
+ * temp descriptor for ov>=1 consumers to operate on. */
+void fp_overlay_tmp_detached_clear(void) {
+    ov_set_tmp_detached(0);
+}
+
 /* Detached temp fd produced by the latest fp_overlay_map_guest() mode-12
  * call on this thread, or -1 when that mapping resolved to a normal upper
  * path (host_out holds that path).  For a detached temp host_out is left

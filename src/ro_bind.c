@@ -362,6 +362,9 @@ void ro_ino_add(long fd) {
  * with the same scratch, so a NULL scratch needs no extra guard here. */
 int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
     if (!g_cfg->overlay_lower[0] || fd < 0 || !s) return 0;
+    /* This mapping supersedes any earlier mode-12 result on the thread:
+     * ov>=1 consumers must not fall back to a stale detached temp. */
+    fp_overlay_tmp_detached_clear();
     /* O_PATH descriptors: the native fd syscalls have their own kernel
      * semantics (EBADF for fchmod/fsetxattr, EOPNOTSUPP for fchmodat2)
      * that a path translation would silently bypass, so fd-only callers

@@ -106,6 +106,7 @@ static unsigned long ov_id_dev, ov_id_ino;
 
 void fp_overlay_set_write(int mode) { ov_mode = mode; }
 int fp_overlay_mode(void) { return ov_mode; }
+void fp_overlay_tmp_detached_clear(void) {}
 void fp_overlay_set_fd_identity(int valid, unsigned long dev, unsigned long ino)
 {
     ov_id_calls++;

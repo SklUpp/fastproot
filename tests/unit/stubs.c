@@ -682,5 +682,6 @@ int fp_overlay_gone(const char *guest) { (void)guest; return 0; }
 int fp_overlay_is_opaque(const char *guest) { (void)guest; return 0; }
 int fp_overlay_whiteout(const char *guest) { (void)guest; return 0; }
 int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) { (void)guest; (void)host_out; (void)s; return 0; }
+void fp_overlay_tmp_detached_clear(void) {}
 FpScratch *fp_overlay_bound_scratch(void) { return NULL; }
 void fp_overlay_bind_scratch(FpScratch *s) { (void)s; }
