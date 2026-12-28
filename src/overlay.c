@@ -32,6 +32,7 @@ struct fp_ov_thread_slot {
     volatile unsigned long fd_ino;
     volatile uint32_t tmp_id;
     volatile int tmp_fd;  /* high fd when rlimit allows, stored as fd + 1 */
+    volatile int tmp_fd;       /* high fd when rlimit allows, stored as fd + 1 */
     volatile int tmp_detached; /* latest mode-12 map returned tmp_fd */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
@@ -893,12 +894,15 @@ static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
 static int ov_publish_link_strict(const char *tmp, const char *dst) {
     long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
                     FP_AT_FDCWD, (long)dst, 1);
+    long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst, 1);
     if (r == 0) return 0;
     if (r == -FP_EEXIST) return -FP_EEXIST;
     if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP)
         return (int)r;
     r = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
                FP_AT_FDCWD, (long)dst, 0);
+    if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP) return (int)r;
+    r = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst, 0);
     if (r == 0) {
         (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
         return 0;
@@ -906,6 +910,8 @@ static int ov_publish_link_strict(const char *tmp, const char *dst) {
     if (r == -FP_EEXIST) return -FP_EEXIST;
     if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV &&
         r != -FP_EINVAL && r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
+    if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV && r != -FP_EINVAL &&
+        r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
         return (int)r;
     /* No hardlinks and/or no RENAME_NOREPLACE (Android app storage): refuse
      * an existing destination, then fall back to a plain rename. */
@@ -915,6 +921,7 @@ static int ov_publish_link_strict(const char *tmp, const char *dst) {
         return -FP_EEXIST;
     r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
                FP_AT_FDCWD, (long)dst);
+    r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst);
     return (int)r;
 }
 
@@ -1806,6 +1813,9 @@ static int ov_tmp_fd_min(void) {
         return (int)(lim - FP_FD_CACHE_SZ);
     if (lim > 8)
         return (int)(lim - 8);
+    if (lim == 0 || lim > (uint32_t)FP_FD_CACHE_MIN) return FP_FD_CACHE_MIN;
+    if (lim > (uint32_t)(FP_FD_CACHE_SZ + 8)) return (int)(lim - FP_FD_CACHE_SZ);
+    if (lim > 8) return (int)(lim - 8);
     return 0;
 }
 
@@ -1971,11 +1981,14 @@ int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
     if (plen == 0)
         tn = fp_snprintf(tmp, FP_PATH_MAX, "/.fp-cu.%ld.%u",
                          fp_sc0(FP_NR_getpid), ov_temp_seq());
+        tn = fp_snprintf(tmp, FP_PATH_MAX, "/.fp-cu.%ld.%u", fp_sc0(FP_NR_getpid),
+                         ov_temp_seq());
     else
         tn = fp_snprintf(tmp + plen, FP_PATH_MAX - plen, "/.fp-cu.%ld.%u",
                          fp_sc0(FP_NR_getpid), ov_temp_seq());
     if (tn < 0 || (size_t)tn >= FP_PATH_MAX - plen)
         return -FP_ENAMETOOLONG;
+    if (tn < 0 || (size_t)tn >= FP_PATH_MAX - plen) return -FP_ENAMETOOLONG;
     struct fp_stat dstst;
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)dst, (long)&dstst,
                FP_AT_SYMLINK_NOFOLLOW) == 0)
@@ -1983,6 +1996,7 @@ int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
     long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC,
                       0600);
+                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) return (int)out;
     long src = fd;
     int opened_src = 0;
@@ -2037,7 +2051,6 @@ int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
     if (err) (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
     return err;
 }
-
 
 /* Returns 1 when it replaced *host_out, 0 for default, negative errno. */
 int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {

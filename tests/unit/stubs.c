@@ -169,13 +169,23 @@ struct FNode {
 static const struct FNode fnodes[] = {
     {"/", 'd', 0},
     {"/r", 'd', 0},
-    {"/r/a", 'd', 0}, {"/r/a/b", 'd', 0}, {"/r/b", 'd', 0}, {"/r/sub", 'd', 0},
-    {"/r/d", 'd', 0}, {"/r/proc", 'd', 0}, {"/r/proc/self", 'd', 0},
-    {"/r/proc/self/fd", 'd', 0}, {"/r/bin", 'd', 0},
-    {"/r/t", 'f', 0}, {"/r/f", 'f', 0},
-    {"/r/bin/prog", 'f', 0}, {"/r/.fp.l2s.9", 'f', 0},
-    {"/r/l", 'l', "t"}, {"/r/abs", 'l', "/b"},
-    {"/r/loop", 'l', "loop"}, {"/r/sh", 'l', "/.fp.l2s.9"},
+    {"/r/a", 'd', 0},
+    {"/r/a/b", 'd', 0},
+    {"/r/b", 'd', 0},
+    {"/r/sub", 'd', 0},
+    {"/r/d", 'd', 0},
+    {"/r/proc", 'd', 0},
+    {"/r/proc/self", 'd', 0},
+    {"/r/proc/self/fd", 'd', 0},
+    {"/r/bin", 'd', 0},
+    {"/r/t", 'f', 0},
+    {"/r/f", 'f', 0},
+    {"/r/bin/prog", 'f', 0},
+    {"/r/.fp.l2s.9", 'f', 0},
+    {"/r/l", 'l', "t"},
+    {"/r/abs", 'l', "/b"},
+    {"/r/loop", 'l', "loop"},
+    {"/r/sh", 'l', "/.fp.l2s.9"},
     {"/r/proclink", 'l', "/proc/self/fd/0"},
 };
 static const struct FNode *find_node(const char *p)
@@ -334,9 +344,11 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         struct FFd *f = fd_by_num((int)a0);
         if (!f)
             return -FP_EBADF;
+        if (!f) return -FP_EBADF;
         const struct FNode *nd = find_node(f->path);
         if (!nd)
             return -FP_ENOENT;
+        if (!nd) return -FP_ENOENT;
         struct fp_stat *st = (struct fp_stat *)a1;
         fp_memset(st, 0, sizeof(*st));
         if (nd->k == 'd') {
@@ -404,16 +416,19 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
             struct FFd *base = fd_by_num((int)a0);
             if (!base)
                 return -FP_EBADF;
+            if (!base) return -FP_EBADF;
             size_t bl = fp_strlen(base->path);
             size_t pl = fp_strlen(p);
             if (bl == 1 && base->path[0] == '/') {
                 if (1 + pl >= sizeof(full))
                     return -FP_ENAMETOOLONG;
+                if (1 + pl >= sizeof(full)) return -FP_ENAMETOOLONG;
                 full[0] = '/';
                 fp_strcpy(full + 1, p);
             } else {
                 if (bl + 1 + pl >= sizeof(full))
                     return -FP_ENAMETOOLONG;
+                if (bl + 1 + pl >= sizeof(full)) return -FP_ENAMETOOLONG;
                 fp_memcpy(full, base->path, bl);
                 full[bl] = '/';
                 fp_strcpy(full + bl + 1, p);
