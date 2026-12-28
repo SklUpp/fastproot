@@ -678,9 +678,12 @@ sync_tree() {
             [ -L "$d" ] && [ "$(readlink -- "$s")" = "$(readlink -- "$d")" ] ||
                 ln -sfn -- "$(readlink -- "$s")" "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
         elif [ -d "$s" ]; then
-            # [ -e ] is false for a dangling symlink: test -L too or the
-            # recursive mkdir below fails on the stale link.
-            { [ -e "$d" ] || [ -L "$d" ]; } && [ ! -d "$d" ] && rm -f -- "$d"
+            # Remove ANY destination symlink, including one to a directory:
+            # [ -d ] follows links, so the old check left a symlink-to-dir
+            # in place and recursion wrote through it outside the tree.
+            if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+                rm -f -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
+            fi
             sync_tree "$s" "$d" "$checksum" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             chmod --reference="$s" "$d" 2>/dev/null || :
             touch -r "$s" "$d" 2>/dev/null || :
@@ -697,9 +700,10 @@ sync_tree() {
                 fi
             fi
             if [ "$need" = 1 ]; then
-                # mv -f onto an existing directory would move the staged
-                # file INSIDE it instead of replacing it.
-                if [ -d "$d" ] && [ ! -L "$d" ]; then
+                # mv -f onto an existing directory or a symlink to a
+                # directory would move the staged file INSIDE it instead
+                # of replacing it.  -L removes the link itself only.
+                if [ -L "$d" ] || [ -d "$d" ]; then
                     rm -rf -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
                 fi
                 cp --preserve=mode,timestamps -- "$s" "$d.fp-sync.$$" &&

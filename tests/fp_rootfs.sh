@@ -639,6 +639,32 @@ if run_copy copy box:/work/esc/newdir/file "$TD/copy-pwn3" \
     >"$TD/copy-escape3.out" 2>"$TD/copy-escape3.err"; then
     lifecycle_fail "copy accepted a symlink escape creating new dirs"
 fi
+# Hostile destination symlinks (even to directories outside the tree) must
+# be removed and replaced, never followed recursively.
+mkdir -p "$TD/sync-outside" "$TD/copy-src/linkdir" || exit 2
+printf 'outside\n' > "$TD/sync-outside/sentinel"
+printf 'inside\n' > "$TD/copy-src/linkdir/new.txt"
+printf 'file\n' > "$TD/copy-src/linkfile"
+ln -s "$TD/sync-outside" "$TD/copy-roots/box/work/tree/linkdir" ||
+    lifecycle_fail "cannot create hostile directory symlink"
+ln -s "$TD/sync-outside" "$TD/copy-roots/box/work/tree/linkfile" ||
+    lifecycle_fail "cannot create hostile file symlink"
+run_copy sync "$TD/copy-src" box:/work/tree >"$TD/sync-sym.out" 2>"$TD/sync-sym.err" ||
+    lifecycle_fail "sync over hostile symlinks failed"
+if [ -n "$(find "$TD/sync-outside" -mindepth 1 ! -name sentinel -print -quit)" ]; then
+    lifecycle_fail "sync followed a destination symlink out of tree"
+fi
+[ "$(cat "$TD/sync-outside/sentinel")" = outside ] ||
+    lifecycle_fail "sync mutated external symlink target"
+[ -d "$TD/copy-roots/box/work/tree/linkdir" ] &&
+    [ ! -L "$TD/copy-roots/box/work/tree/linkdir" ] ||
+    lifecycle_fail "sync did not replace directory symlink"
+[ "$(cat "$TD/copy-roots/box/work/tree/linkdir/new.txt" 2>/dev/null)" = inside ] ||
+    lifecycle_fail "sync did not populate replaced directory"
+[ -f "$TD/copy-roots/box/work/tree/linkfile" ] &&
+    [ ! -L "$TD/copy-roots/box/work/tree/linkfile" ] &&
+    [ "$(cat "$TD/copy-roots/box/work/tree/linkfile" 2>/dev/null)" = file ] ||
+    lifecycle_fail "sync did not replace file symlink with regular file"
 # Sync only rewrites changed content when --checksum is given.
 printf 'changed\n' > "$TD/copy-roots/box/work/tree/sub/b.txt"
 run_copy sync --checksum "$TD/copy-src" box:/work/tree >"$TD/sync2.out" 2>"$TD/sync2.err" ||

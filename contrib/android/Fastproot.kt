@@ -10,7 +10,7 @@ import java.util.concurrent.TimeoutException
 
 /**
  * Thin, dependency-free wrapper for the fastproot binaries shipped in an APK's
- * `jniLibs/arm64-v8a` (see README: minSdk >= 23, targetSdk = 28,
+ * `jniLibs/arm64-v8a` (see README: minSdk >= 26, targetSdk = 28,
  * `useLegacyPackaging = true`, `android:extractNativeLibs="true"`).
  *
  * Drop this file into an app as-is; it only needs the Android SDK.
