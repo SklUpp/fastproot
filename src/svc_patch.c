@@ -346,21 +346,6 @@ static int emit_relay(uint32_t *code, uint32_t *site, uint32_t *branch_out) {
     return 1;
 }
 
-static uintptr_t parse_hex(const char **pp) {
-    uintptr_t v = 0;
-    const char *p = *pp;
-    while (*p) {
-        char c = *p;
-        if (c >= '0' && c <= '9') v = (v << 4) | (uintptr_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') v = (v << 4) | (uintptr_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v = (v << 4) | (uintptr_t)(c - 'A' + 10);
-        else break;
-        p++;
-    }
-    *pp = p;
-    return v;
-}
-
 static uint32_t *try_map_relay(uintptr_t addr, size_t page) {
     long p = fp_sc6(FP_NR_mmap, (long)addr, (long)page,
                     FP_PROT_READ | FP_PROT_WRITE,
@@ -396,38 +381,50 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
     long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                       FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (mfd >= 0) {
-        char mbuf[512];  /* carry logic below handles short reads; a maps line over 511 bytes just ends the scan (brute-force fallback after) */
-        size_t len = 0;
-        uintptr_t prev_end = 0x100000ULL;
+        char mbuf[512];
+        /* Parse "lo-hi " incrementally across read chunks; once hi is
+         * complete the rest of the line (arbitrarily long) is skipped to
+         * the newline instead of aborting the scan on a >511-byte line. */
+        enum { MAPS_LO = 0, MAPS_HI, MAPS_TAIL, MAPS_SKIP };
+        int state = MAPS_LO;
+        uintptr_t lo = 0, hi = 0, prev_end = 0x100000ULL;
         int done = 0;
         while (!done) {
-            long n = fp_sc3(FP_NR_read, mfd, (long)(mbuf + len), (long)(sizeof(mbuf) - 1 - len));
+            long n = fp_sc3(FP_NR_read, mfd, (long)mbuf, (long)sizeof(mbuf));
             if (n <= 0) break;
-            len += (size_t)n;
-            mbuf[len] = '\0';
-            char *cur = mbuf;
-            char *nl;
-            while ((nl = (char *)fp_strchr(cur, '\n')) != NULL) {
-                *nl = '\0';
-                const char *s = cur;
-                uintptr_t lo = parse_hex(&s);
-                if (*s == '-') {
-                    s++;
-                    uintptr_t hi = parse_hex(&s);
-                    uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
-                    cand = (cand + page - 1) & ~(uintptr_t)(page - 1);
-                    if (cand >= min_addr && cand + page <= lo && cand + page <= max_addr) {
-                        uint32_t *r = try_map_relay(cand, page);
-                        if (r) { fp_sc1(FP_NR_close, mfd); return r; }
+            for (long i = 0; i < n && !done; i++) {
+                unsigned char c = (unsigned char)mbuf[i];
+                if (c == '\n') {
+                    if (state == MAPS_HI || state == MAPS_TAIL) {
+                        uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
+                        cand = (cand + page - 1) & ~(uintptr_t)(page - 1);
+                        if (cand >= min_addr && cand + page <= lo &&
+                            cand + page <= max_addr) {
+                            uint32_t *r = try_map_relay(cand, page);
+                            if (r) { fp_sc1(FP_NR_close, mfd); return r; }
+                        }
+                        if (hi > prev_end) prev_end = hi;
+                        if (prev_end > max_addr) done = 1;
                     }
-                    if (hi > prev_end) prev_end = hi;
-                    if (prev_end > max_addr) { done = 1; break; }
+                    state = MAPS_LO;
+                    lo = 0;
+                    hi = 0;
+                    continue;
                 }
-                cur = nl + 1;
+                if (state == MAPS_TAIL || state == MAPS_SKIP) continue;
+                int hv = -1;
+                if (c >= '0' && c <= '9') hv = c - '0';
+                else if (c >= 'a' && c <= 'f') hv = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') hv = c - 'A' + 10;
+                if (state == MAPS_LO) {
+                    if (hv >= 0) lo = (lo << 4) | (uintptr_t)hv;
+                    else if (c == '-') state = MAPS_HI;
+                    else state = MAPS_SKIP;
+                } else {
+                    if (hv >= 0) hi = (hi << 4) | (uintptr_t)hv;
+                    else state = MAPS_TAIL;
+                }
             }
-            size_t rem = len - (size_t)(cur - mbuf);
-            if (rem > 0 && cur != mbuf) fp_memcpy(mbuf, cur, rem);
-            len = rem;
         }
         fp_sc1(FP_NR_close, mfd);
         uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
