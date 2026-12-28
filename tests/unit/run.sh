@@ -48,7 +48,7 @@ run_one() {
         echo "=== $name: FAIL (exit $?) ==="
         fail=1
     fi
-    grep -E "^(PASS|FAIL|SUMMARY)" "$OUT/$name.log" || tail -5 "$OUT/$name.log"
+    grep -E "^(PASS|FAIL|SUMMARY)|runtime error|Sanitizer|ERROR:" "$OUT/$name.log" || tail -5 "$OUT/$name.log"
 }
 
 run_one test_svc_patch "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_svc_patch.c"

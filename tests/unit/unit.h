@@ -6,6 +6,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Line-buffered output even when redirected to a file: a crashing case
+ * must not take its preceding PASS lines (and the sanitizer report
+ * location) down with the stdio buffer. */
+__attribute__((constructor)) static void u_unbuffered(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+}
+
 static int u_cases_pass = 0, u_cases_fail = 0;
 static int u_checks = 0, u_failed_checks = 0;
 static const char *u_case = "";
