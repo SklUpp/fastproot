@@ -1504,6 +1504,9 @@ static int unix_dir_referenced(const char *dir) {
 static void prune_stale_runtime_dirs(const char *base) {
     DIR *d = opendir(base);
     if (!d) return;
+    /* Gated diagnostics (FP_PRUNE_DEBUG): CI-only prune regressions are
+     * otherwise invisible because removal is best-effort. */
+    int dbg = getenv("FP_PRUNE_DEBUG") != NULL;
     struct dirent *de;
     time_t now = time(NULL);
     while ((de = readdir(d)) != NULL) {
@@ -1514,9 +1517,16 @@ static void prune_stale_runtime_dirs(const char *base) {
         if (snprintf(p, sizeof(p), "%s/%s", base, de->d_name) >= (int)sizeof(p)) continue;
         struct stat st;
         if (lstat(p, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) continue;
-        if (now - st.st_mtime < 5) continue;
-        if (is_rt ? runtime_dir_referenced(p) : unix_dir_referenced(p)) continue;
-        (void)remove_tree(p);
+        if (now - st.st_mtime < 5) {
+            if (dbg) fprintf(stderr, "fp: prune keep young %s\n", p);
+            continue;
+        }
+        if (is_rt ? runtime_dir_referenced(p) : unix_dir_referenced(p)) {
+            if (dbg) fprintf(stderr, "fp: prune keep referenced %s\n", p);
+            continue;
+        }
+        int rr = remove_tree(p);
+        if (dbg) fprintf(stderr, "fp: prune %s %s rc=%d\n", rr ? "failed" : "removed", p, rr);
     }
     closedir(d);
 }
