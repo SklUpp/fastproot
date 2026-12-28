@@ -598,6 +598,14 @@ int uname(void *buf) {
 #define FP_SHM_SHM_REMAP   040000
 #define FP_SHM_EIDRM       43
 
+/* aarch64 syscall numbers and flock(2) operations not needed by the rest of
+ * the translation layer; raw numbers match asm-generic/unistd.h. */
+#define FP_SHM_NR_FLOCK    32
+#define FP_SHM_NR_YIELD    124
+#define FP_SHM_LOCK_SH     1
+#define FP_SHM_LOCK_EX     2
+#define FP_SHM_LOCK_NB     4
+
 #define FP_SYSV_MAX_SEGS   64
 #define FP_SYSV_MAX_MAPS   128
 #define FP_SYSV_PATH_MAX   96
@@ -621,6 +629,7 @@ typedef struct {
     void *addr;
     unsigned long len;
     int shmid;
+    long lock_fd;   /* separate open() fd holding flock(LOCK_SH) until shmdt */
 } FpShmMap;
 
 /* 64-bit generic Linux shmid64_ds (musl and glibc both pass this ABI). */
@@ -650,6 +659,31 @@ _Static_assert(sizeof(struct fp_shmid64_ds) == 112, "shmid64_ds layout");
 static FpShmSeg g_shm_segs[FP_SYSV_MAX_SEGS];
 static FpShmMap g_shm_maps[FP_SYSV_MAX_MAPS];
 static unsigned int g_shm_priv_seq;
+static uint32_t g_shm_lock;
+
+/* One process-local spinlock protects the segment/map tables and the private
+ * sequence counter.  Critical sections are tiny and never issue syscalls or
+ * call guest code.  Acquisition is bounded so a thread killed asynchronously
+ * mid-section cannot hang every later shm call forever: after a short spin
+ * and a bounded number of sched_yield turns the caller gets EBUSY. */
+static int shm_lock(void) {
+    if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
+        return 1;
+    for (unsigned i = 0; i < 64U; i++) {
+        if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
+            return 1;
+    }
+    for (unsigned y = 0; y < 1024U; y++) {
+        (void)fp_call(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
+        if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
+            return 1;
+    }
+    return 0;
+}
+
+static void shm_unlock(void) {
+    __atomic_store_n(&g_shm_lock, 0U, __ATOMIC_RELEASE);
+}
 
 static int shm_fail(int e) {
     set_err_int(e);
@@ -693,6 +727,23 @@ static long sysv_open(const char *path, int flags, unsigned int mode) {
     return fp_call(FP_NR_openat, FP_AT_FDCWD, (long)path, flags, (long)mode, 0, 0);
 }
 
+static long shm_flock(long fd, int op) {
+    return fp_call(FP_SHM_NR_FLOCK, fd, op, 0, 0, 0, 0);
+}
+
+/* Probe for attachments held by other open file descriptions (other
+ * processes, or same-process attachments not in our tables).  A fresh open()
+ * gets a distinct file description, so an exclusive non-blocking flock fails
+ * EAGAIN while any SH attachment lock is alive.  The probe fd is closed
+ * immediately, which releases the probe lock if it succeeded. */
+static int sysv_foreign_attached(const char *path) {
+    long fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    long r = shm_flock(fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
+    sysv_close_fd(fd);
+    return r == -FP_EAGAIN;
+}
+
 static FpShmSeg *sysv_seg_find(int shmid) {
     for (int i = 0; i < FP_SYSV_MAX_SEGS; i++)
         if (g_shm_segs[i].used && g_shm_segs[i].shmid == shmid)
@@ -732,12 +783,13 @@ static int sysv_key_to_shmid(int key) {
     return (int)u;
 }
 
-static int sysv_record_map(void *addr, unsigned long len, int shmid) {
+static int sysv_record_map(void *addr, unsigned long len, int shmid, long lock_fd) {
     for (int i = 0; i < FP_SYSV_MAX_MAPS; i++) {
         if (g_shm_maps[i].addr) continue;
         g_shm_maps[i].addr = addr;
         g_shm_maps[i].len = len;
         g_shm_maps[i].shmid = shmid;
+        g_shm_maps[i].lock_fd = lock_fd;
         return 0;
     }
     return -1;
@@ -753,10 +805,12 @@ int shmget(int key, size_t size, int shmflg) {
         long fd = -1;
         int shmid = 0;
         for (int tries = 0; tries < 256; tries++) {
+            if (!shm_lock()) return shm_fail(FP_EBUSY);
             g_shm_priv_seq = (g_shm_priv_seq + 1U) & 0xfffU;
             unsigned int v = 0x40000000U |
                              (((unsigned int)pid & 0xffffU) << 12) |
                              (g_shm_priv_seq & 0xfffU);
+            shm_unlock();
             int cand = (int)(v & 0x7fffffffU);
             if (sysv_path(cand, path, sizeof(path)) != 0)
                 return shm_fail(FP_ENAMETOOLONG);
@@ -771,7 +825,13 @@ int shmget(int key, size_t size, int shmflg) {
             (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
             return shm_fail(tr < 0 ? (int)-tr : FP_EIO);
         }
-        if (!sysv_seg_add(shmid, 0, (unsigned long)size, mode, 0, 0, (int)pid)) {
+        if (!shm_lock()) {
+            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+            return shm_fail(FP_EBUSY);
+        }
+        FpShmSeg *added = sysv_seg_add(shmid, 0, (unsigned long)size, mode, 0, 0, (int)pid);
+        shm_unlock();
+        if (!added) {
             (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
             return shm_fail(FP_ENOSPC);
         }
@@ -793,11 +853,15 @@ int shmget(int key, size_t size, int shmflg) {
         if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
         if (size != 0 && (unsigned long)size > (unsigned long)st.st_size)
             return shm_fail(FP_EINVAL);
-        if (!sysv_seg_find(shmid) &&
-            !sysv_seg_add(shmid, key, (unsigned long)st.st_size,
-                          (unsigned int)st.st_mode & 0777U, st.st_uid,
-                          st.st_gid, 0))
-            return shm_fail(FP_ENOSPC);
+        if (!shm_lock()) return shm_fail(FP_EBUSY);
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        if (!seg)
+            seg = sysv_seg_add(shmid, key, (unsigned long)st.st_size,
+                               (unsigned int)st.st_mode & 0777U, st.st_uid,
+                               st.st_gid, 0);
+        int ok = seg != NULL;
+        shm_unlock();
+        if (!ok) return shm_fail(FP_ENOSPC);
         return shmid;
     }
     if (-fd != FP_ENOENT) return shm_fail((int)-fd);
@@ -816,8 +880,14 @@ int shmget(int key, size_t size, int shmflg) {
         return shm_fail(tr < 0 ? (int)-tr : FP_EIO);
     }
     long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
-    if (!sysv_seg_add(shmid, key, (unsigned long)size, mode, 0, 0,
-                      pid > 0 ? (int)pid : 0)) {
+    if (!shm_lock()) {
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        return shm_fail(FP_EBUSY);
+    }
+    FpShmSeg *added = sysv_seg_add(shmid, key, (unsigned long)size, mode, 0, 0,
+                                   pid > 0 ? (int)pid : 0);
+    shm_unlock();
+    if (!added) {
         (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
         return shm_fail(FP_ENOSPC);
     }
@@ -830,8 +900,17 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         set_err_int(FP_EINVAL);
         return (void *)(uintptr_t)-1;
     }
+    if (!shm_lock()) {
+        set_err_int(FP_EBUSY);
+        return (void *)(uintptr_t)-1;
+    }
     FpShmSeg *seg = sysv_seg_find(shmid);
-    if (seg && seg->deleted) {
+    /* A pending-removal segment with live attachments still accepts attaches
+     * (X11 MIT-SHM ordering); only a removed segment with no attaches is
+     * gone from the namespace. */
+    int gone = seg && seg->deleted && seg->nattch == 0;
+    shm_unlock();
+    if (gone) {
         set_err_int(FP_SHM_EIDRM);
         return (void *)(uintptr_t)-1;
     }
@@ -850,20 +929,56 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
     if (fr != 0 || st.st_size <= 0) {
         sysv_close_fd(fd);
-        set_err_int(fr != 0 ? (int)-fr : FP_EINVAL);
+        set_err_int(fr != 0 ? ((fr < 0 && fr >= -4095) ? (int)-fr : FP_EIO) : FP_EINVAL);
         return (void *)(uintptr_t)-1;
     }
     unsigned long len = (unsigned long)st.st_size;
+    /* Keep the attachment lock on a distinct open file description: the
+     * mapping fd itself is closed after mmap, and dup() would share one
+     * description rather than create a per-attachment flock owner. */
+    long lock_fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (lock_fd >= 0) {
+        long lr = shm_flock(lock_fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
+        /* A concurrent IPC_STAT probe holds LOCK_EX for a few instructions;
+         * retry briefly without ever blocking unboundedly. */
+        for (int tries = 0; lr == -FP_EAGAIN && tries < 32; tries++) {
+            (void)fp_call(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
+            lr = shm_flock(lock_fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
+        }
+        if (lr != 0) {
+            /* Backing fs without flock (or a stuck foreign exclusive lock):
+             * keep the attachment working, just untracked by flock probes. */
+            sysv_close_fd(lock_fd);
+            lock_fd = -1;
+        }
+    }
     int prot = FP_PROT_READ | ((shmflg & FP_SHM_SHM_RDONLY) ? 0 : FP_PROT_WRITE);
     long m = fp_call(FP_NR_mmap, 0, (long)len, prot, FP_MAP_SHARED, fd, 0);
     sysv_close_fd(fd);
     if (m < 0 && m >= -4095) {
+        if (lock_fd >= 0) sysv_close_fd(lock_fd);
         set_err_int((int)-m);
         return (void *)(uintptr_t)-1;
     }
     void *addr = (void *)(uintptr_t)m;
-    if (sysv_record_map(addr, len, shmid) != 0) {
+    if (!shm_lock()) {
         (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        if (lock_fd >= 0) sysv_close_fd(lock_fd);
+        set_err_int(FP_EBUSY);
+        return (void *)(uintptr_t)-1;
+    }
+    seg = sysv_seg_find(shmid);
+    if (seg && seg->deleted && seg->nattch == 0) {
+        shm_unlock();
+        (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        if (lock_fd >= 0) sysv_close_fd(lock_fd);
+        set_err_int(FP_SHM_EIDRM);
+        return (void *)(uintptr_t)-1;
+    }
+    if (sysv_record_map(addr, len, shmid, lock_fd) != 0) {
+        shm_unlock();
+        (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        if (lock_fd >= 0) sysv_close_fd(lock_fd);
         set_err_int(FP_ENOMEM);
         return (void *)(uintptr_t)-1;
     }
@@ -871,37 +986,69 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         seg = sysv_seg_add(shmid, shmid, len, (unsigned int)st.st_mode & 0777U,
                            st.st_uid, st.st_gid, 0);
         if (!seg) {
-            (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
             for (int i = 0; i < FP_SYSV_MAX_MAPS; i++)
-                if (g_shm_maps[i].addr == addr) g_shm_maps[i].addr = NULL;
+                if (g_shm_maps[i].addr == addr) {
+                    g_shm_maps[i].addr = NULL;
+                    g_shm_maps[i].len = 0;
+                    g_shm_maps[i].shmid = 0;
+                    g_shm_maps[i].lock_fd = -1;
+                }
+            shm_unlock();
+            (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            if (lock_fd >= 0) sysv_close_fd(lock_fd);
             set_err_int(FP_ENOSPC);
             return (void *)(uintptr_t)-1;
         }
     }
     seg->nattch++;
+    shm_unlock();
     return addr;
 }
 
 int shmdt(const void *shmaddr) {
     if (!shmaddr) return shm_fail(FP_EINVAL);
+    if (!shm_lock()) return shm_fail(FP_EBUSY);
+    FpShmMap *m = NULL;
     for (int i = 0; i < FP_SYSV_MAX_MAPS; i++) {
-        FpShmMap *m = &g_shm_maps[i];
-        if (!m->addr || m->addr != shmaddr) continue;
-        long r = fp_call(FP_NR_munmap, (long)(uintptr_t)m->addr, (long)m->len,
-                         0, 0, 0, 0);
-        if (r < 0) return shm_fail((int)-r);
-        int shmid = m->shmid;
-        m->addr = NULL;
-        m->len = 0;
-        m->shmid = 0;
-        FpShmSeg *seg = sysv_seg_find(shmid);
-        if (seg) {
-            if (seg->nattch > 0) seg->nattch--;
-            if (seg->deleted && seg->nattch == 0) seg->used = 0;
+        if (g_shm_maps[i].addr && g_shm_maps[i].addr == shmaddr) {
+            m = &g_shm_maps[i];
+            break;
         }
-        return 0;
     }
-    return shm_fail(FP_EINVAL);
+    if (!m) {
+        shm_unlock();
+        return shm_fail(FP_EINVAL);
+    }
+    void *addr = m->addr;
+    unsigned long len = m->len;
+    int shmid = m->shmid;
+    long lock_fd = m->lock_fd;
+    m->addr = NULL;
+    m->len = 0;
+    m->shmid = 0;
+    m->lock_fd = -1;
+    shm_unlock();
+    long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+    if (lock_fd >= 0) sysv_close_fd(lock_fd);
+    if (r < 0) return shm_fail((int)-r);
+    int unlink_now = 0;
+    if (!shm_lock()) return shm_fail(FP_EBUSY);
+    FpShmSeg *seg = sysv_seg_find(shmid);
+    if (seg) {
+        if (seg->nattch > 0) seg->nattch--;
+        if (seg->deleted && seg->nattch == 0) {
+            seg->used = 0;
+            unlink_now = 1;
+        }
+    }
+    shm_unlock();
+    if (unlink_now) {
+        char path[FP_SYSV_PATH_MAX];
+        if (sysv_path(shmid, path, sizeof(path)) == 0 &&
+            !sysv_foreign_attached(path))
+            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+    }
+    return 0;
 }
 
 int shmctl(int shmid, int cmd, void *buf) {
@@ -910,50 +1057,87 @@ int shmctl(int shmid, int cmd, void *buf) {
     if (sysv_path(shmid, path, sizeof(path)) != 0)
         return shm_fail(FP_ENAMETOOLONG);
     if (cmd == FP_SHM_IPC_RMID) {
-        long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        if (!shm_lock()) return shm_fail(FP_EBUSY);
         FpShmSeg *seg = sysv_seg_find(shmid);
-        if (ur != 0 && ur != -FP_ENOENT && !seg) return shm_fail((int)-ur);
-        if (seg) {
+        if (seg) seg->deleted = 1;
+        int attached = seg && seg->nattch > 0;
+        shm_unlock();
+        /* Live local attachments keep the backing file: unlink happens when
+         * the last attach detaches.  A foreign flock holder is likewise left
+         * alive rather than orphaned under a live mapping. */
+        if (attached || sysv_foreign_attached(path)) return 0;
+        long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        if (!shm_lock()) return shm_fail(FP_EBUSY);
+        seg = sysv_seg_find(shmid);
+        if (seg && seg->nattch == 0) {
             seg->deleted = 1;
-            if (seg->nattch == 0) seg->used = 0;
+            seg->used = 0;
         }
+        shm_unlock();
+        if (ur != 0 && ur != -FP_ENOENT && !seg) return shm_fail((int)-ur);
         return 0;
     }
     if (cmd == FP_SHM_IPC_SET) {
         if (!buf) return shm_fail(FP_EFAULT);
         const struct fp_shmid64_ds *ds = (const struct fp_shmid64_ds *)buf;
+        if (!shm_lock()) return shm_fail(FP_EBUSY);
         FpShmSeg *seg = sysv_seg_find(shmid);
         if (seg) seg->mode = ds->mode & 0777U;
+        shm_unlock();
         return 0;
     }
     if (cmd == FP_SHM_IPC_STAT) {
         if (!buf) return shm_fail(FP_EFAULT);
         long fd = sysv_open(path, FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (fd < 0) {
+            if (!shm_lock()) return shm_fail(FP_EBUSY);
             FpShmSeg *seg0 = sysv_seg_find(shmid);
-            if (seg0 && seg0->deleted) return shm_fail(FP_SHM_EIDRM);
+            int deleted = seg0 && seg0->deleted;
+            shm_unlock();
+            if (deleted) return shm_fail(FP_SHM_EIDRM);
             return shm_fail((int)-fd);
         }
         struct fp_stat st;
         long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
-        sysv_close_fd(fd);
-        if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
+        if (fr != 0) {
+            sysv_close_fd(fd);
+            return shm_fail(fr < 0 ? ((fr >= -4095) ? (int)-fr : FP_EIO) : FP_EIO);
+        }
+        if (!shm_lock()) {
+            sysv_close_fd(fd);
+            return shm_fail(FP_EBUSY);
+        }
         FpShmSeg *seg = sysv_seg_find(shmid);
+        unsigned int key = seg ? (unsigned int)seg->key : (unsigned int)shmid;
+        unsigned int mode = seg ? seg->mode : ((unsigned int)st.st_mode & 0777U);
+        long ctime = seg && seg->ctime ? seg->ctime : st.fp_st_ctime;
+        int cpid = seg ? seg->cpid : 0;
+        int local = seg ? seg->nattch : 0;
+        unsigned long nattch = (unsigned long)local;
+        shm_unlock();
+        /* Foreign attachment detection: an exclusive non-blocking flock on a
+         * fresh open fails EAGAIN while another attachment's SH lock lives.
+         * Report at least one attacher (the PostgreSQL nattch check). */
+        if (local == 0) {
+            long lr = shm_flock(fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
+            if (lr == -FP_EAGAIN) nattch = 1;
+        }
+        sysv_close_fd(fd);
         struct fp_shmid64_ds ds;
         fp_memset(&ds, 0, sizeof(ds));
-        ds.key = seg ? (uint32_t)seg->key : (uint32_t)shmid;
+        ds.key = (uint32_t)key;
         ds.uid = st.st_uid;
         ds.gid = st.st_gid;
         ds.cuid = st.st_uid;
         ds.cgid = st.st_gid;
-        ds.mode = (seg ? seg->mode : ((unsigned int)st.st_mode & 0777U));
+        ds.mode = mode;
         ds.segsz = (uint64_t)st.st_size;
         ds.atime = st.fp_st_atime;
         ds.dtime = 0;
-        ds.ctime = seg && seg->ctime ? seg->ctime : st.fp_st_ctime;
-        ds.cpid = seg ? seg->cpid : 0;
+        ds.ctime = ctime;
+        ds.cpid = cpid;
         ds.lpid = 0;
-        ds.nattch = seg ? (unsigned long)seg->nattch : 0;
+        ds.nattch = nattch;
         *((struct fp_shmid64_ds *)buf) = ds;
         return 0;
     }
