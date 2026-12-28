@@ -22,35 +22,11 @@
  * payload_len counts everything after itself. Paths are max 4095 bytes,
  * no NUL (the frame is binary, so control bytes and newlines are fine).
  */
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long u64;
-typedef long i64;
-
-#define AT_FDCWD   (-100)
-#define O_RDONLY   0
-#define O_DIRECTORY 0x10000
-#define O_PATH     0x200000
-#define EINVAL     22
+#include "../fp_probe_common.h"
 
 #define READ_CAP 65536
 #define FNV_OFFSET 0xcbf29ce484222325ULL
 #define FNV_PRIME  0x100000001b3ULL
-
-static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
-    register long x8 __asm__("x8") = nr;
-    register long x0 __asm__("x0") = a;
-    register long x1 __asm__("x1") = b;
-    register long x2 __asm__("x2") = c;
-    register long x3 __asm__("x3") = d;
-    register long x4 __asm__("x4") = e;
-    register long x5 __asm__("x5") = f;
-    __asm__ volatile("svc #0" : "+r"(x0)
-                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
-                     : "memory", "cc");
-    return x0;
-}
 
 static long sys_openat(long dfd, const char *p, long flags) {
     return sc6(56, dfd, (long)p, flags, 0, 0, 0);

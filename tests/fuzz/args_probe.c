@@ -42,11 +42,7 @@
  * The output is path-free so the same transcript can be compared between a
  * native run and a guest run on a bind-mounted copy of an identical tree.
  */
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long u64;
-typedef long i64;
+#include "../fp_probe_common.h"
 
 #define NR_openat      56
 #define NR_close       57
@@ -59,43 +55,15 @@ typedef long i64;
 #define NR_statx       291
 #define NR_exit        94
 
-#define AT_FDCWD             (-100)
 #define AT_SYMLINK_NOFOLLOW  0x100
 #define AT_EMPTY_PATH        0x1000
-#define O_RDONLY             0
-/* Android arm64 remaps these from the mainline asm-generic values; the
- * kernel really gives O_DIRECTORY 040000 and O_NOFOLLOW 0100000 (see
- * include/fp_sys.h and aarch64-linux-android/asm/fcntl.h). */
-#define O_NOFOLLOW           0x8000
-#define O_PATH               0x200000
-#define O_DIRECTORY          0x4000
 #define STATX_BASIC_STATS    0x7ff
 
-#define S_IFMT   0170000
-#define S_IFLNK  0120000
-#define S_IFREG  0100000
-
-#define EINVAL   22
-#define ENOTDIR  20
 #define READ_CAP 65536
 #define MAXPATH  4096
 #define MAXTOK   9
 #define FNV_OFFSET 0xcbf29ce484222325ULL
 #define FNV_PRIME  0x100000001b3ULL
-
-static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) {
-    register long x8 __asm__("x8") = nr;
-    register long x0 __asm__("x0") = a;
-    register long x1 __asm__("x1") = b;
-    register long x2 __asm__("x2") = c;
-    register long x3 __asm__("x3") = d;
-    register long x4 __asm__("x4") = e;
-    register long x5 __asm__("x5") = f;
-    __asm__ volatile("svc #0" : "+r"(x0)
-                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
-                     : "memory", "cc");
-    return x0;
-}
 
 static long sys_openat(long dfd, const char *p, long flags, long mode) {
     return sc6(NR_openat, dfd, (long)p, flags, mode, 0, 0);
@@ -446,6 +414,9 @@ static int batch(const char *file) {
         if (total >= (long)sizeof(inbuf)) break;
     }
     sys_close(fd);
+    /* Clamp before terminating: a full buffer would otherwise write
+     * the NUL one byte past inbuf (and one past total). */
+    if (total >= (long)sizeof(inbuf)) total = (long)sizeof(inbuf) - 1;
     inbuf[total] = 0;
 
     int bad = 0;

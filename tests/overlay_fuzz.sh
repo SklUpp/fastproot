@@ -176,9 +176,11 @@ hash_cmd() {
 }
 
 snap_tree() { # <root> : names/types/modes/mtimes/sizes + content hashes
+    # Hash inline with a tool that exists in the child sh: calling the
+    # hash_cmd shell function from a fresh sh silently hashes nothing.
     ( cd "$1/fz" || exit 1
       find . -exec stat -c '%n %F %a %Y %s' {} + 2>/dev/null | LC_ALL=C sort
-      find . -type f -exec sh -c 'for f; do hash_cmd "$f"; done' _ {} + 2>/dev/null | LC_ALL=C sort )
+      find . -type f -exec sh -c 'for f; do sha256sum "$f" 2>/dev/null || shasum -a 256 "$f"; done' _ {} + | LC_ALL=C sort )
 }
 
 fixture() { # <root>
@@ -198,6 +200,7 @@ for seed in 1 2 3; do
     fixture "$REF"; fixture "$LOW"
     cp "$TD/fz$seed" "$REF/fzprobe"; cp "$TD/fz$seed" "$LOW/fzprobe"
     before=$(snap_tree "$LOW")
+    [ -n "$before" ] || fail "seed $seed empty before-snapshot"
     timeout 60 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$REF" /fzprobe \
         >"$TD/ref.out" 2>"$TD/ref.err" ||
         { sed 's/^/  ref: /' "$TD/ref.err" >&2; fail "plain run seed $seed rc=$?"; }
@@ -211,6 +214,7 @@ for seed in 1 2 3; do
         fail "seed $seed overlay log diverges from plain reference"
     fi
     after=$(snap_tree "$LOW")
+    [ -n "$after" ] || fail "seed $seed empty after-snapshot"
     [ "$before" = "$after" ] || fail "seed $seed mutated lower tree"
     echo "overlay_fuzz: ok seed $seed"
 done

@@ -608,8 +608,8 @@ if ! run_copy sync "$TD/copy-src" box:/work/tree >"$TD/sync-ok.out" 2>"$TD/sync-
     cat "$TD/sync-ok.err" >&2
     lifecycle_fail "sync into rootfs failed"
 fi
-[ "$(cat "$TD/copy-src/sub/b.txt")" = nested ] ||
-    lifecycle_fail "sync into rootfs produced wrong data"
+[ "$(cat "$TD/copy-roots/box/work/tree/sub/b.txt" 2>/dev/null)" = nested ] ||
+    lifecycle_fail "sync into rootfs produced wrong data (target tree)"
 # dotfiles and hidden directories must survive a sync (nullglob alone
 # drops them; dotglob is required).
 mkdir -p "$TD/copy-src/.hidden-dir" || exit 2

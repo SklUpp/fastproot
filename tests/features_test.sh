@@ -401,10 +401,10 @@ void _start(void){
  { char sb[48]; if(sc6(61,fd,(long)sb,sizeof(sb),0,0,0)<=0) sc6(94,21,0,0,0,0,0); }
  if(sc6(62,fd,0,1,0,0,0)<=0) sc6(94,22,0,0,0,0,0);
  sc6(57,fd,0,0,0,0,0);
- /* RESOLVE_BENEATH allows sub/../file that stays under the dirfd. */
+ /* RESOLVE_BENEATH (0x08) allows sub/../file that stays under the dirfd. */
  { struct { unsigned long long flags; unsigned long long mode; unsigned resolve; unsigned pad; } how;
    long dfd=sc6(56,-100,(long)"/etc",0x4000,0,0,0); if(dfd<0) sc6(94,23,0,0,0,0,0);
-   how.flags=0; how.mode=0; how.resolve=2; how.pad=0;
+   how.flags=0; how.mode=0; how.resolve=8; how.pad=0;
    long f3=sc6(437,dfd,(long)"sub/../alpine-release",(long)&how,sizeof(how),0,0);
    if(f3<0) sc6(94,24,0,0,0,0,0);
    char c1=0; if(sc6(63,f3,(long)&c1,1,0,0,0)!=1 || c1!='b') sc6(94,25,0,0,0,0,0); }

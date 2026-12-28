@@ -30,6 +30,11 @@ _Static_assert(FP_ENAMETOOLONG == 36, "ENAMETOOLONG");
 _Static_assert(FP_ELOOP == 40, "ELOOP");
 _Static_assert(FP_ENOSYS == 38, "ENOSYS");
 _Static_assert(FP_EPROTONOSUPPORT == 93, "EPROTONOSUPPORT");
+_Static_assert(FP_O_DIRECTORY == 040000, "O_DIRECTORY");
+_Static_assert(FP_O_NOFOLLOW == 0100000, "O_NOFOLLOW");
+_Static_assert(FP_O_PATH == 010000000, "O_PATH");
+_Static_assert((FP_O_TMPFILE & FP_O_DIRECTORY) == FP_O_DIRECTORY,
+                "O_TMPFILE includes the O_DIRECTORY bit");
 _Static_assert(FP_TCGETS2 == 0x802C542AU, "TCGETS2 layout");
 _Static_assert(FP_TIOCGSID == 0x5429U, "TIOCGSID");
 

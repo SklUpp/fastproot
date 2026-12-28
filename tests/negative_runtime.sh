@@ -1654,7 +1654,7 @@ void _start(void){
     if(sc6(134,10,1,0,8,0,0)!=-14) ex(24);     /* SIGUSR1 bad act */
     if(sc6(134,10,(long)g_sa,0,8,0,0)!=0) ex(25);
     {
-        long sv[2];
+        int sv[2]; sv[0]=sv[1]=-1; /* int[2]: kernel writes exactly two ints */
         struct mh m; struct iov1 iov; struct bsa ba, bu;
         unsigned long i;
         for(i=0;i<sizeof(m);i++) ((unsigned char*)&m)[i]=0;
@@ -1667,7 +1667,7 @@ void _start(void){
         m.name=0; m.nlen=0;
         if(sc6(211,sv[0],(long)&m,0,0,0,0)!=1) ex(33);
         if(sc6(212,sv[1],1,0,0,0,0)!=-14) ex(34);     /* recvmsg bad umsg */
-        if(sc6(207,sv[1],(long)g_buf,16,0,1,0)!=-14) ex(35); /* recvfrom bad len ptr */
+        if(sc6(207,sv[1],(long)g_buf,16,0,(long)g_buf,1)!=-14) ex(35); /* recvfrom: valid addr, bad len ptr */
         {
             long sfd=sc6(198,1,1,0,0,0,0); if(sfd<0) ex(40);
             z(&ba,"/neg.sock");
@@ -3415,7 +3415,7 @@ void _start(void){
  if(sc6(64,fd,(long)"hi",2,0,0,0)!=2) ex(3);
  sc6(57,fd,0,0,0,0,0);
  if(sc6(37,-100,(long)"/work/w1a",-100,(long)"/work/w1b",0,0)!=0) ex(4);
- long ofd=sc6(56,-100,(long)"/work/w1b",010000000|0400000|02000000,0,0,0);
+ long ofd=sc6(56,-100,(long)"/work/w1b",010000000|0100000|02000000,0,0,0); /* O_PATH|O_NOFOLLOW|O_CLOEXEC (asm-generic) */
  if(ofd<0) ex(5);
  long r=sc6(79,ofd,(long)"",(long)buf,0x100|0x1000,0,0);
  if(r!=0) ex(6);
@@ -3561,7 +3561,7 @@ $PRELUDE
 static char buf[16384];
 void _start(void){
  char *av[]={0};
- long fd=sc6(56,-100,(long)"/exit7",0,0,0,0);
+ long fd=sc6(56,-100,(long)"/noexec7",0,0,0,0); /* 0644 copy: execveat must EACCES, not run */
  if(fd<0) ex(2);
  long r=sc6(281,fd,(long)"",(long)av,0,0x1000,0);
  if(r!=-13) ex(3);
