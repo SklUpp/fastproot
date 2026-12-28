@@ -5126,6 +5126,12 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     uint16_t tag = (uint16_t)(info->si_errno & 0xffff);
     long nr = (long)uc->regs[8];
     uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;
+    /* TEMP-CI-DEBUG (remove after waveF localization): stage letters for
+     * a raw prctl trap from non-gate code. H=handler entered (si_code ok),
+     * G=tag matched, D=dispatch next, R=dispatch returned. */
+    int wfdbg = (nr == FP_NR_prctl &&
+                 (call_ip < g_gate_addr || call_ip >= g_gate_addr + g_page_size));
+    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
 
     /* Gate membership is tested BEFORE the trap tag: an Android host
      * seccomp trap of an already-gated syscall carries no FP_TRAP_TAG, so
@@ -5178,6 +5184,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         }
         return;
     }
+    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"G", 1);
     if (nr == FP_NR_rt_sigprocmask && (long)uc->regs[3] == 8) {
         uint64_t newmask = uc->uc_sigmask[0];
         long r = guest_rt_sigprocmask((int)uc->regs[0], (long)uc->regs[1],
@@ -5198,6 +5205,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
      * maskable signals for the duration, so a nested one cannot land on the
      * altstack and overwrite the frame we are about to leave there; the
      * handler's mask is restored by rt_sigreturn. */
+    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"D", 1);
     long r;
     int altstack_active = uc->uc_stack.ss_size != 0 &&
                           !(uc->uc_stack.ss_flags & FP_SS_DISABLE);
@@ -5237,6 +5245,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
                              (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
                              (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5], uc);
     }
+    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"R", 1);
     if (__atomic_load_n(&g_vfork_active, __ATOMIC_ACQUIRE) == 0)
         fp_diag_trap(nr, r);
     uc->regs[0] = (uint64_t)r;
