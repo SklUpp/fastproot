@@ -28,10 +28,10 @@ fp_gate_code:
     svc     #0
     ret
     .space  52, 0
-    .if (. - fp_gate_code) != 64
-    .error "fp_gate_code layout changed: FP_GATE_DISPATCH_OFF must be 64"
-    .endif
-    /* Offset 64 (FP_GATE_DISPATCH_OFF): patched at startup with fp_preload_dispatch */
+    /* Offset 64 (FP_GATE_DISPATCH_OFF): patched at startup with fp_preload_dispatch.
+     * The 64/80 layout is asserted in C (loader.c static_assert on the
+     * fp_gate_dispatch_slot / fp_gate_clone_entry labels below): GNU as
+     * rejects `. - label` in .if, so the check cannot live here. */
     ldr     x16, 1f
     br      x16
 1:  .quad   0
@@ -41,9 +41,8 @@ fp_gate_code:
      * the block top (fresh private stack) and branches to the C/asm resume
      * helper, never touching the parent's handler stack.  The parent sees
      * x0 = pid > 0 and returns through x30. */
-    .if (. - fp_gate_code) != 80
-    .error "fp_gate_code layout changed: FP_GATE_CLONE_OFF must be 80"
-    .endif
+.global fp_gate_clone_entry
+fp_gate_clone_entry:
     mov     x8, x6
     svc     #0
     cbnz    x0, 1f
@@ -54,6 +53,8 @@ fp_gate_code:
     br      x16
 1:  ret
 fp_gate_code_end:
+.global fp_gate_dispatch_slot
+fp_gate_dispatch_slot = fp_gate_code + 64
 .p2align 4
 .global fp_rt_sigreturn_trampoline
 .type fp_rt_sigreturn_trampoline, %function

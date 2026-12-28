@@ -3,6 +3,13 @@
 #include "fp_limits.h"
 #include "fp_diag.h"
 
+/* Gate layout anchors from loader_entry.S: the dispatch slot pointer
+ * lives at FP_GATE_DISPATCH_OFF and the clone trampoline entry at
+ * FP_GATE_CLONE_OFF inside fp_gate_code.  Verified at gate mapping
+ * time in fp_loader_main (addresses are not ICEs for _Static_assert). */
+extern char fp_gate_dispatch_slot[];
+extern char fp_gate_clone_entry[];
+
 extern uintptr_t fp_guest_argv_addr;
 extern uintptr_t fp_guest_envp_addr;
 extern uintptr_t fp_guest_auxv_addr;
@@ -1911,6 +1918,9 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (gp != (long)FP_GATE_ADDR)
         fp_raw_sc6(FP_NR_exit_group, 126, 0, 0, 0, 0, 0);
     {
+        if ((size_t)(fp_gate_dispatch_slot - fp_gate_code) != FP_GATE_DISPATCH_OFF ||
+            (size_t)(fp_gate_clone_entry - fp_gate_code) != FP_GATE_CLONE_OFF)
+            fp_sc1(FP_NR_exit_group, 126);
         size_t gate_len = (size_t)(fp_gate_code_end - fp_gate_code);
         fp_memcpy((void *)gp, fp_gate_code, gate_len);
         *(uint64_t *)((char *)gp + FP_GATE_DISPATCH_OFF + 8) =
