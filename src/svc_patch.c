@@ -699,7 +699,11 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
             }
             if (valid) {
                 g_cache_hits++;
-                svc_stats_write();
+                /* Cache-hit stats writes are opt-in: FASTPROOT_SVC_STATS=1
+                 * sets the launcher's cfg.svc_patch byte to 2, and --verbose
+                 * sets verbose.  Default cache hits avoid disk I/O. */
+                if (g_cfg->verbose || g_cfg->svc_patch >= 2)
+                    svc_stats_write();
                 publish_sites(sites, cache_hdr.count, relay_hint, ph, eh->e_phnum, load_bias);
                 fp_sc2(FP_NR_munmap, (long)tables, (long)tables_len);
                 svc_scratch_put(ss, prev, owned);

@@ -2184,6 +2184,17 @@ if debian_ready; then
   mnt=$(LC_ALL=C "${HB[@]}" /bin/cat /proc/self/mounts)
   echo "$mnt" | grep -qF "$DEB_ROOTFS / " || fail "proc mounts missing rootfs: $mnt"
   pass "proc identity: cmdline/environ/mounts describe the guest"
+  # W6-A1: a chained exec must keep exactly one preload entry with no
+  # dangling ':' separator, including after libtermux-exec is stripped.
+  out=$(LC_ALL=C "${HB[@]}" /bin/sh -c \
+    'exec /bin/sh -c "echo \$LD_PRELOAD"')
+  [ "$out" = "/.fp/libfp_preload.so" ] ||
+    fail "double exec LD_PRELOAD got: '$out'"
+  out=$(LC_ALL=C "${HB[@]}" /bin/sh -c \
+    'LD_PRELOAD=/data/data/com.termux/files/usr/lib/libtermux-exec.so exec /bin/sh -c "echo \$LD_PRELOAD"')
+  [ "$out" = "/.fp/libfp_preload.so" ] ||
+    fail "double exec after libtermux-exec LD_PRELOAD got: '$out'"
+  pass "chained exec keeps a single libfp_preload entry (no dangling ':')"
   DG="$TD/diag.log"
   FASTPROOT_DIAG_FILE="$DG" "${HB[@]}" /bin/true >/dev/null 2>&1 ||
     fail "diag run failed"

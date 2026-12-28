@@ -54,7 +54,9 @@ static void die(const char *msg) {
     exit(127);
 }
 
-static int adopted_descendants_alive(void) {
+/* 0: no adopted children, 1: zombie/unsettled adopted children only,
+ * 2: a live (State != Z) adopted descendant. */
+static int adopted_descendants_state(void) {
     pid_t me = getpid();
     /* Reap adopted zombies first: they are dead, and counting them
      * as alive blocks --diff/--ephemeral cleanup forever. */
@@ -62,7 +64,7 @@ static int adopted_descendants_alive(void) {
     pid_t zw;
     while ((zw = waitpid(-1, &zst, WNOHANG)) > 0) {}
     if (zw < 0 && errno == ECHILD) return 0; /* no children at all */
-    int alive = 0;
+    int live = 0, zombie = 0;
     DIR *d = opendir("/proc");
     if (!d) return 0;
     struct dirent *de;
@@ -81,13 +83,20 @@ static int adopted_descendants_alive(void) {
         long ppid = strtol(pp + 7, NULL, 10);
         if (ppid == (long)me) {
             const char *st = strstr(buf, "\nState:\t");
-            if (st && st[8] == 'Z') continue;
-            alive++;
+            if (st && st[8] == 'Z') {
+                zombie = 1;
+                continue;
+            }
+            live = 1;
             break;
         }
     }
     closedir(d);
-    return alive;
+    return live ? 2 : zombie ? 1 : 0;
+}
+
+static int adopted_descendants_alive(void) {
+    return adopted_descendants_state() == 2;
 }
 
 static void kill_adopted_descendants(void) {
@@ -289,14 +298,13 @@ static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint3
  * Two insns per node: JGE selects the side (nr < key falls into the left
  * subtree), JEQ takes an exact match to check_gate (jt patched by the
  * caller once check_gate's index is known) and everything greater into
- * the right subtree.  Falling off the tree reaches the prctl block and
- * then ret_allow, exactly like the linear chain.  Jump offsets are
+ * the right subtree.  Falling off the tree reaches ret_allow, exactly
+ * like the linear chain.  Jump offsets are
  * validated against the 8-bit BPF field; -1 aborts installation instead
  * of emitting a truncated jump. */
 /* Binary-search emission over the sorted traced[] array.  A hit patches
  * the node's JEQ jt to check_gate (patch[]).  A miss that would enter
- * an empty subtree instead patches that branch straight to the prctl
- * block (which non-prctl nrs fall out of into ret_allow):
+ * an empty subtree instead patches that branch straight to ret_allow:
  * for mid == lo the JGE jf (A < k, skips the JEQ) would land on the
  * right-sibling segment (patch_allow_jge), and for mid == hi the JEQ
  * jf (A > k, skips the left subtree) would land on whatever follows
@@ -418,7 +426,6 @@ static int install_seccomp(const FpConfig *cfg) {
     int early_fcntl_insns = 5;
     int early_ioctl_insns = 8;
     int tramp_insns = 2;
-    int prctl_insns = 6;
     /* Traced binary tree size. */
     int dispatch_insns = 2 * n_traced;
     /* Hot native Tier 0 allow list (early exit in <=15 insns).  Matches
@@ -435,7 +442,7 @@ static int install_seccomp(const FpConfig *cfg) {
         /* 32-bit BPF_JA offset: not limited to the 8-bit jt/jf field. */
         int to_allow = early_sendto_insns + early_clone_insns + early_prctl_insns +
                        early_fcntl_insns + early_ioctl_insns + tramp_insns +
-                       dispatch_insns + prctl_insns;
+                       dispatch_insns;
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
 
@@ -446,7 +453,7 @@ static int install_seccomp(const FpConfig *cfg) {
         int to_allow = 1 + early_clone_insns + early_prctl_insns + early_fcntl_insns +
                        early_ioctl_insns + 1; /* skip tramp_gate */
         int to_gate = early_clone_insns + early_prctl_insns + early_fcntl_insns +
-                      early_ioctl_insns + tramp_insns + dispatch_insns + prctl_insns + 1;
+                      early_ioctl_insns + tramp_insns + dispatch_insns + 1;
         if (to_allow > 255) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
@@ -474,13 +481,14 @@ static int install_seccomp(const FpConfig *cfg) {
         }
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_clone);
     }
-    /* Early prctl check (1 insn): raw prctl (unpatched sites, JIT stubs)
-     * goes straight to check_gate via the trampoline, exactly like clone.
-     * nr==167 never descends the binary tree: on some 6.x kernel BPF JITs
-     * that descent dies with SIGILL before the SIGSYS handler runs (CI
-     * guests), while this short jump to the trampoline is reliable.  The
-     * prctl block after the tree still catches other nrs' misses.
-     * Non-prctl nrs fall through to fcntl. */
+    /* Early prctl check (1 insn): every prctl (raw unpatched sites and JIT
+     * stubs included) goes straight to check_gate via the trampoline,
+     * exactly like clone.  nr==167 never descends the binary tree: on some
+     * 6.x kernel BPF JITs that descent dies with SIGILL before the SIGSYS
+     * handler runs (CI guests), while this short jump to the trampoline is
+     * reliable.  The dispatch handler virtualizes the dumpable/seccomp
+     * options for any prctl reaching the gate, so no post-tree prctl block
+     * is needed.  Non-prctl nrs fall through to fcntl. */
     {
         int to_gate = early_fcntl_insns + early_ioctl_insns;
         if (to_gate > 255) {
@@ -492,7 +500,7 @@ static int install_seccomp(const FpConfig *cfg) {
 
     /* Early fcntl check (5 insns): only trap F_DUPFD / F_DUPFD_CLOEXEC to clear g_dirfd_safe/vdir */
     {
-        int to_allow = early_ioctl_insns + tramp_insns + dispatch_insns + prctl_insns;
+        int to_allow = early_ioctl_insns + tramp_insns + dispatch_insns;
         int to_gate_dup = 2 + early_ioctl_insns;
         int to_gate_dup_cloexec = 1 + early_ioctl_insns;
         if (to_gate_dup > 255) {
@@ -509,7 +517,7 @@ static int install_seccomp(const FpConfig *cfg) {
      * refuses on app ptys reach the gate; GPU and other ioctls stay native.
      * The non-ioctl jf skips the 2-insn trampoline and enters the tree. */
     {
-        int to_allow = tramp_insns + dispatch_insns + prctl_insns;
+        int to_allow = tramp_insns + dispatch_insns;
         int skip_block = 7 + tramp_insns;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, (uint8_t)skip_block, FP_NR_ioctl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
@@ -541,14 +549,6 @@ static int install_seccomp(const FpConfig *cfg) {
         fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
         return -1;
     }
-    /* prctl block (6 insns): dumpable + virtualized PR_GET_SECCOMP / PR_SET_SECCOMP */
-    bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_prctl);
-    bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));
-    bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 4, 0, FP_PR_SET_DUMPABLE);
-    bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 3, 0, FP_PR_GET_DUMPABLE);
-    bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 2, 0, FP_PR_GET_SECCOMP);
-    bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, FP_PR_SET_SECCOMP);
-
     /* ret_allow: */
     {
         int gate_idx = (int)b.len + 1; /* first check_gate insn */
@@ -566,14 +566,11 @@ static int install_seccomp(const FpConfig *cfg) {
             }
             b.insns[bt_patch[i]].jt = (uint8_t)jt;
         }
-        /* Empty-subtree misses land on the prctl block (allow_idx -
-         * prctl_insns): JGE jf for below-segment misses, JEQ jf for
-         * above-segment misses.  prctl is not in the traced set, and
-         * its virtualized options (dumpable, guest seccomp state)
-         * must stay reachable for raw (unpatched) prctl calls exactly
-         * as the old fallthrough reached the block; the block's first
-         * JEQ sends every non-prctl nr onward to ret_allow. */
-        int miss_idx = allow_idx - prctl_insns;
+        /* Empty-subtree misses land straight on ret_allow: JGE jf for
+         * below-segment misses, JEQ jf for above-segment misses.  prctl
+         * .nr==167 was already handled by the early check above, so no
+         * post-tree prctl block is reachable or needed. */
+        int miss_idx = allow_idx;
         for (int i = 0; i < n_bt_allow_jeq; i++) {
             int jt = miss_idx - bt_allow_jeq[i] - 1;
             if (jt < 0 || jt > 255) {
@@ -2633,6 +2630,16 @@ int main(int argc, char **argv) {
             snprintf(init_cwd, sizeof(init_cwd), "%s", "/root");
     }
 
+    /* FASTPROOT_SVC_STATS=1 opts into cache-hit stats writes without
+     * enabling verbose diagnostics.  The existing svc_patch config byte
+     * carries it as value 2 (0=off, 1=patch, 2=patch+stats); the loader
+     * only tests it for truthiness, keeping ABI 9 compatible. */
+    {
+        const char *svc_stats = getenv("FASTPROOT_SVC_STATS");
+        if (cfg.svc_patch && svc_stats && strcmp(svc_stats, "1") == 0)
+            cfg.svc_patch = 2;
+    }
+
     if (cfg.nbinds > 1)
         qsort(cfg.binds, cfg.nbinds, sizeof(FpBind), cmp_bind_desc);
     for (uint32_t i = 0; i < cfg.nbinds; i++) {
@@ -3072,13 +3079,12 @@ int main(int argc, char **argv) {
     g_child_pid = -1;
     if (kill_on_exit) kill_adopted_descendants();
     /* Adopted zombies parented to us while the child ran are not
-     * reaped until now (waitpid above targeted only the child), and a
-     * grandchild that exited a moment ago may still be visible in
-     * /proc as alive/zombie for a few ms after its parent died.  Poll
-     * briefly so a just-dead descendant does not block cleanup, while
-     * a genuinely live one (seconds) still keeps its runtime tree. */
+     * reaped until now (waitpid above targeted only the child).  Give
+     * unsettled zombie entries at most 6 * 25 ms to be reaped; a live
+     * (State != Z) descendant ends the poll immediately because the
+     * final check below preserves its runtime tree anyway. */
     if (!kill_on_exit) {
-        for (int i = 0; i < 40 && adopted_descendants_alive(); i++) {
+        for (int i = 0; i < 6 && adopted_descendants_state() == 1; i++) {
             struct timespec ts = {0, 25 * 1000 * 1000};
             nanosleep(&ts, NULL);
         }
