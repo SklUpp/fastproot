@@ -7,6 +7,10 @@
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
+/* Internal to overlay.c (mode-12 identity check); not in the public ABI. */
+void fp_overlay_set_fd_identity(int valid, unsigned long dev,
+                                unsigned long ino);
+
 long ro_deny(const char *guest) {
     return fp_guest_is_ro_bind(guest) ? -FP_EROFS : 0;
 }
@@ -294,10 +298,16 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
         return 1;
     }
     fp_memcpy(s->guest1, s->host1 + llen, (size_t)n - llen + 1);
+    struct fp_stat idst;
+    int idok = fp_sc2(FP_NR_fstat, fd, (long)&idst) == 0;
     int saved = fp_overlay_mode();
-    /* Mode 12: like mode 1, plus resurrect-copy-up for an object that
-     * is whiteouted by name but alive through this descriptor. */
+    /* Mode 12: fd-based metadata mutation on a lower-backed descriptor.
+     * overlay.c copies up only a genuine copy-up of this fd's inode and
+     * uses a detached temp when the name was removed or replaced. */
     fp_overlay_set_write(12);
+    fp_overlay_set_fd_identity(idok ? 1 : 0,
+                               idok ? (unsigned long)idst.st_dev : 0,
+                               idok ? (unsigned long)idst.st_ino : 0);
     int rc = fp_overlay_map_guest(s->guest1, s->host1, s);
     fp_overlay_set_write(saved);
     if (rc < 0) return rc;
