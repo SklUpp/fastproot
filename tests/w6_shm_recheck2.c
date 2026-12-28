@@ -1,0 +1,464 @@
+/* Wave 3 SysV SHM stress/recheck probe (musl or glibc guest, same freestanding
+ * _start scaffold as w6_shm_probe.c).
+ *
+ * Scenarios (argv[1], default all):
+ *   mt       concurrent shmdt() on the same address: exactly one must succeed
+ *   rmid     shmdt() racing IPC_RMID from another process must not leak files
+ *   get      concurrent shmget(key, size, IPC_CREAT) must all see the full
+ *            segment (no transient st_size == 0)
+ *   symlink  a dangling symlink at the backing path must fail fast with
+ *            ELOOP/EEXIST instead of recursing shmget()
+ *
+ * Guest build (glibc rootfs, no crt needed):
+ *   clang --target=aarch64-linux-gnu -O2 -fPIE -pie -nostdlib \
+ *     -fno-stack-protector -Wl,-e,_start \
+ *     -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 \
+ *     tests/w6_shm_recheck2.c -o probe \
+ *     <root>/usr/lib/aarch64-linux-gnu/libc.so.6
+ * Guest run:
+ *   bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot -r <root> \
+ *     -b /dev -b /proc -b <dir>:/probe -b <shm-dir>:/dev/shm \
+ *     /probe/w6_shm_recheck2 [mt|rmid|get|symlink]
+ */
+typedef unsigned long usize;
+typedef unsigned int u32;
+typedef unsigned char u8;
+
+extern int shmget(int key, usize size, int shmflg);
+extern void *shmat(int shmid, const void *shmaddr, int shmflg);
+extern int shmdt(const void *shmaddr);
+extern int shmctl(int shmid, int cmd, void *buf);
+
+extern int fork(void);
+extern int waitpid(int pid, int *status, int options);
+extern int pipe(int fds[2]);
+extern long read(int fd, void *buf, usize len);
+extern long write(int fd, const void *buf, usize len);
+extern int close(int fd);
+extern int symlink(const char *target, const char *linkpath);
+extern int unlink(const char *path);
+extern int alarm(unsigned int seconds);
+extern unsigned long pthread_create(unsigned long *tid, const void *attr,
+                                   void *(*start)(void *), void *arg);
+extern int pthread_join(unsigned long tid, void **ret);
+extern void _exit(int code) __attribute__((noreturn));
+extern int __libc_start_main(int (*main)(int, char **, char **), int argc,
+                             char **argv, void (*init)(void),
+                             void (*fini)(void), void (*ldso)(void));
+extern int *__errno_location(void);
+
+#define ERRNO (*__errno_location())
+
+static long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static void do_yield(void) { (void)sc6(124, 0, 0, 0, 0, 0, 0); }
+
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define NR_newfstatat 79
+#define NR_unlinkat 35
+#define NR_symlinkat 36
+
+static int path_exists(const char *path) {
+    unsigned char st[256] __attribute__((aligned(16)));
+    long r = sc6(NR_newfstatat, AT_FDCWD, (long)path, (long)st,
+                 AT_SYMLINK_NOFOLLOW, 0, 0);
+    return r == 0;
+}
+
+static void raw_unlink(const char *path) {
+    (void)sc6(NR_unlinkat, AT_FDCWD, (long)path, 0, 0, 0, 0);
+}
+
+static int raw_symlink(const char *target, const char *path) {
+    long r = sc6(NR_symlinkat, (long)target, AT_FDCWD, (long)path, 0, 0, 0);
+    return r == 0 ? 0 : (int)r;
+}
+
+static usize slen(const char *s) {
+    usize n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void out_str(const char *s) {
+    (void)sc6(64, 1, (long)s, (long)slen(s), 0, 0, 0);
+}
+
+static void out_num(long v) {
+    char b[24];
+    int i = 23;
+    b[i--] = '\0';
+    if (v < 0) { out_str("-"); v = -v; }
+    if (v == 0) b[i--] = '0';
+    while (v > 0) {
+        int d = (int)(v % 10);
+        b[i--] = (char)('0' + d);
+        v /= 10;
+    }
+    out_str(&b[i + 1]);
+}
+
+static void fail(const char *what) __attribute__((noreturn));
+static void fail(const char *what) {
+    out_str("FAIL w6-shm2 ");
+    out_str(what);
+    out_str("\n");
+    _exit(1);
+}
+
+static void fail_num(const char *what, long v) {
+    out_str("FAIL w6-shm2 ");
+    out_str(what);
+    out_str(" ");
+    out_num(v);
+    out_str("\n");
+    _exit(1);
+}
+
+static void pass(const char *scenario) {
+    out_str("PASS w6-shm2 ");
+    out_str(scenario);
+    out_str("\n");
+}
+
+#define IPC_PRIVATE 0
+#define IPC_CREAT   01000
+#define IPC_EXCL    02000
+#define IPC_RMID    0
+#define IPC_STAT    2
+
+/* backing paths are /dev/shm/.fp-sysv-<shmid> (shmid = key & 0x7fffffff) */
+static void seg_path(int shmid, char *out, usize cap, int del) {
+    const char *pfx = "/dev/shm/.fp-sysv-";
+    usize o = 0;
+    for (const char *p = pfx; *p && o + 1 < cap; p++) out[o++] = *p;
+    char d[16];
+    int n = 0;
+    unsigned int v = (unsigned int)shmid;
+    if (v == 0) d[n++] = '0';
+    while (v > 0) {
+        d[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    while (n > 0 && o + 1 < cap) out[o++] = d[--n];
+    if (del)
+        for (const char *p = ".del"; *p && o + 1 < cap; p++) out[o++] = *p;
+    out[o] = '\0';
+}
+
+static int expected_id(int key) {
+    unsigned int u = (unsigned int)key & 0x7fffffffU;
+    if (u == 0) u = 1;
+    return (int)u;
+}
+
+static void cleanup_key(int key) {
+    int id = expected_id(key);
+    char p[96], pd[96];
+    (void)shmctl(id, IPC_RMID, 0);
+    seg_path(id, p, sizeof(p), 0);
+    seg_path(id, pd, sizeof(pd), 1);
+    raw_unlink(p);
+    raw_unlink(pd);
+}
+
+/* --------------------------------------------------- mt: same-address shmdt */
+#define MT_THREADS 16
+#define MT_ROUNDS  64
+
+static volatile int mt_epoch;
+static volatile int mt_done;
+static volatile int mt_ok;
+static volatile int mt_bad;
+static volatile long mt_target;
+
+static void *mt_worker(void *arg) {
+    (void)arg;
+    int seen = 0;
+    for (;;) {
+        int ep = __atomic_load_n(&mt_epoch, __ATOMIC_ACQUIRE);
+        if (ep < 0) return 0;
+        if (ep == seen) { do_yield(); continue; }
+        seen = ep;
+        const void *p = (const void *)(usize)__atomic_load_n(&mt_target, __ATOMIC_RELAXED);
+        int r = shmdt(p);
+        if (r == 0) {
+            __atomic_fetch_add(&mt_ok, 1, __ATOMIC_RELAXED);
+        } else if (ERRNO != 22 /* EINVAL */) {
+            __atomic_store_n(&mt_bad, 100 + (ERRNO & 63), __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&mt_done, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void run_mt(void) {
+    int key = 0x51a83001;
+    cleanup_key(key);
+    int id = shmget(key, 8192, IPC_CREAT | 0600);
+    if (id < 0) fail_num("mt shmget", ERRNO);
+    if (id != expected_id(key)) fail("mt shmid");
+    unsigned long tids[MT_THREADS];
+    for (long t = 0; t < MT_THREADS; t++) {
+        if (pthread_create(&tids[t], 0, mt_worker, (void *)t) != 0)
+            fail("mt pthread_create");
+    }
+    __atomic_store_n(&mt_epoch, 0, __ATOMIC_RELEASE);
+    for (int round = 1; round <= MT_ROUNDS; round++) {
+        char *p = (char *)shmat(id, 0, 0);
+        if (p == (char *)-1) fail_num("mt shmat", ERRNO);
+        p[0] = 0x11;
+        p[8191] = 0x22;
+        __atomic_store_n(&mt_target, (long)(usize)p, __ATOMIC_RELAXED);
+        __atomic_store_n(&mt_ok, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mt_bad, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mt_done, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&mt_epoch, round, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&mt_done, __ATOMIC_ACQUIRE) < MT_THREADS)
+            do_yield();
+        int bad = __atomic_load_n(&mt_bad, __ATOMIC_RELAXED);
+        if (bad) fail_num("mt shmdt error", bad);
+        int ok = __atomic_load_n(&mt_ok, __ATOMIC_RELAXED);
+        if (ok != 1) {
+            out_str("  mt round ");
+            out_num(round);
+            out_str(" successes ");
+            out_num(ok);
+            out_str(" (expected 1)\n");
+            fail("mt multiple shmdt succeeded");
+        }
+        /* The mapping is gone; reattach is the next round. */
+    }
+    __atomic_store_n(&mt_epoch, -1, __ATOMIC_RELEASE);
+    for (int t = 0; t < MT_THREADS; t++)
+        if (pthread_join(tids[t], 0) != 0) fail("mt pthread_join");
+    if (shmctl(id, IPC_RMID, 0) != 0) fail_num("mt RMID", ERRNO);
+    cleanup_key(key);
+    pass("mt-same-addr");
+}
+
+/* --------------------------------------------------- rmid: detach vs IPC_RMID */
+#define RMID_ROUNDS 8
+#define RMID_SIZE (16UL * 1024UL * 1024UL)
+
+static void run_rmid(void) {
+    for (int round = 0; round < RMID_ROUNDS; round++) {
+        int key = 0x51a83101 + round;
+        int id = expected_id(key);
+        cleanup_key(key);
+        int sid = shmget(key, RMID_SIZE, IPC_CREAT | 0600);
+        if (sid < 0) fail_num("rmid shmget", ERRNO);
+        if (sid != id) fail("rmid shmid");
+
+        int to_child[2];
+        if (pipe(to_child) != 0) fail("rmid pipe");
+        int pid = fork();
+        if (pid < 0) fail("rmid fork");
+        if (pid == 0) {
+            close(to_child[1]);
+            char c = 0;
+            if (read(to_child[0], &c, 1) != 1) _exit(2);
+            int r = shmctl(sid, IPC_RMID, 0);
+            _exit(r == 0 ? 0 : 3);
+        }
+        close(to_child[0]);
+        char *p = (char *)shmat(sid, 0, 0);
+        if (p == (char *)-1) fail_num("rmid shmat", ERRNO);
+        for (usize off = 0; off < RMID_SIZE; off += 4096) p[off] = (char)(off >> 12);
+        if (write(to_child[1], "x", 1) != 1) fail("rmid sync write");
+        close(to_child[1]);
+        if (shmdt(p) != 0) fail_num("rmid shmdt", ERRNO);
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid) fail("rmid wait");
+        if (st != 0) {
+            out_str("  rmid child status ");
+            out_num(st);
+            out_str("\n");
+            fail("rmid child failed");
+        }
+        char path[96], marker[96];
+        seg_path(id, path, sizeof(path), 0);
+        seg_path(id, marker, sizeof(marker), 1);
+        int leak_path = path_exists(path);
+        int leak_marker = path_exists(marker);
+        if (leak_path || leak_marker) {
+            out_str("  rmid round ");
+            out_num(round);
+            out_str(" leftover path=");
+            out_num(leak_path);
+            out_str(" marker=");
+            out_num(leak_marker);
+            out_str("\n");
+            cleanup_key(key);
+            fail("rmid race leaked backing file");
+        }
+        /* A removed segment must not attach again. */
+        if (shmat(sid, 0, 0) != (char *)-1)
+            fail("rmid segment attachable after delete");
+    }
+    pass("rmid-race");
+}
+
+/* --------------------------------------------------- get: concurrent shmget */
+#define GET_THREADS 12
+#define GET_ROUNDS  600
+#define GET_SIZE    4096UL
+
+static volatile int get_epoch;
+static volatile int get_done;
+static volatile int get_fail;
+static volatile int get_key;
+
+static void *get_worker(void *arg) {
+    (void)arg;
+    int seen = 0;
+    for (;;) {
+        int ep = __atomic_load_n(&get_epoch, __ATOMIC_ACQUIRE);
+        if (ep < 0) return 0;
+        if (ep == seen) { do_yield(); continue; }
+        seen = ep;
+        int key = __atomic_load_n(&get_key, __ATOMIC_RELAXED);
+        int id = shmget(key, GET_SIZE, IPC_CREAT | 0600);
+        if (id < 0) {
+            __atomic_store_n(&get_fail, 1000 + (ERRNO & 255), __ATOMIC_RELAXED);
+        } else if (id != expected_id(key)) {
+            __atomic_store_n(&get_fail, 2000 + ((unsigned)id & 255), __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&get_done, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void run_get(void) {
+    unsigned long tids[GET_THREADS];
+    for (long t = 0; t < GET_THREADS; t++) {
+        if (pthread_create(&tids[t], 0, get_worker, (void *)t) != 0)
+            fail("get pthread_create");
+    }
+    __atomic_store_n(&get_epoch, 0, __ATOMIC_RELEASE);
+    for (int round = 1; round <= GET_ROUNDS; round++) {
+        int key = 0x51a84001 + round;
+        int id = expected_id(key);
+        __atomic_store_n(&get_fail, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&get_done, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&get_key, key, __ATOMIC_RELAXED);
+        __atomic_store_n(&get_epoch, round, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&get_done, __ATOMIC_ACQUIRE) < GET_THREADS)
+            do_yield();
+        int bad = __atomic_load_n(&get_fail, __ATOMIC_RELAXED);
+        if (bad) {
+            out_str("  get round ");
+            out_num(round);
+            out_str(" failure ");
+            out_num(bad);
+            out_str("\n");
+            cleanup_key(key);
+            fail("concurrent shmget saw incomplete segment");
+        }
+        char *p = (char *)shmat(id, 0, 0);
+        if (p == (char *)-1) {
+            out_str("  get round ");
+            out_num(round);
+            fail_num("get shmat", ERRNO);
+        }
+        p[0] = 0x33;
+        p[GET_SIZE - 1] = 0x44;
+        if (p[0] != 0x33 || p[GET_SIZE - 1] != 0x44)
+            fail("get segment data");
+        if (shmdt(p) != 0) fail_num("get shmdt", ERRNO);
+        if (shmctl(id, IPC_RMID, 0) != 0) fail_num("get RMID", ERRNO);
+    }
+    __atomic_store_n(&get_epoch, -1, __ATOMIC_RELEASE);
+    for (int t = 0; t < GET_THREADS; t++)
+        if (pthread_join(tids[t], 0) != 0) fail("get pthread_join");
+    pass("get-concurrent");
+}
+
+/* --------------------------------------------------- symlink: dangling link */
+static void run_symlink(void) {
+    int key = 0x51a85001;
+    int id = expected_id(key);
+    char path[96], marker[96];
+    seg_path(id, path, sizeof(path), 0);
+    seg_path(id, marker, sizeof(marker), 1);
+    raw_unlink(path);
+    raw_unlink(marker);
+    if (raw_symlink("/nonexistent-fp-shm-target", path) != 0)
+        fail("symlink setup");
+    int pid = fork();
+    if (pid < 0) fail("symlink fork");
+    if (pid == 0) {
+        alarm(3);
+        int r = shmget(key, 4096, IPC_CREAT | 0600);
+        int e = ERRNO;
+        if (r < 0 && (e == 40 /* ELOOP */ || e == 17 /* EEXIST */))
+            _exit(0);
+        out_str("  symlink shmget r=");
+        out_num(r);
+        out_str(" errno=");
+        out_num(e);
+        out_str("\n");
+        _exit(4);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("symlink wait");
+    raw_unlink(path);
+    raw_unlink(marker);
+    if ((st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) {
+        out_str("  symlink child status ");
+        out_num(st);
+        out_str("\n");
+        fail("dangling symlink shmget did not fail fast");
+    }
+    pass("symlink-loop");
+}
+
+static int str_eq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int probe_main(int argc, char **argv, char **envp) {
+    (void)envp;
+    const char *which = argc > 1 ? argv[1] : "all";
+    int all = str_eq(which, "all");
+    if (all || str_eq(which, "mt")) run_mt();
+    if (all || str_eq(which, "rmid")) run_rmid();
+    if (all || str_eq(which, "get")) run_get();
+    if (all || str_eq(which, "symlink")) run_symlink();
+    if (!all && !str_eq(which, "mt") && !str_eq(which, "rmid") &&
+        !str_eq(which, "get") && !str_eq(which, "symlink"))
+        fail("unknown scenario");
+    return 0;
+}
+
+static void init_stub(void) {}
+static void fini_stub(void) {}
+
+__asm__(
+".global _start\n"
+".type _start,%function\n"
+"_start:\n"
+" mov x29, #0\n"
+" mov x30, #0\n"
+" mov x0, sp\n"
+" b start_c\n"
+);
+
+__attribute__((used)) void start_c(long *sp) {
+    int argc = (int)sp[0];
+    char **argv = (char **)(sp + 1);
+    __libc_start_main(probe_main, argc, argv, init_stub, fini_stub, 0);
+    _exit(127);
+}
