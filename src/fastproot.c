@@ -2543,12 +2543,16 @@ int main(int argc, char **argv) {
                  * path (a literal guest "/ro" is spelled HOST:/ro). */
                 if (strcmp(graw, "ro") == 0) b->ro = 1;
                 snprintf(graw, sizeof(graw), "%s", hraw);
-            } else if (grawlen > 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
+            } else if (grawlen >= 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
+                /* HOST::ro (empty guest = host path) included: strip to
+                 * "", normalize_guest_path maps "" to the host path. */
                 graw[grawlen - 3] = '\0';
                 b->ro = 1;
-            } else if (grawlen > 3 && strcmp(graw + grawlen - 3, ":rw") == 0) {
+                if (graw[0] == '\0') snprintf(graw, sizeof(graw), "%s", hraw);
+            } else if (grawlen >= 3 && strcmp(graw + grawlen - 3, ":rw") == 0) {
                 /* HOST:GUEST:rw explicit form of the default. */
                 graw[grawlen - 3] = '\0';
+                if (graw[0] == '\0') snprintf(graw, sizeof(graw), "%s", hraw);
             }
             normalize_path(hraw, b->host, sizeof(b->host));
             normalize_guest_path(graw, b->guest, sizeof(b->guest));
