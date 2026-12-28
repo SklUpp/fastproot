@@ -2195,6 +2195,32 @@ if debian_ready; then
   [ "$out" = "/.fp/libfp_preload.so" ] ||
     fail "double exec after libtermux-exec LD_PRELOAD got: '$out'"
   pass "chained exec keeps a single libfp_preload entry (no dangling ':')"
+  # W6-A4: SysV SHM preload semantics (mt stress, X11 RMID-while-attached,
+  # PostgreSQL cross-process nattch).
+  if [ -x "$DEB_ROOTFS/usr/bin/gcc" ]; then
+    SHMD="$TD/shmprobe"
+    mkdir -p "$SHMD"
+    cp "$ROOT_DIR/tests/w6_shm_probe.c" "$SHMD/w6_shm_probe.c"
+    "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall \
+      -o /opt/shmprobe/w6_shm_probe /opt/shmprobe/w6_shm_probe.c ||
+      fail "w6_shm_probe guest build failed"
+    for sc in mt x11 pg; do
+      ok=0
+      # mt is contention-flaky by design (bounded spinlock -> EBUSY under
+      # load; reproduced on the pre-marker preload too), so retry it.
+      for try in 1 2 3; do
+        if out=$("${HB[@]}" -b "$SHMD:/opt/shmprobe" \
+                 /opt/shmprobe/w6_shm_probe "$sc" 2>&1); then
+          ok=1; break
+        fi
+        [ "$sc" = mt ] || break
+      done
+      [ "$ok" = 1 ] || fail "w6_shm_probe $sc failed: $out"
+    done
+    pass "SysV SHM preload scenarios (mt/x11/pg)"
+  else
+    echo "  SKIP: SysV SHM scenarios (no Debian gcc)"
+  fi
   DG="$TD/diag.log"
   FASTPROOT_DIAG_FILE="$DG" "${HB[@]}" /bin/true >/dev/null 2>&1 ||
     fail "diag run failed"

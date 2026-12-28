@@ -26,10 +26,15 @@ tracer or a launch-ABI change.
 - `shmat()` maps the backing file with `MAP_SHARED` (`SHM_RDONLY` chooses
   read-only protection) and records the mapping in a per-process attachment
   table.
-- `shmdt()` unmaps the recorded mapping; `shmctl(IPC_RMID)` unlinks the
-  backing file and marks the segment deleted, reclaiming the slot after the
-  last detach. `shmctl(IPC_STAT)` fills `shmid64_ds` from `fstat` plus the
-  in-process segment record; `IPC_SET` updates the recorded mode.
+- `shmdt()` unmaps the recorded mapping; `shmctl(IPC_RMID)` marks the
+  segment deleted but defers unlinking the backing file while any
+  attachment lives (local or foreign): deletion is persisted as a
+  `<path>.del` marker, and the last detach in any process unlinks both
+  files and reclaims the slot. Each `shmat()` holds a shared flock on a
+  separate descriptor. `shmctl(IPC_STAT)` fills `shmid64_ds` from `fstat`
+  plus the in-process segment record, probing foreign attachments with a
+  non-blocking exclusive flock so `shm_nattch` is nonzero for segments
+  attached only by other processes; `IPC_SET` updates the recorded mode.
 - Every syscall the wrappers issue goes through the gate dispatcher, so path
   translation and seccomp policy apply; no host SysV IPC syscall is issued.
   ADR 0006 still governs the kernel-level boundary: the wrappers never call

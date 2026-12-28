@@ -744,6 +744,41 @@ static int sysv_foreign_attached(const char *path) {
     return r == -FP_EAGAIN;
 }
 
+/* IPC_RMID deletion is persisted as a "<path>.del" marker file: the
+ * segment record's deleted flag is process-local, so without this the
+ * last detach in a process that never issued RMID would abandon the
+ * unlink and leak the backing file across processes. */
+static int sysv_deleted_marker(const char *path, char *out, size_t cap) {
+    size_t o = 0;
+    for (const char *p = path; *p; p++) {
+        if (o + 1 >= cap) return -1;
+        out[o++] = *p;
+    }
+    for (const char *p = ".del"; *p; p++) {
+        if (o + 1 >= cap) return -1;
+        out[o++] = *p;
+    }
+    out[o] = '\0';
+    return 0;
+}
+static int sysv_is_deleted(const char *path) {
+    char m[FP_SYSV_PATH_MAX];
+    struct fp_stat st;
+    if (sysv_deleted_marker(path, m, sizeof(m)) != 0) return 0;
+    return fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)m, (long)&st, 0, 0, 0) == 0;
+}
+static void sysv_mark_deleted(const char *path) {
+    char m[FP_SYSV_PATH_MAX];
+    if (sysv_deleted_marker(path, m, sizeof(m)) != 0) return;
+    long fd = sysv_open(m, FP_O_WRONLY | FP_O_CREAT | FP_O_CLOEXEC, 0600);
+    if (fd >= 0) sysv_close_fd(fd);
+}
+static void sysv_clear_deleted(const char *path) {
+    char m[FP_SYSV_PATH_MAX];
+    if (sysv_deleted_marker(path, m, sizeof(m)) == 0)
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)m, 0, 0, 0, 0);
+}
+
 static FpShmSeg *sysv_seg_find(int shmid) {
     for (int i = 0; i < FP_SYSV_MAX_SEGS; i++)
         if (g_shm_segs[i].used && g_shm_segs[i].shmid == shmid)
@@ -1024,31 +1059,34 @@ int shmdt(const void *shmaddr) {
     int shmid = m->shmid;
     long lock_fd = m->lock_fd;
     shm_unlock();
+    char path[FP_SYSV_PATH_MAX];
+    int have_path = sysv_path(shmid, path, sizeof(path)) == 0;
+    int marked = have_path && sysv_is_deleted(path);
     long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
     if (r < 0) return shm_fail((int)-r); /* entry stays: retryable */
+    /* Clear the map entry and balance nattch in ONE critical section: a
+     * second lock acquisition failing EBUSY here would lose both (the
+     * mapping is already gone, so the detach still reports failure and
+     * the caller may retry the whole shmdt). */
     if (!shm_lock()) return shm_fail(FP_EBUSY);
     m->addr = NULL;
     m->len = 0;
     m->shmid = 0;
     m->lock_fd = -1;
-    shm_unlock();
-    if (lock_fd >= 0) sysv_close_fd(lock_fd);
     int unlink_now = 0;
-    if (!shm_lock()) return shm_fail(FP_EBUSY);
     FpShmSeg *seg = sysv_seg_find(shmid);
     if (seg) {
         if (seg->nattch > 0) seg->nattch--;
-        if (seg->deleted && seg->nattch == 0) {
+        if ((seg->deleted || marked) && seg->nattch == 0) {
             seg->used = 0;
             unlink_now = 1;
         }
     }
     shm_unlock();
-    if (unlink_now) {
-        char path[FP_SYSV_PATH_MAX];
-        if (sysv_path(shmid, path, sizeof(path)) == 0 &&
-            !sysv_foreign_attached(path))
-            (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+    if (lock_fd >= 0) sysv_close_fd(lock_fd);
+    if (unlink_now && have_path && !sysv_foreign_attached(path)) {
+        (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        sysv_clear_deleted(path);
     }
     return 0;
 }
@@ -1067,8 +1105,12 @@ int shmctl(int shmid, int cmd, void *buf) {
         /* Live local attachments keep the backing file: unlink happens when
          * the last attach detaches.  A foreign flock holder is likewise left
          * alive rather than orphaned under a live mapping. */
-        if (attached || sysv_foreign_attached(path)) return 0;
+        if (attached || sysv_foreign_attached(path)) {
+            sysv_mark_deleted(path);
+            return 0;
+        }
         long ur = fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
+        sysv_clear_deleted(path);
         if (!shm_lock()) return shm_fail(FP_EBUSY);
         seg = sysv_seg_find(shmid);
         if (seg && seg->nattch == 0) {
