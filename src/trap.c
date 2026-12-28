@@ -2396,8 +2396,6 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return emulate_brk((uintptr_t)a0);
 
     case FP_NR_prctl:
-        /* TEMP-CI-DEBUG: remove with handler stage letters. */
-        if (a0 == FP_PR_GET_SECCOMP) (void)fp_sc3(FP_NR_write, 2, (long)"P", 1);
         if (a0 == FP_PR_SET_DUMPABLE) {
             g_state.dumpable = (uint8_t)(a1 != 0);
             return 0;
@@ -5120,24 +5118,14 @@ static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmas
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;
     struct fp_ucontext *uc = (struct fp_ucontext *)uctx;
-    long nr0 = (long)uc->regs[8];
-    /* TEMP-CI-DEBUG (remove after waveF localization): stage letters for
-     * a raw prctl trap. H0=handler entered, V=si_code replay path,
-     * H=si_code ok, G=tag matched, D=dispatch next, R=dispatch returned,
-     * P=prctl dispatch case entered. */
-    if (nr0 == FP_NR_prctl || nr0 == FP_NR_openat2) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
 
     if (!info || info->si_code != FP_SYS_SECCOMP) {
-        if (nr0 == FP_NR_prctl || nr0 == FP_NR_openat2) (void)fp_sc3(FP_NR_write, 2, (long)"V", 1);
         replay_guest_sigsys(info, uctx);
         return;
     }
     uint16_t tag = (uint16_t)(info->si_errno & 0xffff);
     long nr = (long)uc->regs[8];
     uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;
-    int wfdbg = ((nr == FP_NR_prctl || nr == FP_NR_openat2) &&
-                 (call_ip < g_gate_addr || call_ip >= g_gate_addr + g_page_size));
-    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
 
     /* Gate membership is tested BEFORE the trap tag: an Android host
      * seccomp trap of an already-gated syscall carries no FP_TRAP_TAG, so
@@ -5190,7 +5178,6 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         }
         return;
     }
-    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"G", 1);
     if (nr == FP_NR_rt_sigprocmask && (long)uc->regs[3] == 8) {
         uint64_t newmask = uc->uc_sigmask[0];
         long r = guest_rt_sigprocmask((int)uc->regs[0], (long)uc->regs[1],
@@ -5211,7 +5198,6 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
      * maskable signals for the duration, so a nested one cannot land on the
      * altstack and overwrite the frame we are about to leave there; the
      * handler's mask is restored by rt_sigreturn. */
-    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"D", 1);
     long r;
     int altstack_active = uc->uc_stack.ss_size != 0 &&
                           !(uc->uc_stack.ss_flags & FP_SS_DISABLE);
@@ -5251,7 +5237,6 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
                              (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
                              (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5], uc);
     }
-    if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"R", 1);
     if (__atomic_load_n(&g_vfork_active, __ATOMIC_ACQUIRE) == 0)
         fp_diag_trap(nr, r);
     uc->regs[0] = (uint64_t)r;

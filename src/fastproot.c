@@ -414,6 +414,7 @@ static int install_seccomp(const FpConfig *cfg) {
 
     int early_sendto_insns = 6;
     int early_clone_insns = 1;
+    int early_prctl_insns = 1;
     int early_fcntl_insns = 5;
     int early_ioctl_insns = 8;
     int tramp_insns = 2;
@@ -432,8 +433,9 @@ static int install_seccomp(const FpConfig *cfg) {
     }
     if (n_fast_allow > 0) {
         /* 32-bit BPF_JA offset: not limited to the 8-bit jt/jf field. */
-        int to_allow = early_sendto_insns + early_clone_insns + early_fcntl_insns +
-                       early_ioctl_insns + tramp_insns + dispatch_insns + prctl_insns;
+        int to_allow = early_sendto_insns + early_clone_insns + early_prctl_insns +
+                       early_fcntl_insns + early_ioctl_insns + tramp_insns +
+                       dispatch_insns + prctl_insns;
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
 
@@ -441,10 +443,10 @@ static int install_seccomp(const FpConfig *cfg) {
      * The JEQ jt targets the trampoline's ret_allow JA (8-bit safe); the
      * JA targets check_gate directly with a 32-bit offset. */
     {
-        int to_allow = 1 + early_clone_insns + early_fcntl_insns +
+        int to_allow = 1 + early_clone_insns + early_prctl_insns + early_fcntl_insns +
                        early_ioctl_insns + 1; /* skip tramp_gate */
-        int to_gate = early_clone_insns + early_fcntl_insns + early_ioctl_insns +
-                      tramp_insns + dispatch_insns + prctl_insns + 1;
+        int to_gate = early_clone_insns + early_prctl_insns + early_fcntl_insns +
+                      early_ioctl_insns + tramp_insns + dispatch_insns + prctl_insns + 1;
         if (to_allow > 255) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
@@ -463,14 +465,29 @@ static int install_seccomp(const FpConfig *cfg) {
      * threads would share g_runtime_altstack and corrupt each other's SIGSYS
      * frames under concurrent trapped syscalls).  The equality jump lands
      * on the trampoline's check_gate JA; non-clone nrs fall through to
-     * fcntl. */
+     * the prctl check below. */
+    {
+        int to_gate = early_prctl_insns + early_fcntl_insns + early_ioctl_insns;
+        if (to_gate > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_clone);
+    }
+    /* Early prctl check (1 insn): raw prctl (unpatched sites, JIT stubs)
+     * goes straight to check_gate via the trampoline, exactly like clone.
+     * nr==167 never descends the binary tree: on some 6.x kernel BPF JITs
+     * that descent dies with SIGILL before the SIGSYS handler runs (CI
+     * guests), while this short jump to the trampoline is reliable.  The
+     * prctl block after the tree still catches other nrs' misses.
+     * Non-prctl nrs fall through to fcntl. */
     {
         int to_gate = early_fcntl_insns + early_ioctl_insns;
         if (to_gate > 255) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
         }
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_clone);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_prctl);
     }
 
     /* Early fcntl check (5 insns): only trap F_DUPFD / F_DUPFD_CLOEXEC to clear g_dirfd_safe/vdir */

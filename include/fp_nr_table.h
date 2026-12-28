@@ -261,12 +261,13 @@ typedef struct {
       FP_TIER_BPF_TRACED | FP_TIER_COND_FAKE_ID0, 0)                      \
     X(FP_NR_setgroups, "setgroups",                                          \
       FP_TIER_BPF_TRACED | FP_TIER_COND_FAKE_ID0, 0)                      \
-    /* prctl: BPF-traced (tree hit -> gate) + svc patch.  Raw prctl from
-     * unpatched code (JIT stubs) takes the same tree-hit route as every
-     * other traced nr; the miss -> prctl-block route (kept for other
-     * nrs' misses) dies with SIGILL before the handler on some 6.x
-     * kernel BPF JITs.  sendto: patch/probe only (early BPF check). */   \
-    X(FP_NR_prctl, "prctl", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)          \
+    /* Patch/probe only, plus an early BPF intercept in install_seccomp
+     * (nr==prctl -> check_gate trampoline): raw prctl from unpatched
+     * code (JIT stubs) must not descend the binary tree -- on some 6.x
+     * kernel BPF JITs the 167 descent dies with SIGILL before the
+     * SIGSYS handler ever runs, while the early intercept (clone-block
+     * shape) reaches check_gate reliably. */                            \
+    X(FP_NR_prctl, "prctl", FP_TIER_SVC, 0)                               \
     X(FP_NR_sendto, "sendto", FP_TIER_SVC, 0)                             \
     X(FP_NR_memfd_create, "memfd_create", FP_TIER_FEATURE_PROBE, 0)       \
     X(FP_NR_pidfd_open, "pidfd_open", FP_TIER_FEATURE_PROBE, 0)
