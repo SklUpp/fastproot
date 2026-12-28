@@ -25,6 +25,13 @@ int g_proc_pid;
 long fp_copy_guest_safe(void *dst, const void *src, size_t len, int to_guest)
 {
     (void)to_guest;
+    /* Pointer-word copies (argv slot reads) are binary: a NUL byte inside
+     * the address must not truncate them.  String-chunk copies keep the
+     * NUL-stop below, which also avoids ASan redzones past string globals. */
+    if (len == sizeof(uintptr_t)) {
+        memcpy(dst, src, len);
+        return 0;
+    }
     unsigned char *d = dst;
     const unsigned char *p = src;
     size_t i = 0;
