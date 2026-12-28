@@ -216,7 +216,10 @@ static int guest_abstract_name(const struct fp_sockaddr_un *addr, long addrlen,
         addr->sun_path[0] != '\0')
         return 0;
     size_t n = (size_t)addrlen - 3;
-    if (n > sizeof(addr->sun_path) - 1U) n = sizeof(addr->sun_path) - 1U;
+    /* Report at most FP_ABS_MAX_NAME name bytes (the tag prefix must
+     * still fit sun_path); prepare_abstract_addr rejects longer guest
+     * names with ENAMETOOLONG based on addrlen before trusting n. */
+    if (n > FP_ABS_MAX_NAME) n = FP_ABS_MAX_NAME;
     *name_len = n;
     return 1;
 }
@@ -227,7 +230,7 @@ static long prepare_abstract_addr(const struct fp_sockaddr_un *addr, long addrle
     if (!g_cfg->isolate_abstract ||
         !guest_abstract_name(addr, addrlen, &n))
         return 0; /* not isolated abstract: pass through or handled as path */
-    if (n > FP_ABS_MAX_NAME) return -FP_ENAMETOOLONG;
+    if ((size_t)addrlen - 3 > FP_ABS_MAX_NAME) return -FP_ENAMETOOLONG;
     char pref[FP_ABS_PREFIX_LEN + 1];
     abstract_prefix(pref);
     fp_memset(kaddr, 0, sizeof(*kaddr));
