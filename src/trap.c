@@ -402,21 +402,27 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
      * (tid == 0 with a mapping left by an abort/fork) are reused
      * directly -- the frame copy overwrites the stale contents. */
     for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
-        unsigned char *a = g_unpooled_alts[i].asp;
-        if (!a) continue;
         long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
         if (t < 0) continue;
         if (t > 0) {
             if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
             long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
             if (!kill_ok || !thr_alt_owner_dead(tg, t, my_tgid)) continue;
-            if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                continue;
-        } else {
-            if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                continue;
+        }
+        /* Claim first, read asp only while holding tid == -1:
+         * unpooled_slot_release() munmaps and NULLs asp under the
+         * same claim (tid -> -1 ... -> 0), so a pre-CAS asp read
+         * could return a mapping already unmapped by a concurrent
+         * release.  A NULL under our claim means the slot was just
+         * released: hand it back and move on. */
+        if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        unsigned char *a = g_unpooled_alts[i].asp;
+        if (!a) {
+            __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
+            continue;
         }
         *slot_out = FP_THR_ALT_SLOTS + i;
         return a;
@@ -1932,6 +1938,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (cpy < 64) return -FP_EINVAL;
         if (copy_from_guest(ca, (void *)a0, (size_t)cpy) < 0)
             return -FP_EFAULT;
+        /* flags low byte carries exit_signal only in legacy clone;
+         * clone3 keeps it separate (ca[4]).  CLONE_PIDFD (0x1000) with
+         * ca[1] == 0 must not leak into the legacy parent_tid slot,
+         * and bits >= 32 (CLEAR_SIGHAND, INTO_CGROUP) are not
+         * translatable.  exit_signal must fit the legacy signal byte
+         * and the kernel's <= 64 bound. */
+        if (ca[0] & (0xffULL | 0x1000ULL | (~0ULL << 32)))
+            return -FP_EINVAL;
+        if ((ca[4] & ~0xffULL) || ca[4] > 64) return -FP_EINVAL;
         if (ca[1] || ca[8] || ca[9] || ca[10])
             return -FP_ENOSYS; /* pidfd / set_tid / cgroup: unsupported */
         {
@@ -2728,7 +2743,8 @@ clone_dispatch:;
         /* openat2 rejects values openat(2) would truncate or ignore: keep the
          * same validation on the openat fallback path. */
         if ((how->flags >> 32) != 0) { res = -FP_EINVAL; break; }
-        if (how->mode && !(how->flags & (FP_O_CREAT | FP_O_TMPFILE))) {
+        if (how->mode && !(how->flags & FP_O_CREAT) &&
+            (how->flags & FP_O_TMPFILE) != FP_O_TMPFILE) {
             res = -FP_EINVAL;
             break;
         }

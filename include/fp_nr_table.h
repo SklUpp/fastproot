@@ -168,7 +168,7 @@ typedef struct {
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                                \
     X(FP_NR_open_tree, "open_tree", FP_TIER_BPF_TRACED, 0)          \
     X(FP_NR_clone3, "clone3",                                                \
-      FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_FEATURE_PROBE, 0)        \
+      FP_TIER_BPF_TRACED | FP_TIER_FEATURE_PROBE, 0)                     \
     X(FP_NR_io_uring_setup, "io_uring_setup",                                \
       FP_TIER_BPF_TRACED | FP_TIER_FEATURE_PROBE, 0)                      \
     X(FP_NR_io_uring_enter, "io_uring_enter", FP_TIER_BPF_TRACED, 0)      \

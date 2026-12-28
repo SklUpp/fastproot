@@ -3881,6 +3881,91 @@ cp "$TD/neg_w3_brk" "$ROOT/neg_w3_brk"
 expect_rc "wave3 brk beyond 256MiB" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_brk
 
+# ---------------------------------------------------------------- wave-A audit regressions
+# Mid-path symlink whose target ends in '/': trailing-slash semantics
+# must apply only when the symlink is the final component, otherwise
+# every file below it wrongly fails with ENOTDIR.
+cat > "$TD/neg_wa_symslash.c" <<EOF
+$PRELUDE
+void _start(void){
+ if (sc6(34,-100,(long)"sub",0755,0,0,0)<0) ex(2);
+ long f=sc6(56,-100,(long)"sub/file",0101,0644,0,0); /* O_CREAT|O_WRONLY */
+ if (f<0) ex(3);
+ if (sc6(64,f,(long)"Q",1,0,0,0)!=1) ex(4);
+ sc6(57,f,0,0,0,0,0);
+ if (sc6(36,(long)"sub/",-100,(long)"dlink",0,0,0)<0) ex(5);
+ if (rd1("dlink/file")!='Q') ex(6);
+ long d=sc6(56,-100,(long)"dlink",0x4000,0,0,0); /* O_RDONLY|O_DIRECTORY */
+ if (d<0) ex(7);
+ sc6(57,d,0,0,0,0,0);
+ long e=sc6(56,-100,(long)"dlink/file/",0,0,0,0);
+ if (e!=-20) ex(8); /* trailing slash on a regular file: ENOTDIR */
+ ex(0);
+}
+EOF
+build_probe neg_wa_symslash "$TD/neg_wa_symslash.c"
+cp "$TD/neg_wa_symslash" "$ROOT/neg_wa_symslash"
+expect_rc "waveA symlink trailing slash mid-path" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_symslash
+
+# clone3 argument validation: signal bits in flags, CLONE_PIDFD with a
+# NULL pidfd slot, flags bits >= 32, and out-of-range exit_signal are
+# all EINVAL before any translation to legacy clone.
+cat > "$TD/neg_wa_clone3val.c" <<EOF
+$PRELUDE
+static unsigned long ca[11];
+static long try3(void){ return sc6(435,(long)ca,88,0,0,0,0); }
+static void zero(void){ for(int i=0;i<11;i++) ca[i]=0; }
+void _start(void){
+ zero(); ca[0]=17; ca[4]=17; if (try3()!=-22) ex(2);
+ zero(); ca[0]=0x1000; ca[4]=17; if (try3()!=-22) ex(3);
+ zero(); ca[0]=(1ULL<<32); ca[4]=17; if (try3()!=-22) ex(4);
+ zero(); ca[4]=65; if (try3()!=-22) ex(5);
+ zero(); ca[4]=0x100; if (try3()!=-22) ex(6);
+ ex(0);
+}
+EOF
+build_probe neg_wa_clone3val "$TD/neg_wa_clone3val.c"
+cp "$TD/neg_wa_clone3val" "$ROOT/neg_wa_clone3val"
+expect_rc "waveA clone3 argument validation" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_clone3val
+
+# openat2: O_DIRECTORY carries the FP_O_TMPFILE directory bit, so the
+# mode-without-O_CREAT check must compare the whole FP_O_TMPFILE value,
+# not just test the bitmask overlap.
+cat > "$TD/neg_wa_openat2mode.c" <<EOF
+$PRELUDE
+struct ohow { unsigned long long flags, mode, resolve; };
+void _start(void){
+ struct ohow h;
+ if (sc6(34,-100,(long)"wsub",0755,0,0,0)<0) ex(2);
+ h.flags=0x4000; h.mode=0644; h.resolve=0; /* O_DIRECTORY + mode, no O_CREAT */
+ if (sc6(437,-100,(long)"wsub",(long)&h,sizeof(h),0,0)!=-22) ex(3);
+ h.mode=0;
+ long r=sc6(437,-100,(long)"wsub",(long)&h,sizeof(h),0,0);
+ if (r<0) ex(4);
+ sc6(57,r,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_wa_openat2mode "$TD/neg_wa_openat2mode.c"
+cp "$TD/neg_wa_openat2mode" "$ROOT/neg_wa_openat2mode"
+expect_rc "waveA openat2 mode with O_DIRECTORY" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_openat2mode
+
+# Tight stack rlimit: launcher and loader must either run the guest or
+# exit cleanly (126) through their stack-floor guards -- never segfault
+# or misplace the guest stack.  96 KiB sits below both 128 KiB floors
+# but above the launcher main frame itself (64 KiB faults in libc-era
+# launcher setup before main can guard).
+trc=0
+( ulimit -s 96; exec "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_clone3 ) >/dev/null 2>&1 || trc=$?
+if [ "$trc" -ne 0 ] && [ "$trc" -ne 126 ]; then
+    echo "neg: waveA tight-stack rc=$trc (want 0 or 126)" >&2
+    exit 1
+fi
+echo "neg: ok waveA tight-stack loader exit rc=$trc"
+
 # ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do
     case "$name" in

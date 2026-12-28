@@ -1775,7 +1775,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             const char *tgt = s->scratch2;
             while (*tgt == '/') tgt++;
             size_t tlen = fp_strlen(tgt);
-            if (tlen > 0 && tgt[tlen - 1] == '/')
+            if (is_final && tlen > 0 && tgt[tlen - 1] == '/')
                 trailing_slash = 1;
             size_t rlen = fp_strlen(rem);
             if (tlen + 1 + rlen >= FP_PATH_MAX)
@@ -1788,7 +1788,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             } else if (tlen > 0) {
                 fp_strcpy(rem, tgt);
             }
-            /* Note: if symlink ends with '/', preserve trailing_slash semantics if it was final */
+            /* trailing_slash from the target applies only when the symlink
+             * was the final component; a mid-path symlink to "sub/" must
+             * not poison the remaining components with ENOTDIR. */
             continue;
         }
 

@@ -1834,6 +1834,14 @@ int main(int argc, char **argv) {
     struct rlimit rlim = {0, 0};
     if (getrlimit(RLIMIT_NOFILE, &rlim) == 0)
         cfg.rlim_nofile = (uint32_t)rlim.rlim_cur;
+    /* Fail cleanly instead of faulting deep in launcher setup when
+     * the stack rlimit cannot hold our frames (mirrors the loader's
+     * own floor; the guest exec path needs this much too). */
+    if (getrlimit(RLIMIT_STACK, &rlim) == 0 &&
+        rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur < 128u * 1024u) {
+        fprintf(stderr, "fastproot: stack rlimit too small (need >= 128 KiB)\n");
+        return 126;
+    }
     strcpy(cfg.rootfs, "/");
     cfg.rootfs_len = 1;
     char init_cwd[PATH_MAX] = "/";

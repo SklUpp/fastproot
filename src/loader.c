@@ -1693,11 +1693,13 @@ static uintptr_t stack_vma_bottom(uintptr_t sp) {
     while (*p) {
         char *eol = p;
         while (*eol && *eol != '\n') eol++;
-        if ((size_t)(eol - p) >= 8 && fp_strcmp(eol - 8, " [stack]") == 0) {
+        if ((size_t)(eol - p) >= 8 && fp_strncmp(eol - 8, " [stack]", 8) == 0) {
             uintptr_t lo = 0, hi = 0;
             const char *q = p;
-            while (*q >= '0' && *q <= '9') { lo = (lo << 4) + (uintptr_t)(*q - '0'); q++; }
-            while (*q >= 'a' && *q <= 'f') { lo = (lo << 4) + (uintptr_t)(*q - 'a' + 10); q++; }
+            while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f')) {
+                lo = (lo << 4) + (uintptr_t)(*q >= 'a' ? *q - 'a' + 10 : *q - '0');
+                q++;
+            }
             if (*q == '-') {
                 q++;
                 while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f')) {
@@ -1716,6 +1718,19 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     /* orig_sp points at argc; envp starts after argv[argc]+1 later, but the
      * probe path and exec already pass an envp; init lazily below instead. */
     self_relocate(self_bias, self_dyn);
+
+    /* Fail cleanly on a stack rlimit too small for the loader's own
+     * frames: with < 128 KiB the exec-setup call chain faults inside
+     * its own stack VMA before any guest-stack clamp can help.  Must
+     * stay after self_relocate: no GOT-relative code may run before
+     * the loader relocates itself.  RLIMIT_STACK == 3; ~0UL is
+     * RLIM_INFINITY. */
+    {
+        unsigned long rlim[2];
+        if (fp_sc2(FP_NR_getrlimit, 3, (long)rlim) == 0 &&
+            rlim[0] != ~0UL && rlim[0] < 128UL * 1024UL)
+            fp_sc1(FP_NR_exit_group, 126);
+    }
 
     int orig_argc = (int)orig_sp[0];
     char **orig_argv = (char **)&orig_sp[1];
@@ -1910,10 +1925,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     stack_reserve = (stack_reserve + 15) & ~(size_t)15;
     if (stack_reserve < 16384) stack_reserve = 16384;
     uintptr_t sp_top = ((uintptr_t)orig_sp - (uintptr_t)stack_reserve) & ~15ULL;
-    {
-        uintptr_t vlo = stack_vma_bottom((uintptr_t)orig_sp);
-        if (vlo && sp_top < vlo + 4096) sp_top = vlo + 4096;
-    }
+    uintptr_t stack_vlo = stack_vma_bottom((uintptr_t)orig_sp);
+    if (stack_vlo && sp_top < stack_vlo + 4096) sp_top = stack_vlo + 4096;
     /* Place AT_EXECFN string at top of stack (guest view: chroot prefix stripped) */
     char *execfn_guest = s->ov_tmp1;
     fp_vroot_strip(canon_guest, execfn_guest, FP_PATH_MAX);
@@ -2040,6 +2053,14 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     size_t total_words = 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1 + (size_t)naux * 2;
     uintptr_t guest_sp = (sp_top - total_words * 8) & ~15ULL;
+    /* The vlo clamp above only bounds sp_top; the pointer block below
+     * sp_top (and the fn_len already subtracted) can still cross the
+     * VMA bottom under a tight rlimit, and a clamp-up must never push
+     * sp_top into live loader frames at/above this frame's SP. */
+    if (stack_vlo && guest_sp < stack_vlo)
+        fp_sc1(FP_NR_exit_group, 126);
+    if (sp_top >= (uintptr_t)&stack_vlo)
+        fp_sc1(FP_NR_exit_group, 126);
     uint64_t *stk = (uint64_t *)guest_sp;
     size_t w = 0;
     stk[w++] = (uint64_t)guest_argc;

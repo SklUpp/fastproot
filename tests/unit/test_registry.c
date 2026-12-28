@@ -189,7 +189,10 @@ static void t_traced(void)
 
 /* Literal copy of the pre-registry switch (git 19829c2:src/svc_patch.c):
  * fchown is the only entry gated on fake_id0, every other nr is always
- * supported.  Kept independent of FP_TIER_* on purpose. */
+ * supported.  Kept independent of FP_TIER_* on purpose.  clone3 was
+ * removed from the plain-SVC set by the wave-A audit fix: an svc-patched
+ * clone3 reaches dispatch with uc == NULL and cannot fix up a fork
+ * child's stack, so it is BPF-traced only. */
 static const int svc_pre_refactor[] = {
     FP_NR_openat, FP_NR_socket, FP_NR_openat2, FP_NR_newfstatat,
     FP_NR_statx, FP_NR_faccessat, FP_NR_faccessat2, FP_NR_readlinkat,
@@ -201,7 +204,7 @@ static const int svc_pre_refactor[] = {
     FP_NR_removexattr, FP_NR_lremovexattr, FP_NR_fremovexattr, FP_NR_inotify_add_watch,
     FP_NR_chdir, FP_NR_fchdir, FP_NR_getcwd, FP_NR_rseq,
     FP_NR_set_robust_list, FP_NR_get_robust_list, FP_NR_futex_waitv,
-    FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendto,
+    FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendto,
     FP_NR_recvmsg, FP_NR_sendmmsg, FP_NR_recvmmsg, FP_NR_recvfrom, FP_NR_accept, FP_NR_accept4,
     FP_NR_getsockname, FP_NR_getpeername, FP_NR_bind, FP_NR_connect,
     FP_NR_mknodat, FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range,
@@ -314,8 +317,8 @@ static void t_svc_matrix(void)
     }
     g_cfg->fake_id0 = 0;
     g_cfg->compat_uname = 0;
-    EXPECT(f0 == 63);
-    EXPECT(f1 == 72);
+    EXPECT(f0 == 62);
+    EXPECT(f1 == 71);
     EXPECT(mismatches[0] == 0);
     EXPECT(mismatches[1] == 0);
     ENDCASE();

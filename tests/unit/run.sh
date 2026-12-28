@@ -77,8 +77,8 @@ registry_shell() {
             }
         }' "$hdr")
     count=$(printf '%s\n' $svc | grep -c .)
-    if [ "$count" -ne 72 ]; then
-        echo "  FAIL registry-wiring: expected 72 SVC rows, got $count"
+    if [ "$count" -ne 71 ]; then
+        echo "  FAIL registry-wiring: expected 71 SVC rows, got $count"
         bad=1
     fi
     for n in $svc; do

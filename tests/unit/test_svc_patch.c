@@ -212,7 +212,7 @@ static void t_supported_nr(void)
         FP_NR_renameat2, FP_NR_symlinkat, FP_NR_linkat, FP_NR_fchmodat,
         FP_NR_fchmodat2, FP_NR_fchownat, FP_NR_utimensat, FP_NR_chroot,
         FP_NR_statfs, FP_NR_getxattr, FP_NR_chdir, FP_NR_getcwd,
-        FP_NR_clone3, FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendmmsg,
+        FP_NR_dup, FP_NR_dup3, FP_NR_sendmsg, FP_NR_sendmmsg,
         FP_NR_recvmmsg,
         FP_NR_accept4, FP_NR_bind, FP_NR_connect, FP_NR_mknodat,
         FP_NR_truncate, FP_NR_ftruncate, FP_NR_brk, FP_NR_close_range,
@@ -222,7 +222,10 @@ static void t_supported_nr(void)
         EXPECT(fp_svc_is_supported_nr(yes[i]) == 1);
     int no[] = {
         FP_NR_execve, FP_NR_execveat, FP_NR_read, FP_NR_write, FP_NR_mmap,
-        FP_NR_mprotect, FP_NR_exit_group, FP_NR_clone, FP_NR_open_tree,
+        /* clone3 is BPF-traced only (wave-A audit fix): an svc-patched
+         * clone3 reaches dispatch with uc == NULL and cannot fix up a
+         * fork child's stack. */
+        FP_NR_mprotect, FP_NR_exit_group, FP_NR_clone, FP_NR_clone3, FP_NR_open_tree,
         FP_NR_io_uring_setup, -1, 0, 9999,
     };
     for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++)

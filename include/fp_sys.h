@@ -114,6 +114,7 @@
 #define FP_NR_getgroups         158
 #define FP_NR_setgroups         159
 #define FP_NR_uname             160
+#define FP_NR_getrlimit         163
 #define FP_NR_prctl             167
 #define FP_NR_getpid            172
 #define FP_NR_kill              129
