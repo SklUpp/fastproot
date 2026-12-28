@@ -2170,14 +2170,18 @@ fi
 
 echo "=== [4d] Guest /proc identity ==="
 if debian_ready; then
-  cmd=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/cmdline' | tr '\0' ' ' |
+  # Direct /bin/cat, not /bin/sh -c: sh scrubs LD_PRELOAD from its own
+  # environment before exec, which would hide the loader-injected entry
+  # from its own /proc/self/environ synthesis.  cmdline must show the
+  # cat invocation itself (guest argv), not the launcher's.
+  cmd=$(LC_ALL=C "${HB[@]}" /bin/cat /proc/self/cmdline | tr '\0' ' ' |
         sed 's/ *$//')
   [ "$cmd" = "/bin/cat /proc/self/cmdline" ] ||
     fail "proc cmdline shows the launcher: $cmd"
-  env=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/environ' | tr '\0' '\n')
+  env=$(LC_ALL=C "${HB[@]}" /bin/cat /proc/self/environ | tr '\0' '\n')
   echo "$env" | grep -q '^LD_PRELOAD=/.fp/' ||
     fail "proc environ is the loader environment, not the guest: $env"
-  mnt=$(LC_ALL=C "${HB[@]}" /bin/sh -c '/bin/cat /proc/self/mounts')
+  mnt=$(LC_ALL=C "${HB[@]}" /bin/cat /proc/self/mounts)
   echo "$mnt" | grep -qF "$DEB_ROOTFS / " || fail "proc mounts missing rootfs: $mnt"
   pass "proc identity: cmdline/environ/mounts describe the guest"
   DG="$TD/diag.log"
