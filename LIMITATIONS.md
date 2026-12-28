@@ -46,6 +46,17 @@ where it exists; `--` options are accepted only as documented.
   `rt_sigprocmask` uses the kernel-mediated fallback; it applies the
   guest mask once and clears SIGSYS. The guest mask never contains SIGSYS, but a
   pending signal can observe the short internal window when it is blocked.
+- **Raw `prctl` from JIT-generated code.** Patched `prctl` sites are
+  virtualized everywhere (dumpable state tracked, `PR_GET_SECCOMP`
+  returns 0). A raw `prctl` svc executed from an anonymous JIT page
+  reaches the same dispatcher on Android/Termux kernels, but some 6.x
+  kernels (observed on Ubuntu 24.04 arm64 CI runners) kill the process
+  with `SIGILL` at that svc before the `SIGSYS` handler runs; other
+  trapped syscalls from JIT pages (e.g. `openat2`) and `prctl` from
+  ELF text are unaffected. The Stage-1 BPF filter therefore intercepts
+  `prctl` early (before the binary tree), but a kernel that faults on
+  the trap itself is outside fastproot's control; the regression test
+  gates on a preflight stub for exactly this host property.
 - **Android SELinux / proc.** `/proc/uptime`, `/proc/stat`, `/proc/loadavg` and
   `NETLINK_AUDIT` are denied to app uids natively. `NETLINK_AUDIT` answers
   `EPROTONOSUPPORT` (shadow-utils treats this as “no audit”). With
