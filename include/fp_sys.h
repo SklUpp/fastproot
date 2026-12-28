@@ -97,6 +97,7 @@
 #define FP_NR_get_robust_list   100
 #define FP_NR_unshare           97
 #define FP_NR_clock_gettime     113
+#define FP_NR_sched_getaffinity 123
 #define FP_NR_sigaltstack       132
 #define FP_NR_rt_sigaction      134
 #define FP_NR_rt_sigprocmask    135

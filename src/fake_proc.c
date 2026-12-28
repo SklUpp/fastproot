@@ -102,8 +102,16 @@ static long write_lit(long fd, const char *s) {
  * the guest may unmap or shrink the original argv/environ pages. */
 static long write_guest_string(long fd, const char *guess, char *scratch) {
     size_t total = 0;
+    uint64_t pagesz = g_page_size ? g_page_size : 4096;
     while (total < (1U << 20)) {
-        long r = copy_in(scratch, guess, 256);
+        /* Never read across a page boundary in one chunk: under guest
+         * seccomp the maps range check is all-or-nothing, so a 256-byte
+         * read starting near the end of the string's page would be
+         * rejected as -EFAULT even when the NUL terminates in-page. */
+        size_t off = (size_t)((uintptr_t)guess & (pagesz - 1));
+        size_t want = (size_t)pagesz - off;
+        if (want > 256) want = 256;
+        long r = copy_in(scratch, guess, want);
         if (r <= 0) return -1;
         for (size_t i = 0; i < (size_t)r; i++) {
             if (scratch[i] == '\0') {
@@ -244,11 +252,14 @@ static long proc_write_maps(long out, FpScratch *s) {
                 }
                 size_t plen = pend - (size_t)slash;
                 if (plen > 0 && plen < FP_PATH_MAX) {
-                    fp_memcpy(s->host1, line + slash, plen);
-                    s->host1[plen] = '\0';
-                    if (fp_detranslate_path(s->host1, s->guest1) == 0) {
+                    /* host1/guest1 are the openat translation outputs the
+                     * caller still owns if synthesis fails later; the
+                     * dedicated x* cursors are scratch here. */
+                    fp_memcpy(s->xhost1, line + slash, plen);
+                    s->xhost1[plen] = '\0';
+                    if (fp_detranslate_path(s->xhost1, s->xguest1) == 0) {
                         if (write_full(out, line, (size_t)slash) < 0 ||
-                            write_full(out, s->guest1, fp_strlen(s->guest1)) < 0 ||
+                            write_full(out, s->xguest1, fp_strlen(s->xguest1)) < 0 ||
                             (deleted && write_lit(out, " (deleted)") < 0) ||
                             write_lit(out, "\n") < 0) {
                             fp_sc1(FP_NR_close, hfd);
@@ -278,6 +289,40 @@ static long proc_write_maps(long out, FpScratch *s) {
     }
     fp_sc1(FP_NR_close, hfd);
     return 0;
+}
+
+/* /proc/stat: aggregate line plus one cpuN line per CPU in the calling
+ * thread's affinity mask (guest-visible CPU count). */
+static long proc_write_stat(long out, FpScratch *s) {
+    unsigned long mask[16];  /* 128 bytes -> up to 1024 CPUs */
+    fp_memset(mask, 0, sizeof(mask));
+    long r = fp_sc3(FP_NR_sched_getaffinity, 0, (long)sizeof(mask), (long)mask);
+    int ncpu = 0;
+    if (r >= 0) {
+        for (size_t i = 0; i < sizeof(mask); i++) {
+            unsigned int v = ((const unsigned char *)mask)[i];
+            while (v) { ncpu += (int)(v & 1U); v >>= 1; }
+        }
+    }
+    if (ncpu <= 0) ncpu = 1;
+    if (ncpu > 1024) ncpu = 1024;
+    if (write_lit(out, "cpu  0 0 0 0 0 0 0 0 0 0\n") < 0) return -1;
+    for (int i = 0; i < ncpu; i++) {
+        int len = fp_snprintf(s->scratch, FP_PATH_MAX,
+                              "cpu%d 0 0 0 0 0 0 0 0 0 0\n", i);
+        if (len <= 0 || write_full(out, s->scratch, (size_t)len) < 0)
+            return -1;
+    }
+    struct fp_timespec mono = {0, 0}, real = {0, 0};
+    fp_sc3(FP_NR_clock_gettime, 1, (long)&mono, 0);
+    fp_sc3(FP_NR_clock_gettime, 0, (long)&real, 0);
+    long btime = real.tv_sec - mono.tv_sec;
+    int n = fp_snprintf(s->scratch, FP_PATH_MAX,
+                        "intr 0\nctxt 0\nbtime %ld\n"
+                        "processes 0\nprocs_running 1\nprocs_blocked 0\n",
+                        btime);
+    if (n <= 0) return -1;
+    return write_full(out, s->scratch, (size_t)n);
 }
 
 /* /proc/<selfpid>/<leaf> and /proc/thread-self/<leaf> must synthesize
@@ -352,7 +397,7 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     char *b = s->scratch;
     int n = 0;
     if (!identity) {
-        struct fp_timespec mono = {0, 0}, real = {0, 0};
+        struct fp_timespec mono = {0, 0};
         fp_sc3(FP_NR_clock_gettime, 1, (long)&mono, 0);
         if (kind == 1) {
             n = fp_snprintf(b, FP_PATH_MAX, "%ld.00 0.00\n", mono.tv_sec);
@@ -360,15 +405,11 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
             long pid = fp_sc0(FP_NR_getpid);
             n = fp_snprintf(b, FP_PATH_MAX, "0.00 0.00 0.00 1/%ld %ld\n", pid, pid);
         } else {
-            fp_sc3(FP_NR_clock_gettime, 0, (long)&real, 0);
-            long btime = real.tv_sec - mono.tv_sec;
-            n = fp_snprintf(b, FP_PATH_MAX,
-                            "cpu  0 0 0 0 0 0 0 0 0 0\n"
-                            "cpu0 0 0 0 0 0 0 0 0 0 0\n"
-                            "intr 0\nctxt 0\nbtime %ld\n"
-                            "processes 0\nprocs_running 1\nprocs_blocked 0\n", btime);
+            /* kind == 3 (/proc/stat) is streamed by proc_write_stat()
+             * once the scratch file descriptor exists. */
+            n = 0;
         }
-        if (n <= 0) return -1;
+        if (kind != 3 && n <= 0) return -1;
     }
     /* Android SELinux denies opening /proc/self/fd, so a memfd cannot be
      * reopened read-only.  Use a named scratch file in tmp_dir instead: it
@@ -428,6 +469,8 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
                 }
             }
         }
+    } else if (kind == 3) {
+        wrote = proc_write_stat(fd, s);
     } else {
         wrote = write_full(fd, b, (size_t)n);
     }
