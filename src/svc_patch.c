@@ -33,6 +33,14 @@ typedef struct {
  * mtime so the cache cannot grow without bound across unrelated binaries. */
 static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 
+/* Shared base for all svc-cache artifacts (stats + patch cache).  The
+ * private runtime dir is preferred: tmp_dir may point inside the guest
+ * rootfs/upper tree (explicit FP_TMP_DIR), which would leak .fp-svc-*
+ * into the guest.  Must stay consistent across write/evict/read paths. */
+static const char *svc_base_dir(void) {
+    return g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
+}
+
 /* Bound-or-acquire scratch for path buffers (loader frame limit). */
 static FpScratch *svc_scratch_get(FpScratch **prev_out, int *owned_out) {
     *prev_out = NULL;
@@ -61,11 +69,8 @@ static void __attribute__((noinline)) svc_stats_write(void) {
     char *path = ss->ov_tmp1;
     char *tmp = ss->ov_tmp2;
     /* Stats live in their own subdirectory so the cache eviction scan lists
-     * only cache files, not the whole shared tmp_dir.  Prefer the private
-     * runtime dir: tmp_dir may point inside the guest rootfs/upper tree
-     * (explicit FP_TMP_DIR), which would leak .fp-svc-stats into the guest. */
-    const char *stats_base = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
-    fp_snprintf(dir, FP_PATH_MAX, "%s/.fp-svc-stats", stats_base);
+     * only cache files, not the whole shared tmp_dir. */
+    fp_snprintf(dir, FP_PATH_MAX, "%s/.fp-svc-stats", svc_base_dir());
     (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)dir, 0700);
     long pid = fp_sc0(FP_NR_getpid);
     unsigned bucket = (unsigned)pid & 31U;
@@ -118,7 +123,7 @@ static void svc_cache_evict(void) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
     writes++;
     if (writes != 1U && (writes & 15U) != 0U) return;
-    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
+    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)svc_base_dir(),
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (dfd < 0) return;
     size_t page = (size_t)g_page_size ? (size_t)g_page_size : 4096U;
@@ -625,7 +630,7 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
                     hex[2 * j + 1] = hx[b & 15];
                 }
                 hex[2 * nh.n_descsz] = '\0';
-                fp_snprintf(out, out_sz, "%s/.fp-svc-%s", g_cfg->tmp_dir, hex);
+                fp_snprintf(out, out_sz, "%s/.fp-svc-%s", svc_base_dir(), hex);
                 return 1;
             }
             off += nsz + dsz;
