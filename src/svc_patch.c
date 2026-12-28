@@ -28,11 +28,11 @@ typedef struct {
 } FpSvcSite;
 
 /* Cache observability and bounded growth.  The counters are per-process and
- * published to tmp_dir for --probe; eviction trims .fp-svc-* files by mtime so
- * the cache cannot grow without bound across unrelated guest binaries. */
+ * published to tmp_dir for --probe in 32 fixed pid buckets so the stats file
+ * count is bounded by construction; cache eviction trims .fp-svc-* files by
+ * mtime so the cache cannot grow without bound across unrelated binaries. */
 static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 
-static void svc_stats_evict(void);
 /* Bound-or-acquire scratch for path buffers (loader frame limit). */
 static FpScratch *svc_scratch_get(FpScratch **prev_out, int *owned_out) {
     *prev_out = NULL;
@@ -57,27 +57,31 @@ static void __attribute__((noinline)) svc_stats_write(void) {
     int owned = 0;
     FpScratch *ss = svc_scratch_get(&prev, &owned);
     if (!ss) return;
-    char *path = ss->ov_data;
-    /* Stats live in their own subdirectory so the per-publish eviction
-     * scan lists only our files, not the whole shared tmp_dir. */
-    fp_snprintf(path, FP_PATH_MAX, "%s/.fp-svc-stats", g_cfg->tmp_dir);
-    (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)path, 0700);
-    fp_snprintf(path, FP_PATH_MAX, "%s/.fp-svc-stats/%ld", g_cfg->tmp_dir, fp_sc0(FP_NR_getpid));
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)path,
+    char *dir = ss->ov_data;
+    char *path = ss->ov_tmp1;
+    char *tmp = ss->ov_tmp2;
+    /* Stats live in their own subdirectory so the cache eviction scan lists
+     * only cache files, not the whole shared tmp_dir. */
+    fp_snprintf(dir, FP_PATH_MAX, "%s/.fp-svc-stats", g_cfg->tmp_dir);
+    (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)dir, 0700);
+    long pid = fp_sc0(FP_NR_getpid);
+    unsigned bucket = (unsigned)pid & 31U;
+    fp_snprintf(path, FP_PATH_MAX, "%s/%u", dir, bucket);
+    fp_snprintf(tmp, FP_PATH_MAX, "%s/%u.tmp.%ld", dir, bucket, pid);
+    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                      FP_O_WRONLY | FP_O_CREAT | FP_O_TRUNC | FP_O_CLOEXEC | FP_O_NOFOLLOW, 0644);
     if (fd >= 0) {
-        fp_sc3(FP_NR_write, fd, (long)buf, n);
+        long w = fp_sc3(FP_NR_write, fd, (long)buf, n);
         fp_sc1(FP_NR_close, fd);
+        if (w == n) {
+            if (fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
+                       FP_AT_FDCWD, (long)path) != 0)
+                fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+        } else {
+            fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
+        }
     }
     svc_scratch_put(ss, prev, owned);
-    /* Bound cumulative stats files here, on the write path itself: on a
-     * warm cache hit svc_cache_evict never runs, and subprocess pids are
-     * unknown to the launcher's reap-time unlink, so without this every
-     * short-lived guest (make/dpkg/sh) would strand one file forever.
-     * Runs on every publish: an evicted still-running process recreates
-     * its file on the next publish, so thinning would let the count
-     * drift past FP_SVC_STATS_KEEP between scans (CI stats-bounded). */
-    svc_stats_evict();
 }
 
 typedef struct {
@@ -85,8 +89,8 @@ typedef struct {
     char name[96];
 } FpSvcCacheEnt;
 
-/* Oldest-first eviction shared by cache files and per-pid stats files:
- * sort by mtime ascending, unlink all but the newest `keep`. */
+/* Oldest-first cache eviction: sort by mtime ascending, unlink all but the
+ * newest `keep`. */
 static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t keep,
                              int count_evictions) {
     if (n <= keep) return;
@@ -106,8 +110,6 @@ static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t kee
     }
 }
 
-#define FP_SVC_STATS_KEEP 32U
-
 static void svc_cache_evict(void) {
     static unsigned writes;
     if (!g_cfg || !g_cfg->tmp_dir[0]) return;
@@ -116,12 +118,21 @@ static void svc_cache_evict(void) {
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (dfd < 0) return;
-    static FpSvcCacheEnt ents[FP_SVC_CACHE_MAX_FILES + 64];
+    size_t page = (size_t)g_page_size ? (size_t)g_page_size : 4096U;
+    size_t ents_cap = FP_SVC_CACHE_MAX_FILES + 64U;
+    size_t ents_len = ((ents_cap * sizeof(FpSvcCacheEnt)) + page - 1U) & ~(page - 1U);
+    FpSvcCacheEnt *ents = (FpSvcCacheEnt *)fp_sc6(FP_NR_mmap, 0, (long)ents_len,
+        FP_PROT_READ | FP_PROT_WRITE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    if ((long)ents < 0) { fp_sc1(FP_NR_close, dfd); return; }
     size_t nent = 0;
     FpScratch *eprev = NULL;
     int eowned = 0;
     FpScratch *es = svc_scratch_get(&eprev, &eowned);
-    if (!es) { fp_sc1(FP_NR_close, dfd); return; }
+    if (!es) {
+        fp_sc2(FP_NR_munmap, (long)ents, (long)ents_len);
+        fp_sc1(FP_NR_close, dfd);
+        return;
+    }
     char *dbuf = es->ov_data;
     for (;;) {
         long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)FP_PATH_MAX);
@@ -139,7 +150,7 @@ static void svc_cache_evict(void) {
              * tmp_dir walks. */
             if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
                 fp_strncmp(nm, ".fp-svc-stats", 13) != 0 &&
-                nent < sizeof(ents) / sizeof(ents[0])) {
+                nent < ents_cap) {
                 struct fp_stat st;
                 if (fp_sc4(FP_NR_newfstatat, dfd, (long)nm,
                            (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
@@ -153,75 +164,7 @@ static void svc_cache_evict(void) {
     }
     svc_evict_oldest(dfd, ents, nent, FP_SVC_CACHE_MAX_FILES, 1);
     svc_scratch_put(es, eprev, eowned);
-    fp_sc1(FP_NR_close, dfd);
-}
-
-
-/* Trim per-pid stats files to the newest FP_SVC_STATS_KEEP.  Runs on every
- * svc_stats_write so warm-cache subprocesses cannot accumulate files when
- * svc_cache_evict (miss path only) never runs.  Listing is bounded by the
- * trim itself: after the first pass at most KEEP+1 entries exist.
- * Count first (names only, no fstatat): the common ≤KEEP case costs one
- * getdents pass and zero stats.  Note: eviction is by mtime, so a
- * long-lived guest's file may be dropped while it runs; its next write
- * recreates it (only --probe aggregation loses the stale counters). */
-static void svc_stats_evict(void) {
-    if (!g_cfg || !g_cfg->tmp_dir[0]) return;
-    long tdfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->tmp_dir,
-                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-    if (tdfd < 0) return;
-    long dfd = fp_sc4(FP_NR_openat, tdfd, (long)".fp-svc-stats",
-                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC |
-                      FP_O_NOFOLLOW, 0);
-    fp_sc1(FP_NR_close, tdfd);
-    if (dfd < 0) return;
-    static FpSvcCacheEnt sents[256];
-    size_t nstats = 0;
-    FpScratch *eprev = NULL;
-    int eowned = 0;
-    FpScratch *es = svc_scratch_get(&eprev, &eowned);
-    if (!es) { fp_sc1(FP_NR_close, dfd); return; }
-    char *dbuf = es->ov_data;
-    for (;;) {
-        long r = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, (long)FP_PATH_MAX);
-        if (r <= 0) break;
-        for (size_t off = 0; off + sizeof(struct fp_linux_dirent64) <= (size_t)r;) {
-            struct fp_linux_dirent64 *de =
-                (struct fp_linux_dirent64 *)(dbuf + off);
-            if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                off + de->d_reclen > (size_t)r)
-                break;
-            const char *nm = de->d_name;
-            if (nm[0] >= '0' && nm[0] <= '9' &&
-                nstats < sizeof(sents) / sizeof(sents[0])) {
-                fp_snprintf(sents[nstats].name, sizeof(sents[nstats].name),
-                            "%s", nm);
-                sents[nstats].mtime = 0;
-                nstats++;
-            }
-            off += de->d_reclen;
-        }
-    }
-    if (nstats <= FP_SVC_STATS_KEEP) {
-        svc_scratch_put(es, eprev, eowned);
-        fp_sc1(FP_NR_close, dfd);
-        return;
-    }
-    size_t kept = 0;
-    for (size_t i = 0; i < nstats; i++) {
-        struct fp_stat st;
-        if (fp_sc4(FP_NR_newfstatat, dfd, (long)sents[i].name,
-                   (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-            if (kept != i) {
-                fp_memcpy(sents[kept].name, sents[i].name,
-                          sizeof(sents[kept].name));
-            }
-            sents[kept].mtime = st.fp_st_mtime;
-            kept++;
-        }
-    }
-    svc_evict_oldest(dfd, sents, kept, FP_SVC_STATS_KEEP, 0);
-    svc_scratch_put(es, eprev, eowned);
+    fp_sc2(FP_NR_munmap, (long)ents, (long)ents_len);
     fp_sc1(FP_NR_close, dfd);
 }
 /* Supported-nr membership as four 512-bit maps keyed by
@@ -695,9 +638,22 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     FpScratch *ss = svc_scratch_get(&prev, &owned);
     char *cache_path = ss ? ss->ov_tmp1 : NULL;
 
+    /* Site/offset tables are ~192 KiB; keep them out of the loader BSS and
+     * the stack by mapping them for the duration of this call. */
+    size_t page = (size_t)g_page_size ? (size_t)g_page_size : 4096U;
+    size_t sites_bytes = (size_t)MAX_SVC_SITES * sizeof(FpSvcSite);
+    size_t offs_bytes = (size_t)MAX_SVC_SITES * sizeof(uint64_t);
+    size_t tables_len = ((sites_bytes + offs_bytes) + page - 1U) & ~(page - 1U);
+    char *tables = (char *)fp_sc6(FP_NR_mmap, 0, (long)tables_len,
+        FP_PROT_READ | FP_PROT_WRITE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    if ((long)tables < 0) {
+        svc_scratch_put(ss, prev, owned);
+        return;
+    }
+    FpSvcSite *sites = (FpSvcSite *)tables;
+    uint64_t *svc_offsets = (uint64_t *)(tables + sites_bytes);
+
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
-    static FpSvcSite sites[MAX_SVC_SITES];
-    static uint64_t svc_offsets[MAX_SVC_SITES];
     static FpSvcCacheHdr cache_hdr;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     size_t nsites = 0;
@@ -745,6 +701,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
                 g_cache_hits++;
                 svc_stats_write();
                 publish_sites(sites, cache_hdr.count, relay_hint, ph, eh->e_phnum, load_bias);
+                fp_sc2(FP_NR_munmap, (long)tables, (long)tables_len);
                 svc_scratch_put(ss, prev, owned);
                 return;
             }
@@ -817,5 +774,6 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     svc_scratch_put(ss, prev, owned);
 
     publish_sites(sites, nsites, relay_hint, ph, eh->e_phnum, load_bias);
+    fp_sc2(FP_NR_munmap, (long)tables, (long)tables_len);
 }
 
