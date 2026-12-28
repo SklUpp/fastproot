@@ -61,8 +61,11 @@ static void __attribute__((noinline)) svc_stats_write(void) {
     char *path = ss->ov_tmp1;
     char *tmp = ss->ov_tmp2;
     /* Stats live in their own subdirectory so the cache eviction scan lists
-     * only cache files, not the whole shared tmp_dir. */
-    fp_snprintf(dir, FP_PATH_MAX, "%s/.fp-svc-stats", g_cfg->tmp_dir);
+     * only cache files, not the whole shared tmp_dir.  Prefer the private
+     * runtime dir: tmp_dir may point inside the guest rootfs/upper tree
+     * (explicit FP_TMP_DIR), which would leak .fp-svc-stats into the guest. */
+    const char *stats_base = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
+    fp_snprintf(dir, FP_PATH_MAX, "%s/.fp-svc-stats", stats_base);
     (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)dir, 0700);
     long pid = fp_sc0(FP_NR_getpid);
     unsigned bucket = (unsigned)pid & 31U;
