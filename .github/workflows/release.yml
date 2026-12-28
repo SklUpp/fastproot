@@ -7,13 +7,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
 
 permissions:
   contents: write
 
 jobs:
   build:
-    needs: [lint, sanitizers, coverage, guest-tests, debian-tests, distro-matrix]
+    needs: [lint, sanitizers, coverage, guest-tests, debian-tests, distro-matrix, android-44-emu]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -756,4 +758,159 @@ jobs:
           tests/workloads_matrix.sh "$R"
           tests/chains.sh "$R"
           tests/deep.sh "$R"
+
+  android-44-emu:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make file proot
+
+      - name: Build
+        run: make clean && make
+
+      - name: Fetch Alpine minirootfs
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz
+          mkdir -p "$RUNNER_TEMP/envs/roots/alpine"
+          tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/envs/roots/alpine"
+
+      - name: Run suites under android-zygote and linux-4.4 profiles
+        env:
+          CC: clang
+          FP: ${{ github.workspace }}/bin/fastproot
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          TMPDIR: ${{ runner.temp }}
+        run: bash tests/ci_android_44.sh
+
+  qemu-smoke:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and kernel dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld make file qemu-system-arm cpio gzip curl \
+            bc flex bison libssl-dev libelf-dev python3
+
+      - name: Build fastproot
+        run: make clean && make
+
+      - name: Cache QEMU test kernels
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/qemu-kernels
+          key: qemu-kernels-arm64-4.4.302-4k-no-xmem-6.12.1-16k-v1
+
+      - name: Build QEMU test kernels
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qemu-kernels" "$RUNNER_TEMP/kernel-src"
+          # Pinned kernel.org source tarballs.  Linux 4.4 LTS with 4 KiB
+          # pages and CONFIG_CROSS_MEMORY_ATTACH disabled; Linux 6.12 LTS
+          # with CONFIG_ARM64_16K_PAGES=y.
+          curl -fsSL -o "$RUNNER_TEMP/kernel-src/linux-4.4.302.tar.xz" \
+            https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
+          tar -C "$RUNNER_TEMP/kernel-src" -xf "$RUNNER_TEMP/kernel-src/linux-4.4.302.tar.xz"
+          K44="$RUNNER_TEMP/kernel-src/linux-4.4.302"
+          make -C "$K44" ARCH=arm64 defconfig
+          "$K44/scripts/config" --file "$K44/.config" --disable CROSS_MEMORY_ATTACH
+          make -C "$K44" ARCH=arm64 olddefconfig
+          ! grep -q '^CONFIG_CROSS_MEMORY_ATTACH=y' "$K44/.config"
+          make -C "$K44" ARCH=arm64 -j"$(nproc)" Image
+          cp "$K44/arch/arm64/boot/Image" "$RUNNER_TEMP/qemu-kernels/Image-4.4"
+
+          curl -fsSL -o "$RUNNER_TEMP/kernel-src/linux-6.12.1.tar.xz" \
+            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.1.tar.xz
+          tar -C "$RUNNER_TEMP/kernel-src" -xf "$RUNNER_TEMP/kernel-src/linux-6.12.1.tar.xz"
+          K612="$RUNNER_TEMP/kernel-src/linux-6.12.1"
+          make -C "$K612" ARCH=arm64 defconfig
+          "$K612/scripts/config" --file "$K612/.config" --disable ARM64_4K_PAGES --enable ARM64_16K_PAGES
+          make -C "$K612" ARCH=arm64 olddefconfig
+          grep -q '^CONFIG_ARM64_16K_PAGES=y' "$K612/.config"
+          ! grep -q '^CONFIG_ARM64_4K_PAGES=y' "$K612/.config"
+          make -C "$K612" ARCH=arm64 -j"$(nproc)" Image
+          cp "$K612/arch/arm64/boot/Image" "$RUNNER_TEMP/qemu-kernels/Image-6.12-16k"
+
+      - name: Run headless QEMU tests
+        env:
+          KERNEL_44: ${{ runner.temp }}/qemu-kernels/Image-4.4
+          KERNEL_612: ${{ runner.temp }}/qemu-kernels/Image-6.12-16k
+          CC: clang
+        run: bash scripts/ci-qemu-test.sh
+
+  bionic-nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      FP_GSI_LINKER64: ${{ vars.FP_GSI_LINKER64 }}
+      FP_GSI_LIBC: ${{ vars.FP_GSI_LIBC }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: fastproot-arm64
+          path: ${{ runner.temp }}/artifact
+
+      - name: Extract bionic fastproot
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bionic"
+          tar -C "$RUNNER_TEMP/bionic" -xzf "$RUNNER_TEMP/artifact/fastproot-termux-arm64.tar.gz"
+          B="$RUNNER_TEMP/bionic/fastproot-termux-arm64"
+          test -x "$B/bin/fastproot"
+          test -x "$B/libexec/fastproot/fastproot-loader"
+          test -r "$B/libexec/fastproot/libfp_preload.so"
+          {
+            echo "FP_BIN=$B/bin/fastproot"
+            echo "LOADER_BIN=$B/libexec/fastproot/fastproot-loader"
+            echo "PRELOAD_BIN=$B/libexec/fastproot/libfp_preload.so"
+          } >> "$GITHUB_ENV"
+
+      # No verified AOSP GSI download source is referenced in this repository,
+      # so the linker64/libc pair comes from a cached actions/cache entry or
+      # from the FP_GSI_LINKER64/FP_GSI_LIBC repository variables.  A miss is
+      # reported with a notice and the probe step is skipped, not failed.
+      - name: Restore cached AOSP GSI linker64/libc
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gsi
+          key: aosp-gsi-linker64-libc-arm64-v1
+
+      - name: Locate GSI linker64/libc
+        id: gsi
+        run: |
+          LINKER=${FP_GSI_LINKER64:-$RUNNER_TEMP/gsi/system/bin/linker64}
+          LIBC=${FP_GSI_LIBC:-$RUNNER_TEMP/gsi/system/lib64/libc.so}
+          if [ -x "$LINKER" ] && [ -r "$LIBC" ]; then
+            {
+              echo "linker=$LINKER"
+              echo "libc=$LIBC"
+              echo "available=true"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Bionic smoke skipped::No cached AOSP GSI linker64/libc and no FP_GSI_LINKER64/FP_GSI_LIBC repository variables; populate the cache entry at $RUNNER_TEMP/gsi to enable the nightly bionic probe."
+          fi
+
+      - name: Run bionic --probe via GSI linker64
+        if: steps.gsi.outputs.available == 'true'
+        env:
+          FP_GSI_LINKER64: ${{ steps.gsi.outputs.linker }}
+          FP_GSI_LIBC: ${{ steps.gsi.outputs.libc }}
+        run: bash scripts/ci-bionic-probe.sh
 
