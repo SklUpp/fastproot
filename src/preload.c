@@ -1023,14 +1023,16 @@ int shmdt(const void *shmaddr) {
     unsigned long len = m->len;
     int shmid = m->shmid;
     long lock_fd = m->lock_fd;
+    shm_unlock();
+    long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+    if (r < 0) return shm_fail((int)-r); /* entry stays: retryable */
+    if (!shm_lock()) return shm_fail(FP_EBUSY);
     m->addr = NULL;
     m->len = 0;
     m->shmid = 0;
     m->lock_fd = -1;
     shm_unlock();
-    long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
     if (lock_fd >= 0) sysv_close_fd(lock_fd);
-    if (r < 0) return shm_fail((int)-r);
     int unlink_now = 0;
     if (!shm_lock()) return shm_fail(FP_EBUSY);
     FpShmSeg *seg = sysv_seg_find(shmid);
