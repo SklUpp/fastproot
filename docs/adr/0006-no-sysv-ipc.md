@@ -33,3 +33,7 @@ is not enabled by them.
   not run under fastproot on Android.
 - Negative: supporting it would require a different interception model, which
   conflicts with ADR 0001.
+- Update: [ADR 0010](0010-file-backed-sysv-shm.md) adds file-backed SysV
+  shared-memory interposition in `libfp_preload.so` for dynamically linked
+  glibc/musl guests. The kernel-level boundary in this ADR is unchanged: no
+  tracer, no host SysV syscall interposition, and `--sysvipc` stays a no-op.

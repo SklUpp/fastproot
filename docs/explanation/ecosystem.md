@@ -38,13 +38,14 @@ upstream в репозитории отсутствуют. Собственны�
 | Termios/audit | fake-chroot-ng | `TCGETS2`/`TCSETS2*` → `TCGETS`/`TCSETS*`, `TIOCGSID` → `getsid`, `NETLINK_AUDIT` → `EPROTONOSUPPORT` |
 | Long `AF_UNIX` | fake-chroot-ng, PRoot/DroidDeck | opt-in `--isolate-abstract-sockets`; длинные pathname через alias в приватном `rt_dir`, по умолчанию sharing |
 | Snapshot/overlay | uProot | `--ephemeral`/`--upper` — полные userspace-копии; `--overlay=DIR` — ленивый copy-up с `.fp-wh`; не kernel overlay |
-| SysV IPC / `--ashmem-memfd` | PRoot, fake-chroot-ng | не эмулируется: на Android `SECCOMP_RET_KILL` (ADR 0006); флаги приняты только как no-op |
+| SysV IPC / `--ashmem-memfd` | PRoot, fake-chroot-ng | kernel-вызовы не эмулируются: на Android `SECCOMP_RET_KILL` ([ADR 0006](../adr/0006-no-sysv-ipc.md)); `libfp_preload.so` перехватывает libc `shmget`/`shmat`/`shmdt`/`shmctl` через file-backed SHM ([ADR 0010](../adr/0010-file-backed-sysv-shm.md)); `--ashmem-memfd` остаётся no-op |
 | Android fallback | PRoot/DroidDeck | собственные `ENOSYS`/legacy fallbacks (`openat2`, `renameat2`, `faccessat2`, `fchmodat2`, `statx`, `close_range`) и memfd safe-copy |
 
-Не реализованы: `/proc/self/mountinfo`, `--shared-proc`, `rtnetlink`, SysV/POSIX
-mq broker, guest `ptrace`, kernel overlay/CoW. Причины и последствия — в
-[`LIMITATIONS.md`](../../LIMITATIONS.md), [`KERNELS.md`](../../KERNELS.md),
-[ADR 0006](../adr/0006-no-sysv-ipc.md).
+Не реализованы: `/proc/self/mountinfo`, `--shared-proc`, `rtnetlink`, POSIX
+mq broker, kernel-level SysV IPC, guest `ptrace`, kernel overlay/CoW. Причины и
+последствия — в [`LIMITATIONS.md`](../../LIMITATIONS.md),
+[`KERNELS.md`](../../KERNELS.md), [ADR 0006](../adr/0006-no-sysv-ipc.md) и
+[ADR 0010](../adr/0010-file-backed-sysv-shm.md).
 
 ## PRoot vs fastproot
 
@@ -52,7 +53,7 @@ mq broker, guest `ptrace`, kernel overlay/CoW. Причины и последс�
 |---|---|---|
 | Перехват | остановка на каждом syscall, включая статику/JIT | Tier 0 нативно; `svc`-патч (Tier B); `SIGSYS` (Tier C); preload (Tier A) |
 | `ptrace(2)` | занят трейсером | не перехватывается; гостевой `gdb` работает с `handle SIGSYS nostop noprint pass` |
-| SysV IPC | `--sysvipc` эмулирует shared memory без kernel-объектов | не перехватывает и не эмулирует; Android убивает вызовы через `SECCOMP_RET_KILL` |
+| SysV IPC | `--sysvipc` эмулирует shared memory без kernel-объектов | kernel-вызовы не перехватывает; libc-обёртки `shm*` эмулируются в `libfp_preload.so` через file-backed SHM ([ADR 0010](../adr/0010-file-backed-sysv-shm.md)); Android убивает прямой вызов через `SECCOMP_RET_KILL` |
 | Namespaces | не даёт, эмулирует отдельные пути | не даёт; fail-closed `ENOSYS` |
 | Rootfs | готовый rootfs снаружи | готовый rootfs снаружи (`-r PATH`), lifecycle — `fp-rootfs` |
 

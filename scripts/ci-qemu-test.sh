@@ -10,8 +10,11 @@
 #               (CONFIG_ARM64_16K_PAGES=y, CONFIG_ARM64_4K_PAGES unset).
 #
 # A minimal initramfs is assembled from an Alpine minirootfs plus
-# bin/fastproot, the loader/preload, and a static guest probe.  The QEMU
+# bin/fastproot, the loader/preload, and static guest probes.  The QEMU
 # console log must contain FP_QEMU_PASS and must not contain FP_QEMU_FAIL.
+# The Makefile has no static launcher target: bin/fastproot links the host C
+# library, so the script copies the host ld-linux/libc closure reported by
+# ldd into the initramfs (Alpine supplies the musl guest userland).
 #
 # Environment overrides:
 #   KERNEL_44, KERNEL_612     required kernel Image paths
@@ -106,6 +109,37 @@ cp "$PRELOAD_BIN" "$INITROOT/libexec/fastproot/libfp_preload.so" ||
     fail "cannot install preload"
 chmod 755 "$INITROOT/libexec/fastproot/fastproot-loader"
 
+# bin/fastproot is a host-cc binary (no static target in the Makefile): copy
+# the host dynamic loader and its ldd-closed dependencies into the initramfs
+# so it starts on the Alpine musl tree.
+copy_host_runtime() { # <binary>
+    local bin=$1 ldd_out libfile dest
+    if command -v ldd >/dev/null 2>&1; then
+        ldd_out=$(ldd "$bin" 2>&1 || true)
+        case $ldd_out in
+        *"not a dynamic executable"* | *"statically linked"*)
+            note "$(basename "$bin") is static; no host runtime libraries to copy"
+            return 0
+            ;;
+        esac
+        while IFS= read -r libfile; do
+            [ -r "$libfile" ] || fail "ldd reported unreadable library: $libfile"
+            dest="$INITROOT$libfile"
+            mkdir -p "$(dirname "$dest")" || fail "cannot create $(dirname "$dest")"
+            cp -L "$libfile" "$dest" || fail "cannot copy host library $libfile"
+            note "initramfs host runtime: $libfile"
+        done < <(printf '%s\n' "$ldd_out" | awk '
+            { for (i = 1; i <= NF; i++) if ($i ~ /^\//) { print $i; break } }')
+        case $ldd_out in
+        */*) ;;
+        *) note "ldd produced no library paths for $(basename "$bin"); if it is dynamic, copy the host ld-linux and libc manually" ;;
+        esac
+    else
+        note "ldd not found; assuming $(basename "$bin") is static (if dynamic, copy host ld-linux and libc into the initramfs)"
+    fi
+}
+copy_host_runtime "$FP_BIN"
+
 cat > "$WORK/guest.c" <<'EOF'
 typedef long i64;
 static i64 sc6(i64 n, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
@@ -140,6 +174,54 @@ EOF
     -Wl,-z,max-page-size=16384 -o "$INITROOT/opt/fp-qemu-guest" \
     "$WORK/guest.c" || fail "cannot build guest probe"
 
+# Additional static guest probes from tests/: w2_trap_probe (process_vm_*
+# fallback via wrap-pvm) and neg_clr (shared-page PT_LOADs + flush hole).
+probe_target=()
+case $(basename "$CC") in
+*clang*) probe_target=(--target=aarch64-linux-gnu) ;;
+esac
+build_probe() { # <name> <src> [extra link args...]
+    local name=$1 src=$2
+    shift 2
+    "$CC" ${probe_target[@]+"${probe_target[@]}"} -O1 -static -nostdlib \
+        -ffreestanding -fno-stack-protector -fno-builtin \
+        -mgeneral-regs-only -mno-outline-atomics -Wl,-e,_start \
+        "$@" -o "$INITROOT/opt/$name" "$src" ||
+        fail "cannot build probe $name"
+    chmod 755 "$INITROOT/opt/$name"
+}
+build_probe w2_trap_probe "$ROOT/tests/w2_trap_probe.c" \
+    -Wl,-z,max-page-size=16384
+cat > "$WORK/neg_clr.ld" <<'LDEOF'
+PHDRS { text PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); far PT_LOAD FLAGS(4); }
+SECTIONS {
+ . = 0x200000;
+ .text : { *(.text*) *(.rodata*) } :text
+ .data : { *(.data*) *(.sdata*) } :data
+ .bss : { *(.bss*) *(COMMON) } :data
+ . = 0x300000;
+ .farro : { *(.farro) } :far
+ /DISCARD/ : { *(.comment*) *(.note*) *(.eh_frame*) *(.ARM.exidx*) }
+}
+LDEOF
+build_probe neg_clr "$ROOT/tests/neg_clr.c" -Wl,-T,"$WORK/neg_clr.ld"
+
+# Rootfs fixture for the -r, pvm and neg_clr checks.
+mkdir -p "$INITROOT/rootfs/etc" "$INITROOT/rootfs/opt" "$INITROOT/rootfs/work" ||
+    fail "cannot create initramfs rootfs fixture"
+printf '3.21.3\n' > "$INITROOT/rootfs/etc/alpine-release" ||
+    fail "cannot write rootfs alpine-release"
+printf 'PVM\n' > "$INITROOT/rootfs/work/w2p" ||
+    fail "cannot write rootfs w2p fixture"
+cp "$INITROOT/opt/fp-qemu-guest" "$INITROOT/rootfs/opt/fp-qemu-guest" ||
+    fail "cannot install rootfs guest"
+cp "$INITROOT/opt/w2_trap_probe" "$INITROOT/rootfs/opt/w2_trap_probe" ||
+    fail "cannot install rootfs w2 probe"
+cp "$INITROOT/opt/neg_clr" "$INITROOT/rootfs/opt/neg_clr" ||
+    fail "cannot install rootfs neg_clr"
+chmod 755 "$INITROOT/rootfs/opt/fp-qemu-guest" \
+    "$INITROOT/rootfs/opt/w2_trap_probe" "$INITROOT/rootfs/opt/neg_clr"
+
 cat > "$INITROOT/init" <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc
@@ -152,17 +234,48 @@ fail=0
 rc=$?
 cat /tmp/probe.json
 echo
-if [ "$rc" -ne 0 ] || ! grep -q '"ok":true' /tmp/probe.json; then
+if [ "$rc" -eq 0 ] && grep -q '"ok":true' /tmp/probe.json; then
+    echo "FP_QEMU_PASS probe"
+else
     echo "FP_QEMU_CHECK_FAIL probe rc=$rc"
     cat /tmp/probe.err
     fail=1
 fi
-out=$(/bin/fastproot --clean-env /opt/fp-qemu-guest 2>/tmp/guest.err)
+check_guest() { # <label> <command...>
+    guest_label=$1
+    shift
+    guest_out=$("$@" 2>"/tmp/$guest_label.err")
+    guest_rc=$?
+    echo "FP_QEMU_GUEST $guest_label out=$guest_out rc=$guest_rc"
+    if [ "$guest_rc" -eq 0 ] && [ "$guest_out" = "QEMU_GUEST_OK" ]; then
+        echo "FP_QEMU_PASS $guest_label"
+    else
+        echo "FP_QEMU_CHECK_FAIL guest $guest_label rc=$guest_rc"
+        cat "/tmp/$guest_label.err"
+        fail=1
+    fi
+}
+check_guest guest /bin/fastproot --clean-env /opt/fp-qemu-guest
+check_guest rootfs /bin/fastproot --clean-env -r /rootfs /opt/fp-qemu-guest
+/opt/w2_trap_probe wrap-pvm /bin/fastproot --clean-env -0 \
+    -k 6.6.0-fastproot -r /rootfs /opt/w2_trap_probe pvm \
+    >/tmp/pvm.out 2>/tmp/pvm.err
 rc=$?
-echo "FP_QEMU_GUEST out=$out rc=$rc"
-if [ "$rc" -ne 0 ] || [ "$out" != "QEMU_GUEST_OK" ]; then
-    echo "FP_QEMU_CHECK_FAIL guest rc=$rc"
-    cat /tmp/guest.err
+if [ "$rc" -eq 0 ]; then
+    echo "FP_QEMU_PASS pvm"
+else
+    echo "FP_QEMU_CHECK_FAIL pvm rc=$rc"
+    cat /tmp/pvm.err
+    fail=1
+fi
+/bin/fastproot --clean-env -r /rootfs /opt/neg_clr \
+    >/tmp/neg_clr.out 2>/tmp/neg_clr.err
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    echo "FP_QEMU_PASS neg_clr"
+else
+    echo "FP_QEMU_CHECK_FAIL neg_clr rc=$rc"
+    cat /tmp/neg_clr.err
     fail=1
 fi
 if [ "$fail" -eq 0 ]; then

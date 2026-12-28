@@ -9,7 +9,7 @@ _fastproot() {
           --no-svc-patch --no-preload --no-android-compat
           --isolate-abstract-sockets --share-abstract-sockets
           --track-close --ephemeral --overlay= --upper= --diff --kill-on-exit --no-kill-on-exit
-          --sysvipc --no-sysvipc --ashmem-memfd --shared-tmp -p
+          --sysvipc --no-sysvipc --ashmem-memfd --shared-tmp --wx-so-fallback -p
           --probe --doctor --version -v --verbose -h --help"
     case $prev in
         -r|--rootfs|-w|--pwd|--cwd|--distro)

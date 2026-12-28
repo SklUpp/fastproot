@@ -168,7 +168,9 @@ ABI отвергается загрузчиком; `--probe` экспортир�
 ADR — в [`docs/adr/`](docs/adr/); полный список и поиск — отдельный индекс
 [`docs/README.md`](docs/README.md). Основные решения: 0001 (без `ptrace`), 0002
 (три уровня), 0003 (proc-identity), 0004 (RO по inode), 0005 (fail-closed
-syscalls), 0006 (без SysV IPC), 0007 (gate check), 0008 (ABI versioning).
+syscalls), 0006 (без SysV IPC), 0007 (gate check), 0008 (ABI versioning),
+0009 (CAP_DAC_OVERRIDE под fake_id0), 0010 (file-backed SysV SHM в preload),
+0011 (targetSdk 34/35 W^X и `--wx-so-fallback`).
 
 | Цель | Проверка |
 |---|---|

@@ -24,7 +24,8 @@ across exec. *Loader restart* — the loader is entered again through
   mask/dispositions, seccomp filter. The loader re-derives its view through
   internal env entries (`FP_CFG_FD`, `FP_CFG_FILE`, `__FP_ABI`, `__FP_EXE`,
   `__FP_EXE_FD`, `__FP_CWD`, `__FP_ROOT`, `__FP_IDS`, `__FP_MASK`,
-  `__FP_SECCOMP`), stripped from the guest-visible environment.
+  `__FP_SECCOMP`, `__FP_FEATS`, `__FP_WXSO`), stripped from the
+  guest-visible environment.
 - **Host artifacts outliving a launcher process:** private `rt_dir`
   (`.fp-rt-*`) for config, linker config, `resolv.conf`, `/dev/shm`, RO
   registry and snapshot scratch; private `unix_dir` for long `AF_UNIX` aliases;
@@ -206,6 +207,16 @@ across exec. *Loader restart* — the loader is entered again through
   `fp_guest_auxv_addr` and counts are written by the loader just before guest
   entry, live in the mapped guest stack and are immutable afterward. Synthetic
   `/proc` helpers read them plus `g_state`.
+- **`__FP_FEATS` and `__FP_WXSO` markers.** Both are internal, stripped from
+  guest environments, and carried across exec. `__FP_FEATS=<hex>` caches the
+  probed `g_features` mask (1..8 hex digits, no bits beyond `FP_FEAT_COUNT`);
+  the loader accepts and reuses it only when the marker is well-formed and
+  neither probe mode nor a guest seccomp filter is marked; otherwise it
+  probes fresh. `__FP_WXSO=1` is
+  the `--wx-so-fallback` marker (ADR 0011): it routes loader-owned `ET_DYN`
+  images without `PT_INTERP` through the anonymous copy path and is forwarded
+  across in-process exec chains. Neither marker changes `FpConfig` or
+  `FP_LAUNCH_ABI`.
 
 ## 4. Signal-context entry points
 

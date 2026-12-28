@@ -63,11 +63,16 @@ where it exists; `--` options are accepted only as documented.
   `--fake-proc-stat=on` (default), the three proc files are synthesized by
   open/stat/access hooks for every guest tier; `--fake-proc-stat=off` restores
   native `EACCES`.
-- **SysV IPC.** fastproot does not translate or emulate `shmget`/`semget`/`msgget`.
-  A Linux host with permissive policy passes them natively; on Android app uids
-  the platform `SECCOMP_RET_KILL` cannot be overridden by a stacked filter.
-  `--sysvipc` is a compatibility no-op (ADR 0006). Use pipes or file-backed
-  shared memory; `/dev/shm` is virtualized.
+- **SysV IPC.** Kernel `shmget`/`semget`/`msgget` are not translated or
+  emulated; a Linux host with permissive policy passes them natively, while on
+  Android app uids the platform `SECCOMP_RET_KILL` cannot be overridden by a
+  stacked filter ([ADR 0006](docs/adr/0006-no-sysv-ipc.md)). For dynamically
+  linked guests, `libfp_preload.so` separately interposes the libc
+  `shmget`/`shmat`/`shmdt`/`shmctl` wrappers with file-backed shared memory
+  under the guest `/dev/shm` view ([ADR 0010](docs/adr/0010-file-backed-sysv-shm.md));
+  static and bionic guests (or `--no-preload`) keep the kernel path.
+  `--sysvipc` is a compatibility no-op. Use pipes or file-backed shared
+  memory; `/dev/shm` is virtualized.
 - **Mount namespaces.** `mount`, `umount2`, `pivot_root`, `unshare`, `setns` and
   `mount_setattr` return `ENOSYS`. Use explicit `-b` binds; profiles and
   `fp-rootfs` are not a security jail.
@@ -161,7 +166,7 @@ where it exists; `--` options are accepted only as documented.
   object up; deletions create markers under `DIR/.fp-wh`; directory listings
   merge both trees. This is not a kernel overlay: modified files are copied in
   full (including shared libraries); renaming a lower directory copies its
-  subtree (recursive depth capped at 24). Modes/timestamps/xattrs/ownership are
+  subtree (recursive depth capped at 64). Modes/timestamps/xattrs/ownership are
   best-effort; sockets/devices are not materialized; the upper tree persists
   and is not garbage-collected.
 - **Runtime directory cleanup.** Private `.fp-rt-*` and `.fp-ux-*` directories

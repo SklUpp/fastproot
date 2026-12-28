@@ -61,6 +61,11 @@ run_one test_cred "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_cred.c"
 run_one test_ro_bind "$ROOT/tests/unit/test_ro_bind.c"
 run_one test_vdir "$ROOT/tests/unit/test_vdir.c"
 run_one test_overlay "$ROOT/tests/unit/test_overlay.c"
+# Split-module smoke coverage (scratch pool, AF_UNIX abstract names,
+# /proc synthesis) so the sanitizer and coverage jobs exercise them too.
+run_one test_scratch "$ROOT/tests/unit/test_scratch.c"
+run_one test_sock_unix "$ROOT/tests/unit/stubs.c" "$ROOT/src/nr_policy.c" "$ROOT/tests/unit/test_sock_unix.c"
+run_one test_fake_proc "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_fake_proc.c"
 
 # Source-level registry wiring that a compiled test cannot see: every SVC row
 # must have a dispatcher case, and the ENOSYS policy must be table-driven.
