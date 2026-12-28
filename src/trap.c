@@ -3448,7 +3448,9 @@ clone_dispatch:;
         int l2s_empty_fd = 0;
         struct fp_stat lst;
         struct fp_stat *sp = &lst;
-        int direct = a2 && !(g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW));
+        int l2s_empty = (a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0';
+        int direct = a2 && !(g_cfg->link2symlink &&
+                             ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty));
         if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, (long)&lst, a3);
         } else if ((a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
@@ -3520,7 +3522,8 @@ clone_dispatch:;
             }
         }
         if (res == 0) {
-            if (g_cfg->link2symlink && (a3 & FP_AT_SYMLINK_NOFOLLOW) &&
+            if (g_cfg->link2symlink &&
+                ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
                 FP_S_ISLNK(sp->st_mode) && special == FP_SPECIAL_NONE) {
                 /* AT_EMPTY_PATH: /proc/self/fd/N readlink yields the
                  * symlink's own pathname, never its .fp.l2s.* target text;
@@ -3590,8 +3593,10 @@ clone_dispatch:;
         int l2s_empty_fd = 0;
         struct fp_statx lstx;
         struct fp_statx *spx = &lstx;
+        int l2s_empty = (a2 & FP_AT_EMPTY_PATH) && supath[0] == '\0';
         int direct = a4 && fp_have(FP_FEAT_STATX) &&
-                     !(g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW));
+                     !(g_cfg->link2symlink &&
+                       ((a2 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty));
         if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
             res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
                              (uint32_t)a3, &lstx);
@@ -3669,7 +3674,8 @@ clone_dispatch:;
             }
         }
         if (res == 0) {
-            if (g_cfg->link2symlink && (a2 & FP_AT_SYMLINK_NOFOLLOW) &&
+            if (g_cfg->link2symlink &&
+                ((a2 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
                 FP_S_ISLNK(spx->stx_mode) && special == FP_SPECIAL_NONE) {
                 long n = l2s_empty_fd
                     ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",

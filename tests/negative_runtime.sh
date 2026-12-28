@@ -4465,5 +4465,11 @@ printf 'PVM\n' > "$ROOT/work/w2p"
 expect_rc "w2 process_vm fallback" 0 "$TD/w2_trap_probe" wrap-pvm "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe pvm
 ok "wave2 trap probes (l2s/dac/brk/process_vm)"
 
+# ---------------------------------------------------------------- wave-4 trap regressions (tests/w4_trap_probe.c)
+build_probe w4_trap_probe "$(dirname "$SELF")/w4_trap_probe.c"
+cp "$TD/w4_trap_probe" "$ROOT/w4_trap_probe"
+expect_rc "w4 l2s AT_EMPTY_PATH" 0 "$FP" --clean-env -L -k 6.6.0-fastproot -r "$ROOT" /w4_trap_probe l2s-empty
+ok "wave4 trap probes"
+
 echo "NEGATIVE_RUNTIME_OK"
 exit 0
