@@ -16,6 +16,9 @@ tmpbase=${TMPDIR:-}
 if [ -z "$tmpbase" ] || [ ! -d "$tmpbase" ]; then
     tmpbase=${PREFIX:-/tmp}/tmp
 fi
+if [ ! -d "$tmpbase" ]; then
+    tmpbase=/tmp
+fi
 [ -d "$tmpbase" ] || tmpbase=.
 tmp=$(mktemp "$tmpbase/docs-check.XXXXXX") || {
     printf 'docs-check: cannot create a temporary file in %s\n' "$tmpbase" >&2

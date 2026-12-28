@@ -228,6 +228,12 @@ void fp_cwd_get(char *out, size_t out_sz) {
 void fp_cwd_set(const char *cwd) {
     const uint32_t my_tid = (uint32_t)fp_sc0(FP_NR_gettid);
     const uint64_t owner = (uint64_t)my_tid << 32;
+    /* Stealing a dead owner's lock is only sound if tgkill itself
+     * works here: calibrate with a self-probe first (as in overlay.c
+     * and trap.c), otherwise a seccomp-denied tgkill could be
+     * misread as "owner dead". */
+    const long my_tgid = fp_sc0(FP_NR_getpid);
+    const int kill_ok = fp_sc3(FP_NR_tgkill, my_tgid, (long)my_tid, 0) == 0;
     uint64_t seen = __atomic_load_n(&g_cwd_pending_seq, __ATOMIC_ACQUIRE);
     int copied = 0;
     int cwd_spin = 0;
@@ -257,8 +263,8 @@ void fp_cwd_set(const char *cwd) {
             if (++cwd_spin >= FP_SEQ_SPIN) {
                 cwd_spin = 0;
                 long otid = (long)(uint32_t)(s >> 32);
-                if (otid > 0 &&
-                    fp_sc3(FP_NR_tgkill, fp_sc0(FP_NR_getpid), otid, 0) == -FP_ESRCH) {
+                if (kill_ok && otid > 0 &&
+                    fp_sc3(FP_NR_tgkill, my_tgid, otid, 0) == -FP_ESRCH) {
                     uint64_t exp = s;
                     __atomic_compare_exchange_n(&g_cwd_word, &exp,
                                                 (uint64_t)((cwd_word_seq(s) + 1U) & ~1U), 0,
@@ -1456,9 +1462,13 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
     int symlinks = 0;
 
     while (rem[0] != '\0') {
-        while (rem[0] == '/') {
-            size_t rl = fp_strlen(rem);
-            for (size_t i = 0; i < rl; i++) rem[i] = rem[i + 1];
+        if (rem[0] == '/') {
+            /* Skip all leading slashes with one shift: the per-byte
+             * loop is O(L^2) on paths with thousands of slashes. */
+            const char *p = rem;
+            while (*p == '/') p++;
+            size_t nl = fp_strlen(p);
+            for (size_t i = 0; i <= nl; i++) rem[i] = p[i];
         }
         if (rem[0] == '\0')
             break;

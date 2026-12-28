@@ -272,22 +272,49 @@ static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint3
  * then ret_allow, exactly like the linear chain.  Jump offsets are
  * validated against the 8-bit BPF field; -1 aborts installation instead
  * of emitting a truncated jump. */
+/* Binary-search emission over the sorted traced[] array.  A hit patches
+ * the node's JEQ jt to check_gate (patch[]).  A miss that would enter
+ * an empty subtree instead patches that branch straight to ret_allow:
+ * for mid == lo the JGE jf (A < k, skips the JEQ) would land on the
+ * right-sibling segment (patch_allow_jge), and for mid == hi the JEQ
+ * jf (A > k, skips the left subtree) would land on whatever follows
+ * the segment (patch_allow_jeq).  Falling through those positions
+ * degrades every out-of-range miss (pipe2, nanosleep, kill, ...) to
+ * O(n_traced); the patches keep misses at O(log n_traced) with zero
+ * extra instructions.  Note JGE jt is the A >= k fallthrough into
+ * the JEQ and must never be patched (it would break A == k hits). */
 static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
-                         int *patch, int *npatch) {
+                         int *patch, int *npatch,
+                         int *patch_allow_jeq, int *npatch_allow_jeq,
+                         int *patch_allow_jge, int *npatch_allow_jge) {
     if (lo > hi) return 0;
     int mid = lo + (hi - lo) / 2;
+    int jge_idx = (int)b->len;
     bpf_emit(b, BPF_JMP | BPF_JGE | BPF_K, 0, 1, (uint32_t)srt[mid]);
     int jeq_idx = (int)b->len;
     bpf_emit(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, (uint32_t)srt[mid]);
     if (*npatch >= 128) return -1;
     patch[(*npatch)++] = jeq_idx;
+    if (mid == lo) { /* empty left subtree: A < k misses via JGE jf */
+        if (*npatch_allow_jge >= 128) return -1;
+        patch_allow_jge[(*npatch_allow_jge)++] = jge_idx;
+    }
+    if (mid == hi) { /* empty right subtree: A > k misses via JEQ jf */
+        if (*npatch_allow_jeq >= 128) return -1;
+        patch_allow_jeq[(*npatch_allow_jeq)++] = jeq_idx;
+    }
     int left_start = (int)b->len;
-    if (emit_bt_range(b, srt, lo, mid - 1, patch, npatch) < 0) return -1;
+    if (emit_bt_range(b, srt, lo, mid - 1, patch, npatch,
+                      patch_allow_jeq, npatch_allow_jeq,
+                      patch_allow_jge, npatch_allow_jge) < 0) return -1;
     int left_size = (int)b->len - left_start;
     if (left_size > 255) return -1;
-    /* jf lands on the first right-subtree insn: jeq_idx + 1 + jf. */
+    /* JEQ jf lands on the first right-subtree insn: jeq_idx + 1 + jf.
+     * (For mid == hi it is allow-patched instead, overriding this.) */
     b->insns[jeq_idx].jf = (uint8_t)left_size;
-    return emit_bt_range(b, srt, mid + 1, hi, patch, npatch);
+    return emit_bt_range(b, srt, mid + 1, hi, patch, npatch,
+                         patch_allow_jeq, npatch_allow_jeq,
+                         patch_allow_jge, npatch_allow_jge);
 }
 
 static int install_seccomp(const FpConfig *cfg) {
@@ -447,7 +474,13 @@ static int install_seccomp(const FpConfig *cfg) {
      * patched offset is validated against the 8-bit jump field. */
     int bt_patch[128];
     int n_bt_patch = 0;
-    if (emit_bt_range(&b, traced, 0, n_traced - 1, bt_patch, &n_bt_patch) < 0) {
+    int bt_allow_jeq[128];
+    int n_bt_allow_jeq = 0;
+    int bt_allow_jge[128];
+    int n_bt_allow_jge = 0;
+    if (emit_bt_range(&b, traced, 0, n_traced - 1, bt_patch, &n_bt_patch,
+                      bt_allow_jeq, &n_bt_allow_jeq,
+                      bt_allow_jge, &n_bt_allow_jge) < 0) {
         fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
         return -1;
     }
@@ -462,6 +495,7 @@ static int install_seccomp(const FpConfig *cfg) {
     /* ret_allow: */
     {
         int gate_idx = (int)b.len + 1; /* first check_gate insn */
+        int allow_idx = (int)b.len;    /* the RET_ALLOW emitted next */
         bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
         for (int i = 0; i < n_bt_patch; i++) {
             int jt = gate_idx - bt_patch[i] - 1;
@@ -470,6 +504,24 @@ static int install_seccomp(const FpConfig *cfg) {
                 return -1;
             }
             b.insns[bt_patch[i]].jt = (uint8_t)jt;
+        }
+        /* Empty-subtree misses land on ret_allow directly: JGE jf for
+         * below-segment misses, JEQ jf for above-segment misses. */
+        for (int i = 0; i < n_bt_allow_jeq; i++) {
+            int jt = allow_idx - bt_allow_jeq[i] - 1;
+            if (jt < 0 || jt > 255) {
+                fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+                return -1;
+            }
+            b.insns[bt_allow_jeq[i]].jf = (uint8_t)jt;
+        }
+        for (int i = 0; i < n_bt_allow_jge; i++) {
+            int jt = allow_idx - bt_allow_jge[i] - 1;
+            if (jt < 0 || jt > 255) {
+                fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+                return -1;
+            }
+            b.insns[bt_allow_jge[i]].jf = (uint8_t)jt;
         }
     }
 
@@ -1335,9 +1387,11 @@ static int setup_private_runtime_dir(FpConfig *cfg) {
     if (!cfg->tmp_dir[0]) return -1;
     char base[PATH_MAX];
     if (snprintf(base, sizeof(base), "%s", cfg->tmp_dir) >= (int)sizeof(base)) return -1;
+    int tried_tmp_fallback = 0;
     for (;;) {
         char resolved[PATH_MAX];
-        if (!realpath(base, resolved)) return -1;
+        if (!realpath(base, resolved))
+            snprintf(resolved, sizeof(resolved), "%s", base);
         if (!path_guest_exposed(resolved, cfg, NULL)) {
             prune_stale_runtime_dirs(resolved);
             char tmpl[PATH_MAX];
@@ -1349,13 +1403,21 @@ static int setup_private_runtime_dir(FpConfig *cfg) {
                 atexit(cleanup_rt_atexit);
                 return 0;
             }
-            return -1;
+            /* Creation failed (EACCES on a read-only parent, quota, ...):
+             * climb to the parent instead of failing outright.  The
+             * last resort below is the system /tmp. */
         }
         if (strcmp(resolved, "/") == 0) {
             /* rootfs "/" has no boundary; reuse tmp_dir only for that mode. */
             if (strcmp(cfg->rootfs, "/") == 0) {
                 snprintf(cfg->rt_dir, sizeof(cfg->rt_dir), "%s", cfg->tmp_dir);
                 return 0;
+            }
+            if (!tried_tmp_fallback &&
+                strcmp(cfg->tmp_dir, "/tmp") != 0) {
+                tried_tmp_fallback = 1;
+                snprintf(base, sizeof(base), "/tmp");
+                continue;
             }
             return -1;
         }
@@ -2154,7 +2216,8 @@ int main(int argc, char **argv) {
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("PROOT_TMP_DIR");
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = getenv("TMPDIR");
     if ((!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) &&
-        strcmp(cfg.rootfs, "/") != 0 && !ephemeral && !upper_dir) {
+        strcmp(cfg.rootfs, "/") != 0 && !ephemeral && !upper_dir &&
+        !overlay_dir && !overlay_temp) {
         snprintf(rootfs_tmp, sizeof(rootfs_tmp), "%s/tmp", cfg.rootfs);
         if (access(rootfs_tmp, W_OK | X_OK) == 0) tmp = rootfs_tmp;
     }

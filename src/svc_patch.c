@@ -702,7 +702,8 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     size_t nsites = 0;
     uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) |
-                           (g_cfg->compat_uname ? 2U : 0U) | (3U << 8);
+                           (g_cfg->compat_uname ? 2U : 0U) |
+                           ((uint32_t)FP_VERSION << 8);
 
     int has_cache = cache_path &&
         build_id_cache_path(load_bias, eh, cache_path, FP_PATH_MAX);

@@ -375,6 +375,29 @@ EOF
 }
 valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 path_for() { valid_name "${1:-}" || die "invalid rootfs name"; printf '%s/%s' "$ROOTDIR" "$1"; }
+# Take mutation locks for every container ref (name:/path) among the
+# arguments, in sorted order so opposite-direction copy/sync pairs
+# cannot deadlock.  Host paths take no lock, like before.
+lock_refs() {
+    local ref name
+    local -a names=() sorted=()
+    for ref in "$@"; do
+        case "$ref" in
+            *:*)
+                name=${ref%%:*}
+                valid_name "$name" || continue
+                [ -d "$ROOTDIR/$name" ] || continue
+                names+=("$name")
+                ;;
+        esac
+    done
+    [ "${#names[@]}" -gt 0 ] || return 0
+    mapfile -t sorted < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort -u)
+    local n
+    for n in "${sorted[@]}"; do
+        acquire_mutation_lock "$n"
+    done
+}
 archive_name() {
     case $1 in
         debian) echo debian-trixie ;;
@@ -636,7 +659,9 @@ sync_tree() {
             touch -r "$s" "$d" 2>/dev/null || :
         elif [ -f "$s" ]; then
             need=1
-            if [ -f "$d" ]; then
+            # ! -L: -f follows symlinks, so a destination link to a
+            # same-size/same-mtime file would wrongly skip the copy.
+            if [ -f "$d" ] && [ ! -L "$d" ]; then
                 if [ "$checksum" = 1 ]; then
                     cmp -s -- "$s" "$d" && need=0
                 else
@@ -678,6 +703,7 @@ cmd_copy() {
     src=$(ref_to_host "${rest_args[0]}")
     dst=$(ref_to_host "${rest_args[1]}")
     [ -e "$src" ] || [ -L "$src" ] || die "no such source: ${rest_args[0]}"
+    lock_refs "${rest_args[0]}" "${rest_args[1]}"
     if [ -d "$src" ] && [ ! -L "$src" ] && [ -d "$dst" ]; then
         :
     fi
@@ -705,15 +731,21 @@ cmd_sync() {
     src=$(ref_to_host "${rest_args[0]}")
     dst=$(ref_to_host "${rest_args[1]}")
     [ -d "$src" ] || die "sync source is not a directory: ${rest_args[0]}"
+    lock_refs "${rest_args[0]}" "${rest_args[1]}"
     sync_tree "$src" "$dst" "$checksum" || die "sync failed"
     printf 'synced %s -> %s\n' "${rest_args[0]}" "${rest_args[1]}"
 }
 cmd_ps() {
-    local filter=${1:-} d d2 pid cmd root name shown=0 w
+    local filter=${1:-} d d2 pid root name shown=0 w
+    local -a argv=()
     for d in /proc/[0-9]*; do
         pid=${d##*/}
-        cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
-        case "$cmd" in
+        # NUL-split argv: the old tr-to-space form let $cmd word-split
+        # (and glob-expand) at every space inside a guest argument.
+        argv=()
+        mapfile -d '' -t argv < "$d/cmdline" 2>/dev/null || continue
+        [ "${#argv[@]}" -gt 0 ] || continue
+        case "${argv[0]##*/}" in
             *fastproot*) ;;
             *) continue ;;
         esac
@@ -723,7 +755,7 @@ cmd_ps() {
             name=${d2##*/}
             # Whole-word match only: a substring test conflates roots
             # such as "deb" with "debian-trixie" in the same cmdline.
-            for w in $cmd; do
+            for w in "${argv[@]}"; do
                 case "$w" in
                     "$d2"|"$d2/"|"--rootfs=$d2"|"--rootfs=$d2/") root=$name; break ;;
                 esac
@@ -732,24 +764,35 @@ cmd_ps() {
         done
         [ -n "$root" ] || continue
         [ -z "$filter" ] || [ "$root" = "$filter" ] || continue
-        printf '%s %s %s\n' "$pid" "$root" "$cmd"
+        printf '%s %s %s\n' "$pid" "$root" "${argv[*]}"
         shown=1
     done
     [ "$shown" = 1 ] || printf 'no active sessions\n'
 }
 cmd_kill() {
-    local pid=${1:-} sig=${2:-TERM} cmd
+    local pid=${1:-} sig=${2:-TERM} w inside_root=0
     [ -n "$pid" ] || die "kill PID [SIGNAL]"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "invalid pid: $pid"
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || die "no such process: $pid"
-    case "$cmd" in
+    local -a argv=()
+    mapfile -d '' -t argv < "/proc/$pid/cmdline" 2>/dev/null || die "no such process: $pid"
+    [ "${#argv[@]}" -gt 0 ] || die "no such process: $pid"
+    case "${argv[0]##*/}" in
         *fastproot*) ;;
         *) die "refusing to signal non-fastproot process: $pid" ;;
     esac
-    case "$cmd" in
-        *"$ROOTDIR"/*) ;;
-        *) die "refusing to signal process outside $ROOTDIR: $pid" ;;
-    esac
+    # Whole-word containment: the old substring test matched any
+    # process merely mentioning $ROOTDIR somewhere in its cmdline.
+    for w in "${argv[@]}"; do
+        case "$w" in
+            "$ROOTDIR"/*) inside_root=1 ;;
+            "--rootfs="*)
+                case "${w#--rootfs=}" in
+                    "$ROOTDIR"|"$ROOTDIR"/*) inside_root=1 ;;
+                esac
+                ;;
+        esac
+    done
+    [ "$inside_root" = 1 ] || die "refusing to signal process outside $ROOTDIR: $pid"
     kill -s "$sig" "$pid" || die "kill failed"
     printf 'signalled %s with %s\n' "$pid" "$sig"
 }

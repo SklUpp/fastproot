@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * Thin, dependency-free wrapper for the fastproot binaries shipped in an APK's
@@ -34,15 +35,21 @@ data class ProbeResult(
 /** Runs `fastproot --probe` and parses its JSON preflight report. */
 fun probe(context: Context): ProbeResult {
     val raw = runCatching {
-        ProcessBuilder(binaryPath(context).absolutePath, "--probe").apply {
+        val proc = ProcessBuilder(binaryPath(context).absolutePath, "--probe").apply {
             environment()["FP_TMP_DIR"] = context.cacheDir.absolutePath
             redirectErrorStream(true)
         }.start()
-            .inputStream.bufferedReader()
-            .use { it.readText() }
-            .trim()
-            .lineSequence()
-            .last { it.startsWith("{") }
+        try {
+            proc.inputStream.bufferedReader()
+                .use { it.readText() }
+                .trim()
+                .lineSequence()
+                .last { it.startsWith("{") }
+        } finally {
+            // Never leak the probe process (or hang the caller on it):
+            // reap within a bound, forcibly destroy past it.
+            if (!proc.waitFor(10, TimeUnit.SECONDS)) proc.destroyForcibly()
+        }
     }.getOrNull() ?: return ProbeResult(false, "unknown", 0, "", "", false, false, "")
 
     return runCatching {
@@ -56,7 +63,10 @@ fun probe(context: Context): ProbeResult {
             gateOk = json.optBoolean("gate_ok"),
             seccompOk = json.optBoolean("seccomp_ok"),
             rawJson = raw,
-            link2symlink = json.optBoolean("link2symlink", true),
+            // The launcher prints link2symlink as a JSON number (0/1);
+            // JSONObject.optBoolean does not convert Integer values and
+            // would always return the default true, even for 0.
+            link2symlink = json.optInt("link2symlink", 1) != 0,
         )
     }.getOrElse {
         ProbeResult(false, "unknown", 0, "", "", false, false, raw)

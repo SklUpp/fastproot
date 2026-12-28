@@ -95,6 +95,9 @@ if [ -z "$tmpbase" ] || [ ! -d "$tmpbase" ]; then
 fi
 tmp=$(mktemp -d "$tmpbase/fastproot-install.XXXXXX") ||
     die "cannot create a temporary directory in $tmpbase"
+# mktemp -d is 0700; the apt sandbox user (_apt) must traverse this
+# directory to install the downloaded asset.
+chmod 0755 -- "$tmp" || die "cannot chmod temporary directory: $tmp"
 trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
 
 printf 'install.sh: downloading %s\n' "$asset" >&2
