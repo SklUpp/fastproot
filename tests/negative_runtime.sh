@@ -3768,9 +3768,11 @@ expect_rc "wave2 whiteouted fd fchmod/utimensat" 0 \
     "$FP" --clean-env --overlay="$UR2" -0 -k 6.6.0-fastproot -r "$LR2" /neg_w2_rofd
 [ "$(stat -c '%a' "$LR2/work/rofd")" = "644" ] ||
     fail "wave2 rofd: lower mode mutated ($(stat -c '%a' "$LR2/work/rofd") != 644)"
-[ "$(stat -c '%a' "$UR2/work/rofd")" = "600" ] ||
-    fail "wave2 rofd: upper copy mode wrong ($(stat -c '%a' "$UR2/work/rofd") != 600)"
-ok "wave2 rofd lower untouched, upper 600"
+[ ! -e "$UR2/work/rofd" ] ||
+    fail "wave1.6 rofd: gone-name fd ops resurrected upper entry"
+[ "$(stat -c '%a' "$LR2/work/rofd")" = "644" ] ||
+    fail "wave1.6 rofd: lower mode mutated ($(stat -c '%a' "$LR2/work/rofd") != 644)"
+ok "wave1.6 rofd lower untouched, no upper resurrection"
 
 # 90-level deep tree: --diff listing and ephemeral remove_tree must not
 # depend on stack depth (ulimit -s 512).
@@ -3959,6 +3961,24 @@ cp "$TD/neg_wa_openat2mode" "$ROOT/neg_wa_openat2mode"
 expect_rc "waveA openat2 mode with O_DIRECTORY" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_openat2mode
 
+# Large total envp (~240 KiB across 30 vars) under ulimit -s 8192 must
+# exec cleanly: the loader stack budget counts only bytes actually
+# written below sp_top (execfn + rewritten LD_PRELOAD + pointers),
+# not every original argv/envp string (wave1 W1.1).
+python3 - "$FP" "$ROOT" <<'PYEOF' || { echo "neg: wave1.1 big-env exec failed" >&2; exit 1; }
+import os, subprocess, sys
+fp, root = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+v = 'x' * 8192
+for i in range(30):
+    env[f'K{i:02d}'] = v
+r = subprocess.run(['bash', '-c',
+                    f'ulimit -s 8192; exec {fp} --clean-env -0 -k 6.6.0-fastproot -r {root} /neg_tc'],
+                   env=env, timeout=30)
+sys.exit(0 if r.returncode == 0 else 1)
+PYEOF
+echo "neg: ok wave1.1 big env exec (240KiB env, ulimit -s 8192)"
+
 # Raw prctl from JIT code (no svc site to patch) must still reach the
 # BPF prctl block: PR_GET_SECCOMP is virtualized to 0 by dispatch,
 # while the native call under fastproot's own filter would return 2.
@@ -3992,6 +4012,180 @@ build_probe neg_wf_prctl_bpf "$TD/neg_wf_prctl_bpf.c"
 cp "$TD/neg_wf_prctl_bpf" "$ROOT/neg_wf_prctl_bpf"
 expect_rc "waveF raw prctl via BPF prctl block" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wf_prctl_bpf
+
+# Explicit FP_DNS must override a non-empty guest /etc/resolv.conf.
+mkdir -p "$ROOT/etc"
+printf 'nameserver 5.5.5.5\n' > "$ROOT/etc/resolv.conf"
+cat > "$TD/neg_w18_resolv.c" <<EOF
+$PRELUDE
+void _start(void){
+ char buf[256];
+ long fd=sc6(56,-100,(long)"/etc/resolv.conf",0,0,0,0);
+ if(fd<0) ex(2);
+ long n=sc6(63,fd,(long)buf,255,0,0,0);
+ if(n<=0) ex(3);
+ buf[n]=0;
+ for(int i=0;buf[i];i++)
+   if(buf[i]=='9'&&buf[i+1]=='.'&&buf[i+2]=='9'&&buf[i+3]=='.'&&buf[i+4]=='9'&&buf[i+5]=='.'&&buf[i+6]=='9') ex(0);
+ ex(4);
+}
+EOF
+build_probe neg_w18_resolv "$TD/neg_w18_resolv.c"
+cp "$TD/neg_w18_resolv" "$ROOT/neg_w18_resolv"
+expect_rc "wave1.8 FP_DNS overrides guest resolv.conf" 0 \
+    env FP_DNS=9.9.9.9 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w18_resolv
+
+# A zombie grandchild adopted by the launcher (subreaper) must not
+# count as a live descendant: --ephemeral cleanup has to run.
+cat > "$TD/neg_w18_zombie.c" <<EOF
+$PRELUDE
+void _start(void){
+ long c=sc6(220,17,0,0,0,0,0); /* clone(SIGCHLD) */
+ if(c==0){
+   long g=sc6(220,17,0,0,0,0,0);
+   if(g==0) ex(7); /* grandchild: zombie under child */
+   ex(0);          /* child exits: grandchild reparents to launcher */
+ }
+ if(c<0) ex(2);
+ int st; sc6(260,c,(long)&st,0,0,0,0);
+ long ts[2]={0,200000000};
+ sc6(101,(long)ts,0,0,0,0,0); /* let the zombie settle under the launcher */
+ ex(0);
+}
+EOF
+build_probe neg_w18_zombie "$TD/neg_w18_zombie.c"
+cp "$TD/neg_w18_zombie" "$ROOT/neg_w18_zombie"
+mkdir -p "$TD/w18tmp"
+FP_TMP_DIR=$TD/w18tmp timeout 15 "$FP" --clean-env -0 -k 6.6.0-fastproot \
+    --ephemeral -r "$ROOT" /neg_w18_zombie || { echo "neg: wave1.8 zombie guest failed" >&2; exit 1; }
+left=$(find "$TD/w18tmp" -mindepth 1 | wc -l)
+[ "$left" -eq 0 ] || { echo "neg: wave1.8 zombie blocked cleanup, leftovers=$left" >&2; exit 1; }
+echo "neg: ok wave1.8 zombie grandchild reaped (ephemeral cleanup ran)"
+
+# W1.6 overlay probe (agent): mode-12 identity/GC, .fp-cu temp names,
+# raw UTF-8 whiteout names, >240B hashed components.
+python3 - "$TD" <<'PYEOF'
+import os, sys
+td = sys.argv[1]
+lower = os.path.join(td, 'w1ov-lower', 'work')
+upper = os.path.join(td, 'w1ov-upper')
+os.makedirs(lower, exist_ok=True)
+os.makedirs(upper, exist_ok=True)
+for name, data in (('rofd', b'data\n'), ('repl', b'old\n'),
+                   ('ж' * 60, b'c'), ('A' * 250, b'L')):
+    p = os.path.join(lower, name)
+    with open(p, 'wb') as f:
+        f.write(data)
+    os.chmod(p, 0o644)
+PYEOF
+build_probe w1_overlay_probe w1_overlay_probe.c
+cp "$TD/w1_overlay_probe" "$TD/w1ov-lower/w1_overlay_probe"
+expect_rc "wave1.6 overlay mode12 identity + utf8 + long names" 0 \
+    "$FP" --clean-env --overlay="$TD/w1ov-upper" -0 -k 6.6.0-fastproot \
+    -r "$TD/w1ov-lower" /w1_overlay_probe
+[ ! -e "$TD/w1ov-upper/work/rofd" ] ||
+    fail "wave1.6 overlay: rofd resurrected in upper"
+[ "$(stat -c '%a' "$TD/w1ov-lower/work/repl")" = "644" ] ||
+    fail "wave1.6 overlay: replacement file mode mutated"
+
+# ---------------------------------------------------------------- wave-1 (plan W1.2-W1.5, W1.7) agent probes
+build_probe w1_trap_probe w1_trap_probe.c
+cp "$TD/w1_trap_probe" "$ROOT/w1_trap_probe"
+expect_rc "wave1 close_range flags mask" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w1_trap_probe cr
+for i in $(seq -w 0 69); do
+    mkdir -p "$ROOT/vd/d$i"
+    printf x > "$ROOT/vd/d$i/a"
+    printf y > "$ROOT/vd/d$i/b"
+done
+expect_rc "wave1 70 overlay dirs whiteout filter" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot --overlay -r "$ROOT" /w1_trap_probe vd
+expect_rc "wave1 265 threads fork altstack survival" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w1_trap_probe thr
+mkdir -p "$ROOT/w1t/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z"
+printf z > "$ROOT/w1t/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/leaf"
+expect_rc "wave1 tight altstack on scratch pad" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w1_trap_probe tight
+expect_rc "wave1 tight altstack SIGSYS tier" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot --no-svc-patch -r "$ROOT" /w1_trap_probe tight
+
+build_probe w1_fakeproc_probe w1_fakeproc_probe.c
+cp "$TD/w1_fakeproc_probe" "$ROOT/w1_fakeproc_probe"
+rc=0
+"$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w1_fakeproc_probe >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ge 4 ]; then
+    echo "neg: ok wave1 fake_proc probe (adjacency precondition unmet, rc=$rc)"
+elif [ "$rc" -ne 0 ]; then
+    echo "neg: wave1 fake_proc probe failed rc=$rc" >&2
+    exit 1
+else
+    echo "neg: ok wave1 fake_proc cpuN + environ boundary"
+fi
+
+# Foreign (zygote-style) SECCOMP_RET_TRAP on pkey_alloc(289) from an
+# outer wrapper: a guest filter WITHOUT RET_TRAP must answer ENOSYS
+# and stay alive; a guest RET_TRAP filter with SIG_IGN must still die
+# by SIGSYS (kernel default action).
+cat > "$TD/neg_w13_wrap.c" <<'EOF'
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <unistd.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    (void)argc;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) { perror("nnp"); return 2; }
+    struct sock_filter f[] = {
+        {0x20, 0, 0, 0},
+        {0x15, 0, 1, 289},
+        {0x06, 0, 0, SECCOMP_RET_TRAP},
+        {0x06, 0, 0, SECCOMP_RET_ALLOW},
+    };
+    struct sock_fprog p = { .len = (unsigned short)(sizeof(f)/sizeof(f[0])), .filter = f };
+    if (syscall(SYS_seccomp, 1, 0, &p) < 0) { perror("seccomp"); return 3; }
+    execvp(argv[1], argv + 1);
+    perror("execvp");
+    return 4;
+}
+EOF
+clang -O2 -o "$TD/neg_w13_wrap" "$TD/neg_w13_wrap.c" || fail "cannot build neg_w13_wrap"
+cat > "$TD/neg_w13_guest.c" <<EOF
+$PRELUDE
+struct bf { unsigned short code; unsigned char jt, jf; unsigned int k; };
+struct prog { unsigned short len; unsigned short pad; struct bf *filter; };
+static struct bf filt_errno[4] = {
+  {0x20,0,0,0}, {0x15,0,1,289}, {0x06,0,0,0x00050001U}, {0x06,0,0,0x7fff0000U}
+};
+static struct bf filt_trap[4] = {
+  {0x20,0,0,0}, {0x15,0,1,289}, {0x06,0,0,0x00030000U}, {0x06,0,0,0x7fff0000U}
+};
+static struct prog p_errno = {4, 0, filt_errno};
+static struct prog p_trap = {4, 0, filt_trap};
+void _start(void){
+ long *sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+ long argc = sp[0];
+ char **argv = (char **)(sp + 1);
+ long mode = (argc > 1 && argv[1][0] == 't') ? 1 : 0;
+ if (sc6(167, 22, 2, (long)(mode ? &p_trap : &p_errno), 0,0,0) != 0) ex(2);
+ if (mode) {
+   static unsigned long act[8];
+   act[0] = 1; /* SIG_IGN */
+   sc6(134, 31, (long)act, 0, 8, 0, 0);
+ }
+ long r = sc6(289, 0, 0, 0, 0, 0, 0); /* pkey_alloc */
+ if (mode) ex(8); /* must have died by SIGSYS before returning */
+ if (r != -38) ex(3); /* want -ENOSYS from the handler */
+ ex(0);
+}
+EOF
+build_probe neg_w13_guest "$TD/neg_w13_guest.c"
+cp "$TD/neg_w13_guest" "$ROOT/neg_w13_guest"
+expect_rc "wave1.3 foreign TRAP + guest ERRNO filter -> ENOSYS alive" 0 \
+    "$TD/neg_w13_wrap" "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w13_guest
+expect_rc "wave1.3 foreign TRAP + guest RET_TRAP + SIG_IGN -> SIGSYS" 159 \
+    "$TD/neg_w13_wrap" "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w13_guest t
 
 # Tight stack rlimit: launcher and loader must either run the guest or
 # exit cleanly (126) through their stack-floor guards -- never segfault

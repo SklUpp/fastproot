@@ -51,9 +51,10 @@ feature-probe поддержке ядра (`rseq`, robust list) или возв�
 - `map_shadow_stack` — функция x86 CET. Номер 453 добавлен в generic-таблицу
   6.8, но на `arm64` реализации нет, поэтому результат — `ENOSYS` на всех
   ядрах.
-- `close_range` (5.9) имеет fallback в `src/trap.c`: flags `0` и
-  `CLOSE_RANGE_CLOEXEC`; другие flags остаются `ENOSYS`. На старых ядрах
-  fallback сканирует host `/proc/self/fd` и пробрасывает ошибки.
+- `close_range` (5.9) имеет fallback в `src/trap.c`: flags `0`,
+  `CLOSE_RANGE_CLOEXEC` и `CLOSE_RANGE_UNSHARE` проходят валидацию
+  (маска 6); `UNSHARE` на ядрах < 5.9 явно возвращает `ENOSYS`. На старых
+  ядрах fallback сканирует host `/proc/self/fd` и пробрасывает ошибки.
 - `pidfd_open`/`pidfd_getfd` пробрасываются нативно; старые ядра естественно
   возвращают `ENOSYS`.
 - `clone3` транслируется в `clone` для простых форм (без pidfd/set_tid/

@@ -29,9 +29,61 @@ int fp_guest_seccomp_active(void) {
            __atomic_load_n(&g_guest_seccomp_pending, __ATOMIC_ACQUIRE) != 0;
 }
 
-void fp_guest_seccomp_restore(int active) {
+static volatile uint32_t g_guest_seccomp_has_trap = 0;
+
+void fp_guest_seccomp_restore(int active, int has_trap) {
     __atomic_store_n(&g_guest_seccomp_installed, active ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_guest_seccomp_has_trap, has_trap ? 1U : 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&g_guest_seccomp_pending, 0U, __ATOMIC_RELEASE);
+}
+
+int fp_guest_seccomp_has_trap(void) {
+    return __atomic_load_n(&g_guest_seccomp_has_trap, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* Does the guest filter at fprog (guest VA) contain a SECCOMP_RET_TRAP
+ * return?  A foreign (e.g. Android Zygote) TRAP of a syscall must be
+ * answered ENOSYS when the guest filter itself never traps, but must
+ * kill like the kernel default when it does -- the handler cannot
+ * tell the two apart from the trap alone.  Read failures fail safe
+ * toward "has trap" (historical default-kill).  Chunked 64-insn
+ * copies through the guest-seccomp-aware copy path. */
+static int guest_fprog_has_trap_s(FpScratch *s, uintptr_t fprog) {
+    unsigned char hdr[16];
+    if (copy_from_guest(hdr, (void *)fprog, sizeof(hdr)) != 0) return 1;
+    unsigned int len = (unsigned int)hdr[0] | ((unsigned int)hdr[1] << 8);
+    uintptr_t filter = 0;
+    fp_memcpy(&filter, hdr + 8, sizeof(filter));
+    if (!filter || len == 0 || len > 4096) return 1;
+    for (unsigned int off = 0; off < len;) {
+        unsigned int chunk = len - off;
+        if (chunk > 64) chunk = 64;
+        if (copy_from_guest(s->scratch,
+                            (void *)(filter + (uintptr_t)off * 8),
+                            chunk * 8) != 0)
+            return 1;
+        for (unsigned int i = 0; i < chunk; i++) {
+            const unsigned char *in =
+                (const unsigned char *)s->scratch + i * 8;
+            unsigned int code = (unsigned int)in[0] | ((unsigned int)in[1] << 8);
+            unsigned int k = (unsigned int)in[4] | ((unsigned int)in[5] << 8) |
+                             ((unsigned int)in[6] << 16) |
+                             ((unsigned int)in[7] << 24);
+            if (code == 6 /* BPF_RET */ && (k & 0xffff0000U) == 0x00030000U)
+                return 1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+static int guest_fprog_has_trap(uintptr_t fprog) {
+    FpScratch *prev = NULL;
+    FpScratch *s = fp_scratch_acquire_save(&prev);
+    if (!s) return 1;
+    int r = guest_fprog_has_trap_s(s, fprog);
+    fp_scratch_release_restore(s, prev);
+    return r;
 }
 /* The handler runs asynchronously and only needs the guest function pointer.
  * Publish it separately with an atomic store so a concurrent guest
@@ -2137,10 +2189,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
              * the trap copy paths keep their safe fallback meanwhile. */
             if (a1 != 2) return -FP_EINVAL;
             if (!a2) return -FP_EFAULT;
+            int has_trap = guest_fprog_has_trap((uintptr_t)a2);
             __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
             long r = fp_sc3(FP_NR_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, 0, a2);
-            if (r >= 0)
+            if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_guest_seccomp_has_trap,
+                                 has_trap ? 1U : 0U, __ATOMIC_SEQ_CST);
+            }
             __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
             return r;
         }
@@ -2151,14 +2207,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * the call so concurrent trap handlers use the safe fallback, but only
          * latch `installed` when the kernel accepts the filter. */
         int installing = (a0 == 1);
-        if (installing)
+        int has_trap = 0;
+        if (installing) {
+            has_trap = guest_fprog_has_trap((uintptr_t)a2);
             __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+        }
         long r = fp_sc3(nr, a0, a1, a2);
         if (installing) {
             /* A successful filter install returns 0, or a listener fd with
              * SECCOMP_FILTER_FLAG_NEW_LISTENER; only negative is failure. */
-            if (r >= 0)
+            if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_guest_seccomp_has_trap,
+                                 has_trap ? 1U : 0U, __ATOMIC_SEQ_CST);
+            }
             __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
         }
         return r;
@@ -4749,16 +4811,19 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         return;
     }
     if (tag != FP_TRAP_TAG) {
-        /* Not our gate trap.  With a guest handler, replay it; with an
-         * active guest filter and SIG_DFL, the default action kills; with
-         * no guest filter this is a host-policy trap inside the runtime, so
-         * answer ENOSYS instead of dying or swallowing the syscall. */
+        /* Not our gate trap.  With a guest handler, replay it.  A guest
+         * filter that itself traps (RET_TRAP present) gets the kernel
+         * default action (kill) for SIG_DFL/SIG_IGN dispositions.  A
+         * foreign host-policy trap (e.g. Android Zygote) under a guest
+         * filter WITHOUT RET_TRAP must not kill: answer ENOSYS -- the
+         * guest never asked to trap this syscall itself. */
         void *fn = __atomic_load_n(&g_guest_sigsys_fn, __ATOMIC_ACQUIRE);
         if (fn && (uintptr_t)fn > 1) {
             replay_guest_sigsys(info, uctx);
-        } else if (!fn && fp_guest_seccomp_active()) {
+        } else if (__atomic_load_n(&g_guest_seccomp_has_trap,
+                                   __ATOMIC_ACQUIRE)) {
             guest_sigsys_default_kill();
-        } else if (!fn) {
+        } else {
             uc->regs[0] = (uint64_t)(-(long)FP_ENOSYS);
         }
         return;

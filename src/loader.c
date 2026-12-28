@@ -694,7 +694,11 @@ static int preload_has_entry(const char *val, const char *entry) {
     }
 }
 
-static int strip_preload_entries(const char *val, char *out, size_t out_sz) {
+/* Filter LD_PRELOAD tokens: always drops our own guest preload path;
+ * with drop_termux also drops libtermux-exec*.so entries (host Android
+ * exec trampolines that must not leak into non-Termux rootfs guests). */
+static int strip_preload_entries(const char *val, char *out, size_t out_sz,
+                                 int drop_termux) {
     const char *pg = FP_PRELOAD_GUEST_PATH;
     size_t pglen = fp_strlen(pg);
     size_t o = 0;
@@ -705,7 +709,13 @@ static int strip_preload_entries(const char *val, char *out, size_t out_sz) {
         if (!*p) break;
         const char *end = preload_delim(p);
         size_t len = end ? (size_t)(end - p) : fp_strlen(p);
-        if (len == pglen && fp_strncmp(p, pg, pglen) == 0) {
+        const char *tok_end = end ? end : p + len;
+        const char *base = p;
+        for (const char *q = p; q < tok_end; q++)
+            if (*q == '/') base = q + 1;
+        int termux = drop_termux && (size_t)(tok_end - base) >= 14 &&
+                     fp_strncmp(base, "libtermux-exec", 14) == 0;
+        if ((len == pglen && fp_strncmp(p, pg, pglen) == 0) || termux) {
             removed++;
         } else if (len > 0 && o + len + (have ? 1 : 0) < out_sz) {
             if (have) out[o++] = ':';
@@ -873,7 +883,8 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
                                "__FP_EXE_FD=%d", exec_fd);
     if (!erc && fp_guest_seccomp_active())
         erc = add_internal_env(new_envp, ne_cap, &ne, str_pool, &pool_off, pool_cap,
-                               "__FP_SECCOMP=1");
+                               "__FP_SECCOMP=%d",
+                               fp_guest_seccomp_has_trap() ? 2 : 1);
     if (erc < 0) {
         if (heap_blk) fp_sc2(FP_NR_munmap, (long)blk, (long)blk_sz);
         fp_scratch_release_restore(s, prev);
@@ -1614,7 +1625,9 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     /* Guest seccomp filters survive execve; carry the marker the previous
      * loader emitted so trap helpers stay on the guest-filter-safe path. */
     const char *seccomp_env = find_env_val(envp, "__FP_SECCOMP");
-    fp_guest_seccomp_restore(seccomp_env && seccomp_env[0] == '1' &&
+    fp_guest_seccomp_restore(seccomp_env && seccomp_env[0] >= '1' &&
+                             seccomp_env[0] <= '2' && seccomp_env[1] == '\0',
+                             seccomp_env && seccomp_env[0] == '2' &&
                              seccomp_env[1] == '\0');
 
     const char *root_env = find_env_val(envp, "__FP_ROOT");
@@ -1678,43 +1691,71 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
  * or 0 when unavailable.  Only the address arithmetic is used; the
  * buffer is BSS so the loader frame limit (-Wframe-larger-than=2048)
  * is unaffected. */
-static uintptr_t stack_vma_bottom(uintptr_t sp) {
-    static char buf[16384];
+static uintptr_t map_line_lo(const char *p) {
+    uintptr_t v = 0;
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
+        v = (v << 4) + (uintptr_t)(*p >= 'a' ? *p - 'a' + 10 : *p - '0');
+        p++;
+    }
+    return (*p == '-') ? v : 0;
+}
+static uintptr_t map_line_hi(const char *p) {
+    uintptr_t v = 0;
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) p++;
+    if (*p != '-') return 0;
+    p++;
+    const char *s = p;
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
+        v = (v << 4) + (uintptr_t)(*p >= 'a' ? *p - 'a' + 10 : *p - '0');
+        p++;
+    }
+    return (p > s) ? v : 0;
+}
+/* Locate the [stack] VMA containing sp, streamed line by line: the
+ * scratch pool alone contributes ~256 VMA lines, so a whole-file
+ * buffer truncates before [stack] (high addresses sort last) and the
+ * old bounds check silently never ran.  Also reports prev_hi, the top
+ * of the VMA below [stack] -- the stack may grow down to it. */
+static int stack_vma_limits(uintptr_t sp, uintptr_t *vlo_out,
+                            uintptr_t *vhi_out, uintptr_t *prev_hi_out) {
+    static char buf[4096];
+    static char line[1024];
+    *vlo_out = *vhi_out = *prev_hi_out = 0;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
                      FP_O_RDONLY, 0);
     if (fd < 0) return 0;
-    long total = 0;
-    while (total < (long)sizeof(buf) - 1) {
-        long n = fp_sc3(FP_NR_read, fd, (long)(buf + total),
-                        sizeof(buf) - 1 - (size_t)total);
+    uintptr_t prev_hi = 0;
+    size_t llen = 0;
+    int overflow = 0;
+    for (;;) {
+        long n = fp_sc3(FP_NR_read, fd, (long)buf, sizeof(buf));
         if (n <= 0) break;
-        total += n;
+        for (long i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c != '\n') {
+                if (llen < sizeof(line) - 1) line[llen++] = c;
+                else overflow = 1;
+                continue;
+            }
+            if (!overflow && llen >= 8 &&
+                fp_strncmp(line + llen - 8, " [stack]", 8) == 0) {
+                uintptr_t lo = map_line_lo(line), hi = map_line_hi(line);
+                if (hi && sp >= lo && sp < hi) {
+                    *vlo_out = lo;
+                    *vhi_out = hi;
+                    *prev_hi_out = prev_hi;
+                    fp_sc1(FP_NR_close, fd);
+                    return 1;
+                }
+            } else if (!overflow) {
+                uintptr_t hi = map_line_hi(line);
+                if (hi) prev_hi = hi;
+            }
+            llen = 0;
+            overflow = 0;
+        }
     }
     fp_sc1(FP_NR_close, fd);
-    buf[total] = '\0';
-    char *p = buf;
-    while (*p) {
-        char *eol = p;
-        while (*eol && *eol != '\n') eol++;
-        if ((size_t)(eol - p) >= 8 && fp_strncmp(eol - 8, " [stack]", 8) == 0) {
-            uintptr_t lo = 0, hi = 0;
-            const char *q = p;
-            while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f')) {
-                lo = (lo << 4) + (uintptr_t)(*q >= 'a' ? *q - 'a' + 10 : *q - '0');
-                q++;
-            }
-            if (*q == '-') {
-                q++;
-                while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f')) {
-                    hi = (hi << 4) + (uintptr_t)(*q >= 'a' ? *q - 'a' + 10 : *q - '0');
-                    q++;
-                }
-                if (sp >= lo && sp < hi) return lo;
-            }
-            return 0;
-        }
-        p = *eol ? eol + 1 : eol;
-    }
     return 0;
 }
 void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *self_dyn) {
@@ -1919,34 +1960,55 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
      * loader frames.  The reserve covers the pointer arrays built below
      * (argc + envc + auxv + slack) with a 16 KiB floor -- a fixed 64 KiB
      * step crosses the VMA bottom on hosts with a small stack rlimit
-     * (ulimit -s 64 leaves no 64 KiB of headroom under orig_sp).  When
-     * /proc/self/maps is readable the result is clamped inside the
-     * stack VMA. */
+     * (ulimit -s 64 leaves no 64 KiB of headroom under orig_sp).  The
+     * hard floor for writes below sp_top is NOT the current VMA
+     * bottom: VM_GROWSDOWN may extend down to just above the previous
+     * VMA, bounded by RLIMIT_STACK from vhi.  No clamp-up of sp_top:
+     * raising it could push the guest stack into live loader frames. */
     int env_count = 0;
     while (orig_envp[env_count]) env_count++;
     size_t stack_reserve = ((size_t)(orig_argc + env_count + 96) * sizeof(char *)) + 8192;
     stack_reserve = (stack_reserve + 15) & ~(size_t)15;
     if (stack_reserve < 16384) stack_reserve = 16384;
     uintptr_t sp_top = ((uintptr_t)orig_sp - (uintptr_t)stack_reserve) & ~15ULL;
-    uintptr_t stack_vlo = stack_vma_bottom((uintptr_t)orig_sp);
-    if (stack_vlo && sp_top < stack_vlo + 4096) sp_top = stack_vlo + 4096;
+    uintptr_t stack_vlo = 0, stack_vhi = 0, stack_prev_hi = 0;
+    (void)stack_vma_limits((uintptr_t)orig_sp, &stack_vlo, &stack_vhi,
+                           &stack_prev_hi);
+    uintptr_t stack_floor = 0;
+    if (stack_vhi) {
+        unsigned long rlim[2];
+        uintptr_t rlim_floor = 0;
+        if (fp_sc2(FP_NR_getrlimit, 3, (long)rlim) == 0 &&
+            rlim[0] != ~0UL && stack_vhi > (uintptr_t)rlim[0])
+            rlim_floor = stack_vhi - (uintptr_t)rlim[0];
+        stack_floor = stack_prev_hi + (uintptr_t)g_page_size;
+        if (rlim_floor > stack_floor) stack_floor = rlim_floor;
+    }
     /* Place AT_EXECFN string at top of stack (guest view: chroot prefix stripped) */
     char *execfn_guest = s->ov_tmp1;
     fp_vroot_strip(canon_guest, execfn_guest, FP_PATH_MAX);
     size_t fn_len = fp_strlen(execfn_guest) + 1;
-    /* Budget every stack string written below (execfn, env copies,
-     * LD_PRELOAD rewrites) BEFORE the first write: the vlo guards near
-     * guest_sp run after these writes and cannot un-fault a write
-     * below the VMA bottom.  Upper bound: all original argv/envp
-     * string bytes plus slack for rewrites and alignment. */
-    if (stack_vlo) {
-        size_t str_need = fn_len + 4096;
-        for (int i = 0; i < env_count; i++)
-            str_need += fp_strlen(orig_envp[i]) + 1;
-        for (int i = 0; i < orig_argc; i++)
-            str_need += fp_strlen(orig_argv[i]) + 1;
-        if (sp_top < stack_vlo + str_need ||
-            sp_top >= (uintptr_t)&stack_vlo)
+    /* Budget only what is actually written below sp_top, BEFORE the
+     * first write: the execfn string, rewritten/injected LD_PRELOAD
+     * entries (kept env strings stay in place; only their pointers
+     * move), and the pointer block.  Summing every original argv/envp
+     * string here (the previous check) rejects runnable large-env
+     * guests -- most of those bytes are never rewritten. */
+    if (stack_floor) {
+        size_t pglen = fp_strlen(FP_PRELOAD_GUEST_PATH);
+        size_t lp_need = 11 + pglen + 1; /* injected-entry form */
+        for (int i = 0; i < env_count; i++) {
+            if (fp_strncmp(orig_envp[i], "LD_PRELOAD=", 11) == 0) {
+                size_t vlen = fp_strlen(orig_envp[i] + 11);
+                size_t pre = 11 + pglen + 1 + vlen + 1;
+                size_t strip = 11 + vlen + 1;
+                lp_need += (pre > strip ? pre : strip);
+            }
+        }
+        size_t write_need = fn_len + lp_need +
+            (1 + (size_t)orig_argc + 1 + (size_t)env_count + 2 + 64 * 2) * 8 + 256;
+        if (sp_top >= (uintptr_t)&stack_floor ||
+            sp_top <= stack_floor + write_need)
             fp_sc1(FP_NR_exit_group, 126);
     }
     sp_top -= fn_len;
@@ -1959,6 +2021,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         (fp_strstr(main_elf.interp, "ld-linux-aarch64") != NULL ||
          fp_strstr(main_elf.interp, "ld-musl-aarch64") != NULL);
     int want_preload = preload_abi && g_cfg->use_preload && g_cfg->preload_path[0];
+    int drop_termux = preload_abi && fp_strcmp(g_cfg->rootfs, "/") != 0;
 
     int envc = 0;
     while (orig_envp[envc]) envc++;
@@ -1989,12 +2052,34 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 if (want_preload) {
                     injected_preload = 1;
                     if (preload_has_entry(val, FP_PRELOAD_GUEST_PATH)) {
-                        guest_envp[guest_envc++] = orig_envp[i];
+                        if (drop_termux) {
+                            size_t need = 11 + fp_strlen(val) + 1;
+                            sp_top -= need;
+                            char *nb = (char *)sp_top;
+                            fp_memcpy(nb, "LD_PRELOAD=", 11);
+                            int removed = strip_preload_entries(val, nb + 11, need - 11, 1);
+                            if (removed == 0) {
+                                sp_top += need;
+                                guest_envp[guest_envc++] = orig_envp[i];
+                            } else {
+                                guest_envp[guest_envc++] = nb;
+                            }
+                        } else {
+                            guest_envp[guest_envc++] = orig_envp[i];
+                        }
                     } else if (val[0]) {
                         size_t need = 11 + pglen + 1 + fp_strlen(val) + 1;
                         sp_top -= need;
                         char *nb = (char *)sp_top;
-                        fp_snprintf(nb, need, "LD_PRELOAD=%s:%s", FP_PRELOAD_GUEST_PATH, val);
+                        if (drop_termux) {
+                            fp_memcpy(nb, "LD_PRELOAD=", 11);
+                            fp_memcpy(nb + 11, FP_PRELOAD_GUEST_PATH, pglen);
+                            nb[11 + pglen] = ':';
+                            strip_preload_entries(val, nb + 11 + pglen + 1,
+                                                  need - 11 - pglen - 1, 1);
+                        } else {
+                            fp_snprintf(nb, need, "LD_PRELOAD=%s:%s", FP_PRELOAD_GUEST_PATH, val);
+                        }
                         guest_envp[guest_envc++] = nb;
                     } else {
                         const char *lit = "LD_PRELOAD=" FP_PRELOAD_GUEST_PATH;
@@ -2008,7 +2093,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                     sp_top -= need;
                     char *nb = (char *)sp_top;
                     fp_memcpy(nb, "LD_PRELOAD=", 11);
-                    int removed = strip_preload_entries(val, nb + 11, need - 11);
+                    int removed = strip_preload_entries(val, nb + 11, need - 11, drop_termux);
                     if (removed == 0) {
                         sp_top += need;
                         guest_envp[guest_envc++] = orig_envp[i];
@@ -2071,13 +2156,11 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     size_t total_words = 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1 + (size_t)naux * 2;
     uintptr_t guest_sp = (sp_top - total_words * 8) & ~15ULL;
-    /* The vlo clamp above only bounds sp_top; the pointer block below
-     * sp_top (and the fn_len already subtracted) can still cross the
-     * VMA bottom under a tight rlimit, and a clamp-up must never push
-     * sp_top into live loader frames at/above this frame's SP. */
-    if (stack_vlo && guest_sp < stack_vlo)
-        fp_sc1(FP_NR_exit_group, 126);
-    if (sp_top >= (uintptr_t)&stack_vlo)
+    /* Final bounds: the pointer block below sp_top must stay at or
+     * above the stack floor, and sp_top itself below live loader
+     * frames at/above this frame's SP. */
+    if (stack_floor &&
+        (guest_sp < stack_floor || sp_top >= (uintptr_t)&stack_floor))
         fp_sc1(FP_NR_exit_group, 126);
     uint64_t *stk = (uint64_t *)guest_sp;
     size_t w = 0;

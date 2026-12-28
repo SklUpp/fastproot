@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Thin, dependency-free wrapper for the fastproot binaries shipped in an APK's
@@ -40,6 +41,7 @@ fun probe(context: Context): ProbeResult {
             environment()["FP_TMP_DIR"] = context.cacheDir.absolutePath
             redirectErrorStream(true)
         }.start()
+        var timedOut = false
         try {
             // Read on a separate thread with a deadline: a blocking
             // readText() here could never be interrupted by the waitFor
@@ -48,11 +50,17 @@ fun probe(context: Context): ProbeResult {
                 proc.inputStream.bufferedReader().use { it.readText() }
             }.get(10, TimeUnit.SECONDS)
             text.trim().lineSequence().last { it.startsWith("{") }
+        } catch (e: TimeoutException) {
+            // Wedged probe: kill it now and skip the second 10s waitFor
+            // in finally; rethrowing maps to the unknown-probe result.
+            timedOut = true
+            proc.destroyForcibly()
+            throw e
         } finally {
             // Never leak the probe process (or hang the caller on it):
             // reap within a bound, forcibly destroy past it.  Destroying
             // also closes the reader thread's stream on timeout.
-            if (!proc.waitFor(10, TimeUnit.SECONDS)) proc.destroyForcibly()
+            if (!timedOut && !proc.waitFor(10, TimeUnit.SECONDS)) proc.destroyForcibly()
         }
     }.getOrNull() ?: return ProbeResult(false, "unknown", 0, "", "", false, false, "")
 

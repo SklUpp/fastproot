@@ -94,8 +94,10 @@ across exec. *Loader restart* — the loader is entered again through
   guest-callable by design (H12).
 - **Runtime altstack.** `fp_trap_init` installs a static 128 KiB buffer; a
   SIGSYS frame runs there unless the active guest altstack is smaller than
-  `FP_ALTSTACK_FRAME_MIN` (24576), in which case dispatch blocks maskable
-  signals and runs on the interrupted stack. `CLONE_VM|CLONE_VFORK` without
+  `FP_ALTSTACK_FRAME_MIN` (24576), in which case `exit`/`exit_group` run
+  inline and other syscalls dispatch on a claimed scratch `stack_pad`
+  under blocked maskable signals (interrupted-stack fallback only when
+  no slot is free). `CLONE_VM|CLONE_VFORK` without
   `CLONE_THREAD` is demoted when ucontext/altstack/scratch is unusable; true
   NULL-stack vfork children use `vs->stack_pad`, other `CLONE_VM` children get a
   private altstack; diagnostics are suppressed while `g_vfork_active != 0`.
@@ -144,7 +146,9 @@ across exec. *Loader restart* — the loader is entered again through
   `handle_getdents64` and reconstruct metadata the same way; only tmp-dir-backed
   synthetic bind parents still bypass reconstruction (H7). A closing
   `close_range` clears `g_dirfd_safe`/`g_vdirs`; a `CLOSE_RANGE_CLOEXEC`-only
-  range leaves both intact. `vdir_after_fork()` rebuilds `g_vdir_mask` /
+  range leaves both intact. Flag validation accepts only
+  `CLOSE_RANGE_UNSHARE|CLOSE_RANGE_CLOEXEC` (mask 6); UNSHARE on <5.9
+  answers `ENOSYS` explicitly. `vdir_after_fork()` rebuilds `g_vdir_mask` /
   `g_vdir_high_count` from surviving slots in a fork child and drops
   inconsistent slots (used with `fd < 0` or an empty guest path).
 - **`brk` emulation.** Reserves 2 GiB lazily and commits/reclaims pages with
@@ -179,7 +183,10 @@ across exec. *Loader restart* — the loader is entered again through
   busy/self-reentry returns `-EBUSY` without tearing state. Guest seccomp uses
   `g_guest_seccomp_pending` and `g_guest_seccomp_installed`; a non-negative
   install return (including listener fd) latches installed, carried by
-  `__FP_SECCOMP=1`. Without an active guest filter, pointer copies use
+  `__FP_SECCOMP=1|2` (2 = the guest filter contains a
+  `SECCOMP_RET_TRAP` return, detected at install time; a foreign host
+  TRAP is then default-killed, otherwise answered `ENOSYS`).
+  Without an active guest filter, pointer copies use
   `process_vm_*` and preserve `EFAULT`; with one, memfd-mediated safe copies go
   first, direct host copies only if the guest filter also denies memfd (H14).
   `rt_sigprocmask`/`rt_sigaction` strip the runtime SIGSYS bit and use the
@@ -269,7 +276,9 @@ reset in the launcher child before exec.
 `FpConfig.overlay_lower` (payload переменной длины, ABI 9). Reads use upper if present, otherwise lower;
 `fp_overlay_set_write` marks write/create (remove whiteouts, copy-up/create) vs
 read-open (plain fall-through, no copy-up). Deletions create encoded
-`DIR/.fp-wh/<guest path>.wh`; ancestor whiteouts hide subtrees; `getdents64`
+`DIR/.fp-wh/<guest path>.wh` (non-ASCII bytes stay raw, ASCII `.` is
+`%2E`, components encoding past 240 bytes hash to `H.<fnv1a64>`);
+ancestor whiteouts hide subtrees; `getdents64`
 merges upper/lower and filters whiteouts; upper is persistent and not
 garbage-collected. `rt_dir` removal follows §1; `prune_stale_runtime_dirs()`
 removes unreferenced `.fp-rt-*` older than 5 s by scanning `/proc/*/environ` for

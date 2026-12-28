@@ -99,6 +99,12 @@ bounds-checked).
   symlink trailing slash, altstack claim race, clone3 tier/argument
   validation, openat2 mode check, stack-VMA parsing), false-positive
   test fixes, BPF/runtime-dir/script robustness, documentation sync.
+- Plan wave 1 (W1.1–W1.9): loader stack floor/limits and streamed
+  VMA parsing, altstack fork protection, guest-seccomp RET_TRAP
+  detection, tight-altstack scratch dispatch, close_range/vdir
+  fixes, overlay mode-12 provenance and encoding rules, fake-proc
+  maps/stat fixes, launcher zombie/DNS/termux-exec/SIGINT fixes,
+  fp-rootfs lock and mode fixes. Waves 2–5 of the plan not started.
 
 ## Location
 
