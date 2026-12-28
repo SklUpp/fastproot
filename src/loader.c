@@ -409,6 +409,17 @@ static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
     return -FP_E2BIG;
 }
 
+/* Path execute check shared by exec resolution.  Under Android targetSdk >= 29
+ * SELinux can deny faccessat(X_OK) with EACCES even when the execute bits are
+ * set; --wx-so-fallback trusts those mode bits for loader-mapped images. */
+static int elf_path_exec_ok(const char *host, const struct fp_stat *st) {
+    long r = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)host, 1 /* X_OK */);
+    if (r == 0) return 1;
+    if (r == -FP_EACCES && g_wx_so_fallback && st && (st->st_mode & 0111))
+        return 1;
+    return 0;
+}
+
 /* Validate the ELF header, program headers and a present PT_INTERP before we
  * exec the loader.  A malformed executable or a missing interpreter must make
  * execve() return ENOEXEC/ENOENT rather than killing a loader child with 127. */
@@ -522,7 +533,9 @@ static int validate_elf_fd(long fd, FpScratch *s) {
             return -FP_ENOEXEC;
         int tr = fp_translate_path(FP_AT_FDCWD, interp, 1, ih, NULL, NULL, s);
         if (tr < 0) return tr;
-        if (fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)ih, 1 /* X_OK */) != 0)
+        struct fp_stat ist;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)ih, (long)&ist,
+                   0) != 0 || !elf_path_exec_ok(ih, &ist))
             return -FP_ENOENT;
     }
     return 0;
@@ -549,7 +562,7 @@ static int search_path_exec(const char *user_path, char *const envp[], int follo
                 if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cur_host, (long)&st,
                            follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0 &&
                     FP_S_ISREG(st.st_mode) &&
-                    fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */) == 0) {
+                    elf_path_exec_ok(cur_host, &st)) {
                     if (cand_out) fp_strcpy(cand_out, cand);
                     return 0;
                 }
@@ -615,8 +628,7 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
         if (sr < 0) return (int)sr;
         if (st_flags && FP_S_ISLNK(st.st_mode)) return -FP_ELOOP;
         if (!FP_S_ISREG(st.st_mode)) return -FP_EACCES;
-        long xr = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)cur_host, 1 /* X_OK */);
-        if (xr < 0) return (int)xr;
+        if (!elf_path_exec_ok(cur_host, &st)) return -FP_EACCES;
 
         long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)cur_host, FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (fd < 0) return (int)fd;
@@ -755,11 +767,11 @@ static int preload_has_entry(const char *val, const char *entry) {
     }
 }
 
-/* Filter LD_PRELOAD tokens: always drops our own guest preload path;
+/* Filter LD_PRELOAD tokens: with drop_self drops our own guest preload path;
  * with drop_termux also drops libtermux-exec*.so entries (host Android
  * exec trampolines that must not leak into non-Termux rootfs guests). */
 static int strip_preload_entries(const char *val, char *out, size_t out_sz,
-                                 int drop_termux) {
+                                 int drop_termux, int drop_self) {
     const char *pg = FP_PRELOAD_GUEST_PATH;
     size_t pglen = fp_strlen(pg);
     size_t o = 0;
@@ -774,9 +786,10 @@ static int strip_preload_entries(const char *val, char *out, size_t out_sz,
         const char *base = p;
         for (const char *q = p; q < tok_end; q++)
             if (*q == '/') base = q + 1;
+        int self = len == pglen && fp_strncmp(p, pg, pglen) == 0;
         int termux = drop_termux && (size_t)(tok_end - base) >= 14 &&
                      fp_strncmp(base, "libtermux-exec", 14) == 0;
-        if ((len == pglen && fp_strncmp(p, pg, pglen) == 0) || termux) {
+        if ((drop_self && self) || termux) {
             removed++;
         } else if (len > 0 && o + len + (have ? 1 : 0) < out_sz) {
             if (have) out[o++] = ':';
@@ -2176,7 +2189,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                             sp_top -= need;
                             char *nb = (char *)sp_top;
                             fp_memcpy(nb, "LD_PRELOAD=", 11);
-                            int removed = strip_preload_entries(val, nb + 11, need - 11, 1);
+                            int removed = strip_preload_entries(val, nb + 11, need - 11, 1, 0);
                             if (removed == 0) {
                                 sp_top += need;
                                 guest_envp[guest_envc++] = orig_envp[i];
@@ -2193,9 +2206,12 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                         if (drop_termux) {
                             fp_memcpy(nb, "LD_PRELOAD=", 11);
                             fp_memcpy(nb + 11, FP_PRELOAD_GUEST_PATH, pglen);
-                            nb[11 + pglen] = ':';
                             strip_preload_entries(val, nb + 11 + pglen + 1,
-                                                  need - 11 - pglen - 1, 1);
+                                                  need - 11 - pglen - 1, 1, 0);
+                            if (nb[11 + pglen + 1] != '\0')
+                                nb[11 + pglen] = ':';
+                            else
+                                nb[11 + pglen] = '\0';
                         } else {
                             fp_snprintf(nb, need, "LD_PRELOAD=%s:%s", FP_PRELOAD_GUEST_PATH, val);
                         }
@@ -2212,7 +2228,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                     sp_top -= need;
                     char *nb = (char *)sp_top;
                     fp_memcpy(nb, "LD_PRELOAD=", 11);
-                    int removed = strip_preload_entries(val, nb + 11, need - 11, drop_termux);
+                    int removed = strip_preload_entries(val, nb + 11, need - 11, drop_termux, 1);
                     if (removed == 0) {
                         sp_top += need;
                         guest_envp[guest_envc++] = orig_envp[i];

@@ -30,14 +30,20 @@ prove execute permission when `/proc` is restricted.
    `ET_DYN` image without `PT_INTERP` (shared object / dynamic linker loaded
    by the loader) is mapped through the anonymous copy path even if the host
    allows the file mmap; the existing `EACCES`/`EPERM` retry through the copy
-   path remains unconditional for all images.
+   path remains unconditional for all images. Its scope is limited to images
+   the loader maps: until the preload tier intercepts `mmap(PROT_EXEC, fd)`
+   from `ld.so`, it covers loading of the main ELF and its `PT_INTERP`, but
+   not third-party `.so` files in dynamic guests.
 3. Execute-permission validation in `loader.c` keeps the mode-bit check
    against our real uid/gid from `fstat` as the authoritative fallback when
    `faccessat(..., X_OK)` fails with `ENOENT`/`ENOTDIR`/`EACCES` (restricted
    `/proc` or SELinux), and rejects non-regular files and files with no
-   execute bit before parsing ELF headers. `e_ident[EI_DATA]` must be
-   `ELFDATA2LSB` and PT_LOAD address arithmetic is checked against page
-   alignment overflow.
+   execute bit before parsing ELF headers. Path execute checks during exec
+   resolution (`resolve_inner`, `search_path_exec`, `PT_INTERP`) share
+   `elf_path_exec_ok()`: when `faccessat(X_OK)` returns `EACCES` under
+   `--wx-so-fallback` and the `stat` mode bits include execute, the mode bits
+   are accepted. `e_ident[EI_DATA]` must be `ELFDATA2LSB` and PT_LOAD address
+   arithmetic is checked against page alignment overflow.
 4. `fp_exec_in_process()` retries an executable descriptor duplication with
    `F_DUPFD, 3` when `F_DUPFD, 200` fails under a small `RLIMIT_NOFILE`.
 

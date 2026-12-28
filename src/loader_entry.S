@@ -27,11 +27,13 @@ fp_gate_code:
     mov     x8, x6
     svc     #0
     ret
-    .space  64 - (. - fp_gate_code), 0
+    .space  52, 0
+    .if (. - fp_gate_code) != 64
+    .error "fp_gate_code layout changed: FP_GATE_DISPATCH_OFF must be 64"
+    .endif
     /* Offset 64 (FP_GATE_DISPATCH_OFF): patched at startup with fp_preload_dispatch */
     ldr     x16, 1f
     br      x16
-    .p2align 3
 1:  .quad   0
     /* Offset 80 (FP_GATE_CLONE_OFF): clone child-start gate.  The caller
      * passes x1 = private stack block with [entry, arg] at its top.  The
@@ -39,6 +41,9 @@ fp_gate_code:
      * the block top (fresh private stack) and branches to the C/asm resume
      * helper, never touching the parent's handler stack.  The parent sees
      * x0 = pid > 0 and returns through x30. */
+    .if (. - fp_gate_code) != 80
+    .error "fp_gate_code layout changed: FP_GATE_CLONE_OFF must be 80"
+    .endif
     mov     x8, x6
     svc     #0
     cbnz    x0, 1f
