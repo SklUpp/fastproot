@@ -35,7 +35,7 @@
  *   S <id> <slot> <rc> <errno> <mode> <size> <hash> <link>
  *     slot is 1 for the primary path, 2 for the rename destination, "n/a"
  *     when the op has no second path.  The state is read back with
- *     statx(AT_SYMLINK_NOFOLLOW): mode is 4 hex digits (type + permissions),
+ *     newfstatat(AT_SYMLINK_NOFOLLOW): mode is 4 hex digits (type + permissions),
  *     size decimal, hash "h<16 hex>:<bytes>" for regular files (FNV-1a over
  *     the first 64 KiB) and link "x<hex target>" for symlinks; "-" otherwise.
  *
@@ -52,12 +52,12 @@
 #define NR_readlinkat  78
 #define NR_symlinkat   36
 #define NR_renameat2   276
+#define NR_newfstatat  79
 #define NR_statx       291
 #define NR_exit        94
 
 #define AT_SYMLINK_NOFOLLOW  0x100
 #define AT_EMPTY_PATH        0x1000
-#define STATX_BASIC_STATS    0x7ff
 
 #define READ_CAP 65536
 #define MAXPATH  4096
@@ -86,6 +86,9 @@ static long sys_renameat2(long a, const char *p1, long b, const char *p2, long f
 }
 static long sys_statx(long dfd, const char *p, long fl, long mask, void *buf) {
     return sc6(NR_statx, dfd, (long)p, fl, mask, (long)buf, 0);
+}
+static long sys_newfstatat(long dfd, const char *p, void *buf, long fl) {
+    return sc6(NR_newfstatat, dfd, (long)p, (long)buf, fl, 0, 0);
 }
 
 static void die(int code) {
@@ -159,6 +162,10 @@ static u32 stx_mode(void) { return rd16(stxbuf + 28); }
 static u64 stx_size(void) { return rd64(stxbuf + 40); }
 static u64 stx_ino(void) { return rd64(stxbuf + 32); }
 
+/* struct stat (asm-generic arm64): st_mode@16 (u16), st_size@48 (i64). */
+static u32 stat_mode(void) { return rd16(stxbuf + 16); }
+static u64 stat_size(void) { return rd64(stxbuf + 48); }
+
 /* A dfd operand is a directory when possible; when the path names a regular
  * file the O_DIRECTORY open fails ENOTDIR, so retry with plain O_PATH and
  * hand the syscall a real non-directory dirfd (expected ENOTDIR outcomes). */
@@ -201,7 +208,7 @@ static void emit_state(int id, int slot, long dfd, const char *path, int has) {
     o = putnum(o, slot);
     long fl = AT_SYMLINK_NOFOLLOW;
     if (!path[0]) fl |= AT_EMPTY_PATH;
-    long r = sys_statx(dfd, path, fl, STATX_BASIC_STATS, stx);
+    long r = sys_newfstatat(dfd, path, stx, fl);
     if (r < 0) {
         *o++ = ' '; o = putnum(o, -1);
         *o++ = ' '; o = putnum(o, -r);
@@ -211,8 +218,8 @@ static void emit_state(int id, int slot, long dfd, const char *path, int has) {
         wr(linebuf, o - linebuf);
         return;
     }
-    u32 mode = stx_mode();
-    u64 size = stx_size();
+    u32 mode = stat_mode();
+    u64 size = stat_size();
     *o++ = ' '; o = putnum(o, 0);
     *o++ = ' '; o = putnum(o, 0);
     *o++ = ' '; o = puthexn(o, mode, 4);

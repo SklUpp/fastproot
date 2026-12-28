@@ -289,7 +289,8 @@ int main(void) {
         ssize_t r = copy_file_range(in, NULL, out, NULL, N, 0);
         if (r == (ssize_t)N && same("/tmp/sc.src", "/tmp/sc.cfr", N) == 0)
             printf("copy_file_range: ok bytes=%zd\n", r);
-        else if (r < 0 && (errno == EOPNOTSUPP || errno == EINVAL || errno == EXDEV))
+        else if (r < 0 && (errno == EOPNOTSUPP || errno == EINVAL ||
+                           errno == EXDEV || errno == ENOSYS))
             printf("copy_file_range: unsupported errno=%d\n", errno);
         else { printf("copy_file_range: fail r=%zd errno=%d\n", r, errno); fails++; }
         close(in); close(out);

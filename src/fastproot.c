@@ -592,7 +592,13 @@ static void *map_gate_page(const FpConfig *cfg) {
     void *gp = mmap((void *)cfg->gate_addr, (size_t)cfg->page_size,
                     PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (gp == MAP_FAILED) return NULL;
+    /* The BPF gate check pins the trampoline to cfg->gate_addr; kernels
+     * without MAP_FIXED_NOREPLACE treat the address as a hint and may
+     * return another mapping, which the filter would never allow. */
+    if (gp == MAP_FAILED || gp != (void *)cfg->gate_addr) {
+        if (gp != MAP_FAILED) munmap(gp, (size_t)cfg->page_size);
+        return NULL;
+    }
     static const uint32_t gate_insns[3] = {
         0xaa0603e8U, /* mov x8, x6 */
         0xd4000001U, /* svc #0 */

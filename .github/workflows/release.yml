@@ -142,7 +142,7 @@ jobs:
           test -f "$SYS/include/stdio.h" && test -f "$SYS/lib/crtbegin_dynamic.o"
           mkdir -p "$RUNNER_TEMP/stub"
           for l in libc.so libdl.so; do
-            clang --target=aarch64-linux-android28 -shared -nostdlib \
+            clang --target=aarch64-linux-android24 -shared -nostdlib \
               -Wl,-soname,$l -Wl,--unresolved-symbols=ignore-all \
               -x c /dev/null -o "$RUNNER_TEMP/stub/$l"
           done
@@ -163,6 +163,7 @@ jobs:
           readelf -l bin/fastproot | grep -q 'Requesting program interpreter: /system/bin/linker64'
           readelf -d bin/fastproot | grep -q 'NEEDED.*libc.so'
           ! readelf -d bin/fastproot | grep -q 'ld-linux'
+          ! readelf -d bin/fastproot | grep -q 'DT_RELR'
           ! readelf -l bin/fastproot-loader | grep -q 'program interpreter'
           ! readelf -l bin/libfp_preload.so | grep -q 'program interpreter'
           ! readelf -d bin/libfp_preload.so | grep -q 'ld-linux'
@@ -452,6 +453,7 @@ jobs:
                 { echo "$f: not a bionic executable" >&2; exit 1; }
             readelf -d "$f" | grep -q 'NEEDED.*libc\.so'
             ! readelf -d "$f" | grep -q 'ld-linux'
+            ! readelf -d "$f" | grep -q 'DT_RELR'
           done
           for f in "$T/libexec/fastproot/fastproot-loader" \
                    "$J/libfastproot_loader.so" "$J/libfp_preload.so"; do

@@ -14,8 +14,11 @@ static uintptr_t ctr_line(unsigned shift) {
     uint64_t ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     uintptr_t line = 4ULL << ((ctr >> shift) & 0xfULL);
-    if (!line || (line & (line - 1)) != 0 || line > 4096)
-        line = 64;
+    /* Pre-4.6 kernels do not emulate CTR_EL0 across big.LITTLE cores; a
+     * 64-byte report from one core could skip lines on a 32-byte core, so
+     * never step more than 32 bytes per maintenance instruction. */
+    if (!line || (line & (line - 1)) != 0 || line > 32)
+        line = 32;
     return line;
 }
 

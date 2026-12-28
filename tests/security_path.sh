@@ -492,7 +492,7 @@ void start_c(long argc, char **argv, char **envp) {
     static struct s_filter ins[4] = {
         { 0x20, 0, 0, 0 },           /* BPF_LD|BPF_W|BPF_ABS: seccomp_data.nr */
         { 0x15, 0, 1, 270 },         /* JEQ process_vm_readv */
-        { 0x06, 0, 0, 0x80000000U }, /* RET KILL_PROCESS */
+        { 0x06, 0, 0, 0x0U },        /* RET KILL_THREAD */
         { 0x06, 0, 0, 0x7fff0000U }, /* RET ALLOW */
     };
     struct s_fprog prog = { 4, ins };

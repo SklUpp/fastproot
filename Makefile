@@ -16,7 +16,7 @@ PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-
 # Android/Termux cross build: bionic has no link-time libc on non-Android hosts.
 # ANDROID_SYSROOT = Termux ndk-sysroot (headers + crt*.o), ANDROID_STUBDIR =
 # empty libc.so/libdl.so carrying only SONAMEs, ANDROID_BUILTINS = compiler-rt.
-ANDROID_TARGET ?= aarch64-linux-android28
+ANDROID_TARGET ?= aarch64-linux-android24
 ANDROID_STUBDIR ?=
 ANDROID_BUILTINS ?=
 ifneq ($(ANDROID_SYSROOT),)
@@ -25,7 +25,7 @@ ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
 # The CI stub libc.so/libdl.so carry SONAMEs only, so symbol resolution is
 # deferred to bionic at load time; ignore undefined symbols from object
 # files (not from shared libraries) to keep the link scoped.
-LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -mbranch-protection=none -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
+LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -mbranch-protection=none -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files -Wl,--pack-dyn-relocs=none $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc -ldl $(ANDROID_BUILTINS)
 endif
 ifneq ($(ANDROID_SYSROOT),)
 LOADER_CFLAGS += $(ANDROID_CFLAGS)
