@@ -164,16 +164,10 @@ static int vdir_evict_one_dead(void) {
         dev = g_vdirs[i].dev;
         ino = g_vdirs[i].ino;
         vdir_lock_release();
-        int dead = 0;
-        if (fp_sc3(FP_NR_fcntl, fd, FP_F_GETFD, 0) < 0) {
-            dead = 1;
-        } else {
-            uint64_t d2 = 0, i2 = 0;
-            int is_dir = 0;
-            if (vdir_fd_identity(fd, &d2, &i2, &is_dir) != 0 || !is_dir ||
-                d2 != dev || i2 != ino)
-                dead = 1;
-        }
+        uint64_t d2 = 0, i2 = 0;
+        int is_dir = 0;
+        int dead = (vdir_fd_identity(fd, &d2, &i2, &is_dir) != 0 || !is_dir ||
+                    d2 != dev || i2 != ino);
         if (!dead) continue;
         if (!vdir_lock_acquire()) return 0;
         if (g_vdirs[i].used && g_vdirs[i].fd == fd &&

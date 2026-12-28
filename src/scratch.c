@@ -241,6 +241,12 @@ void trap_scratch_put(FpScratch *s, FpScratch *prev, int owned) {
 uint32_t fp_thread_token(void) {
     uint64_t tp = 0;
     __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tp));
+    if (tp == 0) {
+        /* tpidr_el0 can be 0 after raw clone without CLONE_SETTLS; a
+         * constant token would make every thread look like the lock owner. */
+        long tid = fp_sc0(FP_NR_gettid);
+        if (tid > 0) tp = (uint64_t)tid;
+    }
     uint32_t v = (uint32_t)(tp ^ (tp >> 32));
     return v ? v : 1U;
 }

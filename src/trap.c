@@ -454,6 +454,8 @@ static void thr_altstack_abort(int slot) {
     }
 }
 static void thr_altstack_after_fork(void) {
+    uintptr_t sp;
+    __asm__ __volatile__("mov %0, sp" : "=r"(sp));
     for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
         __atomic_store_n(&g_thr_alts[i].tgid, 0L, __ATOMIC_RELAXED);
         __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
@@ -461,8 +463,16 @@ static void thr_altstack_after_fork(void) {
     for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
         unsigned char *a = g_unpooled_alts[i].asp;
         if (a) {
-            fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
-            g_unpooled_alts[i].asp = NULL;
+            uintptr_t lo = (uintptr_t)a;
+            uintptr_t hi = lo + FP_RUNTIME_ALTSTACK_SIZE;
+            /* A forking thread >256 uses an unpooled altstack as its live
+             * handler stack; the child resumes on it, so unmapping it would
+             * fault.  Leave it mapped and ownerless (tid=0) so claim/track
+             * can reuse the slot. */
+            if (sp < lo || sp >= hi) {
+                fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
+                g_unpooled_alts[i].asp = NULL;
+            }
         }
         __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
         __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
@@ -775,23 +785,33 @@ static __attribute__((noinline)) long overlay_merge_dirents(
  * evicted from a full table) and re-register it, then refresh the
  * snapshot outputs.  Shared by the first-probe and identity-mismatch
  * paths so both re-probe in the same getdents64 call. */
-static void vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
-                         int *is_syn, int *already_done, int *kernel_eof,
-                         uint32_t *emitted, uint64_t *eof_pos, uint64_t *ov_off,
-                         uint64_t *slot_dev, uint64_t *slot_ino) {
+static int vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
+                        int *is_syn, int *already_done, int *kernel_eof,
+                        uint32_t *emitted, uint64_t *eof_pos, uint64_t *ov_off,
+                        uint64_t *slot_dev, uint64_t *slot_ino) {
+    int ok = 0;
     FpScratch *dprev = NULL;
     FpScratch *ds = fp_scratch_acquire_save(&dprev);
-    if (!ds) return;
+    if (!ds) return 0;
     if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
         (has_bind_children(ds->guest1) ||
          g_cfg->overlay_lower[0] ||
          (g_cfg->android_compat && fp_strcmp(ds->guest1, "/dev") == 0))) {
-        vdir_register(fd, ds->guest1, 0);
-        (void)vdir_snapshot(fd, dir_guest, dir_guest_sz, is_syn, already_done,
-                            kernel_eof, emitted, eof_pos, ov_off,
-                            slot_dev, slot_ino);
+        ok = vdir_register(fd, ds->guest1, 0);
+        if (ok)
+            ok = vdir_snapshot(fd, dir_guest, dir_guest_sz, is_syn,
+                               already_done, kernel_eof, emitted, eof_pos,
+                               ov_off, slot_dev, slot_ino);
+        if (!ok && dir_guest && dir_guest_sz) {
+            /* g_vdirs full: still return the reconstructed guest path so
+             * read_dents_filtered can filter whiteouts without a slot. */
+            size_t n = fp_strlen(ds->guest1);
+            if (n < dir_guest_sz) fp_memcpy(dir_guest, ds->guest1, n + 1);
+            else dir_guest[0] = '\0';
+        }
     }
     fp_scratch_release_restore(ds, dprev);
+    return ok;
 }
 
 static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest) {
@@ -804,17 +824,17 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
     uint64_t slot_dev = 0, slot_ino = 0;
     dir_guest[0] = 0;
 
-    (void)vdir_snapshot(fd, dir_guest, FP_PATH_MAX, &is_syn,
-                        &already_done, &kernel_eof, &emitted, &eof_pos,
-                        &ov_off, &slot_dev, &slot_ino);
-    if (!dir_guest[0] && fd >= 0 && !fp_in_vfork_child())
-        vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn, &already_done,
-                     &kernel_eof, &emitted, &eof_pos, &ov_off,
-                     &slot_dev, &slot_ino);
-    if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
+    int have_slot = vdir_snapshot(fd, dir_guest, FP_PATH_MAX, &is_syn,
+                                  &already_done, &kernel_eof, &emitted,
+                                  &eof_pos, &ov_off, &slot_dev, &slot_ino);
+    if (!have_slot && fd >= 0 && !fp_in_vfork_child())
+        have_slot = vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn,
+                                 &already_done, &kernel_eof, &emitted,
+                                 &eof_pos, &ov_off, &slot_dev, &slot_ino);
+    if (have_slot && fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
         __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
 
-    if (!dir_guest[0]) {
+    if (!have_slot || !dir_guest[0]) {
         long r = read_dents_filtered(fd, buf, sz, dir_guest);
         if (r < 0) { vdir_clear(fd); return r; }
         return r;
@@ -832,12 +852,14 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
              * this buffer, so deferring to the next call would lose the
              * merged view for this listing. */
             dir_guest[0] = '\0'; /* reprobe must not inherit the stale identity */
+            have_slot = 0;
             if (!fp_in_vfork_child())
-                vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn,
-                             &already_done, &kernel_eof, &emitted, &eof_pos,
-                             &ov_off, &slot_dev, &slot_ino);
-            if (!dir_guest[0])
-                return read_dents_filtered(fd, buf, sz, NULL);
+                have_slot = vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn,
+                                         &already_done, &kernel_eof, &emitted,
+                                         &eof_pos, &ov_off, &slot_dev,
+                                         &slot_ino);
+            if (!have_slot)
+                return read_dents_filtered(fd, buf, sz, dir_guest);
             if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
                 __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
         }
@@ -2000,7 +2022,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * unknown flag bits and first > last are EINVAL and must not
          * disturb fd tracking -- a rejected close_range leaves every
          * descriptor open, so range-keyed caches stay valid. */
-        if ((a2 & ~5L) != 0 || c_first > c_last) return -FP_EINVAL;
+        /* Kernel-supported flags are CLOSE_RANGE_UNSHARE (2) and
+         * CLOSE_RANGE_CLOEXEC (4); bit 0 is undefined and must be EINVAL. */
+        if ((a2 & ~6L) != 0 || c_first > c_last) return -FP_EINVAL;
         /* CLOSE_RANGE_CLOEXEC (4) only sets FD_CLOEXEC: fds stay open,
          * so vdir/dircache/dircache-safe tracking must survive. */
         if (!in_vfork && !(a2 & 4)) {
@@ -2015,6 +2039,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             vdir_clear_range(c_first, c_last);
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
+        if (r == -FP_ENOSYS && (a2 & 2))
+            return -FP_ENOSYS;  /* no CLOSE_RANGE_UNSHARE before 5.9 */
         if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
             uint32_t first = (uint32_t)a0;
             uint32_t last = (uint32_t)a1;
@@ -2392,6 +2418,8 @@ clone_dispatch:;
             if (vs) fp_overlay_bind_scratch(NULL);
         }
         int alt_ok = is_vfork && vs && uc &&
+                     !(uc->uc_stack.ss_flags & FP_SS_DISABLE) &&
+                     uc->uc_stack.ss_sp != NULL &&
                      uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
         /* A vfork child resumes on the caller's stack, below the frozen
          * parent's frame. That is only safe when the parent's kernel frame
@@ -4761,14 +4789,34 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     int tight_altstack = altstack_active &&
                          uc->uc_stack.ss_size < FP_ALTSTACK_FRAME_MIN;
     if (tight_altstack) {
+        if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
+            /* Never returns; exit without taking/leaking a scratch slot. */
+            (void)fp_sc1(nr, (long)uc->regs[0]);
+            for (;;) __asm__ __volatile__("" ::: "memory");
+        }
+        FpScratch *prev = NULL;
+        FpScratch *stk = fp_scratch_acquire_save(&prev);
         uint64_t maskable_signals = ~(uint64_t)0 & ~(1ULL << (FP_SIGSYS - 1));
         fp_sc4(FP_NR_rt_sigprocmask, 0 /* SIG_BLOCK */,
                (long)&maskable_signals, 0, 8);
-        uintptr_t gsp = (uintptr_t)uc->sp & ~(uintptr_t)15;
-        r = fp_dispatch_on_stack_uc(nr,
-                                    (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
-                                    (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5],
-                                    gsp, uc);
+        if (stk) {
+            /* 128 KiB guard-paged stack_pad instead of the guest's 2 KiB
+             * goroutine stack: deep path translation overflowed uc->sp. */
+            uintptr_t nsp =
+                ((uintptr_t)(stk->stack_pad + sizeof(stk->stack_pad))) &
+                ~(uintptr_t)15;
+            r = fp_dispatch_on_stack_uc(nr,
+                                        (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
+                                        (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5],
+                                        nsp, uc);
+            fp_scratch_release_restore(stk, prev);
+        } else {
+            uintptr_t gsp = (uintptr_t)uc->sp & ~(uintptr_t)15;
+            r = fp_dispatch_on_stack_uc(nr,
+                                        (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
+                                        (long)uc->regs[3], (long)uc->regs[4], (long)uc->regs[5],
+                                        gsp, uc);
+        }
     } else {
         r = dispatch_syscall(nr,
                              (long)uc->regs[0], (long)uc->regs[1], (long)uc->regs[2],
