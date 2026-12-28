@@ -2554,15 +2554,22 @@ if [ -d "$RBASE/.fp-rt-deadx" ]; then
 fi
 ok "runtime-dir prune streams long environ"
 
-mkdir -p "$TD/lonely"
-cp "$FP" "$TD/lonely/fastproot"
-set +e
-"$TD/lonely/fastproot" -r "$ROOT" /bin/true >"$TD/out.txt" 2>"$TD/err.txt"
-rc=$?
-set +e
-[ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "missing loader: rc=$rc want clean nonzero <128"
-grep -q "fastproot-loader" "$TD/err.txt" || fail "missing loader: stderr lacks fastproot-loader"
-ok "missing loader fails cleanly"
+# When FP is a wrapper script (tests/ci_android_44.sh emu profiles) the
+# copy still execs the real binary with its sibling loader: the
+# lonely-binary premise cannot hold, skip cleanly.
+if [ "$(head -c 2 "$FP" 2>/dev/null)" = "#!" ]; then
+    ok "missing loader fails cleanly (skipped: FP is a wrapper script)"
+else
+    mkdir -p "$TD/lonely"
+    cp "$FP" "$TD/lonely/fastproot"
+    set +e
+    "$TD/lonely/fastproot" -r "$ROOT" /bin/true >"$TD/out.txt" 2>"$TD/err.txt"
+    rc=$?
+    set +e
+    [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "missing loader: rc=$rc want clean nonzero <128"
+    grep -q "fastproot-loader" "$TD/err.txt" || fail "missing loader: stderr lacks fastproot-loader"
+    ok "missing loader fails cleanly"
+fi
 
 weird=$TD/$(printf 'we"ird\\escape\nname')
 mkdir -p "$weird/root"
@@ -3993,15 +4000,19 @@ echo "neg: ok wave1.1 big env exec (240KiB env, ulimit -s 8192)"
 # while the native call under fastproot's own filter would return 2.
 cat > "$TD/neg_wf_prctl_bpf.c" <<EOF
 $PRELUDE
-static const unsigned int stubw[5] = {
-    0xD503245FU, /* bti c: indirect-branch landing pad (SIGILL without
-                    it on BTI-enforcing kernels, e.g. Ubuntu arm64 CI
-                    where the launcher binary enables BTI and the
-                    in-process guest load never execve-clears it) */
+static const unsigned int stubw[11] = {
+    0xD503245FU, /* bti c: indirect-branch landing pad */
+    0xD2800808U, /* movz x8, #64 (write) */
+    0xD2800040U, /* movz x0, #2 (stderr) */
+    0x100000E1U, /* adr x1, +28 (byte at stubw[10]) */
+    0xD2800022U, /* movz x2, #1 */
+    0xD4000001U, /* svc #0: if this 'S' is missing on CI, death is at
+                    the indirect call entry, not in prctl handling */
     0xD28014E8U, /* movz x8, #167 (prctl) */
     0xD28002A0U, /* movz x0, #21 (PR_GET_SECCOMP) */
     0xD4000001U, /* svc #0 */
     0xD65F03C0U, /* ret */
+    0x00000053U, /* 'S' */
 };
 static void cache_flush(char *p){
     __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
@@ -4020,7 +4031,7 @@ void _start(void){
  long p = sc6(222,0,4096,0x17,0x22,-1,0); /* mmap PROT_READ|WRITE|EXEC|BTI, PRIVATE|ANON */
  if (p <= 0) { mark("wf mmap failed\n"); ex(3); }
  unsigned int *w = (unsigned int *)p;
- for (int i = 0; i < 5; i++) w[i] = stubw[i];
+ for (int i = 0; i < 11; i++) w[i] = stubw[i];
  cache_flush((char *)p);
  mark("wf stub ready\n");
  long (*fn)(void) = (long (*)(void))p;
