@@ -5125,17 +5125,17 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
      * a raw prctl trap. H0=handler entered, V=si_code replay path,
      * H=si_code ok, G=tag matched, D=dispatch next, R=dispatch returned,
      * P=prctl dispatch case entered. */
-    if (nr0 == FP_NR_prctl) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
+    if (nr0 == FP_NR_prctl || nr0 == FP_NR_openat2) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
 
     if (!info || info->si_code != FP_SYS_SECCOMP) {
-        if (nr0 == FP_NR_prctl) (void)fp_sc3(FP_NR_write, 2, (long)"V", 1);
+        if (nr0 == FP_NR_prctl || nr0 == FP_NR_openat2) (void)fp_sc3(FP_NR_write, 2, (long)"V", 1);
         replay_guest_sigsys(info, uctx);
         return;
     }
     uint16_t tag = (uint16_t)(info->si_errno & 0xffff);
     long nr = (long)uc->regs[8];
     uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;
-    int wfdbg = (nr == FP_NR_prctl &&
+    int wfdbg = ((nr == FP_NR_prctl || nr == FP_NR_openat2) &&
                  (call_ip < g_gate_addr || call_ip >= g_gate_addr + g_page_size));
     if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
 
