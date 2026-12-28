@@ -54,6 +54,10 @@ long ro_deny_open(const char *guest, int flags);
 int ro_ino_has(long fd);
 void ro_ino_add(long fd);
 int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path);
+/* Detached mode-12 temp fd from the latest fd_overlay_upper_path()==1 on
+ * this thread, or -1 for a normal upper-path mapping.  When >= 0 the
+ * mapping's host path is empty: operate on this fd directly. */
+int fp_overlay_tmp_fd(void);
 int fd_guest_ro(long fd, FpScratch *s);
 
 /* cred.c */

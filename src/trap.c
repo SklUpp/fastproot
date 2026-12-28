@@ -2806,10 +2806,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
         if (ov >= 1) {
             long r;
+            int tfd = fp_overlay_tmp_fd();
             if (nr == FP_NR_fchmod)
-                r = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
+                r = tfd >= 0 ? fp_sc3(FP_NR_fchmod, tfd, a1, 0)
+                             : fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
             else if (g_cfg->fake_id0)
                 r = fake_fchown(a0);
+            else if (tfd >= 0)
+                r = fp_sc3(FP_NR_fchown, tfd, a1, a2);
             else
                 r = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)fs->host1, a1, a2,
                            ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0);
@@ -4383,6 +4387,24 @@ clone_dispatch:;
             {
                 int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
+                if (ov >= 1 && fp_overlay_tmp_fd() >= 0) {
+                    /* Detached temp: no host path exists.  Link it by fd
+                     * with AT_EMPTY_PATH semantics directly. */
+                    {
+                        int tfd = fp_overlay_tmp_fd();
+                        int ov_saved_e2 = fp_overlay_mode();
+                        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+                        int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+                        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
+                        if (rc2 < 0) { res = rc2; break; }
+                        long ro2 = ro_deny(s->guest2);
+                        if (ro2) { res = ro2; break; }
+                        res = fp_sc5(FP_NR_linkat, tfd, (long)"",
+                                     FP_AT_FDCWD, (long)s->host2,
+                                     FP_AT_EMPTY_PATH | (a4 & FP_AT_SYMLINK_FOLLOW));
+                        break;
+                    }
+                }
                 if (ov >= 1) {
                     /* Link the upper copy, never the lower inode.  The
                      * destination translate clobbers host1, so park the
@@ -4600,6 +4622,11 @@ clone_dispatch:;
                 if (ov < 0) { res = ov; break; }
                 if (ov == 2) { res = -FP_EOPNOTSUPP; break; }
                 if (ov == 1) {
+                    int tfd = fp_overlay_tmp_fd();
+                    if (tfd >= 0) {
+                        res = fp_sc3(FP_NR_fchmod, tfd, a2, 0);
+                        break;
+                    }
                     if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
                         res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1,
                                      a2, flags & FP_AT_SYMLINK_NOFOLLOW);
@@ -4654,11 +4681,15 @@ clone_dispatch:;
                 int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1) {
-                    res = g_cfg->fake_id0
-                              ? fake_fchown(a0)
-                              : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
-                                       a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
-                                               (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
+                    int tfd = fp_overlay_tmp_fd();
+                    if (tfd >= 0 && !g_cfg->fake_id0)
+                        res = fp_sc3(FP_NR_fchown, tfd, a2, a3);
+                    else
+                        res = g_cfg->fake_id0
+                                  ? fake_fchown(a0)
+                                  : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
+                                           a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
+                                                   (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
                     break;
                 }
             }
@@ -4698,9 +4729,13 @@ clone_dispatch:;
                 int ov = fd_overlay_upper_path(a0, s, upath != NULL);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1) {
-                    res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
-                                 (a3 & ~FP_AT_EMPTY_PATH) |
-                                 (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
+                    int tfd = fp_overlay_tmp_fd();
+                    if (tfd >= 0)
+                        res = fp_sc4(FP_NR_utimensat, tfd, 0, a2, 0);
+                    else
+                        res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
+                                     (a3 & ~FP_AT_EMPTY_PATH) |
+                                     (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
                     break;
                 }
             }
@@ -4736,6 +4771,11 @@ clone_dispatch:;
         int ov = fd_overlay_upper_path(a0, s, 0);
         if (ov < 0) { res = ov; break; }
         if (ov >= 1) {
+            int tfd = fp_overlay_tmp_fd();
+            if (tfd >= 0) {
+                res = fp_sc2(FP_NR_ftruncate, tfd, a1);
+                break;
+            }
             int acc = fl < 0 ? FP_O_RDWR : (int)(fl & FP_O_ACCMODE);
             long nfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
                               acc | FP_O_CLOEXEC, 0);
@@ -4829,7 +4869,10 @@ clone_dispatch:;
             int ov = fd_overlay_upper_path(a0, s, 0);
             if (ov < 0) { res = ov; break; }
             if (ov == 1) {
-                res = fp_sc5(FP_NR_setxattr, (long)s->host1, a1, a2, a3, a4);
+                int tfd = fp_overlay_tmp_fd();
+                res = tfd >= 0
+                          ? fp_sc5(FP_NR_fsetxattr, tfd, a1, a2, a3, a4)
+                          : fp_sc5(FP_NR_setxattr, (long)s->host1, a1, a2, a3, a4);
                 break;
             }
         }
@@ -4842,7 +4885,10 @@ clone_dispatch:;
             int ov = fd_overlay_upper_path(a0, s, 0);
             if (ov < 0) { res = ov; break; }
             if (ov == 1) {
-                res = fp_sc2(FP_NR_removexattr, (long)s->host1, a1);
+                int tfd = fp_overlay_tmp_fd();
+                res = tfd >= 0
+                          ? fp_sc2(FP_NR_fremovexattr, tfd, a1)
+                          : fp_sc2(FP_NR_removexattr, (long)s->host1, a1);
                 break;
             }
         }

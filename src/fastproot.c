@@ -1861,7 +1861,8 @@ static void ov_diff_children(const char *root, const char *rel, const char *lowe
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (!rel[0] && upper_side && strcmp(de->d_name, ".fp-wh") == 0) continue;
+        if (!rel[0] && upper_side && (strcmp(de->d_name, ".fp-wh") == 0 ||
+                                     strcmp(de->d_name, ".fp-cu") == 0)) continue;
         if (rel[0]) {
             if (snprintf(nr, PATH_MAX, "%s/%s", rel, de->d_name) >= PATH_MAX)
                 continue;
