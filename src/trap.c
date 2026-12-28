@@ -1768,20 +1768,22 @@ long copy_from_guest(void *dst, const void *src, size_t len) {
     return fp_copy_guest_safe(dst, src, len, 0);
 }
 
-/* Stage a guest pathname into s->scratch without dereferencing the guest
+/* Stage a guest pathname into s->upath without dereferencing the guest
  * pointer in-process: every predicate below (fake-proc leaves, clean
  * fast paths, magic-link/empty checks, preload spelling) runs on this
  * copy, so a bad pointer answers -EFAULT (or -ENAMETOOLONG past
- * FP_PATH_MAX) instead of faulting the loader.  The staged copy is
- * predicate-only: callers keep the original guest pointer for
- * translate/native calls, because helpers on those paths (the
- * clean-fd attempt, the walker) borrow s->scratch as a work buffer
- * and would clobber a staged copy handed to them as the path. */
+ * FP_PATH_MAX) instead of faulting the loader.  Callers keep the
+ * original guest pointer for translate/native calls; s->scratch stays
+ * free as the walker work buffer. */
 static long stage_guest_path(const char *upath, FpScratch *s, const char **out) {
-    long n = fp_copy_guest_path(upath, s->scratch, FP_PATH_MAX);
+    /* Stage into s->upath (translate's own field): predicates read it
+     * immediately, and a later translate of the staged pointer hits
+     * path_copy_user's self-copy fast path instead of re-copying.
+     * s->scratch stays free for walker temporaries. */
+    long n = fp_copy_guest_path(upath, s->upath, FP_PATH_MAX);
     if (n == -2) return -FP_ENAMETOOLONG;
     if (n < 0) return -FP_EFAULT;
-    *out = s->scratch;
+    *out = s->upath;
     return 0;
 }
 

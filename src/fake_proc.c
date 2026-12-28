@@ -71,27 +71,12 @@ static long write_full(long fd, const void *buf, size_t n) {
     return 0;
 }
 
+/* Unified fallback (process_vm_* latch -> maps-validated copy -> memfd):
+ * callers here expect exactly len bytes on success, negative errno on
+ * failure, which is fp_copy_guest_safe's 0/-errno contract mapped back. */
 static long copy_in(void *dst, const void *src, size_t len) {
-    if (fp_guest_seccomp_active()) {
-        /* Same order as copy_from_guest: maps validation + direct copy
-         * first (survives kill-on-deny filters), memfd kernel-copy only
-         * when maps is unavailable. */
-        int ok = fp_guest_range_ok(src, len, 0);
-        if (ok == 0) return -FP_EFAULT;
-        if (ok > 0) { fp_memcpy(dst, src, len); return (long)len; }
-        long r = fp_safe_copy_from_guest(dst, src, len);
-        if (r == 0) return (long)len;
-        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
-            return r;
-        fp_memcpy(dst, src, len);
-        return (long)len;
-    }
-    struct { void *base; size_t len; } local = { dst, len };
-    struct { void *base; size_t len; } remote = { (void *)src, len };
-    long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
-    if (pid == 0) pid = fp_sc0(FP_NR_getpid);
-    return fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
-                  (long)&remote, 1, 0);
+    long r = fp_copy_guest_safe(dst, src, len, 0);
+    return r == 0 ? (long)len : r;
 }
 
 static long write_lit(long fd, const char *s) {
