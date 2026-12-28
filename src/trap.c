@@ -2396,6 +2396,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return emulate_brk((uintptr_t)a0);
 
     case FP_NR_prctl:
+        /* TEMP-CI-DEBUG: remove with handler stage letters. */
+        if (a0 == FP_PR_GET_SECCOMP) (void)fp_sc3(FP_NR_write, 2, (long)"P", 1);
         if (a0 == FP_PR_SET_DUMPABLE) {
             g_state.dumpable = (uint8_t)(a1 != 0);
             return 0;
@@ -5118,17 +5120,21 @@ static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmas
 void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     (void)sig;
     struct fp_ucontext *uc = (struct fp_ucontext *)uctx;
+    long nr0 = (long)uc->regs[8];
+    /* TEMP-CI-DEBUG (remove after waveF localization): stage letters for
+     * a raw prctl trap. H0=handler entered, V=si_code replay path,
+     * H=si_code ok, G=tag matched, D=dispatch next, R=dispatch returned,
+     * P=prctl dispatch case entered. */
+    if (nr0 == FP_NR_prctl) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
 
     if (!info || info->si_code != FP_SYS_SECCOMP) {
+        if (nr0 == FP_NR_prctl) (void)fp_sc3(FP_NR_write, 2, (long)"V", 1);
         replay_guest_sigsys(info, uctx);
         return;
     }
     uint16_t tag = (uint16_t)(info->si_errno & 0xffff);
     long nr = (long)uc->regs[8];
     uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;
-    /* TEMP-CI-DEBUG (remove after waveF localization): stage letters for
-     * a raw prctl trap from non-gate code. H=handler entered (si_code ok),
-     * G=tag matched, D=dispatch next, R=dispatch returned. */
     int wfdbg = (nr == FP_NR_prctl &&
                  (call_ip < g_gate_addr || call_ip >= g_gate_addr + g_page_size));
     if (wfdbg) (void)fp_sc3(FP_NR_write, 2, (long)"H", 1);
