@@ -33,12 +33,25 @@ typedef struct {
  * mtime so the cache cannot grow without bound across unrelated binaries. */
 static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 
+static int svc_path_within(const char *child, const char *parent) {
+    if (!child || !parent || !child[0] || !parent[0]) return 0;
+    size_t plen = fp_strlen(parent);
+    if (plen == 1 && parent[0] == '/') return 1;
+    if (fp_strncmp(child, parent, plen) != 0) return 0;
+    return child[plen] == '/' || child[plen] == '\0';
+}
+
 /* Shared base for all svc-cache artifacts (stats + patch cache).  The
- * private runtime dir is preferred: tmp_dir may point inside the guest
- * rootfs/upper tree (explicit FP_TMP_DIR), which would leak .fp-svc-*
- * into the guest.  Must stay consistent across write/evict/read paths. */
+ * shared tmp_dir is the cross-launch cache home, but it may point inside
+ * the guest rootfs/upper tree (explicit FP_TMP_DIR), which would leak
+ * .fp-svc-* into the guest; only then fall back to the private runtime
+ * dir (already guaranteed guest-invisible).  Must stay consistent across
+ * write/evict/read paths. */
 static const char *svc_base_dir(void) {
-    return g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
+    if (g_cfg->rootfs[0] && svc_path_within(g_cfg->tmp_dir, g_cfg->rootfs) &&
+        g_cfg->rt_dir[0])
+        return g_cfg->rt_dir;
+    return g_cfg->tmp_dir;
 }
 
 /* Bound-or-acquire scratch for path buffers (loader frame limit). */
