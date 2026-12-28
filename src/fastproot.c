@@ -1382,6 +1382,12 @@ static int path_within(const char *child, const char *parent) {
            (child[plen] == '/' || child[plen] == '\0');
 }
 
+static int path_in_excluded(const char *dir, const char *const *excl, int n) {
+    for (int i = 0; i < n; i++)
+        if (excl[i] && excl[i][0] && path_within(dir, excl[i])) return 1;
+    return 0;
+}
+
 /* The long AF_UNIX alias directory must not be reachable by guest path
  * translation: guest processes share our uid and could otherwise replace an
  * alias symlink between validation and bind/connect.  A rootfs of "/" has no
@@ -1547,9 +1553,23 @@ static void prune_stale_runtime_dirs(const char *base) {
     closedir(d);
 }
 
-static int __attribute__((noinline)) setup_private_runtime_dir(FpConfig *cfg) {
+static int __attribute__((noinline))
+setup_private_runtime_dir(FpConfig *cfg, const char *upper_dir,
+                          const char *overlay_dir) {
     if (cfg->rt_dir[0]) return 0;
     if (!cfg->tmp_dir[0]) return -1;
+    /* --upper/--overlay replace cfg.rootfs later in main; keep the private
+     * runtime directory out of those trees from the start so it neither
+     * pollutes a snapshot nor becomes guest-visible in the new rootfs. */
+    static char excl_buf[2][PATH_MAX];
+    const char *excl[2] = { NULL, NULL };
+    int nexcl = 0;
+    if (upper_dir && upper_dir[0] &&
+        canonicalize_new_path(upper_dir, excl_buf[0], sizeof(excl_buf[0])) == 0)
+        excl[nexcl++] = excl_buf[0];
+    if (overlay_dir && overlay_dir[0] &&
+        canonicalize_new_path(overlay_dir, excl_buf[1], sizeof(excl_buf[1])) == 0)
+        excl[nexcl++] = excl_buf[1];
     char base[PATH_MAX];
     if (snprintf(base, sizeof(base), "%s", cfg->tmp_dir) >= (int)sizeof(base)) return -1;
     int tried_tmp_fallback = 0;
@@ -1557,7 +1577,8 @@ static int __attribute__((noinline)) setup_private_runtime_dir(FpConfig *cfg) {
         char resolved[PATH_MAX];
         if (!realpath(base, resolved))
             snprintf(resolved, sizeof(resolved), "%s", base);
-        if (!path_guest_exposed(resolved, cfg, NULL)) {
+        if (!path_guest_exposed(resolved, cfg, NULL) &&
+            !path_in_excluded(resolved, excl, nexcl)) {
             prune_stale_runtime_dirs(resolved);
             char tmpl[PATH_MAX];
             int n = snprintf(tmpl, sizeof(tmpl), "%s/.fp-rt-XXXXXX", resolved);
@@ -2724,7 +2745,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fastproot: --diff requires --ephemeral, --upper=DIR, or --overlay\n");
         return 2;
     }
-    if (setup_private_runtime_dir(&cfg) != 0) {
+    if (setup_private_runtime_dir(&cfg, upper_dir, overlay_dir) != 0) {
         fprintf(stderr, "fastproot: cannot create private runtime directory under %s: %s\n",
                 cfg.tmp_dir, strerror(errno));
         return 2;

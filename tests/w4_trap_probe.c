@@ -17,6 +17,8 @@
  *               copy loop must stay bounded by the counted envc_orig, so
  *               every attempt succeeds instead of returning -E2BIG.
  *   env-ok      exit target used by envp-bound.
+ *   root-clean  guest / must not expose any loader .fp-* runtime files
+ *               (verifies --upper/--overlay runtime-dir placement).
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -72,6 +74,9 @@ static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
 #define SYS_mmap 222
 #define SYS_wait4 260
 #define SYS_exit 94
+#define SYS_getdents64 61
+#define O_DIRECTORY 040000
+#define S_IFDIR 0040000
 #define SYS_prctl 167
 #define SYS_seccomp 277
 #define PR_SET_NO_NEW_PRIVS 38
@@ -208,6 +213,30 @@ static void run_l2s_empty(void) {
         (u16at(g_stx, 28) & 0777U) != 0640U) ex(32);
     sc6(SYS_close, fd, 0, 0, 0, 0, 0);
     if (!read_eq("/work/w4e/a", "EMPTY\n", 6)) ex(33);
+    ex(0);
+}
+
+/* ------------------------------------------------------------------ W4.5 */
+static void run_root_clean(void) {
+    long fd = sc6(SYS_openat, AT_FDCWD, (long)"/",
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) ex(81);
+    for (;;) {
+        long n = sc6(SYS_getdents64, fd, (long)g_io, sizeof(g_io), 0, 0, 0);
+        if (n < 0) ex(82);
+        if (n == 0) break;
+        long off = 0;
+        while (off + 19 <= n) {
+            u16 reclen = u16at(g_io, off + 16);
+            if (reclen < 19 || off + reclen > n) ex(83);
+            const char *name = (const char *)(g_io + off + 19);
+            if (name[0] == '.' && name[1] == 'f' && name[2] == 'p' &&
+                name[3] == '-')
+                ex(84);
+            off += reclen;
+        }
+    }
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
     ex(0);
 }
 
@@ -379,6 +408,7 @@ void probe_main(long *sp) {
     else if (eqs(mode, "dac-create")) run_dac_create();
     else if (eqs(mode, "envp-bound")) run_envp_bound();
     else if (eqs(mode, "env-ok")) ex(0);
+    else if (eqs(mode, "root-clean")) run_root_clean();
     else ex(2);
     ex(0);
 }
