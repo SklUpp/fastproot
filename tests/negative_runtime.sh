@@ -4216,7 +4216,11 @@ mkdir -p "$TD/w18tmp"
 FP_TMP_DIR=$TD/w18tmp timeout 15 "$FP" --clean-env -0 -k 6.6.0-fastproot \
     --ephemeral -r "$ROOT" /neg_w18_zombie || { echo "neg: wave1.8 zombie guest failed" >&2; exit 1; }
 left=$(find "$TD/w18tmp" -mindepth 1 | wc -l)
-[ "$left" -eq 0 ] || { echo "neg: wave1.8 zombie blocked cleanup, leftovers=$left" >&2; exit 1; }
+if [ "$left" -ne 0 ]; then
+    echo "neg: wave1.8 zombie blocked cleanup, leftovers=$left" >&2
+    find "$TD/w18tmp" -mindepth 1 -exec ls -ld {} + >&2 2>/dev/null | head -12
+    exit 1
+fi
 echo "neg: ok wave1.8 zombie grandchild reaped (ephemeral cleanup ran)"
 
 # W1.6 overlay probe (agent): mode-12 identity/GC, .fp-cu temp names,
