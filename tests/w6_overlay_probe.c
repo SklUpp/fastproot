@@ -118,8 +118,7 @@ static struct OpenFd *ofd_find(int fd)
         if (ofds[i].used && ofds[i].fd == fd) return &ofds[i];
     return NULL;
 }
-static int ofd_alloc(int node, const char *link)
-{
+static int ofd_alloc(int node, const char *link) {
     for (int i = 0; i < FDS_MAX; i++) {
         if (ofds[i].used) continue;
         memset(&ofds[i], 0, sizeof(ofds[i]));
@@ -319,8 +318,10 @@ static long probe_gate(long a0, long a1, long a2, long a3, long a4,
         if (!f) return -FP_EBADF;
         long off = (long)a1;
         if (a2 == 1) off += (long)f->off;
-        else if (a2 == 2) off += (long)nodes[f->node].len;
-        else if (a2 != 0) return -FP_EINVAL;
+        else if (a2 == 2)
+            off += (long)nodes[f->node].len;
+        else if (a2 != 0)
+            return -FP_EINVAL;
         if (off < 0) return -FP_EINVAL;
         f->off = (size_t)off;
         return off;
@@ -409,8 +410,7 @@ static int node_read(const char *path, void *out, size_t cap)
     memcpy(out, nodes[i].data, n);
     return (int)n;
 }
-static long fd_read_from_zero(int fd, void *buf, size_t cap)
-{
+static long fd_read_from_zero(int fd, void *buf, size_t cap) {
     long off = fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_SET);
     if (off < 0) return off;
     return fp_sc3(FP_NR_read, fd, (long)buf, (long)cap);
@@ -556,8 +556,7 @@ int main(void)
     fp_overlay_after_fork();
     test_cfg.rlim_nofile = 1024;
     int lowfd = ov_tmp_fd_get(&scratch_store);
-    chk(lowfd >= 0 && lowfd < 1024,
-        "ov_tmp_fd_get falls back below RLIMIT_NOFILE=1024");
+    chk(lowfd >= 0 && lowfd < 1024, "ov_tmp_fd_get falls back below RLIMIT_NOFILE=1024");
     chk(lowfd > 2 && ov_tmp_fd_get(&scratch_store) == lowfd,
         "low tmp fd (< FP_FD_CACHE_MIN) still reused");
     int lowl = fs_add("/l/lowrlim", FP_S_IFREG | 0644);
@@ -615,20 +614,18 @@ int main(void)
         char lkbuf[32];
         int lkn = node_read("/u/linked_out", lkbuf, sizeof(lkbuf));
         struct fp_stat ost;
-        int ostok = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                           (long)"/u/linked_out", (long)&ost,
-                           FP_AT_SYMLINK_NOFOLLOW) == 0;
+        int ostok = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)"/u/linked_out",
+                           (long)&ost, FP_AT_SYMLINK_NOFOLLOW) == 0;
         chk(lkm == 1 && lr1 == 0 && lkn == 14 &&
-            memcmp(lkbuf, "LINKED-CONTENT", 14) == 0 &&
-            ostok && (ost.st_mode & 07777) == 0640,
+                memcmp(lkbuf, "LINKED-CONTENT", 14) == 0 && ostok &&
+                (ost.st_mode & 07777) == 0640,
             "linkat AT_EMPTY_PATH materializes detached content+mode");
         chk(strcmp(scratch_store.host2, "/u/keep-host2") == 0 &&
-            strcmp(scratch_store.guest2, "/keep-guest2") == 0,
+                strcmp(scratch_store.guest2, "/keep-guest2") == 0,
             "materialize preserves host2/guest2 scratch fields");
         int lr2 = fp_overlay_link_fd(lktfd, "/u/linked_out", &scratch_store);
-        chk(lr2 == -FP_EEXIST &&
-            node_read("/u/linked_out", lkbuf, sizeof(lkbuf)) == 14 &&
-            memcmp(lkbuf, "LINKED-CONTENT", 14) == 0,
+        chk(lr2 == -FP_EEXIST && node_read("/u/linked_out", lkbuf, sizeof(lkbuf)) == 14 &&
+                memcmp(lkbuf, "LINKED-CONTENT", 14) == 0,
             "materialize refuses to replace an existing destination");
     } else {
         chk(0, "fp_overlay_link_fd materializes detached link");

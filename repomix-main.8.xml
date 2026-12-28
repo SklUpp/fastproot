@@ -1,0 +1,2880 @@
+This file is a merged representation of a subset of the codebase, containing files not matching ignore patterns, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of a subset of the repository's contents that is considered the most important context.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching these patterns are excluded: repomix*.xml, bin/**, tests/envs/**, tests/envs, **/*.plist, **/*.gcov, **/*.gcda, **/*.gcno
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+tests/
+  w2_trap_probe.c
+  w3_loader_probe.c
+  w3_overlay_probe.c
+  w3_svc_probe.c
+  w6_overlay_probe.c
+  w6_recheck_probe.c
+  w6_shm_probe.c
+  w6_trap_probe.c
+  workloads_matrix.sh
+THIRD_PARTY_NOTICES.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="THIRD_PARTY_NOTICES.md">
+# Сторонние лицензии и заимствование кода
+
+Дата сверки: 2026-12-20. Этот файл фиксирует только сторонние лицензии и
+происхождение идей/интерфейсов; он **не является лицензией самого fastproot**.
+В репозитории нет файла лицензии для собственного кода fastproot, поэтому
+условия его переиспользования пока не объявлены.
+
+## Что находится в репозитории
+
+- Внешний код, заголовки, библиотеки, патчи, бинарники, `COPYING`, `LICENSE` и
+  `NOTICE` сторонних проектов в репозиторий не добавлены.
+- Все файлы `src/`, `include/`, `contrib/` и `scripts/` — локальная реализация
+  fastproot. Внешние проекты используются как источники идей, CLI-соглашений и
+  эталонов сравнения, а не как вендоренный код.
+- Rootfs-образы и пакеты для тестовых матриц загружаются во время проверки и в
+  репозитории не поставляются; к ним применяются лицензии соответствующих
+  дистрибутивов и пакетов.
+
+## Сторонние проекты
+
+| Проект и ссылка | Авторы/правообладатели | SPDX | Текст лицензии upstream | Что учитывается в fastproot | Код/бинарники в репо |
+|---|---|---|---|---|---|
+| [proot-me/PRoot](https://github.com/proot-me/PRoot), [termux/proot](https://github.com/termux/proot) | PRoot: Cédric Vincent, STMicroelectronics и участники; Termux-форк: Termux contributors | `GPL-2.0-or-later` | [PRoot COPYING](https://github.com/proot-me/PRoot/blob/master/COPYING), [termux/proot COPYING](https://github.com/termux/proot/blob/master/COPYING) | модель трансляции путей и bind'ов, эталон `ptrace`, CLI (`-r`, `-b`, `-w`, `-0`, `-i`, `-k`, `-L`, `--kill-on-exit`), идеи `fake_id0`, `link2symlink`/`hidden_files`, `mountinfo`; без SysV IPC | нет |
+| [termux/proot-distro](https://github.com/termux/proot-distro) | Sylirre, Termux contributors | `GPL-3.0-or-later` | [LICENSE](https://github.com/termux/proot-distro/blob/master/LICENSE) | раскладка `$PREFIX/var/lib/proot-distro/installed-rootfs`, имена команд, флаги `--distro`, `--clean-env`, `--shared-tmp`, `--termux-home`, идеи профилей и lifecycle | нет; `scripts/fp-rootfs` — независимая реализация |
+| [sylirre/fake-chroot-ng](https://github.com/sylirre/fake-chroot-ng) | Sylirre и авторы chroot-ng | `Apache-2.0` | [LICENSE](https://github.com/sylirre/fake-chroot-ng/blob/main/LICENSE) | seccomp `RET_TRAP` → `SIGSYS`, freestanding loader, `svc`-патчинг, `/dev` whitelist с синтетическим `getdents64`, идеи `/proc` и abstract `AF_UNIX`, `termios2`/`TIOCGSID`, `NETLINK_AUDIT` | нет; `NOTICE` upstream не включён |
+| [wahyuzero/uproot](https://github.com/wahyuzero/uproot) | wahyuzero и участники | `MPL-2.0` | [LICENSE](https://github.com/wahyuzero/uproot/blob/main/LICENSE) | userspace layers (`--ephemeral`, `--upper`, `--diff`, overlay) и идея одного freestanding-бинарника | нет |
+| [termux/termux-exec-package](https://github.com/termux/termux-exec-package) | Termux contributors | `Apache-2.0` (код), `MIT` (документация/сайт) | [LICENSE](https://github.com/termux/termux-exec-package/blob/master/LICENSE) | идея `LD_PRELOAD` для shebang/loader; Tier A/B/C в fastproot собственные | нет |
+| [Droid-Deck/DroidDeck](https://github.com/Droid-Deck/DroidDeck) | DroidDeck contributors | `GPL-3.0` | [LICENSE](https://github.com/Droid-Deck/DroidDeck/blob/main/LICENSE) | независимый ориентир: `ProotFastPath`, `NativeGuest`/`libddexec.so`, `ElfSeccompPatch`, in-process `svc`-подход | нет; код и патчи не включались |
+| [coderredlab/proroot](https://github.com/coderredlab/proroot) | coderredlab | проприетарная (анализ через DroidDeck) | нет разрешительной лицензии на перераспространение | только идеи из вторичного анализа DroidDeck; бинарники не включались и не использовались | нет |
+| [containers/bubblewrap](https://github.com/containers/bubblewrap) | containers/bubblewrap contributors | `LGPL-2.1-or-later` | [COPYING](https://github.com/containers/bubblewrap/blob/main/COPYING) | только сравнение модели mount namespaces; код не заимствуется | нет |
+
+Полные тексты лицензий upstream доступны по ссылкам. Поскольку upstream-код не
+распространяется в этом репозитории, его тексты здесь не продублированы. При
+добавлении стороннего кода потребуется включить полный текст его лицензии,
+уведомления об авторских правах и соблюсти copyleft-требования (особенно для
+`GPL-*`, `MPL-2.0`, `LGPL-*`).
+
+## Заимствование механизмов по файлам fastproot
+
+| Файл/область | Происхождение идей | Реализация |
+|---|---|---|
+| `src/fastproot.c` | CLI и совместимость с PRoot/proot-distro; `--sysvipc`, `--ashmem-memfd`, `--shared-tmp`, `-p` приняты как no-op; `--kill-on-exit` реализует управление adopted-потомками | собственный лаунчер и seccomp BPF |
+| `src/path.c` | модель трансляции путей PRoot, `BENEATH`/`IN_ROOT`/`NO_XDEV`/magic links | собственная реализация |
+| `src/trap.c`, `src/cred.c`, `src/fake_proc.c` | идеи `fake_id0`, `link2symlink`/скрытых backing-файлов, `termios2`, `TIOCGSID`, `NETLINK_AUDIT`, синтеза `/proc`/`/dev` из fake-chroot-ng/PRoot/proot-distro | собственная реализация; код не копировался |
+| `src/preload.c` | идея `LD_PRELOAD` из termux-exec и как независимый ориентир DroidDeck | собственный freestanding preload |
+| `src/svc_patch.c` | идея предстартового `svc #0`-relay (fake-chroot-ng, DroidDeck/`proroot`-анализ) | собственный патчер с Build-ID-кэшем |
+| `src/overlay.c` | идеи userspace snapshot/overlay из uProot (`--ephemeral`, `--upper`, `--diff`) | собственная реализация с `.fp-wh`-маркерами |
+| `scripts/fp-rootfs` | имена/раскладка/профили proot-distro, идеи слоёв uProot; в строке 3 зафиксировано `Ideas only ... no code copied` | независимая реализация lifecycle |
+| `contrib/android/Fastproot.kt`, `contrib/fastproot.1` | Android-упаковка и CLI-интерфейс; ссылки на `nativeLibraryDir`/`targetSdk = 28` проверены в этом репозитории | собственная обвязка и man-страница |
+| `docs/explanation/ecosystem.md` | сводное сравнение upstream-идей, лицензий и границ заимствования | описание, не код |
+| `tests/` | собственные тесты fastproot; rootfs-фикстуры загружаются из внешних источников во время запуска | код тестов локальный |
+
+DroidDeck и производный от него разбор `proroot` упомянуты как справочные
+материалы и независимая проверка архитектуры; исходники, патчи, бинарники и
+`NOTICE` DroidDeck/proroot в fastproot отсутствуют. `bubblewrap` упомянут только
+для объяснения недоступной на Android модели mount namespaces.
+</file>
+
+<file path="tests/w2_trap_probe.c">
+/* Wave-2 trap regression probe (freestanding, raw svc like the other probes).
+ * Build with:
+ *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+ *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+ *      -mno-outline-atomics -Wl,-e,_start tests/w2_trap_probe.c -o probe
+ * Modes (argv[1]):
+ *   l2s-rename  -L + linkat EPERM: rename dir with hardlinked names; both
+ *               names must still read and stat as regular nlink>=2.
+ *   l2s-gc      -L + linkat EPERM: after unlink of both names the hidden
+ *               backing file must be gone.
+ *   l2s-cross   -L + linkat EPERM: cross-directory links survive rmdir of the
+ *               source directory (backing/marker not deleted).
+ *   l2s-fstat   -L fstat(fd) through a link2symlink name reports nlink==2.
+ *   dac         -0: EACCES on a rootfs file is bypassed by temporary owner
+ *               bits; mode restored; bind/proc exclusions stay EACCES.
+ *               Expects /work/w2d only; optional /mnt/locked and /ro/locked
+ *               fixtures (mode 0000) to check exclusions.
+ *   dac-neg     without -0: file mode 0000 stays EACCES and mode unchanged.
+ *   brk-degrade seccomp denies mmap >=256 MiB: brk reservation degrades from
+ *               2 GiB to 32 MiB; a 16 MiB growth works, 64 MiB clamps.
+ *   pvm         run under wrap-pvm: guest copies work with process_vm_* ->
+ *               ENOSYS and bad guest pointers still yield EFAULT.
+ *   wrap-pvm    host wrapper: deny process_vm_readv/writev with ENOSYS, then
+ *               execve argv[2..] (used to simulate a Linux 4.4 kernel).
+ */
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long u64;
+
+static long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long r8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ __volatile__("svc #0"
+                         : "+r"(x0)
+                         : "r"(r8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                         : "memory");
+    return x0;
+}
+static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
+
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0100
+#define O_TRUNC 01000
+#define O_CLOEXEC 02000000
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_read 63
+#define SYS_write 64
+#define SYS_fstat 80
+#define SYS_newfstatat 79
+#define SYS_mkdirat 34
+#define SYS_unlinkat 35
+#define SYS_linkat 37
+#define SYS_renameat 38
+#define SYS_fchmodat 53
+#define SYS_getpid 172
+#define SYS_getcwd 17
+#define SYS_brk 214
+#define SYS_mmap 222
+#define SYS_openat2 437
+#define SYS_prctl 167
+#define SYS_seccomp 277
+#define SYS_execve 221
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ERRNO 0x00050000U
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+
+struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; };
+struct sock_fprog { u16 len; struct sock_filter *filter; };
+struct open_how { u64 flags, mode, resolve; };
+
+static unsigned char g_st[256];
+static unsigned char g_io[256];
+static char g_p[256];
+
+static int eqs(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+static void scpy(char *d, const char *s) { while ((*d++ = *s++)) {} }
+static void sapp(char *d, const char *s) { while (*d) d++; while ((*d++ = *s++)) {} }
+static void scatnum(char *d, long v) {
+    char t[24]; int i = 0;
+    if (v < 0) { sapp(d, "-"); v = -v; }
+    do { t[i++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (i) sapp(d, (char[]){ t[--i], 0 });
+}
+static u32 u32at(long off) {
+    return (u32)g_st[off] | ((u32)g_st[off + 1] << 8) |
+           ((u32)g_st[off + 2] << 16) | ((u32)g_st[off + 3] << 24);
+}
+static long stat_at(const char *p, u32 *mode, u32 *nlink) {
+    long r = sc6(SYS_newfstatat, AT_FDCWD, (long)p, (long)g_st,
+                 AT_SYMLINK_NOFOLLOW, 0, 0);
+    if (r == 0) {
+        if (mode) *mode = u32at(16);
+        if (nlink) *nlink = u32at(20);
+    }
+    return r;
+}
+static long open_rd(const char *p) {
+    return sc6(SYS_openat, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+}
+static int read_eq(const char *p, const char *want, long wlen) {
+    long fd = open_rd(p);
+    if (fd < 0) return 0;
+    long n = sc6(SYS_read, fd, (long)g_io, sizeof(g_io), 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (n != wlen) return 0;
+    for (long i = 0; i < wlen; i++)
+        if (g_io[i] != (unsigned char)want[i]) return 0;
+    return 1;
+}
+static long make_file(const char *p, const char *data, long dlen) {
+    long fd = sc6(SYS_openat, AT_FDCWD, (long)p,
+                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0) return fd;
+    long w = sc6(SYS_write, fd, (long)data, dlen, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return w == dlen ? 0 : -1;
+}
+static void mkdir_ok(const char *p) {
+    long r = sc6(SYS_mkdirat, AT_FDCWD, (long)p, 0755, 0, 0, 0);
+    if (r < 0 && r != -17) ex(10);
+}
+static void install_linkat_eperm(void) {
+    static struct sock_filter f[] = {
+        { 0x20, 0, 0, 0 },                         /* ld nr */
+        { 0x15, 0, 1, SYS_linkat },                /* jeq linkat */
+        { 0x06, 0, 0, SECCOMP_RET_ERRNO | 1 },     /* EPERM */
+        { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+    };
+    static struct sock_fprog p = { 4, 0 };
+    p.filter = f;
+    if (sc6(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0) != 0) ex(11);
+    if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(12);
+}
+
+/* ------------------------------------------------------------------ W2.1 */
+static void run_l2s_rename(void) {
+    mkdir_ok("/work/w2r");
+    if (make_file("/work/w2r/a", "REN\n", 4) != 0) ex(11);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2r/a",
+            AT_FDCWD, (long)"/work/w2r/b", 0, 0) != 0) ex(12);
+    if (sc6(SYS_renameat, AT_FDCWD, (long)"/work/w2r",
+            AT_FDCWD, (long)"/work/w2r2", 0, 0) != 0) ex(13);
+    if (!read_eq("/work/w2r2/a", "REN\n", 4)) ex(14);
+    if (!read_eq("/work/w2r2/b", "REN\n", 4)) ex(15);
+    u32 mode = 0, nlink = 0;
+    if (stat_at("/work/w2r2/a", &mode, &nlink) != 0 ||
+        (mode & 0170000U) != 0100000U || nlink < 2) ex(16);
+    if (stat_at("/work/w2r2/b", &mode, &nlink) != 0 ||
+        (mode & 0170000U) != 0100000U || nlink < 2) ex(17);
+    long fd = open_rd("/work/w2r2/a");
+    if (fd < 0) ex(18);
+    long fr = sc6(SYS_fstat, fd, (long)g_st, 0, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (fr != 0 || (u32at(16) & 0170000U) != 0100000U || u32at(20) < 2) ex(19);
+    ex(0);
+}
+
+static void run_l2s_gc(void) {
+    mkdir_ok("/work/w2g");
+    if (make_file("/work/w2g/a", "GC\n", 3) != 0) ex(21);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2g/a",
+            AT_FDCWD, (long)"/work/w2g/b", 0, 0) != 0) ex(22);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2g/a", 0, 0, 0, 0) != 0) ex(23);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2g/b", 0, 0, 0, 0) != 0) ex(24);
+    if (stat_at("/work/w2g/a", 0, 0) != -2) ex(25);
+    if (stat_at("/work/w2g/b", 0, 0) != -2) ex(25);
+    long pid = sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    for (long seq = 0; seq <= 64; seq++) {
+        scpy(g_p, "/work/w2g/.fp.l2s.");
+        scatnum(g_p, pid);
+        sapp(g_p, ".");
+        scatnum(g_p, seq);
+        if (stat_at(g_p, 0, 0) == 0) ex(26);
+        scpy(g_p, "/work/w2g/.fp.l2s.x.");
+        scatnum(g_p, pid);
+        sapp(g_p, ".");
+        scatnum(g_p, seq);
+        if (stat_at(g_p, 0, 0) == 0) ex(27);
+    }
+    ex(0);
+}
+
+static void run_l2s_cross(void) {
+    mkdir_ok("/work/w2c1");
+    mkdir_ok("/work/w2c2");
+    if (make_file("/work/w2c1/a", "C1\n", 3) != 0) ex(31);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2c1/a",
+            AT_FDCWD, (long)"/work/w2c2/b", 0, 0) != 0) ex(32);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c1/a", 0, 0, 0, 0) != 0) ex(33);
+    long rm = sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c1", AT_REMOVEDIR, 0, 0, 0);
+    if (rm == 0) ex(34);
+    if (rm != -39) ex(35);
+    if (!read_eq("/work/w2c2/b", "C1\n", 3)) ex(36);
+
+    mkdir_ok("/work/w2c3");
+    mkdir_ok("/work/w2c4");
+    if (make_file("/work/w2c3/a", "C2\n", 3) != 0) ex(41);
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2c3/a",
+            AT_FDCWD, (long)"/work/w2c3/b", 0, 0) != 0) ex(42);
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2c3/b",
+            AT_FDCWD, (long)"/work/w2c4/c", 0, 0) != 0) ex(43);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c3/a", 0, 0, 0, 0) != 0) ex(44);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c3/b", 0, 0, 0, 0) != 0) ex(45);
+    if (!read_eq("/work/w2c4/c", "C2\n", 3)) ex(46);
+    rm = sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c3", AT_REMOVEDIR, 0, 0, 0);
+    if (rm == 0) ex(47);
+    if (rm != -39) ex(48);
+    if (!read_eq("/work/w2c4/c", "C2\n", 3)) ex(49);
+    ex(0);
+}
+
+static void run_l2s_fstat(void) {
+    mkdir_ok("/work/w2f");
+    if (make_file("/work/w2f/a", "FS\n", 3) != 0) ex(51);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2f/a",
+            AT_FDCWD, (long)"/work/w2f/b", 0, 0) != 0) ex(52);
+    long fd = open_rd("/work/w2f/a");
+    if (fd < 0) ex(53);
+    if (sc6(SYS_fstat, fd, (long)g_st, 0, 0, 0, 0) != 0) ex(54);
+    u32 mode = u32at(16), nlink = u32at(20);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if ((mode & 0170000U) != 0100000U) ex(55);
+    if (nlink < 2) ex(56);
+    ex(0);
+}
+
+/* ------------------------------------------------------------------ W5.1 */
+static void run_dac(void) {
+    mkdir_ok("/work");
+    if (make_file("/work/w2d", "DAC\n", 4) != 0) ex(60);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2d", 0000, 0, 0, 0) != 0) ex(61);
+    long fd = open_rd("/work/w2d");
+    if (fd < 0) ex(62);
+    long n = sc6(SYS_read, fd, (long)g_io, 4, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (n != 4 || g_io[0] != 'D') ex(63);
+    u32 mode = 0;
+    if (stat_at("/work/w2d", &mode, 0) != 0 || (mode & 0777U) != 0) ex(64);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2d", 0444, 0, 0, 0) != 0) ex(65);
+    fd = sc6(SYS_openat, AT_FDCWD, (long)"/work/w2d",
+             O_WRONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) ex(66);
+    if (sc6(SYS_write, fd, (long)"W", 1, 0, 0, 0) != 1) ex(67);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (stat_at("/work/w2d", &mode, 0) != 0 || (mode & 0777U) != 0444) ex(68);
+
+    /* Exclusions: rw/ro bind files (mode 0000) stay EACCES and keep mode. */
+    u32 before = 0;
+    if (stat_at("/mnt/locked", &before, 0) == 0) {
+        fd = open_rd("/mnt/locked");
+        if (fd >= 0) { sc6(SYS_close, fd, 0, 0, 0, 0, 0); ex(70); }
+        if (fd != -13) ex(71);
+        if (stat_at("/mnt/locked", &mode, 0) != 0 || mode != before) ex(72);
+    }
+    if (stat_at("/ro/locked", &before, 0) == 0) {
+        fd = open_rd("/ro/locked");
+        if (fd >= 0) { sc6(SYS_close, fd, 0, 0, 0, 0, 0); ex(73); }
+        if (fd != -13) ex(74);
+        if (stat_at("/ro/locked", &mode, 0) != 0 || mode != before) ex(75);
+    }
+    ex(0);
+}
+
+static void run_dac_neg(void) {
+    mkdir_ok("/work");
+    if (make_file("/work/w2n", "NEG\n", 4) != 0) ex(80);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2n", 0000, 0, 0, 0) != 0) ex(81);
+    long fd = open_rd("/work/w2n");
+    if (fd >= 0) { sc6(SYS_close, fd, 0, 0, 0, 0, 0); ex(82); }
+    if (fd != -13) ex(83);
+    u32 mode = 0;
+    if (stat_at("/work/w2n", &mode, 0) != 0 || (mode & 0777U) != 0) ex(84);
+    ex(0);
+}
+
+/* ------------------------------------------------------------------ W3.5 */
+static void run_brk_degrade(void) {
+    static struct sock_filter f[] = {
+        { 0x20, 0, 0, 0 },                    /* ld nr */
+        { 0x15, 0, 3, SYS_mmap },              /* jeq mmap: else skip 3 */
+        { 0x20, 0, 0, 24 },                    /* ld args[1] len low 32 */
+        { 0x35, 0, 1, 0x10000000U },           /* jge 256MiB -> next, else skip */
+        { 0x06, 0, 0, SECCOMP_RET_ERRNO | 12 },/* ENOMEM */
+        { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+    };
+    static struct sock_fprog p = { 6, 0 };
+    p.filter = f;
+    if (sc6(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0) != 0) ex(90);
+    if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(91);
+    long cur = sc6(SYS_brk, 0, 0, 0, 0, 0, 0);
+    if (cur <= 0) ex(92);
+    long mid = cur + 16L * 1024 * 1024;
+    if (sc6(SYS_brk, mid, 0, 0, 0, 0, 0) != mid) ex(93);
+    *(volatile unsigned char *)(mid - 1) = 0x5a;
+    long big = cur + 64L * 1024 * 1024;
+    if (sc6(SYS_brk, big, 0, 0, 0, 0, 0) != mid) ex(94);
+    ex(0);
+}
+
+/* ------------------------------------------------------------------ W2.2 */
+static void run_pvm(void) {
+    long fd = open_rd("/work/w2p");
+    if (fd < 0) ex(100);
+    long n = sc6(SYS_read, fd, (long)g_io, 4, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (n != 4 || g_io[0] != 'P') ex(101);
+    struct open_how h;
+    h.flags = O_RDONLY | O_CLOEXEC;
+    h.mode = 0;
+    h.resolve = 0;
+    fd = sc6(SYS_openat2, AT_FDCWD, (long)"/work/w2p", (long)&h, sizeof(h), 0, 0);
+    if (fd < 0) ex(102);
+    n = sc6(SYS_read, fd, (long)g_io, 4, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (n != 4 || g_io[0] != 'P') ex(103);
+    if (sc6(SYS_openat2, AT_FDCWD, (long)"/work/w2p", (long)16,
+            sizeof(h), 0, 0) != -14) ex(104);
+    u32 mode = 0;
+    if (stat_at("/work/w2p", &mode, 0) != 0 || (mode & 0170000U) != 0100000U) ex(105);
+    if (sc6(SYS_getcwd, (long)g_io, 128, 0, 0, 0, 0) <= 0 || g_io[0] != '/') ex(106);
+    ex(0);
+}
+
+static void run_wrap_pvm(char **argv, char **envp) {
+    static struct sock_filter f[] = {
+        { 0x20, 0, 0, 0 },                       /* ld nr */
+        { 0x15, 0, 1, 270 },                     /* process_vm_readv */
+        { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },  /* ENOSYS */
+        { 0x15, 0, 1, 271 },                     /* process_vm_writev */
+        { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },  /* ENOSYS */
+        { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+    };
+    static struct sock_fprog p = { 6, 0 };
+    p.filter = f;
+    if (sc6(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0) != 0) ex(1);
+    if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(2);
+    if (!argv[2]) ex(3);
+    sc6(SYS_execve, (long)argv[2], (long)&argv[2], (long)envp, 0, 0, 0);
+    ex(4);
+}
+
+__asm__(".text\n.globl _start\n_start:\n mov x0, sp\n b probe_main\n");
+void probe_main(long *sp);
+void probe_main(long *sp) {
+    long argc = sp[0];
+    char **argv = (char **)(sp + 1);
+    char **envp = argv + argc + 1;
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (eqs(mode, "l2s-rename")) run_l2s_rename();
+    else if (eqs(mode, "l2s-gc")) run_l2s_gc();
+    else if (eqs(mode, "l2s-cross")) run_l2s_cross();
+    else if (eqs(mode, "l2s-fstat")) run_l2s_fstat();
+    else if (eqs(mode, "dac")) run_dac();
+    else if (eqs(mode, "dac-neg")) run_dac_neg();
+    else if (eqs(mode, "brk-degrade")) run_brk_degrade();
+    else if (eqs(mode, "pvm")) run_pvm();
+    else if (eqs(mode, "wrap-pvm")) run_wrap_pvm(argv, envp);
+    else ex(2);
+    ex(0);
+}
+</file>
+
+<file path="tests/w3_loader_probe.c">
+/* W5.2 standalone probe: verifies the preload library's file-backed SysV
+ * shared-memory wrappers inside a dynamically linked musl guest.
+ *
+ * Build against a musl rootfs so the four symbols get real dynamic
+ * relocations (LD_PRELOAD then interposes them ahead of libc):
+ *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
+ *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+ *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
+ *     tests/w3_loader_probe.c -o probe
+ *   bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot \
+ *     -r <alpine-root> -b <probe-dir>:/mnt /mnt/probe
+ * Exit 0 prints "PASS sysv-shm-roundtrip"; any failure prints "FAIL <step>".
+ */
+typedef unsigned long usize;
+
+extern int shmget(int key, usize size, int shmflg);
+extern void *shmat(int shmid, const void *shmaddr, int shmflg);
+extern int shmdt(const void *shmaddr);
+extern int shmctl(int shmid, int cmd, void *buf);
+
+static long sc3(long nr, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    return x0;
+}
+static void out(const char *s, usize n) { sc3(64, 1, (long)s, (long)n); }
+static void die(const char *s) {
+    out("FAIL ", 5);
+    while (*s) { out(s, 1); s++; }
+    out("\n", 1);
+    sc3(94, 1, 0, 0);
+    for (;;) {}
+}
+static void ok(const char *s) {
+    out("PASS ", 5);
+    while (*s) { out(s, 1); s++; }
+    out("\n", 1);
+}
+
+void _start(void) {
+    const int IPC_CREAT = 01000, IPC_EXCL = 02000;
+    const int IPC_RMID = 0, IPC_STAT = 2;
+    const int SHM_RDONLY = 010000;
+    int key = 0x12345;
+    int id = shmget(key, 8192, IPC_CREAT | 0600);
+    if (id < 0) die("shmget create");
+    int id2 = shmget(key, 8192, IPC_CREAT | 0600);
+    if (id2 != id) die("shmget same-key id");
+    if (shmget(key, 16384, IPC_CREAT) >= 0) die("shmget bigger size must fail");
+    int id_excl = shmget(0x22345, 8192, IPC_CREAT | IPC_EXCL);
+    if (id_excl < 0) die("shmget IPC_CREAT|IPC_EXCL");
+    int priv1 = shmget(0, 4096, IPC_CREAT | 0600);
+    int priv2 = shmget(0, 4096, IPC_CREAT | 0600);
+    if (priv1 < 0 || priv2 < 0 || priv1 == priv2)
+        die("shmget IPC_PRIVATE unique");
+    char *p = (char *)shmat(id, 0, 0);
+    if (p == (char *)-1) die("shmat rw");
+    p[0] = 0x41; p[4095] = 0x42; p[8191] = 0x43;
+    unsigned char ds[160];
+    for (int i = 0; i < 160; i++) ds[i] = 0;
+    if (shmctl(id, IPC_STAT, ds) != 0) die("shmctl IPC_STAT");
+    usize segsz;
+    __builtin_memcpy(&segsz, ds + 48, 8);
+    if (segsz != 8192) die("IPC_STAT segsz");
+    {
+        unsigned int mode;
+        __builtin_memcpy(&mode, ds + 20, 4);
+        if ((mode & 0777) != 0600) die("IPC_STAT mode");
+    }
+    unsigned long nattch;
+    __builtin_memcpy(&nattch, ds + 88, 8);
+    if (nattch != 1) die("IPC_STAT nattch");
+    if (shmdt(p) != 0) die("shmdt");
+    char *r = (char *)shmat(id, 0, SHM_RDONLY);
+    if (r == (char *)-1) die("shmat ro");
+    if (r[0] != 0x41 || r[4095] != 0x42 || r[8191] != 0x43)
+        die("shared data");
+    if (shmdt(r) != 0) die("shmdt ro");
+    if (shmctl(id, IPC_RMID, 0) != 0) die("shmctl IPC_RMID");
+    if (shmat(id, 0, 0) != (char *)-1) die("shmat after RMID");
+    if (shmctl(priv1, IPC_RMID, 0) != 0 || shmctl(priv2, IPC_RMID, 0) != 0 ||
+        shmctl(id_excl, IPC_RMID, 0) != 0)
+        die("RMID private");
+    ok("sysv-shm-roundtrip");
+    sc3(94, 0, 0, 0);
+    for (;;) {}
+}
+</file>
+
+<file path="tests/w3_overlay_probe.c">
+/* Standalone W3.5 probe for src/ro_bind.c: partial-tail sync termination,
+ * mirror dedup, hash-index path (distinct mmap regions), and per-process
+ * (dev, ino) hash-table lookups.  Host C probe, run manually:
+ *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/w3_overlay_probe.c \
+ *      -o /tmp/w3_overlay_probe && /tmp/w3_overlay_probe
+ */
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../src/ro_bind.c"
+
+static FpConfig test_cfg;
+FpConfig *g_cfg = &test_cfg;
+FpProcState g_state;
+fp_gate_t g_fp_gate;
+
+int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return n < 0 ? 0 : n;
+}
+
+int fp_guest_is_ro_bind(const char *g) { (void)g; return 0; }
+int fp_host_is_ro_prefix(const char *h) { (void)h; return 0; }
+int fp_detranslate_path(const char *h, char *g) { (void)h; (void)g; return -1; }
+
+void fp_overlay_set_write(int mode) { (void)mode; }
+int fp_overlay_mode(void) { return 0; }
+void fp_overlay_set_fd_identity(int valid, unsigned long dev,
+                                unsigned long ino)
+{
+    (void)valid; (void)dev; (void)ino;
+}
+int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s)
+{
+    (void)guest; (void)host_out; (void)s;
+    return 0;
+}
+
+static uint32_t test_tid = 1;
+uint32_t fp_thread_token(void) { return test_tid; }
+int tid_lock_acquire(volatile uint64_t *word, uint32_t tid)
+{
+    uint64_t expected = 0;
+    return __atomic_compare_exchange_n(word, &expected, tid, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+void tid_lock_release(volatile uint64_t *word)
+{
+    __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+}
+
+#define REG_FD 77
+#define REG_BUF_CAP 65536
+static unsigned char reg_buf[REG_BUF_CAP];
+static size_t reg_len;
+static int reg_opens;
+static uint64_t seen_buf[2 * FP_RO_GLOBAL_MAX];
+static uint32_t hidx_buf[FP_RO_GLOBAL_SLOTS];
+static int mismatch;
+
+/* Minimal /proc-fd-like identities for the per-process table tests. */
+struct UnitFd { int used, fd, ok; unsigned long dev, ino; };
+static struct UnitFd ufds[512];
+static struct UnitFd *ufd_find(int fd)
+{
+    for (size_t i = 0; i < sizeof(ufds) / sizeof(ufds[0]); i++)
+        if (ufds[i].used && ufds[i].fd == fd)
+            return &ufds[i];
+    return NULL;
+}
+static void ufd_add(int fd, int ok, unsigned long dev, unsigned long ino)
+{
+    for (size_t i = 0; i < sizeof(ufds) / sizeof(ufds[0]); i++) {
+        if (ufds[i].used)
+            continue;
+        ufds[i].used = 1;
+        ufds[i].fd = fd;
+        ufds[i].ok = ok;
+        ufds[i].dev = dev;
+        ufds[i].ino = ino;
+        return;
+    }
+}
+
+static long probe_gate(long a0, long a1, long a2, long a3, long a4, long a5,
+                       long nr)
+{
+    (void)a4; (void)a5;
+    switch (nr) {
+    case FP_NR_fstat: {
+        struct fp_stat st;
+        memset(&st, 0, sizeof(st));
+        if (a0 == REG_FD) {
+            st.st_dev = 1;
+            st.st_ino = 2;
+            st.st_mode = FP_S_IFREG | 0600;
+            st.st_size = (long)reg_len;
+            memcpy((void *)a1, &st, sizeof(st));
+            return 0;
+        }
+        struct UnitFd *f = ufd_find((int)a0);
+        if (!f || !f->ok)
+            return -FP_EBADF;
+        st.st_dev = f->dev;
+        st.st_ino = f->ino;
+        st.st_mode = FP_S_IFREG | 0644;
+        memcpy((void *)a1, &st, sizeof(st));
+        return 0;
+    }
+    case FP_NR_openat: {
+        const char *p = (const char *)a1;
+        if (!strstr(p, "/.fp-ro-"))
+            return -FP_ENOENT;
+        reg_opens++;
+        return REG_FD;
+    }
+    case FP_NR_pread64: {
+        if (a0 != REG_FD)
+            return -FP_EBADF;
+        size_t off = (size_t)a3;
+        if (off >= reg_len)
+            return 0;
+        size_t n = reg_len - off;
+        if (n > (size_t)a2)
+            n = (size_t)a2;
+        memcpy((void *)a1, reg_buf + off, n);
+        return (long)n;
+    }
+    case FP_NR_write: {
+        if (a0 != REG_FD)
+            return -FP_EBADF;
+        size_t n = (size_t)a2;
+        if (reg_len + n > sizeof(reg_buf))
+            return -FP_ENOSPC;
+        memcpy(reg_buf + reg_len, (const void *)a1, n);
+        reg_len += n;
+        return (long)n;
+    }
+    case FP_NR_close:
+        return a0 == REG_FD ? 0 : -FP_EBADF;
+    case FP_NR_mmap: {
+        /* Distinct regions emulate the real two-mmap layout so the global
+         * hash-index path stays enabled (unlike tests/unit's single buffer). */
+        size_t want = (size_t)a1;
+        if (want == 2 * (size_t)FP_RO_GLOBAL_MAX * sizeof(uint64_t))
+            return (long)(uintptr_t)seen_buf;
+        if (want == (size_t)FP_RO_GLOBAL_SLOTS * sizeof(uint32_t))
+            return (long)(uintptr_t)hidx_buf;
+        mismatch = 1;
+        return -FP_ENOMEM;
+    }
+    default:
+        return -FP_ENOSYS;
+    }
+}
+
+static int failures;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        failures++; \
+    } \
+} while (0)
+
+static void put_rec(size_t off, uint64_t dev, uint64_t ino)
+{
+    memcpy(reg_buf + off, &dev, 8);
+    memcpy(reg_buf + off + 8, &ino, 8);
+}
+
+static void setup(void)
+{
+    memset(&test_cfg, 0, sizeof(test_cfg));
+    test_cfg.magic = FP_MAGIC;
+    test_cfg.version = FP_VERSION;
+    strcpy(test_cfg.rootfs, "/r");
+    test_cfg.rootfs_len = 2;
+    strcpy(test_cfg.tmp_dir, "/tmp");
+    FpBind *b = &test_cfg.binds[0];
+    memset(b, 0, sizeof(*b));
+    strcpy(b->host, "/ro");
+    strcpy(b->guest, "/ro");
+    b->hlen = 3;
+    b->glen = 3;
+    b->ro = 1;
+    test_cfg.nbinds = 1;
+    memset(reg_buf, 0, sizeof(reg_buf));
+    reg_len = 0;
+    reg_opens = 0;
+    mismatch = 0;
+    memset(ufds, 0, sizeof(ufds));
+    memset(&g_ro_ino, 0, sizeof(g_ro_ino));
+    g_ro_ino_n = 0;
+    g_ro_lock = 0;
+    g_ro_global_lock = 0;
+    g_ro_seen = NULL;
+    g_ro_hidx = NULL;
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+    g_fp_gate = probe_gate;
+    fp_ro_registry_init();
+}
+
+static void reset_mirror(void)
+{
+    ro_global_after_fork();
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+}
+
+int main(void)
+{
+    /* 1. Partial tail record (size % 16 == 1) must not spin. */
+    setup();
+    CHECK(g_ro_file_on == 1);
+    CHECK(g_ro_seen != NULL);
+    CHECK(g_ro_hidx == hidx_buf); /* hash path active */
+    CHECK(!mismatch);
+    put_rec(0, 0x1111, 0x2222);
+    reg_buf[16] = 0xAA;
+    reg_len = 17;
+    CHECK(ro_global_has_stat(0x1111, 0x2222) == 1);
+    CHECK(g_ro_scan_off == 16);
+    CHECK(ro_global_has_stat(0x3333, 0x4444) == 0);
+    CHECK(g_ro_scan_off == 16);
+    /* Peer completes the tail record: next sync consumes exactly one more. */
+    put_rec(16, 0x3333, 0x4444);
+    reg_len = 32;
+    CHECK(ro_global_has_stat(0x3333, 0x4444) == 1);
+    CHECK(g_ro_scan_off == 32);
+    CHECK(ro_global_has_stat(0x1111, 0x2222) == 1);
+
+    /* 2. Sub-record file (<16 bytes) waits without spinning. */
+    setup();
+    put_rec(0, 0xaaaa, 0xbbbb);
+    reg_len = 7;
+    CHECK(ro_global_has_stat(0xaaaa, 0xbbbb) == 0);
+    CHECK(g_ro_scan_off == 0);
+
+    /* 3. Dedup: repeated file records collapse to one mirror entry. */
+    setup();
+    put_rec(0, 0x5151, 0x6262);
+    put_rec(16, 0x5151, 0x6262);
+    put_rec(32, 0x7373, 0x8484);
+    reg_len = 48;
+    reset_mirror();
+    CHECK(ro_global_has_stat(0x5151, 0x6262) == 1);
+    CHECK(ro_global_has_stat(0x7373, 0x8484) == 1);
+    CHECK(g_ro_seen_n == 2);
+    CHECK(g_ro_scan_off == 48);
+    CHECK(ro_global_has_stat(0x9999, 0xaaaa) == 0);
+
+    /* 4. Hash-index path with many records and absent lookups. */
+    setup();
+    const int nrec = 300;
+    for (int i = 0; i < nrec; i++)
+        put_rec((size_t)i * 16, (uint64_t)(i + 1) * 17,
+                (uint64_t)(i + 1) * 31 + 7);
+    reg_len = (size_t)nrec * 16;
+    reset_mirror();
+    CHECK(ro_global_has_stat(17, 38) == 1);
+    CHECK(ro_global_has_stat((uint64_t)nrec * 17,
+                             (uint64_t)nrec * 31 + 7) == 1);
+    CHECK(ro_global_has_stat(0xdeadbeef, 0xcafef00d) == 0);
+    CHECK(g_ro_seen_n == (uint32_t)nrec);
+    CHECK(g_ro_scan_off == reg_len);
+
+    /* 5. Per-process open-addressing table: add, duplicate, absent, UTF. */
+    setup();
+    ufd_add(30, 1, 7, 8);
+    ufd_add(31, 1, 7, 8);
+    ufd_add(32, 1, 7, 9);
+    ufd_add(33, 0, 0, 0);
+    CHECK(ro_ino_has(30) == 0);
+    ro_ino_add(33);
+    CHECK(g_ro_ino_n == 0);
+    ro_ino_add(30);
+    CHECK(g_ro_ino_n == 1);
+    CHECK(ro_ino_has(30) == 1);
+    CHECK(ro_ino_has(31) == 1);
+    CHECK(ro_ino_has(32) == 0);
+    ro_ino_add(31);
+    CHECK(g_ro_ino_n == 1);
+    ro_ino_add(32);
+    CHECK(g_ro_ino_n == 2);
+    CHECK(ro_ino_has(32) == 1);
+    g_ro_ino_n = 0;
+    CHECK(ro_ino_has(30) == 0);
+
+    if (failures) {
+        fprintf(stderr, "SUMMARY w3_overlay_probe: %d FAILURES\n", failures);
+        return 1;
+    }
+    printf("SUMMARY w3_overlay_probe: all checks passed\n");
+    return 0;
+}
+</file>
+
+<file path="tests/w3_svc_probe.c">
+/* W3.2 probe: svc stats land in the fixed <pid&31> bucket via temp+rename,
+ * keeping the "hits misses evictions\n" format, with no per-pid file and no
+ * leftover temp file. */
+#include <stdio.h>
+#include <stddef.h>
+#include "unit/stubs.h"
+#include "../src/svc_patch.c"
+
+int main(void)
+{
+    int fail = 0;
+    stubs_reset_cfg();
+    /* stubs' fake gate reports pid 1234: 1234 & 31 == 18. */
+    g_cache_hits = 7;
+    g_cache_misses = 3;
+    g_cache_evictions = 1;
+    svc_stats_write();
+
+    const char *bucket = "/tmp/.fp-svc-stats/18";
+    const char *tmp = "/tmp/.fp-svc-stats/18.tmp.1234";
+    const char *perpid = "/tmp/.fp-svc-stats/1234";
+    char want[32];
+    int want_len = fp_snprintf(want, sizeof(want), "%u %u %u\n",
+                               g_cache_hits, g_cache_misses, g_cache_evictions);
+
+    if (!stub_cache_exists(bucket)) {
+        printf("FAIL bucket %s missing\n", bucket);
+        fail = 1;
+    }
+    if (stub_cache_exists(tmp)) {
+        printf("FAIL temp %s left behind\n", tmp);
+        fail = 1;
+    }
+    if (stub_cache_exists(perpid)) {
+        printf("FAIL per-pid file %s written\n", perpid);
+        fail = 1;
+    }
+    if (stub_cache_len(bucket) != (size_t)want_len) {
+        printf("FAIL stats len %zu want %d\n", stub_cache_len(bucket), want_len);
+        fail = 1;
+    }
+    if (stub_unexpected() != 0) {
+        printf("FAIL unexpected syscalls %ld\n", stub_unexpected());
+        fail = 1;
+    }
+    printf("%s w3_svc_probe: bucket=%s len=%zu format='%s'\n",
+           fail ? "FAIL" : "PASS", bucket, stub_cache_len(bucket), want);
+    return fail;
+}
+</file>
+
+<file path="tests/w6_overlay_probe.c">
+/* Standalone W6-B2 probe for src/overlay.c (host C, no loader):
+ *  - copy-up provenance markers live under upper/.fp-cu (.cu), reads
+ *    dual-read the legacy upper/.fp-wh/.cu location;
+ *  - .fp-cu is hidden from merged-view directory visibility checks;
+ *  - ov_tmp_fd_get dups the detached temp fd to >= FP_FD_CACHE_MIN via
+ *    F_DUPFD_CLOEXEC; mode-12 temp mappings leave host_out empty and expose
+ *    the fd through fp_overlay_tmp_fd().
+ * Build/run:
+ *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/w6_overlay_probe.c \
+ *      -o /tmp/w6_overlay_probe && /tmp/w6_overlay_probe
+ */
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Overlay accessor added by W6-B2; weak so the same probe also builds
+ * against the pre-fix overlay.c to show the RED state. */
+extern int fp_overlay_tmp_fd(void) __attribute__((weak));
+
+#include "../src/overlay.c"
+
+static FpConfig test_cfg;
+FpConfig *g_cfg = &test_cfg;
+fp_gate_t g_fp_gate;
+
+int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return n < 0 ? 0 : n;
+}
+
+static FpScratch scratch_store;
+static int scratch_used;
+FpScratch *fp_scratch_acquire_save(FpScratch **prev_out)
+{
+    if (prev_out) *prev_out = NULL;
+    if (scratch_used) return NULL;
+    scratch_used = 1;
+    return &scratch_store;
+}
+void fp_scratch_release_restore(FpScratch *s, FpScratch *prev)
+{
+    (void)prev;
+    if (s == &scratch_store) scratch_used = 0;
+}
+
+#define NODES_MAX 128
+#define NODE_PATH_MAX 256
+#define NODE_DATA_MAX 4096
+struct Node {
+    int used;
+    int linked;
+    char path[NODE_PATH_MAX];
+    unsigned int mode;
+    unsigned long ino;
+    unsigned char data[NODE_DATA_MAX];
+    size_t len;
+};
+static struct Node nodes[NODES_MAX];
+
+#define FDS_MAX 64
+struct OpenFd {
+    int used;
+    int fd;
+    int node;
+    size_t off;
+    int dents_done;
+    char link[NODE_PATH_MAX + 16];
+};
+static struct OpenFd ofds[FDS_MAX];
+static int next_low_fd = 3;
+static int next_high_fd = FP_FD_CACHE_MIN;
+
+static int fs_find(const char *path)
+{
+    if (!path || strlen(path) >= NODE_PATH_MAX) return -1;
+    for (int i = 0; i < NODES_MAX; i++)
+        if (nodes[i].used && nodes[i].linked &&
+            strcmp(nodes[i].path, path) == 0)
+            return i;
+    return -1;
+}
+static int fs_add(const char *path, unsigned int mode)
+{
+    if (!path || strlen(path) >= NODE_PATH_MAX)
+        return -FP_ENAMETOOLONG;
+    if (fs_find(path) >= 0) return -FP_EEXIST;
+    for (int i = 0; i < NODES_MAX; i++) {
+        if (!nodes[i].used) {
+            memset(&nodes[i], 0, sizeof(nodes[i]));
+            nodes[i].used = 1;
+            nodes[i].linked = 1;
+            snprintf(nodes[i].path, sizeof(nodes[i].path), "%s", path);
+            nodes[i].mode = mode;
+            nodes[i].ino = (unsigned long)(i + 100);
+            return i;
+        }
+    }
+    return -FP_ENOSPC;
+}
+static struct OpenFd *ofd_find(int fd)
+{
+    for (int i = 0; i < FDS_MAX; i++)
+        if (ofds[i].used && ofds[i].fd == fd) return &ofds[i];
+    return NULL;
+}
+static int ofd_alloc(int node, const char *link, int high)
+{
+    for (int i = 0; i < FDS_MAX; i++) {
+        if (ofds[i].used) continue;
+        memset(&ofds[i], 0, sizeof(ofds[i]));
+        ofds[i].used = 1;
+        ofds[i].node = node;
+        if (high) {
+            ofds[i].fd = next_high_fd++;
+        } else {
+            ofds[i].fd = next_low_fd++;
+        }
+        snprintf(ofds[i].link, sizeof(ofds[i].link), "%s", link);
+        return ofds[i].fd;
+    }
+    return -FP_EMFILE;
+}
+
+#define GATE_PID 1234
+static long probe_gate(long a0, long a1, long a2, long a3, long a4,
+                       long a5, long nr)
+{
+    (void)a4; (void)a5;
+    switch (nr) {
+    case FP_NR_getpid: return GATE_PID;
+    case FP_NR_gettid: return 7777;
+    case FP_NR_tgkill: return 0;
+    case FP_NR_newfstatat: {
+        int idx = fs_find((const char *)a1);
+        if (idx < 0) return -FP_ENOENT;
+        struct fp_stat st;
+        memset(&st, 0, sizeof(st));
+        st.st_dev = 7;
+        st.st_ino = nodes[idx].ino;
+        st.st_mode = nodes[idx].mode;
+        st.st_nlink = 1;
+        st.st_size = (long)nodes[idx].len;
+        memcpy((void *)a2, &st, sizeof(st));
+        return 0;
+    }
+    case FP_NR_mkdirat: {
+        const char *p = (const char *)a1;
+        int r = fs_add(p, FP_S_IFDIR | ((unsigned int)a2 & 07777));
+        return r < 0 ? r : 0;
+    }
+    case FP_NR_openat: {
+        const char *p = (const char *)a1;
+        long flags = a2;
+        int idx = fs_find(p);
+        if (idx >= 0) {
+            if ((flags & FP_O_CREAT) && (flags & FP_O_EXCL))
+                return -FP_EEXIST;
+            if ((flags & FP_O_DIRECTORY) &&
+                (nodes[idx].mode & 0170000U) != 0040000U)
+                return -FP_ENOTDIR;
+            if (flags & FP_O_TRUNC) nodes[idx].len = 0;
+            return ofd_alloc(idx, p, 0);
+        }
+        if (!(flags & FP_O_CREAT)) return -FP_ENOENT;
+        int nidx = fs_add(p, FP_S_IFREG | ((unsigned int)a3 & 07777));
+        if (nidx < 0) return nidx;
+        return ofd_alloc(nidx, p, 0);
+    }
+    case FP_NR_fcntl: {
+        if (a1 == FP_F_GETFL) return 0;
+        if (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) {
+            struct OpenFd *f = ofd_find((int)a0);
+            if (!f) return -FP_EBADF;
+            int base = (int)a2;
+            for (int i = 0; i < FDS_MAX; i++) {
+                if (ofds[i].used) continue;
+                int fd = base + i;
+                if (fd < next_high_fd) fd = next_high_fd;
+                int taken = 0;
+                for (int j = 0; j < FDS_MAX; j++)
+                    if (ofds[j].used && ofds[j].fd == fd) taken = 1;
+                if (taken) continue;
+                ofds[i] = *f;
+                ofds[i].fd = fd;
+                if (fd >= next_high_fd) next_high_fd = fd + 1;
+                return fd;
+            }
+            return -FP_EMFILE;
+        }
+        return -FP_EINVAL;
+    }
+    case FP_NR_readlinkat: {
+        const char *p = (const char *)a1;
+        const char *pfx = "/proc/self/fd/";
+        size_t pl = strlen(pfx);
+        if (strncmp(p, pfx, pl) != 0) return -FP_ENOENT;
+        int fd = 0;
+        const char *q = p + pl;
+        if (*q < '0' || *q > '9') return -FP_ENOENT;
+        while (*q >= '0' && *q <= '9') fd = fd * 10 + (*q++ - '0');
+        if (*q) return -FP_ENOENT;
+        struct OpenFd *f = ofd_find(fd);
+        if (!f) return -FP_ENOENT;
+        size_t n = strlen(f->link);
+        if (n > (size_t)a3) n = (size_t)a3;
+        memcpy((void *)a2, f->link, n);
+        return (long)n;
+    }
+    case FP_NR_unlinkat: {
+        int idx = fs_find((const char *)a1);
+        if (idx < 0) return -FP_ENOENT;
+        nodes[idx].linked = 0;
+        return 0;
+    }
+    case FP_NR_write: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        size_t n = (size_t)a2;
+        struct Node *nd = &nodes[f->node];
+        if (f->off + n > NODE_DATA_MAX) return -FP_ENOSPC;
+        memcpy(nd->data + f->off, (const void *)a1, n);
+        f->off += n;
+        if (f->off > nd->len) nd->len = f->off;
+        return (long)n;
+    }
+    case FP_NR_read: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        struct Node *nd = &nodes[f->node];
+        size_t n = (size_t)a2;
+        if (f->off >= nd->len) return 0;
+        if (n > nd->len - f->off) n = nd->len - f->off;
+        memcpy((void *)a1, nd->data + f->off, n);
+        f->off += n;
+        return (long)n;
+    }
+    case FP_NR_close: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (f) f->used = 0;
+        return 0;
+    }
+    case FP_NR_fchmod: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        nodes[f->node].mode = (nodes[f->node].mode & 0170000U) |
+                              ((unsigned int)a1 & 07777);
+        return 0;
+    }
+    case FP_NR_fchmodat: {
+        int idx = fs_find((const char *)a1);
+        if (idx < 0) return -FP_ENOENT;
+        nodes[idx].mode = (nodes[idx].mode & 0170000U) |
+                          ((unsigned int)a2 & 07777);
+        return 0;
+    }
+    case FP_NR_ftruncate: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        nodes[f->node].len = (size_t)a1;
+        return 0;
+    }
+    case FP_NR_utimensat: {
+        if (a0 >= 0 && a1 == 0) return 0;
+        return -FP_ENOENT;
+    }
+    case FP_NR_ioctl:
+    case FP_NR_copy_file_range:
+        return -FP_ENOSYS;
+    case FP_NR_getdents64: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        if (f->dents_done) return 0;
+        f->dents_done = 1;
+        const char *dir = nodes[f->node].path;
+        size_t dl = strlen(dir);
+        char *out = (char *)a1;
+        size_t cap = (size_t)a2, off = 0;
+        unsigned long seq = 0;
+        const char *self = ".";
+        const char *parent = "..";
+        for (int pass = 0; pass < 2; pass++) {
+            const char *nm = pass == 0 ? self : parent;
+            size_t nl = strlen(nm);
+            size_t rl = (19 + nl + 1 + 7) & ~(size_t)7;
+            if (rl < 20) rl = 20;
+            if (off + rl > cap) return (long)off;
+            struct fp_linux_dirent64 *de =
+                (struct fp_linux_dirent64 *)(out + off);
+            de->d_ino = ++seq;
+            de->d_off = (long)seq;
+            de->d_reclen = (unsigned short)rl;
+            de->d_type = 4;
+            memcpy(de->d_name, nm, nl + 1);
+            off += rl;
+        }
+        for (int i = 0; i < NODES_MAX; i++) {
+            if (!nodes[i].used || !nodes[i].linked) continue;
+            const char *p = nodes[i].path;
+            if (strncmp(p, dir, dl) != 0 || p[dl] != '/') continue;
+            const char *rest = p + dl + 1;
+            if (!*rest || strchr(rest, '/')) continue;
+            size_t nl = strlen(rest);
+            size_t rl = (19 + nl + 1 + 7) & ~(size_t)7;
+            if (rl < 20) rl = 20;
+            if (off + rl > cap) return (long)off;
+            struct fp_linux_dirent64 *de =
+                (struct fp_linux_dirent64 *)(out + off);
+            de->d_ino = nodes[i].ino;
+            de->d_off = (long)(++seq);
+            de->d_reclen = (unsigned short)rl;
+            de->d_type = (nodes[i].mode & 0170000U) == 0040000U ? 4 : 8;
+            memcpy(de->d_name, rest, nl + 1);
+            off += rl;
+        }
+        return (long)off;
+    }
+    default:
+        return -FP_ENOSYS;
+    }
+}
+
+static int fails;
+static int checks;
+static void chk(int cond, const char *what)
+{
+    checks++;
+    if (!cond) {
+        fails++;
+        printf("FAIL: %s\n", what);
+    } else {
+        printf("PASS: %s\n", what);
+    }
+}
+static int node_has(const char *path)
+{
+    return fs_find(path) >= 0;
+}
+static int node_read(const char *path, void *out, size_t cap)
+{
+    int i = fs_find(path);
+    if (i < 0) return -1;
+    size_t n = nodes[i].len < cap ? nodes[i].len : cap;
+    memcpy(out, nodes[i].data, n);
+    return (int)n;
+}
+static void node_put(const char *path, const void *data, size_t len)
+{
+    int i = fs_find(path);
+    if (i < 0) return;
+    if (len > NODE_DATA_MAX) len = NODE_DATA_MAX;
+    memcpy(nodes[i].data, data, len);
+    nodes[i].len = len;
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    memset(&test_cfg, 0, sizeof(test_cfg));
+    memset(nodes, 0, sizeof(nodes));
+    memset(ofds, 0, sizeof(ofds));
+    memset(&scratch_store, 0, sizeof(scratch_store));
+    scratch_used = 0;
+    test_cfg.magic = FP_MAGIC;
+    test_cfg.version = FP_VERSION;
+    test_cfg.page_size = 4096;
+    test_cfg.rlim_nofile = 32768;
+    fp_strcpy(test_cfg.rootfs, "/u");
+    fp_strcpy(test_cfg.overlay_lower, "/l");
+    g_cfg = &test_cfg;
+    g_fp_gate = probe_gate;
+    fp_overlay_after_fork();
+
+    fs_add("/u", FP_S_IFDIR | 0755);
+    fs_add("/l", FP_S_IFDIR | 0755);
+
+    /* ---- item 1: .cu markers under .fp-cu, hidden from visibility ---- */
+    int la = fs_add("/l/a", FP_S_IFREG | 0644);
+    int ua = fs_add("/u/a", FP_S_IFREG | 0644);
+    node_put("/l/a", "abc", 3);
+    struct fp_stat lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.st_dev = 7;
+    lst.st_ino = nodes[la].ino;
+    lst.st_mode = nodes[la].mode;
+    ov_record_copyup_origin("/l/a", "/u/a", &lst, &scratch_store);
+    chk(node_has("/u/.fp-cu/a.cu"), "copy-up provenance writes .fp-cu/a.cu");
+    chk(!node_has("/u/.fp-wh/a.cu"),
+        "copy-up provenance no longer writes .fp-wh/a.cu");
+
+    struct fp_stat su;
+    memset(&su, 0, sizeof(su));
+    su.st_dev = 7;
+    su.st_ino = nodes[ua].ino;
+    su.st_mode = nodes[ua].mode;
+    chk(ov_copyup_origin_matches("/a", &su, lst.st_dev, lst.st_ino,
+                                 &scratch_store),
+        "provenance matches from new .fp-cu marker");
+
+    unsigned char cu[sizeof(struct ov_cu_origin)];
+    int cun = node_read("/u/.fp-cu/a.cu", cu, sizeof(cu));
+    (void)fs_add("/u/.fp-wh", FP_S_IFDIR | 0700);
+    int oldidx = fs_find("/u/.fp-wh/a.cu");
+    if (oldidx < 0) oldidx = fs_add("/u/.fp-wh/a.cu", FP_S_IFREG | 0600);
+    if (cun > 0) {
+        nodes[oldidx].len = (size_t)cun;
+        memcpy(nodes[oldidx].data, cu, (size_t)cun);
+    }
+    int newidx = fs_find("/u/.fp-cu/a.cu");
+    if (newidx >= 0) nodes[newidx].linked = 0; /* only legacy remains */
+    chk(ov_copyup_origin_matches("/a", &su, lst.st_dev, lst.st_ino,
+                                 &scratch_store),
+        "provenance falls back to legacy .fp-wh/a.cu");
+    struct ov_cu_origin bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.magic = OV_CU_MAGIC;
+    bad.ldev = 7;
+    bad.lino = 999; /* valid new marker, stale/mismatching origin */
+    bad.udev = 7;
+    bad.uino = su.st_ino;
+    if (newidx < 0) newidx = fs_add("/u/.fp-cu/a.cu", FP_S_IFREG | 0600);
+    nodes[newidx].linked = 1;
+    node_put("/u/.fp-cu/a.cu", &bad, sizeof(bad));
+    chk(!ov_copyup_origin_matches("/a", &su, lst.st_dev, lst.st_ino,
+                                  &scratch_store),
+        "new .fp-cu marker takes precedence over legacy fallback");
+
+    /* Hidden-in-listing check: upper dir with only .fp-wh/.fp-cu children
+     * and an empty lower dir has no visible children. */
+    fs_add("/u/d", FP_S_IFDIR | 0755);
+    fs_add("/l/d", FP_S_IFDIR | 0755);
+    fs_add("/u/d/.fp-wh", FP_S_IFDIR | 0700);
+    fs_add("/u/d/.fp-cu", FP_S_IFDIR | 0700);
+    chk(fp_overlay_dir_has_visible_children("/d", &scratch_store) == 0,
+        ".fp-cu is hidden alongside .fp-wh in directory visibility");
+    fs_add("/u/d/real", FP_S_IFREG | 0644);
+    chk(fp_overlay_dir_has_visible_children("/d", &scratch_store) == 1,
+        "real upper child stays visible");
+
+    /* ---- item 2: detached tmp fd >= FP_FD_CACHE_MIN, empty host_out ---- */
+    int tfd = ov_tmp_fd_get(&scratch_store);
+    chk(tfd >= FP_FD_CACHE_MIN,
+        "ov_tmp_fd_get dups tmp fd to >= FP_FD_CACHE_MIN");
+    chk(ov_tmp_fd_get(&scratch_store) == tfd,
+        "ov_tmp_fd_get reuses cached high tmp fd");
+    chk(node_has("/u/.fp-cu"),
+        "detached tmp dir lives under .fp-cu");
+
+    char host_out[FP_PATH_MAX];
+    memset(host_out, 'x', 16);
+    host_out[16] = '\0';
+    int mr = ov_mode12_temp("/l/a", &lst, 1, host_out, &scratch_store);
+    chk(mr == 1 && host_out[0] == '\0',
+        "mode-12 detached temp leaves host_out empty (no /proc/self/fd/N)");
+    if (&fp_overlay_tmp_fd) {
+        chk(fp_overlay_tmp_fd() == tfd,
+            "fp_overlay_tmp_fd exposes detached tmp fd");
+    } else {
+        chk(0, "fp_overlay_tmp_fd accessor present");
+    }
+
+    /* Detached mode-12 mapping clears the accessor on a later normal
+     * upper-path mapping (copy-up origin matches the open fd identity). */
+    int lc = fs_add("/l/c", FP_S_IFREG | 0644);
+    int uc = fs_add("/u/c", FP_S_IFREG | 0644);
+    node_put("/l/c", "xyz", 3);
+    struct fp_stat lcst;
+    memset(&lcst, 0, sizeof(lcst));
+    lcst.st_dev = 7;
+    lcst.st_ino = nodes[lc].ino;
+    lcst.st_mode = nodes[lc].mode;
+    ov_record_copyup_origin("/l/c", "/u/c", &lcst, &scratch_store);
+    fp_overlay_set_fd_identity(1, lcst.st_dev, lcst.st_ino);
+    fp_overlay_set_write(12);
+    int mapr = fp_overlay_map_guest("/c", host_out, &scratch_store);
+    fp_overlay_set_write(0);
+    chk(mapr == 1 && strcmp(host_out, "/u/c") == 0,
+        "mode-12 genuine origin maps to upper path");
+    if (&fp_overlay_tmp_fd)
+        chk(fp_overlay_tmp_fd() == -1,
+            "normal upper-path mapping clears fp_overlay_tmp_fd");
+    (void)uc;
+
+    printf("SUMMARY w6_overlay_probe: checks %d, failed %d\n", checks, fails);
+    return fails ? 1 : 0;
+}
+</file>
+
+<file path="tests/w6_recheck_probe.c">
+/* W6 re-review probes (musl guest, same build recipe as w6_shm_probe.c):
+ *   f1: stale detached-temp regression — after a mode-12 fchmod on a
+ *       lower-backed fd, fchmod on the overlay-root fd must apply to the
+ *       upper root, not to the detached temp (ro_bind.c shortcut used to
+ *       leave tmp_detached set).
+ *   f2: SysV IPC_RMID cross-process leak — the last detach happens in a
+ *       process that never issued RMID; the backing file must still be
+ *       unlinked (persisted .del marker), checked host-side afterwards.
+ *
+ *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
+ *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+ *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
+ *     tests/w6_recheck_probe.c -o probe
+ *   bin/fastproot --clean-env -0 -k 6.6.0-fastproot -r <root> \
+ *     --overlay=<upper> /work/w6_recheck_probe f1
+ *   bin/fastproot --clean-env -0 -k 6.6.0-fastproot -r <root> \
+ *     /work/w6_recheck_probe f2
+ */
+typedef unsigned long usize;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+extern int open(const char *path, int flags, ...);
+extern int close(int fd);
+extern int fchmod(int fd, u32 mode);
+extern int chmod(const char *path, u32 mode);
+extern int unlink(const char *path);
+extern long read(int fd, void *buf, usize len);
+extern long write(int fd, const void *buf, usize len);
+extern int pipe(int fds[2]);
+extern int fork(void);
+extern int waitpid(int pid, int *status, int options);
+extern void _exit(int code);
+extern int __libc_start_main(int (*main)(int, char **, char **), int argc,
+                             char **argv, void (*init)(void),
+                             void (*fini)(void), void (*ldso)(void));
+
+/* musl aarch64 struct stat: st_dev@0, st_ino@8, st_mode@16 (u32). */
+struct stat_t { unsigned long long dev, ino; u32 mode; u32 nlink; char rest[96]; };
+extern int stat(const char *path, struct stat_t *st);
+
+extern int shmget(int key, usize size, int shmflg);
+extern void *shmat(int shmid, const void *shmaddr, int shmflg);
+extern int shmdt(const void *shmaddr);
+extern int shmctl(int shmid, int cmd, void *buf);
+
+#define O_RDONLY 0
+#define O_RDWR 2
+#define O_DIRECTORY 0x4000
+#define IPC_CREAT 0001000
+#define IPC_RMID 0
+
+static int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+static void putx(const char *s) { write(2, s, (usize)slen(s)); }
+
+/* f1: needs --overlay and a lower file at /work/f1file. */
+static int run_f1(void) {
+    int fd = open("/work/f1file", O_RDWR);
+    if (fd < 0) { putx("FAIL f1 open lower\n"); return 1; }
+    if (fchmod(fd, 0600) != 0) { putx("FAIL f1 mode12 fchmod\n"); return 1; }
+    close(fd);
+    if (chmod("/", 0700) != 0) { putx("FAIL f1 chmod root 0700\n"); return 1; }
+    int rfd = open("/", O_RDONLY | O_DIRECTORY);
+    if (rfd < 0) { putx("FAIL f1 open root\n"); return 1; }
+    if (fchmod(rfd, 0755) != 0) { putx("FAIL f1 fchmod rootfd\n"); return 1; }
+    close(rfd);
+    struct stat_t st;
+    if (stat("/", &st) != 0) { putx("FAIL f1 stat root\n"); return 1; }
+    if ((st.mode & 0777U) != 0755U) {
+        putx("FAIL f1 root mode not 0755 (stale temp hit)\n");
+        return 1;
+    }
+    putx("PASS w6-recheck f1\n");
+    return 0;
+}
+
+/* f2: A attaches, B attaches, A RMIDs + detaches, B detaches last.
+ * Host-side check afterwards: no backing/marker files remain. */
+static int run_f2(void) {
+    int id = shmget(0x51f7, 4096, IPC_CREAT | 0600);
+    if (id < 0) { putx("FAIL f2 shmget\n"); return 1; }
+    void *p = shmat(id, 0, 0);
+    if (p == (void *)-1) { putx("FAIL f2 shmat A\n"); return 1; }
+    int pc[2], pb[2];
+    if (pipe(pc) != 0 || pipe(pb) != 0) { putx("FAIL f2 pipe\n"); return 1; }
+    int pid = fork();
+    if (pid < 0) { putx("FAIL f2 fork\n"); return 1; }
+    if (pid == 0) {
+        void *q = shmat(id, 0, 0);
+        if (q == (void *)-1) _exit(2);
+        char c = 's';
+        if (write(pb[1], &c, 1) != 1) _exit(3);
+        if (read(pc[0], &c, 1) != 1) _exit(4); /* wait: A RMID + detached */
+        if (shmdt(q) != 0) _exit(5);
+        _exit(0);
+    }
+    char c;
+    if (read(pb[0], &c, 1) != 1) { putx("FAIL f2 sync B attach\n"); return 1; }
+    if (shmctl(id, IPC_RMID, 0) != 0) { putx("FAIL f2 RMID\n"); return 1; }
+    if (shmdt(p) != 0) { putx("FAIL f2 shmdt A\n"); return 1; }
+    c = 'g';
+    if (write(pc[1], &c, 1) != 1) { putx("FAIL f2 sync A detach\n"); return 1; }
+    int st;
+    if (waitpid(pid, &st, 0) != pid) { putx("FAIL f2 waitpid\n"); return 1; }
+    if ((st & 0xff) != 0 || ((st >> 8) & 0xff) != 0) {
+        putx("FAIL f2 child status\n");
+        return 1;
+    }
+    putx("PASS w6-recheck f2 (host must find no .fp-sysv-* leftovers)\n");
+    return 0;
+}
+
+static int probe_main(int argc, char **argv, char **envp) {
+    (void)envp;
+    if (argc >= 2 && argv[1][0] == 'f' && argv[1][1] == '1')
+        return run_f1();
+    if (argc >= 2 && argv[1][0] == 'f' && argv[1][1] == '2')
+        return run_f2();
+    putx("usage: w6_recheck_probe f1|f2\n");
+    return 2;
+}
+
+static void init_stub(void) {}
+static void fini_stub(void) {}
+
+__asm__(
+".global _start\n"
+".type _start,%function\n"
+"_start:\n"
+" mov x29, #0\n"
+" mov x30, #0\n"
+" mov x0, sp\n"
+" b start_c\n"
+);
+
+__attribute__((used)) void start_c(long *sp) {
+    int argc = (int)sp[0];
+    char **argv = (char **)(sp + 1);
+    __libc_start_main(probe_main, argc, argv, init_stub, fini_stub, 0);
+    _exit(127);
+}
+</file>
+
+<file path="tests/w6_shm_probe.c">
+/* W6-A4 standalone probe: SysV shared-memory thread safety, X11 RMID ordering
+ * and PostgreSQL cross-process nattch semantics for libfp_preload.so.
+ *
+ * Dynamic musl guest (so shmget/shmat/shmdt/shmctl get real dynamic
+ * relocations and LD_PRELOAD interposes ahead of libc):
+ *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
+ *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+ *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
+ *     tests/w6_shm_probe.c -o probe
+ *   bin/fastproot --clean-env -k 6.6.0-fastproot -r <alpine-root> /w6_shm_probe
+ *
+ * Optional argv[1]: mt | x11 | pg (default runs all three).
+ * Prints "PASS w6-shm <scenario>" per scenario; exits 0 only if all pass.
+ */
+typedef unsigned long usize;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+extern int shmget(int key, usize size, int shmflg);
+extern void *shmat(int shmid, const void *shmaddr, int shmflg);
+extern int shmdt(const void *shmaddr);
+extern int shmctl(int shmid, int cmd, void *buf);
+
+extern int fork(void);
+extern int waitpid(int pid, int *status, int options);
+extern int kill(int pid, int sig);
+extern int pipe(int fds[2]);
+extern long read(int fd, void *buf, usize len);
+extern long write(int fd, const void *buf, usize len);
+extern int close(int fd);
+extern int pause(void);
+extern unsigned long pthread_create(unsigned long *tid, const void *attr,
+                                   void *(*start)(void *), void *arg);
+extern int pthread_join(unsigned long tid, void **ret);
+extern void _exit(int code) __attribute__((noreturn));
+
+extern int __libc_start_main(int (*main)(int, char **, char **), int argc,
+                             char **argv, void (*init)(void),
+                             void (*fini)(void), void (*ldso)(void));
+
+static long sc3(long nr, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    return x0;
+}
+
+static usize slen(const char *s) {
+    usize n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void out_str(const char *s) {
+    sc3(64, 1, (long)s, (long)slen(s));
+}
+
+static void out_num(long v) {
+    char b[24];
+    int i = 23;
+    b[i--] = '\0';
+    if (v < 0) { out_str("-"); v = -v; }
+    if (v == 0) b[i--] = '0';
+    while (v > 0) {
+        int d = (int)(v % 10);
+        b[i--] = (char)('0' + d);
+        v /= 10;
+    }
+    out_str(&b[i + 1]);
+}
+
+static void fail(const char *what) __attribute__((noreturn));
+static void fail(const char *what) {
+    out_str("FAIL w6-shm ");
+    out_str(what);
+    out_str("\n");
+    _exit(1);
+}
+
+static void child_fail(const char *what) __attribute__((noreturn));
+static void child_fail(const char *what) {
+    out_str("FAIL w6-shm child ");
+    out_str(what);
+    out_str("\n");
+    _exit(1);
+}
+
+static void pass(const char *scenario) {
+    out_str("PASS w6-shm ");
+    out_str(scenario);
+    out_str("\n");
+}
+
+#define IPC_PRIVATE 0
+#define IPC_CREAT   01000
+#define IPC_EXCL    02000
+#define IPC_RMID    0
+#define IPC_STAT    2
+#define W6_READ_LEN 160
+
+static unsigned long stat_nattch(const void *buf) {
+    unsigned long n;
+    __builtin_memcpy(&n, (const char *)buf + 88, 8);
+    return n;
+}
+
+static void read_all(int fd, void *buf, usize len) {
+    char *p = (char *)buf;
+    usize done = 0;
+    while (done < len) {
+        long r = read(fd, p + done, len - done);
+        if (r <= 0) child_fail("pipe read");
+        done += (usize)r;
+    }
+}
+
+static void write_one(int fd, char c) {
+    if (write(fd, &c, 1) != 1) child_fail("pipe write");
+}
+
+/* ---------------------------------------------------------------- mt stress */
+#define MT_THREADS 8
+#define MT_ITERS   120
+static int g_mt_fail;
+static int g_mt_shared_id;
+
+static void *mt_worker(void *arg) {
+    long tid = (long)arg;
+    for (int i = 0; i < MT_ITERS; i++) {
+        int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+        if (id < 0) { g_mt_fail = 1; return 0; }
+        char *p = (char *)shmat(id, 0, 0);
+        if (p == (char *)-1) { g_mt_fail = 2; return 0; }
+        p[0] = (char)(tid + i + 1);
+        p[4095] = (char)(tid ^ i);
+        if (p[0] != (char)(tid + i + 1) || p[4095] != (char)(tid ^ i)) {
+            g_mt_fail = 3;
+            return 0;
+        }
+        if (shmdt(p) != 0) { g_mt_fail = 4; return 0; }
+        if (shmctl(id, IPC_RMID, 0) != 0) { g_mt_fail = 5; return 0; }
+
+        char *q = (char *)shmat(g_mt_shared_id, 0, 0);
+        if (q == (char *)-1) { g_mt_fail = 6; return 0; }
+        long off = 512 + tid * 16;
+        q[off] = (char)(tid + 1);
+        q[off + 8] = (char)(i + 3);
+        if (q[off] != (char)(tid + 1) || q[off + 8] != (char)(i + 3)) {
+            g_mt_fail = 7;
+            return 0;
+        }
+        if (shmdt(q) != 0) { g_mt_fail = 8; return 0; }
+    }
+    return 0;
+}
+
+static void run_mt(void) {
+    g_mt_shared_id = shmget(0x51a7a001, 8192, IPC_CREAT | 0600);
+    if (g_mt_shared_id < 0) fail("mt shmget shared");
+    unsigned long tids[MT_THREADS];
+    for (long t = 0; t < MT_THREADS; t++) {
+        if (pthread_create(&tids[t], 0, mt_worker, (void *)t) != 0)
+            fail("mt pthread_create");
+    }
+    for (int t = 0; t < MT_THREADS; t++) {
+        if (pthread_join(tids[t], 0) != 0) fail("mt pthread_join");
+    }
+    if (g_mt_fail) {
+        out_str("FAIL w6-shm mt worker step ");
+        out_num(g_mt_fail);
+        out_str("\n");
+        _exit(1);
+    }
+    unsigned char ds[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+    if (shmctl(g_mt_shared_id, IPC_STAT, ds) != 0) fail("mt IPC_STAT");
+    if (stat_nattch(ds) != 0) fail("mt nattch after joins");
+    if (shmctl(g_mt_shared_id, IPC_RMID, 0) != 0) fail("mt shared RMID");
+    pass("mt-stress");
+}
+
+/* ------------------------------------------------------------ X11 RMID order */
+static void run_x11(void) {
+    int key = 0x51a7b001;
+    int id = shmget(key, 8192, IPC_CREAT | 0600);
+    if (id < 0) fail("x11 shmget");
+    char *p = (char *)shmat(id, 0, 0);
+    if (p == (char *)-1) fail("x11 parent shmat");
+    p[0] = 0x5a;
+    p[4095] = 0x6b;
+    if (shmctl(id, IPC_RMID, 0) != 0) fail("x11 RMID while attached");
+
+    /* The backing file must still exist while the parent attachment is live:
+     * a freshly forked child shmats the removed shmid (X11 MIT-SHM order). */
+    int done[2];
+    if (pipe(done) != 0) fail("x11 pipe");
+    int pid = fork();
+    if (pid < 0) fail("x11 fork");
+    if (pid == 0) {
+        close(done[0]);
+        char *c = (char *)shmat(id, 0, 0);
+        if (c == (char *)-1) child_fail("x11 shmat after RMID");
+        if (c[0] != 0x5a || c[4095] != 0x6b) child_fail("x11 data");
+        c[1] = 0x77;
+        if (shmdt(c) != 0) child_fail("x11 shmdt");
+        write_one(done[1], 'K');
+        _exit(0);
+    }
+    close(done[1]);
+    char ack = 0;
+    read_all(done[0], &ack, 1);
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("x11 waitpid");
+    if (ack != 'K' || (st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0)
+        fail("x11 child status");
+    if (p[1] != 0x77) fail("x11 shared write visibility");
+    if (shmdt(p) != 0) fail("x11 parent shmdt");
+    close(done[0]);
+    /* Last detach unlinked the removed segment; new attach must fail. */
+    if (shmat(id, 0, 0) != (char *)-1) fail("x11 shmat after last detach");
+    pass("x11-rmid-attach");
+}
+
+/* --------------------------------------------------- PostgreSQL nattch cross */
+static void run_pg(void) {
+    int key = 0x51a7c001;
+    int id = shmget(key, 8192, IPC_CREAT | 0600);
+    if (id < 0) fail("pg shmget");
+
+    /* Part A: child (forked before the parent attaches) sees the parent's
+     * attachment via IPC_STAT; its own local nattch is 0 so the answer must
+     * come from the backing-file flock. */
+    int sync1[2], sync2[2];
+    if (pipe(sync1) != 0 || pipe(sync2) != 0) fail("pg pipe");
+    int pid = fork();
+    if (pid < 0) fail("pg fork");
+    if (pid == 0) {
+        close(sync1[1]);
+        close(sync2[0]);
+        char c = 0;
+        read_all(sync1[0], &c, 1);
+        int sid = shmget(key, 0, 0);
+        if (sid != id) child_fail("pg child shmget key");
+        unsigned char ds[W6_READ_LEN];
+        for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+        if (shmctl(id, IPC_STAT, ds) != 0) child_fail("pg child IPC_STAT attached");
+        if (stat_nattch(ds) < 1) child_fail("pg child nattch while parent attached");
+        write_one(sync2[1], '1');
+        read_all(sync1[0], &c, 1);
+        for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+        if (shmctl(id, IPC_STAT, ds) != 0) child_fail("pg child IPC_STAT detached");
+        if (stat_nattch(ds) != 0) child_fail("pg child nattch after parent detach");
+        write_one(sync2[1], '0');
+        _exit(0);
+    }
+    close(sync1[0]);
+    close(sync2[1]);
+    char *p = (char *)shmat(id, 0, 0);
+    if (p == (char *)-1) fail("pg parent shmat");
+    write_one(sync1[1], 'A');
+    char r1 = 0;
+    read_all(sync2[0], &r1, 1);
+    if (r1 != '1') fail("pg child reported attached");
+    if (shmdt(p) != 0) fail("pg parent shmdt");
+    write_one(sync1[1], 'D');
+    char r2 = 0;
+    read_all(sync2[0], &r2, 1);
+    if (r2 != '0') fail("pg child reported detached");
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("pg wait child");
+    if ((st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) fail("pg child status");
+    close(sync1[1]);
+    close(sync2[0]);
+
+    /* Part B: a second process attaches; parent observes nattch >= 1, kills
+     * the holder with SIGKILL, and the kernel releases its flock so the next
+     * IPC_STAT drops back to 0 (PostgreSQL expects >0 while held). */
+    int hp[2];
+    if (pipe(hp) != 0) fail("pg holder pipe");
+    int holder = fork();
+    if (holder < 0) fail("pg holder fork");
+    if (holder == 0) {
+        close(hp[0]);
+        char *q = (char *)shmat(id, 0, 0);
+        if (q == (char *)-1) child_fail("pg holder shmat");
+        write_one(hp[1], 'A');
+        for (;;) pause();
+    }
+    close(hp[1]);
+    char ha = 0;
+    read_all(hp[0], &ha, 1);
+    if (ha != 'A') fail("pg holder attach signal");
+    close(hp[0]);
+    unsigned char ds[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+    if (shmctl(id, IPC_STAT, ds) != 0) fail("pg holder IPC_STAT attached");
+    if (stat_nattch(ds) < 1) fail("pg nattch while holder attached");
+    if (kill(holder, 9) != 0) fail("pg kill holder");
+    int hst = 0;
+    if (waitpid(holder, &hst, 0) != holder) fail("pg wait holder");
+    for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+    if (shmctl(id, IPC_STAT, ds) != 0) fail("pg holder IPC_STAT after kill");
+    if (stat_nattch(ds) != 0) fail("pg nattch after holder SIGKILL");
+    if (shmctl(id, IPC_RMID, 0) != 0) fail("pg RMID");
+    pass("pg-nattch");
+}
+
+static int probe_main(int argc, char **argv, char **envp) {
+    (void)envp;
+    int all = 1;
+    if (argc > 1) {
+        all = 0;
+        if (slen(argv[1]) == 2 && argv[1][0] == 'm' && argv[1][1] == 't') {
+            run_mt();
+        } else if (slen(argv[1]) == 3 && argv[1][0] == 'x' && argv[1][1] == '1' &&
+                   argv[1][2] == '1') {
+            run_x11();
+        } else if (slen(argv[1]) == 2 && argv[1][0] == 'p' && argv[1][1] == 'g') {
+            run_pg();
+        } else {
+            fail("unknown scenario");
+        }
+    }
+    if (all) {
+        run_mt();
+        run_x11();
+        run_pg();
+    }
+    return 0;
+}
+
+static void init_stub(void) {}
+static void fini_stub(void) {}
+
+__asm__(
+".global _start\n"
+".type _start,%function\n"
+"_start:\n"
+" mov x29, #0\n"
+" mov x30, #0\n"
+" mov x0, sp\n"
+" b start_c\n"
+);
+
+__attribute__((used)) void start_c(long *sp) {
+    int argc = (int)sp[0];
+    char **argv = (char **)(sp + 1);
+    __libc_start_main(probe_main, argc, argv, init_stub, fini_stub, 0);
+    _exit(127);
+}
+</file>
+
+<file path="tests/w6_trap_probe.c">
+/* Wave-6 trap regression probe (freestanding, raw svc like the other probes).
+ * Build with:
+ *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+ *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+ *      -mno-outline-atomics -Wl,-e,_start tests/w6_trap_probe.c -o probe
+ * Modes (argv[1]):
+ *   l2s-nlink0  -L -0 + linkat EPERM: fstat on an open fd whose l2s backing
+ *               was unlinked must report st_nlink == 0 (not the emulated 2).
+ *   l2s-rename  -L -0 + linkat EPERM: rename replacing one of two -L names
+ *               keeps the backing; replacing the second name GCs it (no
+ *               orphan .fp.l2s.<pid>.<seq> left behind).
+ *   recv-rem    recvmmsg with a timeout writes the remaining time back into
+ *               the guest timespec (partial/first-datagram return and expiry).
+ *   dac-0555    -0: create file/mkdir/rename/unlink inside a 0555 directory
+ *               succeed and the directory mode is restored to 0555 each time.
+ */
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long u64;
+
+static long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long r8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ __volatile__("svc #0"
+                         : "+r"(x0)
+                         : "r"(r8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                         : "memory");
+    return x0;
+}
+static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
+
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0100
+#define O_EXCL 0200
+#define O_TRUNC 01000
+#define O_DIRECTORY 0200000
+#define O_CLOEXEC 02000000
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_read 63
+#define SYS_write 64
+#define SYS_newfstatat 79
+#define SYS_fstat 80
+#define SYS_mkdirat 34
+#define SYS_unlinkat 35
+#define SYS_linkat 37
+#define SYS_renameat 38
+#define SYS_fchmodat 53
+#define SYS_getpid 172
+#define SYS_socketpair 199
+#define SYS_recvmmsg 243
+#define SYS_prctl 167
+#define SYS_seccomp 277
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ERRNO 0x00050000U
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+#define MSG_WAITFORONE 0x10000L
+
+struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; };
+struct sock_fprog { u16 len; struct sock_filter *filter; };
+struct iovec { void *base; unsigned long len; };
+struct mmsghdr_x {
+    void *name; int namelen; int pad0; struct iovec *iov; unsigned long iovlen;
+    void *control; unsigned long controllen; int flags; int pad1;
+    unsigned int msg_len; unsigned int pad2;
+};
+
+static unsigned char g_st[256];
+static unsigned char g_io[256];
+static char g_p[256];
+
+static int eqs(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+static void scpy(char *d, const char *s) { while ((*d++ = *s++)) {} }
+static void sapp(char *d, const char *s) { while (*d) d++; while ((*d++ = *s++)) {} }
+static void scatnum(char *d, long v) {
+    char t[24]; int i = 0;
+    if (v < 0) { sapp(d, "-"); v = -v; }
+    do { t[i++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (i) sapp(d, (char[]){ t[--i], 0 });
+}
+static u32 u32at(long off) {
+    return (u32)g_st[off] | ((u32)g_st[off + 1] << 8) |
+           ((u32)g_st[off + 2] << 16) | ((u32)g_st[off + 3] << 24);
+}
+static long stat_at(const char *p, u32 *mode, u32 *nlink) {
+    long r = sc6(SYS_newfstatat, AT_FDCWD, (long)p, (long)g_st,
+                 AT_SYMLINK_NOFOLLOW, 0, 0);
+    if (r == 0) {
+        if (mode) *mode = u32at(16);
+        if (nlink) *nlink = u32at(20);
+    }
+    return r;
+}
+static long open_rd(const char *p) {
+    return sc6(SYS_openat, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+}
+static int read_eq(const char *p, const char *want, long wlen) {
+    long fd = open_rd(p);
+    if (fd < 0) return 0;
+    long n = sc6(SYS_read, fd, (long)g_io, sizeof(g_io), 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (n != wlen) return 0;
+    for (long i = 0; i < wlen; i++)
+        if (g_io[i] != (unsigned char)want[i]) return 0;
+    return 1;
+}
+static long make_file(const char *p, const char *data, long dlen) {
+    long fd = sc6(SYS_openat, AT_FDCWD, (long)p,
+                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0) return fd;
+    long w = sc6(SYS_write, fd, (long)data, dlen, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return w == dlen ? 0 : -1;
+}
+static void mkdir_ok(const char *p) {
+    long r = sc6(SYS_mkdirat, AT_FDCWD, (long)p, 0755, 0, 0, 0);
+    if (r < 0 && r != -17) ex(10);
+}
+static void install_linkat_eperm(void) {
+    static struct sock_filter f[] = {
+        { 0x20, 0, 0, 0 },                         /* ld nr */
+        { 0x15, 0, 1, SYS_linkat },                /* jeq linkat */
+        { 0x06, 0, 0, SECCOMP_RET_ERRNO | 1 },     /* EPERM */
+        { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+    };
+    static struct sock_fprog p = { 4, 0 };
+    p.filter = f;
+    if (sc6(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0) != 0) ex(11);
+    if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(12);
+}
+
+/* Count existing local l2s backing files in dir by probing the deterministic
+ * sequential name space (guest getdents hides them under -L). */
+static int count_l2s_backings(const char *dir, long pid) {
+    int n = 0;
+    for (long seq = 0; seq <= 64; seq++) {
+        scpy(g_p, dir);
+        sapp(g_p, "/.fp.l2s.");
+        scatnum(g_p, pid);
+        sapp(g_p, ".");
+        scatnum(g_p, seq);
+        if (stat_at(g_p, 0, 0) == 0) n++;
+    }
+    return n;
+}
+
+/* ------------------------------------------------- W6-B3.1 l2s st_nlink==0 */
+static void run_l2s_nlink0(void) {
+    mkdir_ok("/work");
+    mkdir_ok("/work/w6n");
+    if (make_file("/work/w6n/a", "N0\n", 3) != 0) ex(20);
+    if (make_file("/work/w6n/p", "PL\n", 3) != 0) ex(21);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w6n/a",
+            AT_FDCWD, (long)"/work/w6n/b", 0, 0) != 0) ex(22);
+    long fa = open_rd("/work/w6n/a");
+    if (fa < 0) ex(23);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6n/a", 0, 0, 0, 0) != 0) ex(24);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6n/b", 0, 0, 0, 0) != 0) ex(25);
+    /* Control: plain unlinked-open file also reports nlink 0. */
+    long fp = open_rd("/work/w6n/p");
+    if (fp < 0) ex(26);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6n/p", 0, 0, 0, 0) != 0) ex(27);
+    if (sc6(SYS_fstat, fp, (long)g_st, 0, 0, 0, 0) != 0 || u32at(20) != 0) ex(28);
+    sc6(SYS_close, fp, 0, 0, 0, 0, 0);
+    /* l2s backing fd: the old "< 2" rule rewrote nlink 0 to 2. */
+    if (sc6(SYS_fstat, fa, (long)g_st, 0, 0, 0, 0) != 0) ex(29);
+    if ((u32at(16) & 0170000U) != 0100000U) ex(30);
+    if (u32at(20) != 0) ex(31);
+    long n = sc6(SYS_read, fa, (long)g_io, 4, 0, 0, 0);
+    sc6(SYS_close, fa, 0, 0, 0, 0, 0);
+    if (n != 3 || g_io[0] != 'N') ex(32);
+    ex(0);
+}
+
+/* --------------------------------------------- W6-B3.2 rename-over-l2s GC */
+static void run_l2s_rename(void) {
+    mkdir_ok("/work");
+    mkdir_ok("/work/w6r");
+    if (make_file("/work/w6r/a", "AA\n", 3) != 0) ex(40);
+    if (make_file("/work/w6r/c", "CC\n", 3) != 0) ex(41);
+    if (make_file("/work/w6r/d", "DD\n", 3) != 0) ex(42);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w6r/a",
+            AT_FDCWD, (long)"/work/w6r/b", 0, 0) != 0) ex(43);
+    long pid = sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    int before = count_l2s_backings("/work/w6r", pid);
+    if (before != 1) ex(44);
+    /* Replace a: b still references the backing, so it must survive. */
+    if (sc6(SYS_renameat, AT_FDCWD, (long)"/work/w6r/c",
+            AT_FDCWD, (long)"/work/w6r/a", 0, 0) != 0) ex(45);
+    if (!read_eq("/work/w6r/a", "CC\n", 3)) ex(46);
+    if (!read_eq("/work/w6r/b", "AA\n", 3)) ex(47);
+    if (count_l2s_backings("/work/w6r", pid) != 1) ex(48);
+    /* Replace b: last reference gone, rename-time GC must remove it. */
+    if (sc6(SYS_renameat, AT_FDCWD, (long)"/work/w6r/d",
+            AT_FDCWD, (long)"/work/w6r/b", 0, 0) != 0) ex(49);
+    if (!read_eq("/work/w6r/b", "DD\n", 3)) ex(50);
+    if (count_l2s_backings("/work/w6r", pid) != 0) ex(51);
+    ex(0);
+}
+
+/* ------------------------------------------- W6-C1 recvmmsg timeout update */
+static void run_recv_rem(void) {
+    int sv[2];
+    if (sc6(SYS_socketpair, 1 /* AF_UNIX */, 2 /* SOCK_DGRAM */, 0,
+            (long)sv, 0, 0) != 0) ex(60);
+    char rb[16];
+    struct iovec io = { rb, sizeof(rb) };
+    struct mmsghdr_x m;
+    for (unsigned long i = 0; i < sizeof(m); i++) ((char *)&m)[i] = 0;
+    m.iov = &io;
+    m.iovlen = 1;
+    long ts[2];
+    /* One queued datagram + WAITFORONE + 4s timeout: returns 1 immediately
+     * and must write the remaining time (< 4s, not the original value). */
+    if (sc6(SYS_write, sv[0], (long)"one", 3, 0, 0, 0) != 3) ex(61);
+    ts[0] = 4;
+    ts[1] = 500000000L;
+    long r = sc6(SYS_recvmmsg, sv[1], (long)&m, 1, MSG_WAITFORONE,
+                 (long)ts, 0);
+    if (r != 1 || rb[0] != 'o' || rb[2] != 'e') ex(62);
+    if (ts[0] == 4 && ts[1] == 500000000L) ex(63); /* not written back */
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000L ||
+        ts[0] > 4 || (ts[0] == 4 && ts[1] > 500000000L)) ex(64);
+    /* Empty queue with a 50ms timeout: expiry returns 0 and rem <= ~0. */
+    ts[0] = 0;
+    ts[1] = 50000000L;
+    r = sc6(SYS_recvmmsg, sv[1], (long)&m, 1, 0, (long)ts, 0);
+    if (r != 0) ex(65);
+    if (ts[0] != 0 || ts[1] < 0 || ts[1] >= 40000000L) ex(66);
+    sc6(SYS_close, sv[0], 0, 0, 0, 0, 0);
+    sc6(SYS_close, sv[1], 0, 0, 0, 0, 0);
+    ex(0);
+}
+
+/* ------------------------------------------------ W6-C1 dac 0555 directory */
+static void check_mode_0555(void) {
+    u32 mode = 0;
+    if (stat_at("/work/w6d", &mode, 0) != 0) ex(70);
+    if ((mode & 0777U) != 0555U) ex(71);
+}
+static void run_dac_0555(void) {
+    mkdir_ok("/work");
+    mkdir_ok("/work/w6d");
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w6d", 0555, 0, 0, 0) != 0) ex(72);
+    /* create file in 0555 dir */
+    long fd = sc6(SYS_openat, AT_FDCWD, (long)"/work/w6d/f1",
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0) ex(73);
+    if (sc6(SYS_write, fd, (long)"D\n", 2, 0, 0, 0) != 2) ex(74);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    check_mode_0555();
+    /* mkdir in 0555 dir */
+    if (sc6(SYS_mkdirat, AT_FDCWD, (long)"/work/w6d/sub", 0755, 0, 0, 0) != 0) ex(75);
+    check_mode_0555();
+    /* rename within 0555 dir */
+    if (sc6(SYS_renameat, AT_FDCWD, (long)"/work/w6d/f1",
+            AT_FDCWD, (long)"/work/w6d/f2", 0, 0) != 0) ex(76);
+    check_mode_0555();
+    /* unlink in 0555 dir */
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6d/f2", 0, 0, 0, 0) != 0) ex(77);
+    check_mode_0555();
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6d/sub", AT_REMOVEDIR, 0, 0, 0) != 0) ex(78);
+    check_mode_0555();
+    ex(0);
+}
+
+__asm__(".text\n.globl _start\n_start:\n mov x0, sp\n b probe_main\n");
+void probe_main(long *sp);
+void probe_main(long *sp) {
+    long argc = sp[0];
+    char **argv = (char **)(sp + 1);
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (eqs(mode, "l2s-nlink0")) run_l2s_nlink0();
+    else if (eqs(mode, "l2s-rename")) run_l2s_rename();
+    else if (eqs(mode, "recv-rem")) run_recv_rem();
+    else if (eqs(mode, "dac-0555")) run_dac_0555();
+    else ex(2);
+    ex(0);
+}
+</file>
+
+<file path="tests/workloads_matrix.sh">
+#!/usr/bin/env bash
+# Universal workloads matrix: capability-gated checks for generic POSIX/glibc/musl
+# behavior, overlay/snapshot modes, large directories, and whichever common tool
+# families are present in a prepared rootfs.  No workload requires a fixed app set;
+# each group skips independently when its tools are absent.
+# Usage: tests/workloads_matrix.sh [rootfs-dir...]
+set -u
+STARTDIR=$PWD
+cd "$(dirname "$0")" && . ./lib.sh
+
+ROOTS=()
+for _r in "$@"; do
+    case $_r in /*) ROOTS+=("$_r") ;; *) ROOTS+=("$STARTDIR/$_r") ;; esac
+done
+if [ "${#ROOTS[@]}" -eq 0 ]; then
+    while IFS= read -r _r; do ROOTS+=("$_r"); done < <(fp_default_roots)
+fi
+[ "${#ROOTS[@]}" -gt 0 ] || { echo "no rootfs under $ENVROOT" >&2; exit 2; }
+
+TMPBASE=${TMPDIR:-${PREFIX:-/tmp}}
+[ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
+TD=$(mktemp -d "$TMPBASE/fp-workloads.XXXXXX") || exit 1
+CLEANUP=("$TD")
+cleanup() {
+    local p
+    for p in "${CLEANUP[@]}"; do rm -rf "$p"; done
+}
+trap cleanup EXIT INT TERM
+
+rw_pass() { FP_PASS=$((FP_PASS + 1)); printf 'PASS %s\n' "$1"; }
+rw_fail() {
+    FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$1")
+    printf 'FAIL %-42s %s\n' "$1" "${2:-}"
+}
+rw_check() { # <name> <cond-exit-status command...>
+    local name=$1; shift
+    if "$@" >/dev/null 2>&1; then rw_pass "$name"; else rw_fail "$name"; fi
+}
+rw_expect() { # <name> <out> <rc> <expected-line...>
+    local name=$1 out=$2 rc=$3; shift 3
+    local pat
+    if [ "$rc" -ne 0 ]; then
+        rw_fail "$name" "rc=$rc $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+    for pat in "$@"; do
+        if ! printf '%s\n' "$out" | grep -qxF -- "$pat"; then
+            rw_fail "$name" "missing line '$pat' $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+            return 1
+        fi
+    done
+    rw_pass "$name"
+    return 0
+}
+
+run_overlay_script() { # <root> <overlay> <guest-script> [extra fp flags...]
+    local R=$1 O=$2 S=$3; shift 3
+    "$FP" --clean-env --overlay="$O" --track-close -0 -L -k "$FP_KREL" \
+        -r "$R" -b /dev -b /proc "$@" /bin/sh "$S" 2>&1
+}
+
+run_overlay_cmd() { # <root> <overlay> <cmd...>
+    local R=$1 O=$2; shift 2
+    "$FP" --clean-env --overlay="$O" --track-close -0 -L -k "$FP_KREL" \
+        -r "$R" -b /dev -b /proc "$@" 2>&1
+}
+
+# Raw getdents64 probe: lists /work/fp-rw/big with a tiny 256-byte buffer.
+# This forces many paginated getdents64 calls to exercise overlay merge cursors.
+write_getdents_probe() { # <out.c>
+    cat > "$1" <<'EOF'
+typedef unsigned short u16; typedef unsigned char u8;
+static long sc6(long n,long a0,long a1,long a2,long a3,long a4,long a5){
+ register long r8 __asm__("x8")=n; register long x0 __asm__("x0")=a0;
+ register long x1 __asm__("x1")=a1; register long x2 __asm__("x2")=a2;
+ register long x3 __asm__("x3")=a3; register long x4 __asm__("x4")=a4;
+ register long x5 __asm__("x5")=a5;
+ __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5):"memory");
+ return x0;
+}
+struct de { unsigned long ino; long off; u16 reclen; u8 type; char name[]; };
+static int eq(const char *a, const char *b) {
+ while (*a && *a == *b) { a++; b++; }
+ return *a == *b;
+}
+void _start(void) {
+ long fd = sc6(56, -100, (long)"/work/fp-rw/big", 0x80000, 0, 0, 0);
+ if (fd < 0) sc6(94, -fd, 0, 0, 0, 0, 0);
+ char b[256]; long n; int count = 0, bad = 0, saw_new = 0, saw_sub = 0, saw_last = 0;
+ while ((n = sc6(61, fd, (long)b, 256, 0, 0, 0)) > 0) {
+  long off = 0;
+  while (off + 20 <= n) {
+   struct de *d = (struct de *)(b + off);
+   if (d->reclen < 20 || off + d->reclen > n) sc6(94, 11, 0, 0, 0, 0, 0);
+   if (!eq(d->name, ".") && !eq(d->name, "..")) count++;
+   if (eq(d->name, "f00000.txt") || eq(d->name, "f00001.txt")) bad = 1;
+   if (eq(d->name, "new3.txt")) saw_new = 1;
+   if (eq(d->name, "subdir")) saw_sub = 1;
+   if (eq(d->name, "f02999.txt")) saw_last = 1;
+   off += d->reclen;
+  }
+ }
+ sc6(57, fd, 0, 0, 0, 0, 0);
+ if (count != 3004) sc6(94, 12, 0, 0, 0, 0, 0);
+ if (bad || !saw_new || !saw_sub || !saw_last) sc6(94, 13, 0, 0, 0, 0, 0);
+ sc6(94, 0, 0, 0, 0, 0, 0);
+ for (;;) {}
+}
+EOF
+}
+
+# Minimal rootfs with read-only host tool binds, used by snapshot/diff checks
+# so --ephemeral never copies a full distro root.
+make_minroot() { # <root> <minroot>
+    local R=$1 M=$2
+    mkdir -p "$M/usr" "$M/etc" "$M/proc" "$M/dev" "$M/tmp" "$M/work/proj" \
+             "$M/bin" "$M/sbin" "$M/lib" "$M/lib64"
+    chmod 1777 "$M/tmp"
+    printf 'a\n' > "$M/work/proj/a.txt"
+    printf 'one\ntwo\n' > "$M/work/proj/b.txt"
+    cat > "$M/work/proj/Makefile" <<'EOF'
+all: app
+app: main.c
+	$(CC) -O2 -o app main.c
+EOF
+    cat > "$M/work/proj/main.c" <<'EOF'
+#include <stdio.h>
+int main(void) { printf("snap-ok\n"); return 0; }
+EOF
+    MN_BINDS=(-b "$R/usr:/usr:ro" -b "$R/etc:/etc:ro")
+    [ -e "$R/bin" ] && MN_BINDS+=(-b "$R/bin:/bin:ro")
+    [ -e "$R/sbin" ] && MN_BINDS+=(-b "$R/sbin:/sbin:ro")
+    [ -e "$R/lib" ] && MN_BINDS+=(-b "$R/lib:/lib:ro")
+    [ -e "$R/lib64" ] && MN_BINDS+=(-b "$R/lib64:/lib64:ro")
+}
+
+run_root() { # <root>
+    local R=$1 tag
+    tag=$(basename "$R")
+    if [ ! -f "$R/etc/os-release" ] && [ ! -f "$R/etc/alpine-release" ] &&
+       [ ! -f "$R/etc/debian_version" ]; then
+        skip "$tag:root" "not a rootfs"
+        return 0
+    fi
+    fp_load_bins "$R"
+
+    local W="$R/work/fp-rw" G=/work/fp-rw
+    CLEANUP+=("$W")
+    rm -rf "$W"
+    mkdir -p "$W/basic/dir" "$W/proj/src" "$W/proj/tests" "$W/proj/data" \
+             "$W/mvsrc/sub" "$W/big/subdir" "$W/fastproot"
+    printf 'lower\n' > "$W/basic/keep.txt"
+    printf 'gone\n' > "$W/basic/remove_lower.txt"
+    printf 'lower-file\n' > "$W/basic/dir/f"
+    cp -R "$FPROOT_REPO/src" "$FPROOT_REPO/include" "$FPROOT_REPO/Makefile" \
+        "$W/fastproot/"
+    printf 'int add(int a, int b);\n' > "$W/proj/src/util.h"
+    printf '#include "util.h"\nint add(int a, int b) { return a + b; }\n' > "$W/proj/src/util.c"
+    printf '#include <stdio.h>\n#include "util.h"\nint main(void) { printf("%%d\\n", add(20, 22)); return 0; }\n' > "$W/proj/src/main.c"
+    cat > "$W/proj/Makefile" <<'EOF'
+CC ?= cc
+CFLAGS ?= -O2 -Wall -Wextra
+build/app: src/main.c src/util.c src/util.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/main.c src/util.c -o build/app
+test: build/app
+	@python3 tests/check.py
+clean:
+	rm -rf build
+EOF
+    cat > "$W/proj/tests/check.py" <<'EOF'
+import subprocess
+out = subprocess.check_output(["build/app"], text=True).strip()
+assert out == "42", out
+print("test_ok")
+EOF
+    local i name
+    for ((i = 0; i < 800; i++)); do
+        printf -v name 'f%04d.txt' "$i"
+        printf '%s\n' "$i" > "$W/proj/data/$name"
+    done
+    printf 'moved-content\n' > "$W/mvsrc/sub/f"; printf 'top\n' > "$W/mvsrc/top"
+    for ((i = 0; i < 3000; i++)); do
+        printf -v name 'f%05d.txt' "$i"
+        : > "$W/big/$name"
+    done
+    : > "$W/big/subdir/s.txt"
+
+    # 1. Universal POSIX shell / coreutils workload (no optional tools).
+    local Ush="$TD/up-shell-$tag" out rc
+    mkdir -p "$Ush"
+    cat > "$W/guest_shell.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+test "$(cat basic/keep.txt)" = lower
+test "$(cat basic/dir/f)" = lower-file
+mkdir -p basic/newdir
+printf 'one\ntwo\n' > basic/newdir/data
+cp -R basic/dir basic/dircopy
+mv basic/dircopy basic/dirrenamed
+test "$(cat basic/dirrenamed/f)" = lower-file
+ln -s dirrenamed basic/linkdir
+test "$(cat basic/linkdir/f)" = lower-file
+printf 'c\na\nb\n' | sort > basic/sorted
+test "$(cat basic/sorted)" = "a
+b
+c"
+printf 'alpha beta\n' | tr ' ' '\n' | grep -qx beta
+rm -f basic/remove_lower.txt
+test ! -e basic/remove_lower.txt
+(printf '%s\n' subsh; exit 0) > basic/subsh
+test "$(cat basic/subsh)" = subsh
+exec 3> basic/fd3
+printf 'fd3\n' >&3
+exec 3>&-
+test "$(cat basic/fd3)" = fd3
+if cat < basic/keep.txt | tr '[:lower:]' '[:upper:]' | grep -qx LOWER; then :; else exit 1; fi
+rc=0
+(exit 7) || rc=$?
+test "$rc" = 7
+echo bg > basic/bg &
+bgpid=$!
+wait "$bgpid"
+test "$(cat basic/bg)" = bg
+echo shell=ok
+EOF
+    out=$(run_overlay_script "$R" "$Ush" "$G/guest_shell.sh"); rc=$?
+    rw_expect "$tag:overlay-shell" "$out" "$rc" 'shell=ok'
+    rw_check "$tag:overlay-shell-lower-untouched" \
+        test "$(cat "$W/basic/remove_lower.txt")" = gone
+    rw_check "$tag:overlay-shell-whiteout" \
+        test -f "$Ush/.fp-wh/work/fp-rw/basic/remove_lower%2Etxt.wh"
+
+    # 2. Git/build/interpreter project workload (only if its tools exist).
+    local U1="$TD/up-git-$tag"
+    mkdir -p "$U1"
+    if have git make cc python3 find; then
+        cat > "$W/guest_git.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw/proj
+git init -q
+git config user.email t@example.invalid
+git config user.name tester
+git add .
+git commit -qm init
+make -s
+make -s test
+echo '// change' >> src/util.c
+make -s clean; make -s; make -s test
+echo extra > data/new.txt
+mv data/f0001.txt data/f0001moved.txt
+rm -f data/f0002.txt
+mkdir -p data/sub; echo z > data/sub/z
+git add -A
+git commit -qm second
+git branch feature
+git checkout -q feature
+echo '/* feature */' >> src/main.c
+git commit -qam feature
+git checkout -q master 2>/dev/null || git checkout -q main
+git merge --no-edit feature >/dev/null
+git gc --prune=now -q
+cd /work/fp-rw
+cp -r mvsrc mvcopy
+mv mvsrc mvdst
+test "$(cat mvdst/sub/f)" = moved-content
+test "$(cat mvdst/top)" = top
+test ! -e mvsrc
+mkdir -p e1/e2/e3/e4/e5
+echo deep > e1/e2/e3/e4/e5/f
+mv e1 e1moved
+test "$(cat e1moved/e2/e3/e4/e5/f)" = deep
+echo "commits=$(git -C proj log --oneline | wc -l)"
+echo "count=$(find proj/data -type f | wc -l)"
+echo "f1=$(cat proj/data/f0001moved.txt) extra=$(cat proj/data/new.txt)"
+echo "main=$(./proj/build/app)"
+echo "status=$(git -C proj status --porcelain | wc -l)"
+echo "mvcopy=$(cat mvcopy/sub/f)"
+echo "deep=$(cat e1moved/e2/e3/e4/e5/f)"
+EOF
+        out=$(run_overlay_script "$R" "$U1" "$G/guest_git.sh"); rc=$?
+        rw_expect "$tag:overlay-git-project" "$out" "$rc" \
+            'test_ok' 'commits=3' 'count=801' 'f1=1 extra=extra' 'main=42' \
+            'status=0' 'mvcopy=moved-content' 'deep=deep'
+        rw_check "$tag:overlay-git-lower-untouched" \
+            test ! -e "$W/proj/.git"
+        rw_check "$tag:overlay-lower-file-untouched" \
+            grep -qxF 'int add(int a, int b) { return a + b; }' "$W/proj/src/util.c"
+        rw_check "$tag:overlay-whiteout-markers" \
+            test -f "$U1/.fp-wh/work/fp-rw/proj/data/f0001%2Etxt.wh" -a \
+                 -f "$U1/.fp-wh/work/fp-rw/proj/data/f0002%2Etxt.wh" -a \
+                 -f "$U1/.fp-wh/work/fp-rw/mvsrc.wh"
+        local upper_tree
+        upper_tree=$(find "$U1/work/fp-rw/proj/data" -maxdepth 1 -type f 2>/dev/null | wc -l)
+        if [ "$upper_tree" -eq 2 ]; then
+            rw_pass "$tag:overlay-no-full-copyup"
+        else
+            rw_fail "$tag:overlay-no-full-copyup" "upper files=$upper_tree"
+        fi
+        cat > "$W/guest_git2.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw/proj
+test "$(git log --oneline | wc -l)" = 3
+test ! -e data/f0002.txt
+test "$(cat data/f0001moved.txt)" = 1
+test "$(cat ../mvdst/sub/f)" = moved-content
+echo again > data/new.txt
+git add -A
+git commit -qm third
+echo "commits=$(git log --oneline | wc -l)"
+echo "status=$(git status --porcelain | wc -l)"
+EOF
+        out=$("$FP" --clean-env --overlay="$U1" --no-svc-patch --track-close \
+              -0 -L -k "$FP_KREL" -r "$R" -b /dev -b /proc /bin/sh \
+              "$G/guest_git2.sh" 2>&1); rc=$?
+        rw_expect "$tag:overlay-persist-no-svc-patch" "$out" "$rc" \
+            'commits=4' 'status=0'
+    else
+        skip "$tag:overlay-git-project" "git/make/cc/python3/find missing"
+        skip "$tag:overlay-persist-no-svc-patch" "git/make/cc/python3/find missing"
+    fi
+
+    # 3. Self-build of the real project inside the guest (make/cc only).
+    local Uself="$TD/up-self-$tag"
+    mkdir -p "$Uself"
+    if have make cc; then
+        cat > "$W/guest_self.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw/fastproot
+if [ -f /usr/include/linux/audit.h ]; then
+    make -j1 CC=cc
+    test -x bin/fastproot
+    ./bin/fastproot --help | head -n 1 | grep -q '^Usage:'
+    echo selfbuild=ok
+else
+    echo selfbuild=skipped-no-linux-headers
+fi
+EOF
+        if [ -f "$R/usr/include/linux/audit.h" ]; then
+            self_exp='selfbuild=ok'
+        else
+            self_exp='selfbuild=skipped-no-linux-headers'
+        fi
+        out=$(run_overlay_script "$R" "$Uself" "$G/guest_self.sh"); rc=$?
+        rw_expect "$tag:overlay-selfbuild" "$out" "$rc" "$self_exp"
+        rw_check "$tag:overlay-selfbuild-lower-untouched" \
+            test ! -e "$W/fastproot/bin/fastproot"
+    else
+        skip "$tag:overlay-selfbuild" "make/cc missing"
+    fi
+
+    # 4. Broad optional tool families, each skipped independently.
+    local Ucat="$TD/up-tools-$tag"
+    mkdir -p "$Ucat"
+    if have awk sed sort grep find xargs; then
+        cat > "$W/guest_text.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+mkdir -p text
+printf 'alpha\nbeta\ngamma\n' > text/a.txt
+printf 'one\ntwo\n' > text/b.txt
+awk '{print NR ":" $0}' text/a.txt > text/numbered
+test "$(sed -n '2p' text/numbered)" = '2:beta'
+sed 's/beta/BETA/' text/a.txt > text/upper
+grep -qx 'BETA' text/upper
+find text -name '*.txt' -print | sort > text/list
+test "$(wc -l < text/list)" = 2
+xargs -n1 basename < text/list | sort > text/names
+test "$(cat text/names)" = 'a.txt
+b.txt'
+echo text=ok
+EOF
+        out=$(run_overlay_script "$R" "$Ucat" "$G/guest_text.sh"); rc=$?
+        rw_expect "$tag:tools-text-pipeline" "$out" "$rc" 'text=ok'
+    fi
+    if have tar; then
+        cat > "$W/guest_archive.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+mkdir -p arc/src/sub arc/out
+printf 'arc\n' > arc/src/a; printf 'sub\n' > arc/src/sub/b
+tar -cf arc/plain.tar -C arc/src .
+tar -xf arc/plain.tar -C arc/out
+test "$(cat arc/out/a)" = arc
+test "$(cat arc/out/sub/b)" = sub
+echo tar=ok
+if command -v gzip >/dev/null 2>&1; then
+    rm -rf arc/out; mkdir arc/out
+    gzip -c arc/plain.tar > arc/a.tgz
+    gzip -dc arc/a.tgz | tar -xf - -C arc/out
+    test "$(cat arc/out/sub/b)" = sub
+    echo gzip=ok
+fi
+if command -v xz >/dev/null 2>&1; then
+    rm -rf arc/out; mkdir arc/out
+    xz -c arc/plain.tar > arc/a.txz
+    xz -dc arc/a.txz | tar -xf - -C arc/out
+    test "$(cat arc/out/a)" = arc
+    echo xz=ok
+fi
+if command -v zstd >/dev/null 2>&1; then
+    rm -rf arc/out; mkdir arc/out
+    zstd -q -c arc/plain.tar > arc/a.tzst
+    zstd -q -dc arc/a.tzst | tar -xf - -C arc/out
+    test "$(cat arc/out/sub/b)" = sub
+    echo zstd=ok
+fi
+EOF
+        local arch_pats=('tar=ok')
+        have gzip && arch_pats+=('gzip=ok')
+        have xz && arch_pats+=('xz=ok')
+        have zstd && arch_pats+=('zstd=ok')
+        out=$(run_overlay_script "$R" "$Ucat" "$G/guest_archive.sh"); rc=$?
+        rw_expect "$tag:tools-archive" "$out" "$rc" "${arch_pats[@]}"
+    fi
+    if have sqlite3; then
+        cat > "$W/guest_db.sh" <<'EOF'
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+cd /work/fp-rw
+sqlite3 db.sqlite 'create table t(x); insert into t values(40),(2);'
+test "$(sqlite3 db.sqlite 'select sum(x) from t;')" = 42
+echo sqlite=42
+EOF
+        out=$(run_overlay_script "$R" "$Ucat" "$G/guest_db.sh"); rc=$?
+        rw_expect "$tag:tools-sqlite" "$out" "$rc" 'sqlite=42'
+    fi
+
+    # 5. Available scripting runtimes: generic file + child-process + output.
+    local interp code out rc
+    for interp in python3 node perl ruby php; do
+        have "$interp" || continue
+        local flag=-e
+        case $interp in
+            python3) code='import subprocess
+with open("/work/fp-rw/lang.txt","w") as f:
+    f.write("ok")
+assert subprocess.check_output(["echo","child"]).decode().strip()=="child"
+print("ok")' ; flag=-c ;;
+            node) code='const fs=require("fs"), cp=require("child_process"); fs.writeFileSync("/work/fp-rw/lang.txt","ok"); if(cp.execFileSync("echo",["child"],{encoding:"utf8"}).trim()!=="child") process.exit(1); console.log("ok")' ;;
+            perl) code='open(my $f,">","/work/fp-rw/lang.txt") or die; print $f "ok"; close $f; my $o=`echo child`; chomp $o; die unless $o eq "child"; print "ok\n"' ;;
+            ruby) code='File.write("/work/fp-rw/lang.txt","ok"); abort unless `echo child`.strip=="child"; puts "ok"' ;;
+            php) code='file_put_contents("/work/fp-rw/lang.txt","ok"); if (trim(shell_exec("echo child")) !== "child") exit(1); echo "ok\n";' ; flag=-r ;;
+        esac
+        out=$(run_overlay_cmd "$R" "$Ucat" "$interp" "$flag" "$code"); rc=$?
+        rw_expect "$tag:runtime-$interp" "$out" "$rc" 'ok'
+        rw_check "$tag:runtime-$interp-file" \
+            test -f "$Ucat/work/fp-rw/lang.txt"
+    done
+    if have lua5.4 || have lua; then
+        local lua_bin=lua5.4
+        have lua5.4 || lua_bin=lua
+        code='local f=io.open("/work/fp-rw/lang.txt","w"); f:write("ok"); f:close(); local p=io.popen("echo child"); local o=p:read("*l"); p:close(); if o~="child" then os.exit(1) end; print("ok")'
+        out=$(run_overlay_cmd "$R" "$Ucat" "$lua_bin" -e "$code"); rc=$?
+        rw_expect "$tag:runtime-$lua_bin" "$out" "$rc" 'ok'
+    fi
+
+    # 6. Snapshot modes on a minimal root: shell-only diff plus optional build.
+    local M="$W/minroot" MN_BINDS=()
+    make_minroot "$R" "$M"
+    local before_list="$TD/.rt-before" after_list="$TD/.rt-after" new_e
+    find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' -printf '%f\n' 2>/dev/null | sort > "$before_list"
+    out=$("$FP" --clean-env --ephemeral --diff -0 -L -k "$FP_KREL" -r "$M" \
+          "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
+          set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; cd /work/proj
+          echo changed >> a.txt; mkdir -p d; echo x > d/x; rm -f b.txt' 2>&1)
+    rc=$?
+    find "$TMPBASE" -maxdepth 1 -name '.fp-rt-*' -printf '%f\n' 2>/dev/null | sort > "$after_list"
+    new_e=$(comm -13 "$before_list" "$after_list" | wc -l)
+    if [ "$rc" -eq 0 ] &&
+       printf '%s\n' "$out" | grep -qxF 'M work/proj/a.txt' &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/d' &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/d/x' &&
+       printf '%s\n' "$out" | grep -qxF 'D work/proj/b.txt' &&
+       [ "$new_e" -eq 0 ]; then
+        rw_pass "$tag:ephemeral-diff-shell"
+    else
+        rw_fail "$tag:ephemeral-diff-shell" "rc=$rc new_rt=$new_e $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
+    rw_check "$tag:ephemeral-lower-untouched" \
+        test "$(cat "$M/work/proj/a.txt")" = a -a -f "$M/work/proj/b.txt"
+    if have make cc; then
+        out=$("$FP" --clean-env --ephemeral --diff -0 -L -k "$FP_KREL" -r "$M" \
+              "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
+              set -e; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; cd /work/proj
+              make -s >/dev/null; test "$(./app)" = snap-ok' 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] &&
+           printf '%s\n' "$out" | grep -qxF 'A work/proj/app'; then
+            rw_pass "$tag:ephemeral-diff-build"
+        else
+            rw_fail "$tag:ephemeral-diff-build" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        fi
+    else
+        skip "$tag:ephemeral-diff-build" "make/cc missing"
+    fi
+
+    local SU="$TD/snapupper-$tag"
+    out=$("$FP" --clean-env --upper="$SU" --diff -0 -L -k "$FP_KREL" -r "$M" \
+          "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
+          set -e; export PATH=/usr/bin:/bin; cd /work/proj
+          echo added > new.txt; echo changed >> a.txt' 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] &&
+       printf '%s\n' "$out" | grep -qxF 'M work/proj/a.txt' &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/new.txt'; then
+        rw_pass "$tag:upper-diff-first"
+    else
+        rw_fail "$tag:upper-diff-first" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
+    out=$("$FP" --clean-env --upper="$SU" --diff -0 -L -k "$FP_KREL" -r "$M" \
+          "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c '
+          set -e; export PATH=/usr/bin:/bin; cd /work/proj
+          test "$(cat new.txt)" = added
+          echo second >> new.txt
+          rm -f a.txt' 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] &&
+       printf '%s\n' "$out" | grep -qxF 'A work/proj/new.txt' &&
+       printf '%s\n' "$out" | grep -qxF 'D work/proj/a.txt'; then
+        rw_pass "$tag:upper-diff-persist"
+    else
+        rw_fail "$tag:upper-diff-persist" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
+
+    # Overlay --diff: D under a subdir with no upper dir of its own
+    # (only the .fp-wh marker subtree exists) and under opaque /
+    # shadowed-.wh ancestors (P0-4).
+    local SU2="$TD/ovdiffsub-$tag"
+    mkdir -p "$SU2/.fp-wh/work/proj"
+    : > "$SU2/.fp-wh/work/proj/b%2Etxt.wh"
+    out=$("$FP" --clean-env --overlay="$SU2" --diff -0 -L -k "$FP_KREL" -r "$M" \
+          "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c 'true' 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] &&
+       printf '%s\n' "$out" | grep -qxF 'D work/proj/b.txt' &&
+       ! printf '%s\n' "$out" | grep -qxF 'D work/proj' &&
+       ! printf '%s\n' "$out" | grep -qxF 'D work/proj/a.txt'; then
+        rw_pass "$tag:overlay-diff-subdir"
+    else
+        rw_fail "$tag:overlay-diff-subdir" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
+    local L2="$TD/ovlow-$tag"
+    cp -R "$M" "$L2"
+    mkdir -p "$L2/od/sub"
+    printf 'old\n' > "$L2/od/sub/old"
+    for mk in opaque wh; do
+        local SU3="$TD/ovdiff-$mk-$tag"
+        mkdir -p "$SU3/.fp-wh" "$SU3/od/sub"
+        : > "$SU3/.fp-wh/od.$mk"
+        printf 'new\n' > "$SU3/od/sub/new"
+        out=$("$FP" --clean-env --overlay="$SU3" --diff -0 -L -k "$FP_KREL" -r "$L2" \
+              "${MN_BINDS[@]}" -b /dev -b /proc /bin/sh -c 'true' 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] &&
+           printf '%s\n' "$out" | grep -qxF 'D od/sub/old' &&
+           printf '%s\n' "$out" | grep -qxF 'A od/sub/new' &&
+           ! printf '%s\n' "$out" | grep -qxF 'D od/sub'; then
+            rw_pass "$tag:overlay-diff-deep-$mk"
+        else
+            rw_fail "$tag:overlay-diff-deep-$mk" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        fi
+    done
+
+    # 7. Large directory: 3000 lower files + 5 upper files + 2 whiteouts.
+    local UB="$TD/bigup-$tag"
+    mkdir -p "$UB/work/fp-rw/big" "$UB/.fp-wh/work/fp-rw/big"
+    for ((i = 1; i <= 5; i++)); do
+        echo new > "$UB/work/fp-rw/big/new$i.txt"
+    done
+    : > "$UB/.fp-wh/work/fp-rw/big/f00000%2Etxt.wh"
+    : > "$UB/.fp-wh/work/fp-rw/big/f00001%2Etxt.wh"
+    if have find; then
+        out=$("$FP" --clean-env --overlay="$UB" --track-close -0 -L -k "$FP_KREL" \
+              -r "$R" -b /dev -b /proc /bin/sh -c '
+              set -e; export PATH=/usr/bin:/bin; cd /work/fp-rw
+              test "$(find big -maxdepth 1 -type f | wc -l)" = 3003
+              test "$(ls big | wc -l)" = 3004
+              echo more > big/new6.txt
+              rm -f big/f00010.txt
+              test "$(find big -maxdepth 1 -type f | wc -l)" = 3003
+              test ! -e big/f00000.txt
+              test ! -e big/f00001.txt
+              test ! -e big/f00010.txt
+              test "$(cat big/new3.txt)" = new
+              test "$(cat big/subdir/s.txt)" = ""' 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            rw_pass "$tag:large-dir-find-ls"
+        else
+            rw_fail "$tag:large-dir-find-ls" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        fi
+
+        local probe_src="$TD/getdents-$tag.c" probe_bin="$W/probe"
+        write_getdents_probe "$probe_src"
+        local probe_cc=${CC:-clang}
+        if "$probe_cc" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+            -fno-stack-protector -fno-builtin -mgeneral-regs-only -Wl,-e,_start \
+            "$probe_src" -o "$probe_bin" 2>/dev/null; then
+            : > "$UB/.fp-wh/work/fp-rw/big/f00010%2Etxt.wh"
+            "$FP" --clean-env --overlay="$UB" --track-close -0 -L -k "$FP_KREL" \
+                  -r "$R" -b /dev -b /proc /work/fp-rw/probe >/dev/null 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                rw_pass "$tag:large-dir-getdents-pagination"
+            else
+                rw_fail "$tag:large-dir-getdents-pagination" "probe rc=$rc"
+            fi
+        else
+            skip "$tag:large-dir-getdents-pagination" "clang cross compile unavailable"
+        fi
+        rw_check "$tag:large-dir-lower-untouched" \
+            test "$(find "$W/big" -maxdepth 1 -type f | wc -l)" -eq 3000
+    else
+        skip "$tag:large-dir" "find missing"
+    fi
+}
+
+for _root in "${ROOTS[@]}"; do
+    run_root "$_root"
+done
+
+fp_summary
+</file>
+
+</files>

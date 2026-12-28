@@ -35,7 +35,11 @@ static long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
                          : "memory");
     return x0;
 }
-static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
+static void ex(long c) {
+    sc6(94, c, 0, 0, 0, 0, 0);
+    for (;;) {
+    }
+}
 
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
@@ -49,9 +53,16 @@ static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
 #define ENOENT 2
 #define EEXIST 17
 
-static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static long slen(const char *s) {
+    long n = 0;
+    while (s[n]) n++;
+    return n;
+}
 static int eqs(const char *a, const char *b) {
-    while (*a && *a == *b) { a++; b++; }
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
     return *a == *b;
 }
 static int rd1(const char *p) {
@@ -78,11 +89,10 @@ static int mode_of(const char *p) {
     return (int)(m & 07777);
 }
 static long open_otmp(void) {
-    long dfd = sc6(56, AT_FDCWD, (long)"/otdir",
-                   O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+    long dfd =
+        sc6(56, AT_FDCWD, (long)"/otdir", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
     if (dfd < 0) ex(2);
-    long tfd = sc6(56, dfd, (long)".", O_TMPFILE | O_RDWR | O_CLOEXEC,
-                   0600, 0, 0);
+    long tfd = sc6(56, dfd, (long)".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600, 0, 0);
     sc6(57, dfd, 0, 0, 0, 0, 0);
     if (tfd < 0) ex(3);
     if (sc6(64, tfd, (long)"TMPDATA", 7, 0, 0, 0) != 7) ex(4);
@@ -94,43 +104,37 @@ static void run_otmp_open(void) {
     if (rd1("/otdir/keep") != 'K') ex(5);
 }
 static void run_link_removed(void) {
-    long sfd = sc6(56, AT_FDCWD, (long)"/removed/src",
-                   O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    long sfd = sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC, 0, 0, 0);
     if (sfd < 0) ex(20);
-    if (sc6(35 /*unlinkat*/, AT_FDCWD, (long)"/removed/src", 0, 0, 0, 0) != 0)
-        ex(21);
-    if (sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC,
-            0, 0, 0) != -ENOENT) ex(22);
+    if (sc6(35 /*unlinkat*/, AT_FDCWD, (long)"/removed/src", 0, 0, 0, 0) != 0) ex(21);
+    if (sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC, 0, 0, 0) != -ENOENT)
+        ex(22);
     /* Whiteout an already-existing destination first: success must clear it. */
     if (sc6(35, AT_FDCWD, (long)"/removed/dst", 0, 0, 0, 0) != 0) ex(23);
-    long rc = sc6(37 /*linkat*/, sfd, (long)"", AT_FDCWD,
-                  (long)"/removed/dst", AT_EMPTY_PATH, 0);
+    long rc = sc6(37 /*linkat*/, sfd, (long)"", AT_FDCWD, (long)"/removed/dst",
+                  AT_EMPTY_PATH, 0);
     if (rc != 0) ex(24);
     char b[16];
     int n = read_all("/removed/dst", b, 16);
-    if (n != 4 || b[0] != 'D' || b[1] != 'A' || b[2] != 'T' || b[3] != 'A')
-        ex(25);
+    if (n != 4 || b[0] != 'D' || b[1] != 'A' || b[2] != 'T' || b[3] != 'A') ex(25);
     if (mode_of("/removed/dst") != 0640) ex(26);
-    rc = sc6(37, sfd, (long)"", AT_FDCWD,
-             (long)"/removed/dst", AT_EMPTY_PATH, 0);
+    rc = sc6(37, sfd, (long)"", AT_FDCWD, (long)"/removed/dst", AT_EMPTY_PATH, 0);
     if (rc != -EEXIST) ex(27);
-    rc = sc6(37, sfd, (long)"", AT_FDCWD,
-             (long)"/removed/other", AT_EMPTY_PATH, 0);
+    rc = sc6(37, sfd, (long)"", AT_FDCWD, (long)"/removed/other", AT_EMPTY_PATH, 0);
     if (rc != 0) ex(28);
     n = read_all("/removed/other", b, 16);
     if (n != 4 || b[0] != 'D' || b[3] != 'A') ex(29);
     if (mode_of("/removed/other") != 0640) ex(30);
-    if (sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC,
-            0, 0, 0) != -ENOENT) ex(31);
+    if (sc6(56, AT_FDCWD, (long)"/removed/src", O_RDONLY | O_CLOEXEC, 0, 0, 0) != -ENOENT)
+        ex(31);
     sc6(57, sfd, 0, 0, 0, 0, 0);
 }
 static void run_otmp_link(void) {
     long tfd = open_otmp();
-    long rc = sc6(37 /*linkat*/, tfd, (long)"", AT_FDCWD,
-                  (long)"/otdir/linked", AT_EMPTY_PATH, 0);
+    long rc = sc6(37 /*linkat*/, tfd, (long)"", AT_FDCWD, (long)"/otdir/linked",
+                  AT_EMPTY_PATH, 0);
     if (rc == 0) {
-        long fd = sc6(56, AT_FDCWD, (long)"/otdir/linked",
-                      O_RDONLY | O_CLOEXEC, 0, 0, 0);
+        long fd = sc6(56, AT_FDCWD, (long)"/otdir/linked", O_RDONLY | O_CLOEXEC, 0, 0, 0);
         if (fd < 0) ex(10);
         char b[8];
         long n = sc6(63, fd, (long)b, 7, 0, 0, 0);
@@ -152,8 +156,11 @@ void probe_main(long *sp) {
     char **argv = (char **)(sp + 1);
     const char *mode = argc > 1 ? argv[1] : "";
     if (eqs(mode, "otmp-open")) run_otmp_open();
-    else if (eqs(mode, "otmp-link")) run_otmp_link();
-    else if (eqs(mode, "link-removed")) run_link_removed();
-    else ex(99);
+    else if (eqs(mode, "otmp-link"))
+        run_otmp_link();
+    else if (eqs(mode, "link-removed"))
+        run_link_removed();
+    else
+        ex(99);
     ex(0);
 }

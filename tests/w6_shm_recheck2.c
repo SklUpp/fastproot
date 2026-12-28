@@ -39,12 +39,11 @@ extern int symlink(const char *target, const char *linkpath);
 extern int unlink(const char *path);
 extern int alarm(unsigned int seconds);
 extern unsigned long pthread_create(unsigned long *tid, const void *attr,
-                                   void *(*start)(void *), void *arg);
+                                    void *(*start)(void *), void *arg);
 extern int pthread_join(unsigned long tid, void **ret);
 extern void _exit(int code) __attribute__((noreturn));
-extern int __libc_start_main(int (*main)(int, char **, char **), int argc,
-                             char **argv, void (*init)(void),
-                             void (*fini)(void), void (*ldso)(void));
+extern int __libc_start_main(int (*main)(int, char **, char **), int argc, char **argv,
+                             void (*init)(void), void (*fini)(void), void (*ldso)(void));
 extern int *__errno_location(void);
 
 #define ERRNO (*__errno_location())
@@ -57,13 +56,16 @@ static long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     register long x3 __asm__("x3") = a3;
     register long x4 __asm__("x4") = a4;
     register long x5 __asm__("x5") = a5;
-    __asm__ volatile("svc #0" : "+r"(x0)
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
                      : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
                      : "memory", "cc");
     return x0;
 }
 
-static void do_yield(void) { (void)sc6(124, 0, 0, 0, 0, 0, 0); }
+static void do_yield(void) {
+    (void)sc6(124, 0, 0, 0, 0, 0, 0);
+}
 
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -73,8 +75,8 @@ static void do_yield(void) { (void)sc6(124, 0, 0, 0, 0, 0, 0); }
 
 static int path_exists(const char *path) {
     unsigned char st[256] __attribute__((aligned(16)));
-    long r = sc6(NR_newfstatat, AT_FDCWD, (long)path, (long)st,
-                 AT_SYMLINK_NOFOLLOW, 0, 0);
+    long r =
+        sc6(NR_newfstatat, AT_FDCWD, (long)path, (long)st, AT_SYMLINK_NOFOLLOW, 0, 0);
     return r == 0;
 }
 
@@ -101,7 +103,10 @@ static void out_num(long v) {
     char b[24];
     int i = 23;
     b[i--] = '\0';
-    if (v < 0) { out_str("-"); v = -v; }
+    if (v < 0) {
+        out_str("-");
+        v = -v;
+    }
     if (v == 0) b[i--] = '0';
     while (v > 0) {
         int d = (int)(v % 10);
@@ -135,10 +140,10 @@ static void pass(const char *scenario) {
 }
 
 #define IPC_PRIVATE 0
-#define IPC_CREAT   01000
-#define IPC_EXCL    02000
-#define IPC_RMID    0
-#define IPC_STAT    2
+#define IPC_CREAT 01000
+#define IPC_EXCL 02000
+#define IPC_RMID 0
+#define IPC_STAT 2
 
 /* backing paths are /dev/shm/.fp-sysv-<shmid> (shmid = key & 0x7fffffff) */
 static void seg_path(int shmid, char *out, usize cap, int del) {
@@ -177,7 +182,7 @@ static void cleanup_key(int key) {
 
 /* --------------------------------------------------- mt: same-address shmdt */
 #define MT_THREADS 16
-#define MT_ROUNDS  64
+#define MT_ROUNDS 64
 
 static volatile int mt_epoch;
 static volatile int mt_done;
@@ -191,9 +196,13 @@ static void *mt_worker(void *arg) {
     for (;;) {
         int ep = __atomic_load_n(&mt_epoch, __ATOMIC_ACQUIRE);
         if (ep < 0) return 0;
-        if (ep == seen) { do_yield(); continue; }
+        if (ep == seen) {
+            do_yield();
+            continue;
+        }
         seen = ep;
-        const void *p = (const void *)(usize)__atomic_load_n(&mt_target, __ATOMIC_RELAXED);
+        const void *p =
+            (const void *)(usize)__atomic_load_n(&mt_target, __ATOMIC_RELAXED);
         int r = shmdt(p);
         if (r == 0) {
             __atomic_fetch_add(&mt_ok, 1, __ATOMIC_RELAXED);
@@ -226,8 +235,7 @@ static void run_mt(void) {
         __atomic_store_n(&mt_bad, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&mt_done, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&mt_epoch, round, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&mt_done, __ATOMIC_ACQUIRE) < MT_THREADS)
-            do_yield();
+        while (__atomic_load_n(&mt_done, __ATOMIC_ACQUIRE) < MT_THREADS) do_yield();
         int bad = __atomic_load_n(&mt_bad, __ATOMIC_RELAXED);
         if (bad) fail_num("mt shmdt error", bad);
         int ok = __atomic_load_n(&mt_ok, __ATOMIC_RELAXED);
@@ -305,16 +313,15 @@ static void run_rmid(void) {
             fail("rmid race leaked backing file");
         }
         /* A removed segment must not attach again. */
-        if (shmat(sid, 0, 0) != (char *)-1)
-            fail("rmid segment attachable after delete");
+        if (shmat(sid, 0, 0) != (char *)-1) fail("rmid segment attachable after delete");
     }
     pass("rmid-race");
 }
 
 /* --------------------------------------------------- get: concurrent shmget */
 #define GET_THREADS 12
-#define GET_ROUNDS  600
-#define GET_SIZE    4096UL
+#define GET_ROUNDS 600
+#define GET_SIZE 4096UL
 
 static volatile int get_epoch;
 static volatile int get_done;
@@ -327,7 +334,10 @@ static void *get_worker(void *arg) {
     for (;;) {
         int ep = __atomic_load_n(&get_epoch, __ATOMIC_ACQUIRE);
         if (ep < 0) return 0;
-        if (ep == seen) { do_yield(); continue; }
+        if (ep == seen) {
+            do_yield();
+            continue;
+        }
         seen = ep;
         int key = __atomic_load_n(&get_key, __ATOMIC_RELAXED);
         int id = shmget(key, GET_SIZE, IPC_CREAT | 0600);
@@ -354,8 +364,7 @@ static void run_get(void) {
         __atomic_store_n(&get_done, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&get_key, key, __ATOMIC_RELAXED);
         __atomic_store_n(&get_epoch, round, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&get_done, __ATOMIC_ACQUIRE) < GET_THREADS)
-            do_yield();
+        while (__atomic_load_n(&get_done, __ATOMIC_ACQUIRE) < GET_THREADS) do_yield();
         int bad = __atomic_load_n(&get_fail, __ATOMIC_RELAXED);
         if (bad) {
             out_str("  get round ");
@@ -374,8 +383,7 @@ static void run_get(void) {
         }
         p[0] = 0x33;
         p[GET_SIZE - 1] = 0x44;
-        if (p[0] != 0x33 || p[GET_SIZE - 1] != 0x44)
-            fail("get segment data");
+        if (p[0] != 0x33 || p[GET_SIZE - 1] != 0x44) fail("get segment data");
         if (shmdt(p) != 0) fail_num("get shmdt", ERRNO);
         if (shmctl(id, IPC_RMID, 0) != 0) fail_num("get RMID", ERRNO);
     }
@@ -394,16 +402,14 @@ static void run_symlink(void) {
     seg_path(id, marker, sizeof(marker), 1);
     raw_unlink(path);
     raw_unlink(marker);
-    if (raw_symlink("/nonexistent-fp-shm-target", path) != 0)
-        fail("symlink setup");
+    if (raw_symlink("/nonexistent-fp-shm-target", path) != 0) fail("symlink setup");
     int pid = fork();
     if (pid < 0) fail("symlink fork");
     if (pid == 0) {
         alarm(3);
         int r = shmget(key, 4096, IPC_CREAT | 0600);
         int e = ERRNO;
-        if (r < 0 && (e == 40 /* ELOOP */ || e == 17 /* EEXIST */))
-            _exit(0);
+        if (r < 0 && (e == 40 /* ELOOP */ || e == 17 /* EEXIST */)) _exit(0);
         out_str("  symlink shmget r=");
         out_num(r);
         out_str(" errno=");
@@ -425,7 +431,10 @@ static void run_symlink(void) {
 }
 
 static int str_eq(const char *a, const char *b) {
-    while (*a && *a == *b) { a++; b++; }
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
     return *a == *b;
 }
 
@@ -437,24 +446,24 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "rmid")) run_rmid();
     if (all || str_eq(which, "get")) run_get();
     if (all || str_eq(which, "symlink")) run_symlink();
-    if (!all && !str_eq(which, "mt") && !str_eq(which, "rmid") &&
-        !str_eq(which, "get") && !str_eq(which, "symlink"))
+    if (!all && !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
+        !str_eq(which, "symlink"))
         fail("unknown scenario");
     return 0;
 }
 
-static void init_stub(void) {}
-static void fini_stub(void) {}
+static void init_stub(void) {
+}
+static void fini_stub(void) {
+}
 
-__asm__(
-".global _start\n"
-".type _start,%function\n"
-"_start:\n"
-" mov x29, #0\n"
-" mov x30, #0\n"
-" mov x0, sp\n"
-" b start_c\n"
-);
+__asm__(".global _start\n"
+        ".type _start,%function\n"
+        "_start:\n"
+        " mov x29, #0\n"
+        " mov x30, #0\n"
+        " mov x0, sp\n"
+        " b start_c\n");
 
 __attribute__((used)) void start_c(long *sp) {
     int argc = (int)sp[0];
