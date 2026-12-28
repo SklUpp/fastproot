@@ -31,7 +31,8 @@ struct fp_ov_thread_slot {
     volatile unsigned long fd_dev;
     volatile unsigned long fd_ino;
     volatile uint32_t tmp_id;
-    volatile int tmp_fd;  /* fd + 1, 0 = none */
+    volatile int tmp_fd;  /* fd >= FP_FD_CACHE_MIN, stored as fd + 1 */
+    volatile int tmp_detached; /* latest mode-12 map returned tmp_fd */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
 static volatile int g_ov_mode_fallback;
@@ -103,6 +104,7 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
     __atomic_store_n(&g_ov_threads[idx].fd_ino, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tmp_id, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tmp_fd, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ov_threads[idx].tmp_detached, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].stamp,
                      __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                      __ATOMIC_RELAXED);
@@ -169,6 +171,7 @@ void fp_overlay_invalidate_tls_key(uint64_t tp) {
             __atomic_store_n(&g_ov_threads[i].fd_ino, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[i].tmp_id, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_ov_threads[i].tmp_fd, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ov_threads[i].tmp_detached, 0, __ATOMIC_RELAXED);
             uint64_t exp2 = FP_OV_OWNER_INIT;
             __atomic_compare_exchange_n(&g_ov_threads[i].owner, &exp2,
                                         FP_OV_OWNER_TOMB, 0,
@@ -364,7 +367,9 @@ static int ov_stat(const char *p, struct fp_stat *st, int follow) {
                   follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-/* Whiteout markers live in upper/.fp-wh/<encoded guest path>.wh.  Guest path
+/* Visibility markers live in upper/.fp-wh/<encoded guest path>.wh; copy-up
+ * provenance markers live in upper/.fp-cu/<encoded guest path>.cu (hidden
+ * alongside .fp-wh, so they never leak into guest listings).  Guest path
  * components encode every non-alphanumeric ASCII byte (including '.'), while
  * UTF-8 bytes >= 0x80 stay raw so a normal long name still fits NAME_MAX, and
  * a guest name that looks like a marker is encoded differently.  Components
@@ -372,6 +377,8 @@ static int ov_stat(const char *p, struct fp_stat *st, int follow) {
  * component> (16 lowercase hex digits) to keep the marker path within
  * NAME_MAX with room for the .wh/.opaque suffix.  fastproot.c:ov_diff_enc()
  * mirrors this encoding for --diff. */
+#define OV_WH_SUBDIR "/.fp-wh"
+#define OV_CU_SUBDIR "/.fp-cu"
 static int ov_enc_plain(unsigned char c) {
     return c >= 0x80 || (c >= '0' && c <= '9') ||
            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -414,15 +421,16 @@ static int ov_enc_component(char *out, size_t cap, size_t *len,
     return 1;
 }
 
-static int ov_marker_path_n(const char *guest, size_t glen, char *out,
-                            size_t cap, const char *suffix) {
+static int ov_dir_path_n(const char *guest, size_t glen, char *out,
+                         size_t cap, const char *suffix, const char *subdir) {
     if (!guest || guest[0] != '/' || glen <= 1) return 0;
     const char *end = guest + glen;
     size_t ul = fp_strlen(g_cfg->rootfs);
-    if (ul + 7 + 1 > cap) return 0;
+    size_t dl = fp_strlen(subdir);
+    if (ul + dl + 1 > cap) return 0;
     fp_memcpy(out, g_cfg->rootfs, ul);
-    fp_memcpy(out + ul, "/.fp-wh", 7);
-    size_t len = ul + 7;
+    fp_memcpy(out + ul, subdir, dl);
+    size_t len = ul + dl;
     const char *p = guest + 1;
     while (p < end) {
         while (p < end && *p == '/') p++;
@@ -445,7 +453,17 @@ static int ov_marker_path_n(const char *guest, size_t glen, char *out,
         p = e;
     }
     out[len] = '\0';
-    return len > ul + 7;
+    return len > ul + dl;
+}
+
+static int ov_marker_path_n(const char *guest, size_t glen, char *out,
+                            size_t cap, const char *suffix) {
+    return ov_dir_path_n(guest, glen, out, cap, suffix, OV_WH_SUBDIR);
+}
+
+static int ov_cu_path_n(const char *guest, size_t glen, char *out,
+                        size_t cap, const char *suffix) {
+    return ov_dir_path_n(guest, glen, out, cap, suffix, OV_CU_SUBDIR);
 }
 
 static int ov_marker_path(const char *guest, char *out, size_t cap,
@@ -528,11 +546,14 @@ enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
  * .opaque are mutually exclusive in practice (an opaque marker implies
  * the upper prefix exists), so the shallowest strong marker wins. */
 static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
-    /* Fast path: every marker lives under upper/.fp-wh/, so when that
-     * directory is absent no ancestor can carry a marker -- one stat
-     * replaces the 2*depth marker stats of the walk below (and makes
-     * the per-component walker checks O(1) each).  Statted per call,
-     * never cached, so guest/host marker creation is always seen. */
+    /* Fast path: every visibility marker lives under upper/.fp-wh/, so
+     * when that directory is absent no ancestor can carry a marker -- one
+     * stat replaces the 2*depth marker stats of the walk below (and makes
+     * the per-component walker checks O(1) each).  Copy-up provenance
+     * markers live under upper/.fp-cu/ and never affect visibility, so
+     * pure copy-ups without deletions keep this ANC_NONE fast path.
+     * Statted per call, never cached, so guest/host marker creation is
+     * always seen. */
     if (!g_cfg->overlay_lower[0]) return ANC_NONE;
     {
         char *whdir = s->ov_tmp1;
@@ -963,11 +984,13 @@ static int ov_sibling_tmp(char *out, size_t cap, const char *target) {
     return 0;
 }
 
-/* Copy-up provenance: hidden marker upper/.fp-wh/<enc>.cu records the
+/* Copy-up provenance: hidden marker upper/.fp-cu/<enc>.cu records the
  * lower and upper (dev,ino) pair for a copied-up object.  Mode 12 uses it
  * to distinguish a genuine copy-up of the open fd's inode from a name that
  * was unlinked and recreated with a different inode (which must not be
- * mutated through the stale lower descriptor). */
+ * mutated through the stale lower descriptor).  Reads fall back to the
+ * legacy upper/.fp-wh/<enc>.cu location for existing overlay trees; new
+ * writes only use .fp-cu. */
 #define OV_CU_MAGIC 0x4f5643554f524947ULL
 struct ov_cu_origin {
     uint64_t magic;
@@ -1001,8 +1024,8 @@ static void ov_record_copyup_origin(const char *lower, const char *upper,
                FP_AT_SYMLINK_NOFOLLOW) != 0)
         return;
     char *p = s->ov_data;
-    if (!ov_marker_path_n(guest, glen, p, FP_PATH_MAX, ".cu")) return;
-    size_t base = fp_strlen(g_cfg->rootfs) + 7; /* rootfs/.fp-wh */
+    if (!ov_cu_path_n(guest, glen, p, FP_PATH_MAX, ".cu")) return;
+    size_t base = fp_strlen(g_cfg->rootfs) + 7; /* rootfs/.fp-cu */
     if (base >= FP_PATH_MAX) return;
     char save = p[base];
     p[base] = '\0';
@@ -1030,19 +1053,26 @@ static void ov_record_copyup_origin(const char *lower, const char *upper,
     fp_sc1(FP_NR_close, fd);
 }
 
-static int ov_copyup_origin_matches(const char *guest, const struct fp_stat *su,
-                                    uint64_t ldev, uint64_t lino, FpScratch *s) {
-    if (!guest) return 0;
+static int ov_read_cu_origin(const char *guest, const char *subdir,
+                             struct ov_cu_origin *id, FpScratch *s) {
     char *p = s->ov_data;
-    if (!ov_marker_path_n(guest, fp_strlen(guest), p, FP_PATH_MAX, ".cu"))
+    if (!ov_dir_path_n(guest, fp_strlen(guest), p, FP_PATH_MAX, ".cu", subdir))
         return 0;
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)p,
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (fd < 0) return 0;
-    struct ov_cu_origin id;
-    long n = fp_sc3(FP_NR_read, fd, (long)&id, (long)sizeof(id));
+    long n = fp_sc3(FP_NR_read, fd, (long)id, (long)sizeof(*id));
     fp_sc1(FP_NR_close, fd);
-    if (n != (long)sizeof(id) || id.magic != OV_CU_MAGIC) return 0;
+    return n == (long)sizeof(*id) && id->magic == OV_CU_MAGIC;
+}
+
+static int ov_copyup_origin_matches(const char *guest, const struct fp_stat *su,
+                                    uint64_t ldev, uint64_t lino, FpScratch *s) {
+    if (!guest) return 0;
+    struct ov_cu_origin id;
+    if (!ov_read_cu_origin(guest, OV_CU_SUBDIR, &id, s) &&
+        !ov_read_cu_origin(guest, OV_WH_SUBDIR, &id, s))
+        return 0;
     return id.ldev == ldev && id.lino == lino &&
            id.udev == (uint64_t)su->st_dev && id.uino == (uint64_t)su->st_ino;
 }
@@ -1559,8 +1589,8 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
 }
 
 /* Merged-view emptiness for rename conflict pre-checks: any visible
- * child in upper (besides ./../.fp-wh) or in lower (not hidden by a
- * whiteout).  Errors answer 0 so the host kernel decides. */
+ * child in upper (besides ./../.fp-wh and .fp-cu) or in lower (not hidden
+ * by a whiteout).  Errors answer 0 so the host kernel decides. */
 int fp_overlay_dir_has_visible_children(const char *guest, FpScratch *s) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' || !s) return 0;
     char *up = s->ov_tmp1;
@@ -1583,7 +1613,8 @@ int fp_overlay_dir_has_visible_children(const char *guest, FpScratch *s) {
                         break;
                     if (fp_strcmp(de->d_name, ".") != 0 &&
                         fp_strcmp(de->d_name, "..") != 0 &&
-                        fp_strcmp(de->d_name, ".fp-wh") != 0)
+                        fp_strcmp(de->d_name, ".fp-wh") != 0 &&
+                        fp_strcmp(de->d_name, ".fp-cu") != 0)
                         found = 1;
                     off += (long)de->d_reclen;
                 }
@@ -1733,43 +1764,45 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
 
 /* Return a per-thread detached regular file used as the target of fd-based
  * metadata syscalls when the named path must not be resurrected/mutated.
- * The temp is created under upper/.fp-wh, unlinked immediately, and kept
- * open (FD_CLOEXEC) so /proc/self/fd/N stays valid for the caller's host
- * syscall.  A guest close_range() can close it; the next call revalidates
- * the descriptor target by its unique deleted-name tag before reuse. */
+ * The temp is created under upper/.fp-cu (hidden alongside .fp-wh in guest
+ * listings), unlinked immediately, and kept open at an fd >=
+ * FP_FD_CACHE_MIN (FD_CLOEXEC) so callers can perform fd-direct metadata
+ * operations (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr) without
+ * passing a "/proc/self/fd/N" magic path through translation.  A guest
+ * close_range() can close it; the next call revalidates the descriptor
+ * target by its unique deleted-name tag before reuse. */
 static int ov_tmp_fd_get(FpScratch *s) {
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     if (!sl) {
         (void)ov_mode_slot();
         sl = ov_find_my_slot();
     }
+    if (!sl) return -FP_EMFILE;
     long pid = fp_sc0(FP_NR_getpid);
-    if (sl) {
-        int fd1 = __atomic_load_n(&sl->tmp_fd, __ATOMIC_ACQUIRE);
-        if (fd1 > 0) {
-            int fd = fd1 - 1;
-            uint32_t id = __atomic_load_n(&sl->tmp_id, __ATOMIC_RELAXED);
-            char tag[64];
-            fp_snprintf(tag, sizeof(tag), ".fp-cu-tmp.%ld.%u", pid, id);
-            char *link = s->ov_tmp1;
-            fp_snprintf(link, FP_PATH_MAX, "/proc/self/fd/%d", fd);
-            long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
-                            (long)s->ov_data, FP_PATH_MAX - 1);
-            if (n > 0 && n < FP_PATH_MAX) {
-                s->ov_data[n] = '\0';
-                if (fp_strstr(s->ov_data, tag) != NULL)
-                    return fd;
-            }
-            /* stale (closed/reused by guest) or inherited across fork:
-             * drop the slot reference without closing a possibly reused fd. */
-            __atomic_store_n(&sl->tmp_fd, 0, __ATOMIC_RELEASE);
+    int fd1 = __atomic_load_n(&sl->tmp_fd, __ATOMIC_ACQUIRE);
+    if (fd1 > 0) {
+        int fd = fd1 - 1;
+        uint32_t id = __atomic_load_n(&sl->tmp_id, __ATOMIC_RELAXED);
+        char tag[64];
+        fp_snprintf(tag, sizeof(tag), ".fp-cu-tmp.%ld.%u", pid, id);
+        char *link = s->ov_tmp1;
+        fp_snprintf(link, FP_PATH_MAX, "/proc/self/fd/%d", fd);
+        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)link,
+                        (long)s->ov_data, FP_PATH_MAX - 1);
+        if (fd >= FP_FD_CACHE_MIN && n > 0 && n < FP_PATH_MAX) {
+            s->ov_data[n] = '\0';
+            if (fp_strstr(s->ov_data, tag) != NULL)
+                return fd;
         }
+        /* stale (closed/reused by guest) or inherited across fork:
+         * drop the slot reference without closing a possibly reused fd. */
+        __atomic_store_n(&sl->tmp_fd, 0, __ATOMIC_RELEASE);
     }
     size_t ul = fp_strlen(g_cfg->rootfs);
     if (ul + 8 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
     char *whdir = s->ov_tmp1;
     fp_memcpy(whdir, g_cfg->rootfs, ul);
-    fp_strcpy(whdir + ul, "/.fp-wh");
+    fp_strcpy(whdir + ul, OV_CU_SUBDIR);
     long mr = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)whdir, 0700);
     if (mr < 0 && mr != -FP_EEXIST) return (int)mr;
     uint32_t id = ov_temp_seq();
@@ -1777,20 +1810,49 @@ static int ov_tmp_fd_get(FpScratch *s) {
     int tn = fp_snprintf(tmp, FP_PATH_MAX, "%s/.fp-cu-tmp.%ld.%u",
                          whdir, pid, id);
     if (tn < 0 || tn >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
-                     FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
-    if (fd < 0) return (int)fd;
+    long raw = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
+                      FP_O_RDWR | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
+    if (raw < 0) return (int)raw;
     (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
-    if (sl) {
-        __atomic_store_n(&sl->tmp_id, id, __ATOMIC_RELAXED);
-        __atomic_store_n(&sl->tmp_fd, (int)fd + 1, __ATOMIC_RELEASE);
-    }
+    long fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, FP_FD_CACHE_MIN);
+    fp_sc1(FP_NR_close, raw);
+    if (fd < 0) return (int)fd;
+    __atomic_store_n(&sl->tmp_id, id, __ATOMIC_RELAXED);
+    __atomic_store_n(&sl->tmp_fd, (int)fd + 1, __ATOMIC_RELEASE);
     return (int)fd;
 }
 
-/* Mode 12 fallback: copy the lower object into the detached temp and return
- * /proc/self/fd/N as host_out.  No directory entry appears in upper, so a
- * removed name stays ENOENT and a replacement object is never modified. */
+/* Record whether the latest mode-12 mapping on this thread used the detached
+ * temp (consumed by fp_overlay_tmp_fd()). */
+static void ov_set_tmp_detached(int on) {
+    struct fp_ov_thread_slot *sl = ov_find_my_slot();
+    if (sl)
+        __atomic_store_n(&sl->tmp_detached, on, __ATOMIC_RELEASE);
+}
+
+/* Detached temp fd produced by the latest fp_overlay_map_guest() mode-12
+ * call on this thread, or -1 when that mapping resolved to a normal upper
+ * path (host_out holds that path).  For a detached temp host_out is left
+ * empty and this accessor returns the fd (>= FP_FD_CACHE_MIN), owned by
+ * overlay.c per-thread cache: callers must not close it and must perform
+ * fd-direct operations (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr/
+ * fremovexattr) on it before the next fd mapping on this thread. */
+int fp_overlay_tmp_fd(void) {
+    if (!ov_active()) return -1;
+    struct fp_ov_thread_slot *sl = ov_find_my_slot();
+    if (!sl || !__atomic_load_n(&sl->tmp_detached, __ATOMIC_ACQUIRE))
+        return -1;
+    int fd1 = __atomic_load_n(&sl->tmp_fd, __ATOMIC_ACQUIRE);
+    if (fd1 <= 0) return -1;
+    int fd = fd1 - 1;
+    return fd >= FP_FD_CACHE_MIN ? fd : -1;
+}
+
+/* Mode 12 fallback: copy the lower object into the detached temp and mark it
+ * as the result of this mapping (host_out stays empty; callers obtain the
+ * descriptor through fp_overlay_tmp_fd()).  No directory entry appears in
+ * upper, so a removed name stays ENOENT and a replacement object is never
+ * modified. */
 static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
                           int have_lower, char *host_out, FpScratch *s) {
     int fd = ov_tmp_fd_get(s);
@@ -1808,8 +1870,8 @@ static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
         if (rc != 0) return (int)rc;
         ov_apply_times(fd, st);
     }
-    int n = fp_snprintf(host_out, FP_PATH_MAX, "/proc/self/fd/%d", fd);
-    if (n < 0 || n >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    host_out[0] = '\0';
+    ov_set_tmp_detached(1);
     return 1;
 }
 
@@ -1865,6 +1927,12 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
          * descriptor): the object exists through the fd even when
          * whiteouted for pathname lookup. */
         struct fp_ov_thread_slot *tsl = ov_find_my_slot();
+        if (!tsl) {
+            (void)ov_mode_slot();
+            tsl = ov_find_my_slot();
+        }
+        if (tsl)
+            __atomic_store_n(&tsl->tmp_detached, 0, __ATOMIC_RELEASE);
         int fvalid = tsl &&
             __atomic_load_n(&tsl->fd_id_valid, __ATOMIC_ACQUIRE);
         uint64_t fdev = tsl ?
