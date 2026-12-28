@@ -4000,19 +4000,28 @@ echo "neg: ok wave1.1 big env exec (240KiB env, ulimit -s 8192)"
 # while the native call under fastproot's own filter would return 2.
 cat > "$TD/neg_wf_prctl_bpf.c" <<EOF
 $PRELUDE
-static const unsigned int stubw[11] = {
+static const unsigned int stubw[19] = {
     0xD503245FU, /* bti c: indirect-branch landing pad */
     0xD2800808U, /* movz x8, #64 (write) */
     0xD2800040U, /* movz x0, #2 (stderr) */
-    0x100000E1U, /* adr x1, +28 (byte at stubw[10]) */
+    0x100001C1U, /* adr x1, +56 (byte at stubw[17] = 'S') */
     0xD2800022U, /* movz x2, #1 */
-    0xD4000001U, /* svc #0: if this 'S' is missing on CI, death is at
-                    the indirect call entry, not in prctl handling */
+    0xD4000001U, /* svc #0: 'S' missing => death at indirect call entry */
     0xD28014E8U, /* movz x8, #167 (prctl) */
     0xD28002A0U, /* movz x0, #21 (PR_GET_SECCOMP) */
+    0xD4000001U, /* svc #0: 'S' present but no 'T' => death inside the
+                    prctl trap handling (handler/sigreturn), 'T' present
+                    but no return => death at the stub ret */
+    0xAA0003E9U, /* mov x9, x0 (preserve prctl result across write) */
+    0xD2800808U, /* movz x8, #64 (write) */
+    0xD2800040U, /* movz x0, #2 (stderr) */
+    0x100000C1U, /* adr x1, +24 (byte at stubw[18] = 'T') */
+    0xD2800022U, /* movz x2, #1 */
     0xD4000001U, /* svc #0 */
+    0xAA0903E0U, /* mov x0, x9 */
     0xD65F03C0U, /* ret */
     0x00000053U, /* 'S' */
+    0x00000054U, /* 'T' */
 };
 static void cache_flush(char *p){
     __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
@@ -4031,7 +4040,7 @@ void _start(void){
  long p = sc6(222,0,4096,0x17,0x22,-1,0); /* mmap PROT_READ|WRITE|EXEC|BTI, PRIVATE|ANON */
  if (p <= 0) { mark("wf mmap failed\n"); ex(3); }
  unsigned int *w = (unsigned int *)p;
- for (int i = 0; i < 11; i++) w[i] = stubw[i];
+ for (int i = 0; i < 19; i++) w[i] = stubw[i];
  cache_flush((char *)p);
  mark("wf stub ready\n");
  long (*fn)(void) = (long (*)(void))p;
