@@ -450,6 +450,7 @@ static int ov_marker_path_n(const char *guest, size_t glen, char *out,
 
 static int ov_marker_path(const char *guest, char *out, size_t cap,
                           const char *suffix) {
+    if (!guest) return 0;
     return ov_marker_path_n(guest, fp_strlen(guest), out, cap, suffix);
 }
 
@@ -490,6 +491,7 @@ static int ov_marker_is_file_s_n(const char *guest, size_t glen,
 }
 
 static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch *s) {
+    if (!guest) return 0;
     return ov_marker_is_file_s_n(guest, fp_strlen(guest), suffix, s);
 }
 
@@ -595,6 +597,7 @@ static int ov_upper_exists_guest_n(const char *guest_prefix, size_t len) {
 }
 
 static int ov_upper_exists_guest(const char *guest_prefix) {
+    if (!guest_prefix) return 0;
     return ov_upper_exists_guest_n(guest_prefix, fp_strlen(guest_prefix));
 }
 
@@ -1029,6 +1032,7 @@ static void ov_record_copyup_origin(const char *lower, const char *upper,
 
 static int ov_copyup_origin_matches(const char *guest, const struct fp_stat *su,
                                     uint64_t ldev, uint64_t lino, FpScratch *s) {
+    if (!guest) return 0;
     char *p = s->ov_data;
     if (!ov_marker_path_n(guest, fp_strlen(guest), p, FP_PATH_MAX, ".cu"))
         return 0;
