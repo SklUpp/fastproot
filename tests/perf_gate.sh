@@ -18,6 +18,7 @@
 # Usage: tests/perf_gate.sh
 # Exit: 0 pass or skip, 1 budget exceeded / guest startup failed, 2 no binary.
 set -u
+export LC_ALL=C # EPOCHREALTIME must use '.' as the decimal separator
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 FP=${FP:-$REPO/bin/fastproot}

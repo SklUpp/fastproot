@@ -104,7 +104,15 @@ for ((b = 0; b < 8; b++)); do
     CACHE_MAGIC="$CACHE_MAGIC$(printf '%02x' $(((magic_val >> (8 * b)) & 0xff))) "
 done
 CACHE_MAGIC=${CACHE_MAGIC% }
-CACHE_FLAGS=771            # fake_id0(1) | compat_uname(2) | version<<8(0x300); fp_guest passes -0 -k
+# fake_id0(1) | compat_uname(2) | FP_VERSION<<8; fp_guest passes -0 -k.
+# Derived from fp_config.h: a hard-coded 771 silently rotted at every
+# FP_VERSION bump.
+REPO=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
+FP_VERSION=$(sed -n 's/^#define FP_VERSION[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$REPO/include/fp_config.h" | head -n 1)
+case $FP_VERSION in
+    ''|*[!0-9]*) printf 'prerequisite: cannot parse FP_VERSION from fp_config.h\n' >&2; exit 2 ;;
+esac
+CACHE_FLAGS=$((1 | 2 | (FP_VERSION << 8)))
 
 validate_cache() { # <file>; sets CACHE_ERR
     local f=$1 magic count flags cap gen size
@@ -167,14 +175,14 @@ round() { # <round-number>
     for ((i = 0; i < WORKERS; i++)); do
         ready="$WORK/ready.$r.$i" gofifo="$WORK/go.$r.$i"
         ( printf x > "$ready" || exit 125
-          read -r -n 1 _ < "$gofifo"
+          read -r -t 120 -n 1 _ < "$gofifo" || exit 125
           exec "$FP" "${fpargs[@]}" ) \
             >"$WORK/out.$r.$i" 2>"$WORK/err.$r.$i" &
         pids+=($!)
     done
     gate_ok=1
     for ((i = 0; i < WORKERS; i++)); do
-        read -r -n 1 _ < "$WORK/ready.$r.$i" || gate_ok=0
+        read -r -t 120 -n 1 _ < "$WORK/ready.$r.$i" || gate_ok=0
     done
     for ((i = 0; i < WORKERS; i++)); do
         printf x > "$WORK/go.$r.$i" || gate_ok=0

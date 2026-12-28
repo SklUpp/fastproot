@@ -110,38 +110,6 @@ static void t_fast(void)
 static void t_traced(void)
 {
     CASE("registry-traced");
-    /* Traced order itself matters for the BPF layout: assert that filtering
-     * the registry reproduces the recorded hot-first sequence. */
-    static const int order[] = {
-        FP_NR_newfstatat, FP_NR_openat, FP_NR_statx, FP_NR_faccessat,
-        FP_NR_readlinkat, FP_NR_getcwd, FP_NR_getdents64, FP_NR_mkdirat,
-        FP_NR_unlinkat, FP_NR_renameat, FP_NR_renameat2, FP_NR_symlinkat,
-        FP_NR_linkat, FP_NR_fchmod, FP_NR_fchmodat, FP_NR_fchmodat2, FP_NR_fchownat,
-        FP_NR_utimensat, FP_NR_chdir, FP_NR_fchdir, FP_NR_chroot,
-        FP_NR_execve, FP_NR_execveat, FP_NR_openat2, FP_NR_faccessat2,
-        FP_NR_mknodat, FP_NR_truncate, FP_NR_ftruncate, FP_NR_statfs, FP_NR_getxattr,
-        FP_NR_lgetxattr, FP_NR_setxattr, FP_NR_lsetxattr, FP_NR_fsetxattr, FP_NR_listxattr,
-        FP_NR_llistxattr, FP_NR_removexattr, FP_NR_lremovexattr, FP_NR_fremovexattr,
-        FP_NR_inotify_add_watch, FP_NR_bind, FP_NR_connect, FP_NR_sendmsg,
-        FP_NR_accept, FP_NR_accept4, FP_NR_recvmsg, FP_NR_sendmmsg, FP_NR_recvmmsg,
-        FP_NR_socket,
-        FP_NR_recvfrom, FP_NR_getsockname, FP_NR_getpeername,
-        FP_NR_rt_sigprocmask, FP_NR_rt_sigaction, FP_NR_brk, FP_NR_dup,
-        FP_NR_dup3, FP_NR_close_range, FP_NR_rseq, FP_NR_futex_waitv,
-        FP_NR_set_robust_list, FP_NR_get_robust_list, FP_NR_open_tree,
-        FP_NR_clone3, FP_NR_io_uring_setup, FP_NR_io_uring_enter,
-        FP_NR_io_uring_register, FP_NR_name_to_handle_at,
-        FP_NR_open_by_handle_at, FP_NR_mount, FP_NR_umount2,
-        FP_NR_pivot_root, FP_NR_move_mount, FP_NR_fsopen, FP_NR_fsconfig,
-        FP_NR_fsmount, FP_NR_fspick, FP_NR_mount_setattr, FP_NR_unshare,
-        FP_NR_setns, FP_NR_fanotify_mark, FP_NR_landlock_create_ruleset,
-        FP_NR_landlock_add_rule, FP_NR_landlock_restrict_self,
-        FP_NR_memfd_secret, FP_NR_map_shadow_stack, FP_NR_statmount,
-        FP_NR_listmount, FP_NR_seccomp, FP_NR_uname, FP_NR_fchown,
-        FP_NR_setuid,
-        FP_NR_setgid, FP_NR_setreuid, FP_NR_setregid, FP_NR_setresuid,
-        FP_NR_setresgid, FP_NR_setfsuid, FP_NR_setfsgid, FP_NR_setgroups,
-    };
     /* Conditional rows: uname follows compat_uname, the id rows fake_id0. */
     static const int base[] = {
         FP_NR_newfstatat, FP_NR_openat, FP_NR_statx, FP_NR_faccessat,

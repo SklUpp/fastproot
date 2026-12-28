@@ -18,7 +18,11 @@ FEATURES="openat2 faccessat2 fchmodat2 statx clone3 futex_waitv rseq set_robust_
 io_uring_setup memfd_create pidfd_open memfd_secret statmount listmount
 landlock_create_ruleset landlock_add_rule landlock_restrict_self map_shadow_stack"
 
-TD=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/fp-features.XXXXXX") || exit 1
+TMPBASE=${TMPDIR:-}
+if [ -z "$TMPBASE" ] || [ ! -d "$TMPBASE" ]; then
+    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ]; then TMPBASE=$PREFIX/tmp; else TMPBASE=/tmp; fi
+fi
+TD=$(mktemp -d "$TMPBASE/fp-features.XXXXXX") || exit 1
 trap 'rm -rf "$TD"' EXIT
 
 CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}

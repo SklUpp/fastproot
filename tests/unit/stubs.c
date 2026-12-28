@@ -32,13 +32,18 @@ long copy_from_guest(void *dst, const void *src, size_t len)
     if (!dst || !src) return -FP_EFAULT;
     /* Bytewise to the NUL: path_copy_user requests page-bounded chunks
      * that may extend past a short string literal; a bulk memcpy would
-     * read the ASan redzone past the literal. */
+     * read the ASan redzone past the literal.  Zero-fill the tail so
+     * the destination is fully defined over len, like a successful
+     * full copy (production copy_from_guest copies all len bytes). */
     unsigned char *d = dst;
     const unsigned char *p = src;
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0;
+    while (i < len) {
         d[i] = p[i];
-        if (p[i] == '\0') break;
+        if (p[i] == '\0') { i++; break; }
+        i++;
     }
+    for (; i < len; i++) d[i] = 0;
     return 0;
 }
 long copy_to_guest(void *dst, const void *src, size_t len)

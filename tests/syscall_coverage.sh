@@ -24,7 +24,11 @@ ROOTBASE=${FPK_ROOTS:-$REPO/tests/envs/roots}
 
 [ -x "$FP" ] || { echo "syscall_coverage: SKIP ($FP not built)"; exit 0; }
 
-TD=$(mktemp -d "${TMPDIR:-${PREFIX:-/tmp}/tmp}/fp-syscov.XXXXXX") || exit 1
+TMPBASE=${TMPDIR:-}
+if [ -z "$TMPBASE" ] || [ ! -d "$TMPBASE" ]; then
+    if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ]; then TMPBASE=$PREFIX/tmp; else TMPBASE=/tmp; fi
+fi
+TD=$(mktemp -d "$TMPBASE/fp-syscov.XXXXXX") || exit 1
 trap 'rm -rf "$TD"' EXIT
 
 # Explicit fail-closed policy, mirrored from src/trap.c.  Verified against the

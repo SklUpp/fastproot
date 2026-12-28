@@ -10,6 +10,7 @@
 # startup overhead is not attributed to the workload.
 STARTDIR=$PWD
 set -u
+export LC_ALL=C # EPOCHREALTIME must use '.' as the decimal separator
 cd "$(dirname "$0")" && . ./lib.sh
 
 RUNS=3
@@ -172,7 +173,11 @@ wl_needs() { # extra guest binaries required for the workload
 
 gate() { # <name> <proot best> <fastproot best>
     local name=$1 p=$2 f=$3 ratio speedup
-    if is_ms "$f" && is_ms "$p"; then
+    if is_ms "$f" && is_ms "$p" && { [ "$p" = 0 ] || [ "$f" = 0 ]; }; then
+        # Sub-millisecond integer readings: ratios would divide by zero.
+        FP_SKIP=$((FP_SKIP + 1))
+        printf 'GATE %-16s SKIP  sub-ms measurement (proot=%sms fastproot=%sms)\n' "$name" "$p" "$f"
+    elif is_ms "$f" && is_ms "$p"; then
         ratio=$(awk -v f="$f" -v p="$p" 'BEGIN { printf "%.2f", f / p }')
         if awk -v f="$f" -v p="$p" 'BEGIN { exit !(f > 1.5 * p) }'; then
             FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$name")
@@ -248,7 +253,7 @@ run_root() {
         else
             adj="-"
         fi
-        if is_ms "$pbest" && is_ms "$fbest"; then
+        if is_ms "$pbest" && is_ms "$fbest" && [ "$pbest" != 0 ]; then
             printf '%-16s %10s %13s %7s %9s\n' "$wl" "$pbest" "$fbest" \
                 "$(awk -v f="$fbest" -v p="$pbest" 'BEGIN { printf "%.2fx", f / p }')" "$adj"
         else

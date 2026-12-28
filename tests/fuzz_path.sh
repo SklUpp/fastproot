@@ -18,6 +18,7 @@
 #   rootfs directory under $ENVROOT.  Explicit positional roots win.
 # Exit status: 0 all pass, 1 violations, 2 setup problem.
 set -u
+STARTDIR=$PWD
 cd "$(dirname "$0")" && . ./lib.sh
 
 SEED=987654321
@@ -36,6 +37,11 @@ while [ $# -gt 0 ]; do
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) ROOTS+=("$1"); shift ;;
     esac
+done
+
+# Positional roots are relative to the caller's cwd (we cd'd to tests/).
+for i in "${!ROOTS[@]}"; do
+    case ${ROOTS[$i]} in /*) ;; *) ROOTS[$i]="$STARTDIR/${ROOTS[$i]}" ;; esac
 done
 
 positive_int() {

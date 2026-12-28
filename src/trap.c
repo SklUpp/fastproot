@@ -1885,8 +1885,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                             struct fp_ucontext *uc) {
     if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
         /* Never returns: exit without taking a scratch slot.  A dying
-         * thread used to leak its dispatcher slot; 128 threaded exits
-         * then made every sibling's trapped syscall fail with ENOMEM. */
+         * thread used to leak its dispatcher slot; FP_SCRATCH_SLOTS
+         * threaded exits then made every sibling's trapped syscall
+         * fail with ENOMEM. */
         (void)fp_sc1(nr, a0);
         for (;;) __asm__ __volatile__("" ::: "memory");
     }
@@ -2617,9 +2618,10 @@ clone_dispatch:;
     }
     /* Reuse the scratch slot whose stack_pad is our current dispatch stack
      * (fp_svc_dispatch's altstack slot): one slot per in-flight syscall
-     * instead of two, so preempted threads cannot exhaust the 128-slot pool
-     * at ~64 concurrent trapped syscalls.  Other paths (SIGSYS on the guest
-     * or runtime altstack) acquire their own slot as before. */
+     * instead of two, so preempted threads cannot exhaust the
+     * FP_SCRATCH_SLOTS-slot pool at ~FP_SCRATCH_SLOTS/2 concurrent
+     * trapped syscalls.  Other paths (SIGSYS on the guest or runtime
+     * altstack) acquire their own slot as before. */
     /* Only the svc dispatcher (uc == NULL) owns the slot whose stack_pad is
      * our stack.  A SIGSYS handler runs on an altstack: in a vfork child
      * that altstack is the parent's snapshot slot's stack_pad, whose string

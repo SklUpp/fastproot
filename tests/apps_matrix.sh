@@ -25,9 +25,10 @@ if [ -n "${PREFIX:-}" ]; then TMPBASE="${TMPDIR:-$PREFIX/tmp}"; else TMPBASE="${
 mkdir -p "$TMPBASE" 2>/dev/null || { echo "cannot create TMPBASE: $TMPBASE" >&2; exit 2; }
 PD_TAR="${PREFIX:-/nonexistent}/var/lib/proot-distro/dlcache/debian-trixie-aarch64-pd-v4.37.0.tar.xz"
 
-# apt_reinstall is last: the openssh-client postinst currently trips a fastproot
-# shebang-$0 bug (src/loader.c), and a failed configure must not poison the
-# other apt-based scenarios.
+# apt_reinstall is last: it exercises the full apt/dpkg configure path
+# (including shebang scripts, whose $0 spelling the loader preserves via
+# script_spelling in resolve_inner), and a failed configure must not
+# poison the other apt-based scenarios.
 SCENARIOS=(apt_upgrade nss_dns pty locale_i18n io_sparse_syscalls \
            nginx_daemon locks_concurrent security_root dpkg_configure apt_reinstall)
 declare -A TMO=(
@@ -595,6 +596,7 @@ sc_security_root() {
     local k
     for k in suid_abs_rc suid_pid1_rc proc_self_rc climb_rc touch_abs_rc touch_proc_rc; do
         grep -qx "$k=0" <<<"$out" && fail "escape path succeeded: $k=0"
+        grep -q "^$k=" <<<"$out" || fail "escape path $k missing from probe output (not measured)"
     done
     note "fake root isolated; host shadow unchanged; no escape writes"
 }

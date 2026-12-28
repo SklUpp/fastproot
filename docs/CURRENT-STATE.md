@@ -83,17 +83,22 @@ bounds-checked).
   `tests/envs/**` are not embedded (repomix binary detection /
   explicit exclusion).
 
-## Pending waves (not started)
+## Completed waves
 
 - Wave 2 (compat/stabilisation): extra overlay copy-up cleanups,
-  `prctl(PR_SET_SECCOMP)`, `:rw` bind suffix, x86_64 constant cleanup
-  in test helpers, `ANALYZE_BASELINE` debt, licensing decision in
-  repo root.
+  `prctl(PR_SET_SECCOMP)` latch, `:rw` bind suffix, arm64 constant
+  cleanup in test helpers, `ANALYZE_BASELINE` triage. The licensing
+  decision remains deferred by the owner (see README).
 - Wave 3 (performance): binary search over traced syscalls in
-  `install_seccomp`, scratch/vdir fast-path constants, stats write
-  coalescing, larger copy chunks, `futex_waitv` / `clone3` surface.
-  These change documented limits and must update `test_registry.c`
-  constants and docs together.
+  `install_seccomp` (empty-subtree misses jump straight to
+  `ret_allow`), O(1) scratch lookup, page-sized path copies, larger
+  copy chunks, `futex_waitv` feature-gated forwarding and `clone3`
+  translation. Documented limits changed together with
+  `test_registry.c` constants.
+- Second external audit, waves A–D: runtime P0/P1 fixes (final-only
+  symlink trailing slash, altstack claim race, clone3 tier/argument
+  validation, openat2 mode check, stack-VMA parsing), false-positive
+  test fixes, BPF/runtime-dir/script robustness, documentation sync.
 
 ## Location
 

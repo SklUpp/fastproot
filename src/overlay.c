@@ -382,9 +382,9 @@ static int ov_marker_path(const char *guest, char *out, size_t cap,
  * (fp_overlay_hidden's full), ov_data/ov_guest = cursors that must
  * survive helper calls.  The ancestor classifier references prefixes
  * as (guest,len) and never copies them, so an input buffer in ANY
- * field is safe from it.  Pool exhaustion (128 slots, dispatch depth
- * a handful) falls
- * back to the hiding side for marker queries. */
+ * field is safe from it.  Pool exhaustion (FP_SCRATCH_SLOTS slots,
+ * dispatch depth a handful) falls back to the hiding side for
+ * marker queries. */
 typedef struct { FpScratch *prev; int owned; } OvScratchGuard;
 static FpScratch *ov_guard_acquire(OvScratchGuard *g) {
     g->prev = NULL;

@@ -22,6 +22,7 @@
 #       no compiler, missing fastproot).
 set -u
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+CALLER_PWD=$PWD
 cd "$(dirname "$SELF")" && . ./lib.sh
 
 case "${1:-}" in
@@ -30,6 +31,10 @@ case "${1:-}" in
 esac
 
 ROOTS=("$@")
+# Positional roots are relative to the caller's cwd, but we cd'd to tests/.
+for i in "${!ROOTS[@]}"; do
+    case ${ROOTS[$i]} in /*) ;; *) ROOTS[$i]="$CALLER_PWD/${ROOTS[$i]}" ;; esac
+done
 if [ "${#ROOTS[@]}" -eq 0 ]; then
     for n in debian-trixie alpine; do
         [ -d "$ENVROOT/$n" ] && ROOTS+=("$ENVROOT/$n")

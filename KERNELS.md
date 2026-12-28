@@ -56,10 +56,15 @@ feature-probe поддержке ядра (`rseq`, robust list) или возв�
   fallback сканирует host `/proc/self/fd` и пробрасывает ошибки.
 - `pidfd_open`/`pidfd_getfd` пробрасываются нативно; старые ядра естественно
   возвращают `ENOSYS`.
-- `clone3` и `futex_waitv` всегда fail-closed с `ENOSYS`: glibc/musl/Go
-  ожидают именно такой errno для legacy-путей. `rseq` и `set_robust_list`
-  feature-probed: при подтверждённой поддержке ядра передаются нативно
-  (`fp_have(FP_FEAT_RSEQ)`), иначе возвращают `ENOSYS`.
+- `clone3` транслируется в `clone` для простых форм (без pidfd/set_tid/
+  cgroup; биты ≥ 32 в `flags`, сигнал в младшем байте `flags`,
+  `CLONE_PIDFD` и `exit_signal > 64` дают `EINVAL`, прочие
+  неподдерживаемые формы — fail-closed `ENOSYS`). `futex_waitv`
+  пробрасывается нативно при подтверждённой поддержке ядра
+  (`fp_have(FP_FEAT_FUTEX_WAITV)`), иначе `ENOSYS`. `rseq` и
+  `set_robust_list` feature-probed: при подтверждённой поддержке ядра
+  передаются нативно (`fp_have(FP_FEAT_RSEQ)`), иначе возвращают
+  `ENOSYS`.
 
 ## 3. Android app seccomp
 
@@ -85,8 +90,8 @@ Android применяет один фильтр к uid zygote-приложен�
 | `openat2` | **заблокирован** | эмуляция после трансляции: `BENEATH`/`IN_ROOT`/`NO_MAGICLINKS`/`NO_SYMLINKS`/`NO_XDEV`/`CACHED`; `resolve=0` — host `openat2` или `openat`; runtime `ENOSYS` → `openat` |
 | `faccessat2` | **заблокирован** | проверка mode/flags/null/empty, затем `faccessat`; поддержка `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`, `O_PATH` |
 | `fchmodat2` | **заблокирован** | проверка и `fchmodat`/`fchmod`; поддержка `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`, `O_PATH` |
-| `clone3` | **заблокирован ≤ Android 14; разрешён Android 15+** | `-ENOSYS` fail-closed; гости повторяют `clone` |
-| `futex_waitv` | **заблокирован** | `-ENOSYS` |
+| `clone3` | **заблокирован ≤ Android 14; разрешён Android 15+** | трансляция в `clone` для простых форм; неподдерживаемые — `ENOSYS`/`EINVAL` |
+| `futex_waitv` | **заблокирован** | нативно при поддержке ядра (`fp_have`), иначе `ENOSYS` |
 | `rseq` | **заблокирован** | feature-probe: нативно при поддержке ядра, иначе `-ENOSYS` |
 | `io_uring_*` | **заблокированы** | `-ENOSYS` |
 | `landlock_create_ruleset`, `map_shadow_stack`, `memfd_secret` [I] | **заблокированы** [I] | попадают в gate и возвращают `ENOSYS` |

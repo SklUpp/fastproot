@@ -517,6 +517,11 @@ rc=0
 bash "$ROOT_DIR/tests/features_test.sh" || rc=$?
 [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
 
+echo "[9a/11] Probe JSON contract and svc metrics"
+rc=0
+bash "$ROOT_DIR/tests/probe_test.sh" || rc=$?
+[ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
+
 echo "[9b/11] Negative runtime regressions (overlay/RO bind/signal/launcher strict cases)"
 rc=0
 bash "$ROOT_DIR/tests/negative_runtime.sh" || rc=$?

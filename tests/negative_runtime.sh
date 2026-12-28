@@ -57,10 +57,15 @@ ok() { echo "neg: ok $*"; }
 # expect_rc <label> <expected-rc> <command...>
 expect_rc() {
     local label=$1 want=$2; shift 2
+    # Restore the caller's errexit state afterwards: this script runs
+    # with set -u only, and a bare `set -e` here used to turn errexit
+    # on globally after the first case, aborting later cases silently.
+    local had_e=0
+    case $- in *e*) had_e=1 ;; esac
     set +e
     "$@" >"$TD/out.txt" 2>"$TD/err.txt"
     local rc=$?
-    set -e 2>/dev/null || true
+    [ "$had_e" = 1 ] && set -e
     if [ "$rc" -ne "$want" ]; then
         echo "negative_runtime: FAIL $label: rc=$rc want=$want" >&2
         sed 's/^/  stderr: /' "$TD/err.txt" >&2
@@ -391,7 +396,7 @@ cp "$TD/neg_thr" "$LOWER/neg_thr"
 set +e
 "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_thr >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -eq 77 ]; then
     # Reason: clone(CLONE_THREAD) failed (77) — guest/kernel forbids threads
     # or clone is trapped. Variants: local skip with this message is honest,
@@ -488,7 +493,7 @@ cp "$TD/neg_thr2" "$LOWER/neg_thr2"
 set +e
 "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_thr2 >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -eq 77 ]; then
     if [ -n "${CI:-}" ]; then
         fail "sequential thread churn: CLONE_THREAD unavailable (probe rc77) in CI"
@@ -943,7 +948,7 @@ expect_rc "guest SIGSYS handler replay" 0 \
 set +e
 "$FP" --clean-env -r "$ROOT" /neg_sig_dfl >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -eq 159 ] || fail "guest SIGSYS default: rc=$rc want=159 (SIGSYS death)"
 grep -q ALIVE "$TD/out.txt" || fail "guest SIGSYS default: ALIVE marker missing"
 grep -q AFTER "$TD/out.txt" && fail "guest SIGSYS default: code ran after trapped getpid"
@@ -1952,7 +1957,7 @@ cp "$TD/neg_r11_thr160" "$LOWER/neg_r11_thr160"
 set +e
 "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_thr160 >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -eq 77 ]; then
     if [ -n "${CI:-}" ]; then
         fail "overlay 160-thread churn: CLONE_THREAD unavailable (probe rc77) in CI"
@@ -2005,7 +2010,7 @@ set +e
 "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r11_vfork \
     >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -ne 0 ]; then
     sed 's/^/  stderr: /' "$TD/err.txt" >&2
     fail "overlay vfork child exec: rc=$rc"
@@ -2119,7 +2124,7 @@ set +e
 p5out=$("$FP" --clean-env --overlay="$P5U" --diff -0 -k 6.6.0-fastproot \
         -r "$P5L" /neg_r12_nop 2>&1)
 p5rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$p5rc" -eq 0 ] || fail "0555 ancestor --diff run: rc=$p5rc"
 if printf '%s\n' "$p5out" | grep -qxF 'M ro' ||
    printf '%s\n' "$p5out" | grep -qxF 'M ro/rw_sub'; then
@@ -2484,7 +2489,7 @@ expect_rc "threads under SIGUSR1 storm (+SVE if present)" 0 \
 set +e
 ( ulimit -s 1024; "$FP" --clean-env -r "$ROOT" /neg_tc 0 ) >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -eq 0 ] || fail "small-stack launch: rc=$rc"
 ok "launch under ulimit -s 1024"
 
@@ -2507,7 +2512,7 @@ set +e
 ( ulimit -s 512; "$FP" --overlay="$DL/upper" --diff -r "$DL/lower" /neg_tc 0 ) \
     >"$TD/deepdiff.out" 2>"$TD/deepdiff.err"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -eq 0 ] || fail "deep --diff under ulimit -s 512: rc=$rc $(tail -2 "$TD/deepdiff.err")"
 grep -q "M .*d90/leaf" "$TD/deepdiff.out" || fail "deep --diff did not report modified leaf"
 ok "deep --diff under ulimit -s 512"
@@ -2524,6 +2529,7 @@ env = {}
 for i in range(200):
     env["FP_BIG_VAR_%03d" % i] = "x" * 60
 env["FP_CFG_FILE"] = sys.argv[1]
+env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
 p = subprocess.Popen(["sleep", "5"], env=env)
 print(p.pid, flush=True)
 import time; time.sleep(0.01)
@@ -2544,7 +2550,7 @@ cp "$FP" "$TD/lonely/fastproot"
 set +e
 "$TD/lonely/fastproot" -r "$ROOT" /bin/true >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "missing loader: rc=$rc want clean nonzero <128"
 grep -q "fastproot-loader" "$TD/err.txt" || fail "missing loader: stderr lacks fastproot-loader"
 ok "missing loader fails cleanly"
@@ -2766,7 +2772,7 @@ set +e
 "$FP" --clean-env --overlay="$U13" -0 -k 6.6.0-fastproot -r "$L13" /neg_r13_ovsig \
     >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -ne 0 ]; then
     sed 's/^/  stderr: /' "$TD/err.txt" >&2
     fail "nested Tier B signal bound_scratch: rc=$rc"
@@ -2895,7 +2901,7 @@ set +e
 "$FP" --clean-env --overlay="$U13" -0 -k 6.6.0-fastproot -r "$L13" -b /proc -b /dev /neg_r13_thr300 \
     >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -ne 0 ]; then
     sed 's/^/  stderr: /' "$TD/err.txt" >&2
     fail "overlay 2x300 thread waves: rc=$rc"
@@ -3030,7 +3036,7 @@ set +e
 "$FP" --clean-env --overlay="$U14" -0 -k 6.6.0-fastproot -r "$L14" /neg_r14_ovsig \
     >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -ne 0 ]; then
     sed 's/^/  stderr: /' "$TD/err.txt" >&2
     fail "signal during overlay copy-up scratch isolation: rc=$rc"
@@ -3203,7 +3209,7 @@ set +e
 "$FP" --clean-env --overlay="$U14D" --diff -0 -k 6.6.0-fastproot -r "$L14D" /noop \
     > "$TD/diff14.out" 2>"$TD/diff14.err"
 rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -eq 0 ] || fail "overlay diff type-change command rc=$rc"
 for want in "M d" "D d/child" "M f" "A f/child"; do
     grep -qx "$want" "$TD/diff14.out" || {
@@ -3551,7 +3557,7 @@ cp "$TD/exit7" "$ROOT/exit7"; chmod 755 "$ROOT/exit7"
 cp "$TD/exit7" "$ROOT/noexec7"; chmod 644 "$ROOT/noexec7"
 set +e
 "$FP" --clean-env -r "$ROOT" /noexec7 >"$TD/out.txt" 2>"$TD/err.txt"; rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] ||
     fail "wave1 exec 0644: rc=$rc want clean reject"
 grep -q "fastproot:" "$TD/err.txt" || fail "wave1 exec 0644: stderr lacks fastproot: prefix"
@@ -3586,7 +3592,7 @@ build_probe neg_w1_execfd "$TD/neg_w1_execfd.c"
 cp "$TD/neg_w1_execfd" "$ROOT/neg_w1_execfd"
 set +e
 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_execfd >"$TD/out.txt" 2>"$TD/err.txt"; rc=$?
-set -e 2>/dev/null || true
+set +e
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 7 ]; then
     echo "negative_runtime: FAIL wave1 execfd: rc=$rc want 0 (memfd_noexec) or 7 (exec)" >&2
     sed 's/^/  stderr: /' "$TD/err.txt" >&2
@@ -3795,7 +3801,7 @@ build_probe neg_w2_deep "$TD/neg_w2_deep.c"
 cp "$TD/neg_w2_deep" "$ROOT/neg_w2_deep"
 set +e
 ( ulimit -s 512; exec "$FP" --clean-env --ephemeral --diff -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w2_deep ) >"$TD/out.txt" 2>"$TD/err.txt"; rc=$?
-set -e 2>/dev/null || true
+set +e
 [ "$rc" -eq 0 ] || fail "wave2 deep diff: rc=$rc"
 deepcount=$(grep -c '^A ' "$TD/out.txt")
 [ "$deepcount" -ge 90 ] || fail "wave2 deep diff: only $deepcount A-lines"
@@ -3978,7 +3984,7 @@ for name in bad32 badphnum badphent; do
     set +e
     "$FP" --clean-env -r "$ROOT" "/$name" >"$TD/out.txt" 2>"$TD/err.txt"
     rc=$?
-    set -e 2>/dev/null || true
+    set +e
     [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] ||
         fail "ELF $name: rc=$rc want clean reject (nonzero <128)"
     grep -q "fastproot:" "$TD/err.txt" ||

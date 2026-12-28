@@ -18,8 +18,10 @@ Use \fB\-\-doctor \-r PATH\fR to check rootfs readiness.
 .BR \-r ", " \-\-rootfs =PATH
 Guest root directory (default \fB/\fR).
 .TP
-.BR \-b ", " \-\-bind =HOST[:GUEST[:ro]]
-Bind a host path into the guest; \fI:ro\fR makes it read-only (\fBEROFS\fR).
+.BR \-b ", " \-\-bind =HOST[:GUEST[:ro|:rw]]
+Bind a host path into the guest; \fI:ro\fR makes it read-only (\fBEROFS\fR),
+\fI:rw\fR (the default) leaves it writable. \fIHOST:ro\fR binds at the same
+guest path read-only.
 .TP
 .BR \-w ", " \-\-pwd =PATH ", " \-\-cwd =PATH
 Initial guest working directory.
@@ -66,12 +68,13 @@ Disable the corresponding runtime tier.
 Tag abstract AF_UNIX names per runtime view, or share the host namespace
 (the default).
 .TP
-.B \-\-overlay =DIR
+.B \-\-overlay[=DIR]
 Use DIR as a lazy copy-up upper layer over the \-r rootfs. Reads fall back to
 lower, the first write/open-for-write copies the object into DIR, and
 deletions create whiteouts under DIR/.fp-wh. Directory listings merge both
 trees. This is a userspace overlay, not a kernel mount, and requires an
-explicit \-r.
+explicit \-r. Without \fB=DIR\fR the upper is a temporary directory in the
+private runtime dir, discarded on exit.
 .TP
 .B \-\-track-close
 Trap close(2) so guest fd bookkeeping and caches are invalidated on close.

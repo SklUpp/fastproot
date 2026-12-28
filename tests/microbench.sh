@@ -2,8 +2,10 @@
 # Syscall dispatch cost: native vs fastproot variants (ns/call, lower is better).
 # Usage: tests/microbench.sh [rootfs]
 set -u
+STARTDIR=$PWD
 cd "$(dirname "$0")" && . ./lib.sh
 R=${1:-$ENVROOT/debian-trixie}
+case $R in /*) ;; *) R="$STARTDIR/$R" ;; esac
 TD=$(mktemp -d "${TMPDIR:-/tmp}/fpbench.XXXXXX")
 trap 'rm -rf "$TD"' EXIT
 clang -O2 -fno-builtin -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker \
