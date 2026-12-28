@@ -2536,7 +2536,10 @@ import time; time.sleep(0.01)
 PY
 SLEEPER=$!
 sleep 0.6
-TMPDIR="$RBASE" FP_PRUNE_DEBUG=1 "$FP" --clean-env -r "$TD/deepdiff/lower" /neg_tc 0 >/dev/null 2>"$TD/prune.err"
+# FP_TMP_DIR/PROOT_TMP_DIR outrank TMPDIR in the launcher cascade and are
+# exported by tests/ci_android_44.sh: pin all three to RBASE or prune
+# would scan the suite base instead of this fixture tree.
+FP_TMP_DIR="$RBASE" PROOT_TMP_DIR="$RBASE" TMPDIR="$RBASE" FP_PRUNE_DEBUG=1 "$FP" --clean-env -r "$TD/deepdiff/lower" /neg_tc 0 >/dev/null 2>"$TD/prune.err"
 rc=$?
 kill "$SLEEPER" 2>/dev/null || true
 wait "$SLEEPER" 2>/dev/null || true
@@ -3990,7 +3993,11 @@ echo "neg: ok wave1.1 big env exec (240KiB env, ulimit -s 8192)"
 # while the native call under fastproot's own filter would return 2.
 cat > "$TD/neg_wf_prctl_bpf.c" <<EOF
 $PRELUDE
-static const unsigned int stubw[4] = {
+static const unsigned int stubw[5] = {
+    0xD503245FU, /* bti c: indirect-branch landing pad (SIGILL without
+                    it on BTI-enforcing kernels, e.g. Ubuntu arm64 CI
+                    where the launcher binary enables BTI and the
+                    in-process guest load never execve-clears it) */
     0xD28014E8U, /* movz x8, #167 (prctl) */
     0xD28002A0U, /* movz x0, #21 (PR_GET_SECCOMP) */
     0xD4000001U, /* svc #0 */
@@ -4010,10 +4017,10 @@ void _start(void){
  long cr = sc6(167,21,0,0,0,0,0);
  if (cr != 0) { mark("wf control rc != 0\n"); ex(2); } /* control: patched svc path */
  mark("wf control ok\n");
- long p = sc6(222,0,4096,7,0x22,-1,0); /* mmap PROT_READ|WRITE|EXEC, PRIVATE|ANON */
+ long p = sc6(222,0,4096,0x17,0x22,-1,0); /* mmap PROT_READ|WRITE|EXEC|BTI, PRIVATE|ANON */
  if (p <= 0) { mark("wf mmap failed\n"); ex(3); }
  unsigned int *w = (unsigned int *)p;
- for (int i = 0; i < 4; i++) w[i] = stubw[i];
+ for (int i = 0; i < 5; i++) w[i] = stubw[i];
  cache_flush((char *)p);
  mark("wf stub ready\n");
  long (*fn)(void) = (long (*)(void))p;
