@@ -131,11 +131,26 @@ void fp_scratch_unbusy(FpScratch *s) {
         __atomic_store_n(&g_scratch_state[idx].data_busy, 0U, __ATOMIC_RELEASE);
 }
 
+_Static_assert((FP_SCRATCH_SLOTS & (FP_SCRATCH_SLOTS - 1)) == 0,
+               "scratch slot count must be a power of two");
+
 FpScratch *fp_scratch_acquire(void) {
     if (!g_scratch_pool) return NULL;
-    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
+    /* Start each thread at its own slot so concurrent dispatches do not all
+     * hammer slot 0's cache line, and test before exchanging (TTAS) so
+     * spinners do not dirty shared state while a slot is busy.  TLS blocks
+     * can be page-aligned (identical low byte), so fold all token bytes. */
+    uint32_t tok = fp_thread_token();
+    uint32_t start = (tok ^ (tok >> 8) ^ (tok >> 16) ^ (tok >> 24)) &
+                     (uint32_t)(FP_SCRATCH_SLOTS - 1);
+    for (uint32_t k = 0; k < FP_SCRATCH_SLOTS; k++) {
+        uint32_t i = (start + k) & (uint32_t)(FP_SCRATCH_SLOTS - 1);
+        if (__atomic_load_n(&g_scratch_state[i].in_use, __ATOMIC_RELAXED))
+            continue;
         if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U,
-                                __ATOMIC_ACQUIRE) == 0) {
+                                __ATOMIC_ACQUIRE) != 0)
+            continue;
+        {
             /* Slot is exclusively ours (in_use just flipped), so no
              * exchange on mapped is needed: load it, mprotect, and only
              * then publish mapped=1.  Publishing first would strand
