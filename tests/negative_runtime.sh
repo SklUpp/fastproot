@@ -316,7 +316,8 @@ chmod 0755 "$UPPER/mode1" 2>/dev/null || true
     fail "tree copy-up mutated lower tree/a"
 _ldst="$UPPER/etc/ldst"
 if [ -L "$_ldst" ]; then
-    _ldst="$UPPER$(readlink "$_ldst")"
+    # -L same-dir targets are relative (./.fp.l2s.*): resolve on the host
+    _ldst=$(readlink -f "$_ldst") || _ldst="$UPPER/etc/ldst"
 fi
 [ "$(cat "$_ldst" 2>/dev/null)" = "L" ] ||
     fail "upper ldst missing/wrong after lower link"
@@ -1531,11 +1532,10 @@ except Exception:
     sys.exit(0)' "$LOWER/fdtest/file" \
   || { echo "FAIL: lower xattr mutated via fd"; exit 1; }
 # With -L hardlink emulation the upper source may be an .fp.l2s.* symlink
-# (guest-absolute target text): resolve it under UPPER for host-side checks.
+# (relative ./ or guest-absolute target text): resolve it for host checks.
 _upfile="$UPPER/fdtest/file"
 if [ -L "$_upfile" ]; then
-    _uptgt=$(readlink "$_upfile")
-    case "$_uptgt" in /*) _upfile="$UPPER$_uptgt" ;; esac
+    _uptgt=$(readlink -f "$_upfile") && _upfile="$_uptgt"
 fi
 [ "$(stat -c %a "$_upfile")" = "600" ] || { echo "FAIL: upper mode not 600"; exit 1; }
 [ "$(stat -c %Y "$_upfile")" = "1000000000" ] || { echo "FAIL: upper mtime wrong"; exit 1; }
@@ -4219,6 +4219,20 @@ for name in bad32 badphnum badphent; do
         fail "ELF $name: stderr lacks fastproot: prefix: $(cat "$TD/err.txt")"
     ok "ELF $name rejected cleanly"
 done
+
+# ---------------------------------------------------------------- wave-2 trap regressions (tests/w2_trap_probe.c)
+build_probe w2_trap_probe "$(dirname "$SELF")/w2_trap_probe.c"
+cp "$TD/w2_trap_probe" "$ROOT/w2_trap_probe"
+expect_rc "w2 l2s rename" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-rename
+expect_rc "w2 l2s gc" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-gc
+expect_rc "w2 l2s cross" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-cross
+expect_rc "w2 l2s fstat" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-fstat
+expect_rc "w2 dac override" 0 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe dac
+expect_rc "w2 dac negative" 0 "$FP" --clean-env -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe dac-neg
+expect_rc "w2 brk degrade" 0 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe brk-degrade
+printf 'PVM\n' > "$ROOT/work/w2p"
+expect_rc "w2 process_vm fallback" 0 "$TD/w2_trap_probe" wrap-pvm "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe pvm
+ok "wave2 trap probes (l2s/dac/brk/process_vm)"
 
 echo "NEGATIVE_RUNTIME_OK"
 exit 0
