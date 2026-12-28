@@ -2024,7 +2024,7 @@ static long stage_guest_path(const char *upath, FpScratch *s, const char **out) 
      * immediately, and a later translate of the staged pointer hits
      * path_copy_user's self-copy fast path instead of re-copying.
      * s->scratch stays free for walker temporaries. */
-    long n = fp_copy_guest_path(upath, s->upath, FP_PATH_MAX);
+    long n = fp_copy_guest_path(upath, s, s->upath, FP_PATH_MAX);
     if (n == -2) return -FP_ENAMETOOLONG;
     if (n < 0) return -FP_EFAULT;
     *out = s->upath;

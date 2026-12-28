@@ -13,6 +13,10 @@
  *   dac-create  -0: symlinkat, linkat, mknodat and AF_UNIX bind inside a
  *               0555 parent succeed by temporarily widening it; the parent
  *               mode is restored to 0555 on success and error retries.
+ *   envp-bound  execve with a concurrently toggled envp array: the envp
+ *               copy loop must stay bounded by the counted envc_orig, so
+ *               every attempt succeeds instead of returning -E2BIG.
+ *   env-ok      exit target used by envp-bound.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -63,6 +67,11 @@ static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
 #define SYS_socket 198
 #define SYS_getpid 172
 #define SYS_statx 291
+#define SYS_clone 220
+#define SYS_execve 221
+#define SYS_mmap 222
+#define SYS_wait4 260
+#define SYS_exit 94
 #define SYS_prctl 167
 #define SYS_seccomp 277
 #define PR_SET_NO_NEW_PRIVS 38
@@ -82,6 +91,14 @@ struct sockaddr_un_x { u16 sun_family; char sun_path[108]; };
 
 static unsigned char g_st[256];
 static unsigned char g_stx[256];
+static char **g_shared_envp;
+static char g_env_ok_str[] = "A=1";
+static char g_env_alt_str[] = "B=2";
+static const char *g_self_path;
+static volatile long g_toggle_stop, g_thread_started;
+static unsigned char g_tstack[32768] __attribute__((aligned(16)));
+static unsigned long g_tls[8] __attribute__((aligned(16)));
+void env_toggle_entry(void) __attribute__((noinline, noreturn, used));
 static unsigned char g_io[256];
 static char g_p[256];
 
@@ -194,6 +211,80 @@ static void run_l2s_empty(void) {
     ex(0);
 }
 
+/* ------------------------------------------------------------------ W4.4a */
+void env_toggle_entry(void) {
+    __atomic_store_n(&g_thread_started, 1L, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_toggle_stop, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_shared_envp[1], (char *)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_shared_envp[1], g_env_alt_str, __ATOMIC_RELAXED);
+    }
+    sc6(SYS_exit, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+static long spawn_toggle_thread(void) {
+    *(volatile long *)(g_tstack + sizeof(g_tstack) - 8) = 0;
+    register long r8 __asm__("x8") = SYS_clone;
+    register long x0 __asm__("x0") = 0x90f00;
+    register long x1 __asm__("x1") = (long)(g_tstack + sizeof(g_tstack));
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = (long)&g_tls[0];
+    register long x4 __asm__("x4") = 0;
+    __asm__ __volatile__("svc #0\n\tcbnz x0, 1f\n\tldr x0,[sp,#-8]\n\tb env_toggle_entry\n\t1:\n\t"
+                         : "+r"(x0)
+                         : "r"(r8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                         : "memory");
+    return x0;
+}
+static void run_envp_bound(void) {
+    mkdir_ok("/work");
+    mkdir_ok("/work/w4c");
+    for (long i = 0; i < 25; i++) {
+        char from[64], to[64];
+        scpy(from, "/work/w4c/l");
+        scatnum(from, i);
+        if (i == 24) scpy(to, g_self_path);
+        else { scpy(to, "l"); scatnum(to, i + 1); }
+        sc6(SYS_symlinkat, (long)to, AT_FDCWD, (long)from, 0, 0, 0);
+    }
+    long sp = sc6(SYS_mmap, 0, 4096, 3, 0x21 /* MAP_SHARED|ANON */, -1, 0);
+    if (sp <= 0) ex(69);
+    g_shared_envp = (char **)sp;
+    g_shared_envp[0] = g_env_ok_str;
+    for (long i = 2; i < 65; i++) g_shared_envp[i] = g_env_alt_str;
+    g_shared_envp[1] = 0;
+    g_shared_envp[65] = 0;
+    static char *eargv[3];
+    eargv[0] = (char *)g_self_path;
+    eargv[1] = (char *)"env-ok";
+    eargv[2] = 0;
+    __atomic_store_n(&g_toggle_stop, 0L, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_thread_started, 0L, __ATOMIC_RELEASE);
+    long t = spawn_toggle_thread();
+    if (t < 0) ex(77);
+    long spin = 0;
+    while (!__atomic_load_n(&g_thread_started, __ATOMIC_ACQUIRE)) {
+        if (++spin > 1000000000L) ex(78);
+    }
+    for (int attempt = 0; attempt < 80; attempt++) {
+        long pid = sc6(SYS_clone, 17, 0, 0, 0, 0, 0);
+        if (pid < 0) ex(70);
+        if (pid == 0) {
+            long r = sc6(SYS_execve, (long)"/work/w4c/l0", (long)eargv,
+                         (long)g_shared_envp, 0, 0, 0);
+            ex(40 + (r < 0 ? -r : 0));
+        }
+        long st = 0;
+        long w = sc6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0);
+        if (w != pid) ex(71);
+        if ((st & 0x7f) != 0) ex(72);
+        long code = (st >> 8) & 0xff;
+        if (code == 77) ex(77);
+        if (code != 0) ex(73);
+    }
+    __atomic_store_n(&g_toggle_stop, 1L, __ATOMIC_RELEASE);
+    ex(0);
+}
+
 /* ------------------------------------------------------------------ W4.3 */
 static void check_dir_0555(const char *p) {
     u32 mode = 0;
@@ -282,9 +373,12 @@ void probe_main(long *sp) {
     long argc = sp[0];
     char **argv = (char **)(sp + 1);
     const char *mode = argc > 1 ? argv[1] : "";
+    g_self_path = argc > 0 ? argv[0] : "/w4_trap_probe";
     if (eqs(mode, "l2s-empty")) run_l2s_empty();
     else if (eqs(mode, "l2s-fstat")) run_l2s_fstat();
     else if (eqs(mode, "dac-create")) run_dac_create();
+    else if (eqs(mode, "envp-bound")) run_envp_bound();
+    else if (eqs(mode, "env-ok")) ex(0);
     else ex(2);
     ex(0);
 }

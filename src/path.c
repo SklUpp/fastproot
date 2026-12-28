@@ -1416,12 +1416,41 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     return 1;
 }
 
+/* Bytes available from p to the end of one of the current scratch slot's
+ * valid buffers, or 0 when p is not inside such a buffer. */
+static size_t scratch_buf_avail(const FpScratch *s, const char *p) {
+    if (!s || !p) return 0;
+    static const struct { size_t off, len; } bufs[] = {
+#define FP_SBUF(field) { offsetof(FpScratch, field), \
+                         sizeof(((FpScratch *)0)->field) }
+        FP_SBUF(stack_pad), FP_SBUF(host1), FP_SBUF(guest1), FP_SBUF(host2),
+        FP_SBUF(guest2), FP_SBUF(scratch), FP_SBUF(scratch2),
+        FP_SBUF(xhost1), FP_SBUF(xguest1), FP_SBUF(ov_up), FP_SBUF(ov_lo),
+        FP_SBUF(ov_tmp1), FP_SBUF(ov_tmp2), FP_SBUF(ov_data),
+        FP_SBUF(ov_guest), FP_SBUF(upath), FP_SBUF(dent_stage),
+#undef FP_SBUF
+    };
+    uintptr_t base = (uintptr_t)s;
+    uintptr_t a = (uintptr_t)p;
+    if (a < base) return 0;
+    size_t rel = (size_t)(a - base);
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
+        if (rel >= bufs[i].off && rel < bufs[i].off + bufs[i].len)
+            return bufs[i].off + bufs[i].len - rel;
+    }
+    return 0;
+}
+
 /* Validate and copy an incoming path pointer without dereferencing it in
  * loader space: chunked at page boundaries through copy_from_guest, so a
  * bad guest pointer answers -1 (EFAULT) and an overlong string -2
- * (ENAMETOOLONG) instead of a loader SIGSEGV.  Internal loader-owned
- * strings take the same kernel-mediated copy harmlessly. */
-static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
+ * (ENAMETOOLONG) instead of a loader SIGSEGV.  Only addresses inside one
+ * of the current scratch slot's live buffers bypass the kernel-mediated
+ * copy (composed paths in scratch fields); any other address, including
+ * other slots or guard pages in the pool range, goes through
+ * copy_from_guest and fails with -EFAULT. */
+static long path_copy_user(const char *user_path, const FpScratch *s,
+                           char *dst, size_t dst_sz) {
     if (!user_path || !dst || dst_sz == 0) return -1;
     /* The caller already staged the string in dst (e.g. a path that is
      * passed back through translate after stage_guest_path): only measure
@@ -1432,28 +1461,20 @@ static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
         return -2;
     }
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
-    /* Loader-owned strings (composed paths in scratch fields) live inside
-     * the scratch pool: copy those directly instead of paying a
-     * process_vm_readv per chunk -- under an active guest seccomp filter
-     * that syscall is trapped and re-reads /proc/self/maps every time.
-     * Guest pointers cannot alias the pool without already being inside
-     * the loader's own address space (same-process guest model), and the
-     * bytes are identical either way. */
-    int internal = (uintptr_t)user_path >= g_scratch_lo &&
-                   (uintptr_t)user_path < g_scratch_hi;
     size_t total = 0;
     /* Cap the first copy at 256 bytes: most pathnames terminate well before
      * a full page, and the previous code copied a whole page per call. */
     size_t chunk_cap = 256;
     while (total < dst_sz) {
-        size_t off = (size_t)((uintptr_t)user_path + total) & (pagesz - 1);
+        uintptr_t cur = (uintptr_t)user_path + total;
+        if (cur < (uintptr_t)user_path) return -1;
+        size_t off = (size_t)(cur & (pagesz - 1));
         size_t want = pagesz - off;
         if (want > chunk_cap) want = chunk_cap;
         if (want > dst_sz - total) want = dst_sz - total;
-        if (internal) {
-            size_t remain = (size_t)(g_scratch_hi - (uintptr_t)(user_path + total));
-            if (want > remain) want = remain;
-            if (want == 0) return -2;
+        size_t inbuf = scratch_buf_avail(s, (const char *)cur);
+        if (inbuf > 0) {
+            if (want > inbuf) want = inbuf;
             fp_memcpy(dst + total, user_path + total, want);
         } else if (copy_from_guest(dst + total, user_path + total, want) < 0)
             return -1;
@@ -1470,8 +1491,9 @@ static long path_copy_user(const char *user_path, char *dst, size_t dst_sz) {
  * run on this copy, so a bad guest pointer answers -1 (EFAULT)
  * instead of faulting the loader.  Returns the string length, -1 on
  * a copy fault, -2 when no NUL fits in dst_sz. */
-long fp_copy_guest_path(const char *user_path, char *dst, size_t dst_sz) {
-    return path_copy_user(user_path, dst, dst_sz);
+long fp_copy_guest_path(const char *user_path, FpScratch *s,
+                        char *dst, size_t dst_sz) {
+    return path_copy_user(user_path, s, dst, dst_sz);
 }
 
 /* readlink("/proc/self/fd/N") appends " (deleted)" for an unlinked
@@ -1496,7 +1518,7 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
     if (pinned_slot) *pinned_slot = -1;
     if (base_out) *base_out = NULL;
     if (!s) return 0;
-    long plen = path_copy_user(user_path, s->upath, FP_PATH_MAX);
+    long plen = path_copy_user(user_path, s, s->upath, FP_PATH_MAX);
     if (plen <= 0) return 0;
     if (dirfd != FP_AT_FDCWD && s->upath[0] != '/')
         return 0;
@@ -1516,7 +1538,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
     if (st_rc) *st_rc = 0;
     if (!user_path || !s)
         return -FP_EFAULT;
-    long plen_ll = path_copy_user(user_path, s->upath, FP_PATH_MAX);
+    long plen_ll = path_copy_user(user_path, s, s->upath, FP_PATH_MAX);
     if (plen_ll < 0)
         return plen_ll == -2 ? -FP_ENAMETOOLONG : -FP_EFAULT;
     user_path = s->upath;

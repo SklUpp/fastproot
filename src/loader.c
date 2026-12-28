@@ -915,7 +915,9 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 
     int ne = 0;
     if (envp) {
-        for (int i = 0; envp[i]; i++) {
+        /* Bound by the counted length, matching argv: a concurrent
+         * mutation of the guest envp array must not overrun new_envp. */
+        for (int i = 0; i < envc_orig && envp[i]; i++) {
             if (fp_strncmp(envp[i], "__FP_EXE=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_EXE_FD=", 12) == 0 ||
                 fp_strncmp(envp[i], "__FP_CWD=", 9) == 0 ||

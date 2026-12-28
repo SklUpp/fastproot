@@ -27,9 +27,25 @@ int fp_vdir_guest(int fd, char *out, size_t out_sz)
     (void)fd; (void)out; (void)out_sz;
     return 0;
 }
+static int copy_from_guest_n;
+static uintptr_t copy_from_guest_fail_lo, copy_from_guest_fail_hi;
+
+int stub_copy_from_guest_calls(void) { return copy_from_guest_n; }
+
+void stub_copy_from_guest_fail_range(uintptr_t lo, uintptr_t hi)
+{
+    copy_from_guest_fail_lo = lo;
+    copy_from_guest_fail_hi = hi;
+}
+
 long copy_from_guest(void *dst, const void *src, size_t len)
 {
+    copy_from_guest_n++;
     if (!dst || !src) return -FP_EFAULT;
+    if (copy_from_guest_fail_hi &&
+        (uintptr_t)src >= copy_from_guest_fail_lo &&
+        (uintptr_t)src < copy_from_guest_fail_hi)
+        return -FP_EFAULT;
     /* Bytewise to the NUL: path_copy_user requests page-bounded chunks
      * that may extend past a short string literal; a bulk memcpy would
      * read the ASan redzone past the literal.  Zero-fill the tail so
@@ -650,6 +666,8 @@ void stubs_reset_cfg(void)
     stub_mprot_reset();
     unexpected_n = 0;
     scratch_used[0] = scratch_used[1] = 0;
+    copy_from_guest_n = 0;
+    copy_from_guest_fail_lo = copy_from_guest_fail_hi = 0;
 }
 
 void stub_write_reset(void)

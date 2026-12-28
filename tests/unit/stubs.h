@@ -27,4 +27,9 @@ void stub_cache_clear(void);
 /* Register a caller-held fd number (e.g. dirfd 3) resolving to a path. */
 void stub_fd_alias(int num, const char *path);
 long stub_unexpected(void);
+
+/* copy_from_guest instrumentation: count calls and optionally reject a
+ * source address range with -EFAULT without dereferencing it. */
+int stub_copy_from_guest_calls(void);
+void stub_copy_from_guest_fail_range(uintptr_t lo, uintptr_t hi);
 #endif

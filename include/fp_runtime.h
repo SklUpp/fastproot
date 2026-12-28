@@ -124,7 +124,8 @@ int fp_relocate_extra_context(char *resv, size_t resv_len,
 #define FP_XLATE_FD_REOPEN   0x8U  /* open may follow an external fd/N magic link */
 #define FP_XLATE_NO_MAGICLINKS 0x10U
 int fp_path_has_magiclink(const char *path);
-long fp_copy_guest_path(const char *user_path, char *dst, size_t dst_sz);
+long fp_copy_guest_path(const char *user_path, FpScratch *s,
+                        char *dst, size_t dst_sz);
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s);

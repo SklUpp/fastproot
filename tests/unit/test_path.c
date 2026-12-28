@@ -839,6 +839,72 @@ static void t_proc_special(void)
     ENDCASE();
 }
 
+static char g_foreign_path[FP_PATH_MAX];
+
+static void t_copy_scratch_scope(void)
+{
+    CASE("copy-scratch-scope");
+    preset();
+    FpScratch *foreign = fp_scratch_acquire();
+    EXPECT(foreign != NULL);
+    EXPECT(foreign != ts);
+    uintptr_t a_ts = (uintptr_t)ts;
+    uintptr_t a_fo = (uintptr_t)foreign;
+    uintptr_t a_fp = (uintptr_t)g_foreign_path;
+    uintptr_t lo = a_ts < a_fo ? a_ts : a_fo;
+    if (a_fp < lo) lo = a_fp;
+    uintptr_t e_ts = a_ts + sizeof(FpScratch);
+    uintptr_t e_fo = a_fo + sizeof(FpScratch);
+    uintptr_t e_fp = a_fp + sizeof(g_foreign_path);
+    uintptr_t hi = e_ts > e_fo ? e_ts : e_fo;
+    if (e_fp > hi) hi = e_fp;
+    g_scratch_lo = lo;
+    g_scratch_hi = hi;
+
+    char h[FP_PATH_MAX], g[FP_PATH_MAX];
+    int sp = -1;
+    /* Another slot's live buffer is not the current slot: must go through
+     * copy_from_guest, so an injected copy fault surfaces as -EFAULT. */
+    fp_strcpy(foreign->scratch, "/a/x");
+    stub_copy_from_guest_fail_range((uintptr_t)foreign->scratch,
+                                    (uintptr_t)foreign->scratch + 5);
+    int rc = fp_translate_path_stat(FP_AT_FDCWD, foreign->scratch, 0, h, g,
+                                    &sp, NULL, NULL, NULL, ts);
+    EXPECT(rc == -FP_EFAULT);
+    EXPECT(stub_copy_from_guest_calls() > 0);
+    stub_copy_from_guest_fail_range(0, 0);
+
+    /* An address inside the old pool bounds but outside every current-slot
+     * buffer must also take copy_from_guest, not a direct memcpy. */
+    fp_memcpy(g_foreign_path, "/a/x", 5);
+    int before = stub_copy_from_guest_calls();
+    stub_copy_from_guest_fail_range((uintptr_t)g_foreign_path,
+                                    (uintptr_t)g_foreign_path + 5);
+    rc = fp_translate_path_stat(FP_AT_FDCWD, g_foreign_path, 0, h, g, &sp,
+                                NULL, NULL, NULL, ts);
+    EXPECT(rc == -FP_EFAULT);
+    EXPECT(stub_copy_from_guest_calls() > before);
+    stub_copy_from_guest_fail_range(0, 0);
+
+    /* Positive control: a path staged in the current slot's valid buffer
+     * still uses the fast memcpy (no copy_from_guest call at all). */
+    fp_strcpy(ts->scratch, "/a/x");
+    stub_copy_from_guest_fail_range((uintptr_t)ts->scratch,
+                                    (uintptr_t)ts->scratch + 5);
+    int before2 = stub_copy_from_guest_calls();
+    rc = fp_translate_path_stat(FP_AT_FDCWD, ts->scratch, 0, h, g, &sp,
+                                NULL, NULL, NULL, ts);
+    EXPECT(rc == 0);
+    EXPECT_STREQ(h, "/r/a/x");
+    EXPECT(stub_copy_from_guest_calls() == before2);
+    stub_copy_from_guest_fail_range(0, 0);
+
+    fp_scratch_release(foreign);
+    g_scratch_lo = g_scratch_hi = 0;
+    postset();
+    ENDCASE();
+}
+
 int main(void)
 {
     stubs_reset_cfg();
@@ -863,5 +929,6 @@ int main(void)
     t_compat_dev_whitelist();
     t_compat_guest();
     t_proc_special();
+    t_copy_scratch_scope();
     SUMMARY("path");
 }
