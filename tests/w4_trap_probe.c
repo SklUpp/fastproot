@@ -8,6 +8,8 @@
  *               via AT_EMPTY_PATH (with and without AT_SYMLINK_NOFOLLOW,
  *               newfstatat and statx) reports the backing target's regular
  *               type/mode and nlink >= 2.
+ *   l2s-fstat   -L (no -0): fstat(fd) on an open link2symlink name agrees
+ *               with stat/lstat on st_nlink >= 2; a plain file keeps 1.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -184,6 +186,35 @@ static void run_l2s_empty(void) {
     ex(0);
 }
 
+/* ------------------------------------------------------------------ W4.2 */
+static void run_l2s_fstat(void) {
+    mkdir_ok("/work");
+    mkdir_ok("/work/w4f");
+    if (make_file("/work/w4f/a", "FSTAT\n", 6) != 0) ex(40);
+    if (make_file("/work/w4f/plain", "PLAIN\n", 6) != 0) ex(41);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w4f/a",
+            AT_FDCWD, (long)"/work/w4f/b", 0, 0) != 0) ex(42);
+    u32 smode = 0, snlink = 0;
+    if (stat_at("/work/w4f/a", &smode, &snlink) != 0 ||
+        (smode & 0170000U) != 0100000U || snlink < 2) ex(43);
+    long fd = open_rd("/work/w4f/a");
+    if (fd < 0) ex(44);
+    for (long i = 0; i < 256; i++) g_st[i] = 0;
+    if (sc6(SYS_fstat, fd, (long)g_st, 0, 0, 0, 0) != 0) ex(45);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if ((u32at(g_st, 16) & 0170000U) != 0100000U ||
+        u32at(g_st, 20) < 2) ex(46);
+    long pfd = open_rd("/work/w4f/plain");
+    if (pfd < 0) ex(47);
+    for (long i = 0; i < 256; i++) g_st[i] = 0;
+    if (sc6(SYS_fstat, pfd, (long)g_st, 0, 0, 0, 0) != 0) ex(48);
+    sc6(SYS_close, pfd, 0, 0, 0, 0, 0);
+    if ((u32at(g_st, 16) & 0170000U) != 0100000U ||
+        u32at(g_st, 20) != 1) ex(49);
+    ex(0);
+}
+
 __asm__(".text\n.globl _start\n_start:\n mov x0, sp\n b probe_main\n");
 void probe_main(long *sp);
 void probe_main(long *sp) {
@@ -191,6 +222,7 @@ void probe_main(long *sp) {
     char **argv = (char **)(sp + 1);
     const char *mode = argc > 1 ? argv[1] : "";
     if (eqs(mode, "l2s-empty")) run_l2s_empty();
+    else if (eqs(mode, "l2s-fstat")) run_l2s_fstat();
     else ex(2);
     ex(0);
 }

@@ -29,18 +29,20 @@ static const FpNrDesc *lookup(int nr)
 }
 
 /* Count rows that make it into the seccomp traced array for a config. */
-static int traced_active(const FpNrDesc *d, int uname, int fake)
+static int traced_active(const FpNrDesc *d, int uname, int fake, int l2s)
 {
     /* Mirror install_seccomp(): conditional FAST_ALLOW rows are native
      * while their condition is off and forwarded to traced when on. */
     if (d->tiers & FP_TIER_FAST_ALLOW) {
         if ((d->tiers & FP_TIER_COND_FAKE_ID0) && fake) return 1;
         if ((d->tiers & FP_TIER_COND_UNAME) && uname) return 1;
+        if ((d->tiers & FP_TIER_COND_L2S) && l2s) return 1;
         return 0;
     }
     if (!(d->tiers & FP_TIER_BPF_TRACED)) return 0;
     if ((d->tiers & FP_TIER_COND_UNAME) && !uname) return 0;
     if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !fake) return 0;
+    if ((d->tiers & FP_TIER_COND_L2S) && !l2s) return 0;
     return 1;
 }
 
@@ -52,11 +54,31 @@ static int count_tier(uint16_t bit)
     return n;
 }
 
-static int count_traced(int uname, int fake)
+static int count_traced(int uname, int fake, int l2s)
 {
     int n = 0;
     for (size_t i = 0; i < TABLE_N; i++)
-        if (traced_active(&table[i], uname, fake)) n++;
+        if (traced_active(&table[i], uname, fake, l2s)) n++;
+    return n;
+}
+
+/* Mirror install_seccomp()'s fast-allow set: rows that keep Tier-0 native
+ * status under the same conditions (ioctl is skipped; close moves to traced
+ * with --track-close). */
+static int count_fast(int uname, int fake, int l2s, int track_close)
+{
+    int n = 0;
+    for (size_t i = 0; i < TABLE_N; i++) {
+        const FpNrDesc *d = &table[i];
+        if (!(d->tiers & FP_TIER_FAST_ALLOW)) continue;
+        if (d->nr == FP_NR_ioctl) continue;
+        if (d->nr == FP_NR_close && track_close) continue;
+        if (((d->tiers & FP_TIER_COND_FAKE_ID0) && fake) ||
+            ((d->tiers & FP_TIER_COND_UNAME) && uname) ||
+            ((d->tiers & FP_TIER_COND_L2S) && l2s))
+            continue;
+        n++;
+    }
     return n;
 }
 
@@ -140,18 +162,42 @@ static void t_traced(void)
     };
     int emitted = 0;
     for (size_t i = 0; i < TABLE_N; i++) {
-        if (!traced_active(&table[i], 0, 0)) continue;
+        if (!traced_active(&table[i], 0, 0, 0)) continue;
         if (emitted < (int)(sizeof(base) / sizeof(base[0])))
             EXPECT(base[emitted] == table[i].nr);
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0) == 90);
-    EXPECT(count_traced(1, 0) == 91);
-    EXPECT(count_traced(0, 1) == 107);
-    EXPECT(count_traced(1, 1) == 108);
+    EXPECT(count_traced(0, 0, 0) == 90);
+    EXPECT(count_traced(1, 0, 0) == 91);
+    EXPECT(count_traced(0, 1, 0) == 107);
+    EXPECT(count_traced(1, 1, 0) == 108);
+    EXPECT(count_traced(0, 0, 1) == 91);
+    EXPECT(count_traced(1, 0, 1) == 92);
+    EXPECT(count_traced(0, 1, 1) == 107);
+    EXPECT(count_traced(1, 1, 1) == 108);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
+    EXPECT(lookup(FP_NR_fstat)->tiers & FP_TIER_COND_L2S);
+    ENDCASE();
+}
+
+/* Worst-case seccomp budget: every conditional row active plus
+ * --track-close.  The deepest equality jump is the root node's jt:
+ * gate_idx - (tree_start + 1) - 1 == 2*n_traced - 1, which must fit the
+ * 8-bit BPF field (<= 255), and the whole program must fit b.insns[512]. */
+static void t_bpf_budget(void)
+{
+    CASE("registry-bpf-budget");
+    int n_traced = count_traced(1, 1, 1) + (lookup(FP_NR_close)->tiers & FP_TIER_FAST_ALLOW ? 1 : 0);
+    int n_fast = count_fast(1, 1, 1, 1);
+    int max_jt = 2 * n_traced - 1;
+    int prog_len = 4 + (n_fast ? n_fast + 1 : 0) +
+                   (6 + 1 + 1 + 5 + 8) + 2 + 2 * n_traced + 1 + 7;
+    EXPECT(n_traced == 109);
+    EXPECT(max_jt == 217);
+    EXPECT(max_jt <= 255);
+    EXPECT(prog_len <= 512);
     ENDCASE();
 }
 
@@ -369,6 +415,7 @@ int main(void)
     t_unique();
     t_fast();
     t_traced();
+    t_bpf_budget();
     t_svc();
     t_svc_matrix();
     t_enosys();

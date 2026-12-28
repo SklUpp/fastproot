@@ -372,7 +372,8 @@ static int install_seccomp(const FpConfig *cfg) {
              * fake_id0/compat_uname on they must trap like before.  The
              * swap keeps after_fast_to_allow + n_fast_allow invariant. */
             if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
-                ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname)) {
+                ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
+                ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink)) {
                 if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
                     fprintf(stderr, "fastproot: traced syscall table overflow\n");
                     return -1;
@@ -390,6 +391,7 @@ static int install_seccomp(const FpConfig *cfg) {
         if (!(d->tiers & FP_TIER_BPF_TRACED)) continue;
         if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) continue;
         if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) continue;
+        if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) continue;
         if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
             fprintf(stderr, "fastproot: traced syscall table overflow\n");
             return -1;

@@ -32,6 +32,7 @@
  * FP_TIER_BPF_TRACED applies for a given run. */
 #define FP_TIER_COND_UNAME    (1U << 5) /* trap only with compat_uname */
 #define FP_TIER_COND_FAKE_ID0 (1U << 6) /* trap only with fake_id0 */
+#define FP_TIER_COND_L2S      (1U << 9) /* trap only with link2symlink */
 /* SVC support gated by a run-time feature: patching a syscall the
  * dispatcher would pass through unchanged only adds relay overhead. */
 #define FP_TIER_SVC_FAKE_ID0  (1U << 7)
@@ -226,7 +227,7 @@ typedef struct {
     X(FP_NR_uname, "uname",                                                  \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_UNAME | FP_TIER_SVC_UNAME, 0) \
     X(FP_NR_fstat, "fstat",                                                  \
-      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_SVC_FAKE_ID0, 0) \
+      FP_TIER_FAST_ALLOW | FP_TIER_SVC | FP_TIER_COND_FAKE_ID0 | FP_TIER_COND_L2S | FP_TIER_SVC_FAKE_ID0, 0) \
     X(FP_NR_fchown, "fchown",                                                \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_SVC_FAKE_ID0, 0)          \
     X(FP_NR_getuid, "getuid",                                                \

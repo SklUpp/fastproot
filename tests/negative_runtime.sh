@@ -4469,6 +4469,7 @@ ok "wave2 trap probes (l2s/dac/brk/process_vm)"
 build_probe w4_trap_probe "$(dirname "$SELF")/w4_trap_probe.c"
 cp "$TD/w4_trap_probe" "$ROOT/w4_trap_probe"
 expect_rc "w4 l2s AT_EMPTY_PATH" 0 "$FP" --clean-env -L -k 6.6.0-fastproot -r "$ROOT" /w4_trap_probe l2s-empty
+expect_rc "w4 l2s fstat under -L" 0 "$FP" --clean-env -L -k 6.6.0-fastproot -r "$ROOT" /w4_trap_probe l2s-fstat
 ok "wave4 trap probes"
 
 echo "NEGATIVE_RUNTIME_OK"
