@@ -4043,6 +4043,36 @@ void _start(void){
  for (int i = 0; i < 19; i++) w[i] = stubw[i];
  cache_flush((char *)p);
  mark("wf stub ready\n");
+ /* Discriminators for the CI SIGILL: prctl(999) takes the dispatch
+  * fallthrough (native EINVAL via gate), prctl(SET_DUMPABLE) is
+  * virtualized like GET_SECCOMP.  Either dying here localizes the
+  * fault to nr==167 svc handling from JIT pages generally. */
+ {
+  static const unsigned int stub3w[13] = {
+    0xD503245FU, 0xD28014E8U, 0xD2807CE0U, 0xD4000001U, 0xAA0003E9U,
+    0xD2800808U, 0xD2800040U, 0x100000A1U, 0xD2800022U, 0xD4000001U,
+    0xAA0903E0U, 0xD65F03C0U, 0x00000033U,
+  };
+  unsigned int *w3 = (unsigned int *)p + 128;
+  for (int i = 0; i < 13; i++) w3[i] = stub3w[i];
+  cache_flush((char *)w3);
+  long fr3 = ((long (*)(void))w3)();
+  if (fr3 >= 0) { mark("wf3 unexpected ok\n"); ex(6); }
+  mark("wf3 ok\n");
+ }
+ {
+  static const unsigned int stub4w[13] = {
+    0xD503245FU, 0xD28014E8U, 0xD2800080U, 0xD4000001U, 0xAA0003E9U,
+    0xD2800808U, 0xD2800040U, 0x100000A1U, 0xD2800022U, 0xD4000001U,
+    0xAA0903E0U, 0xD65F03C0U, 0x00000034U,
+  };
+  unsigned int *w4 = (unsigned int *)p + 192;
+  for (int i = 0; i < 13; i++) w4[i] = stub4w[i];
+  cache_flush((char *)w4);
+  long fr4 = ((long (*)(void))w4)();
+  if (fr4 != 0) { mark("wf4 rc != 0\n"); ex(7); }
+  mark("wf4 ok\n");
+ }
  /* Control: same JIT-page trap shape with openat2 (traced, verdict is
   * dispatch's EFAULT for the bad how pointer).  Surviving this stub but
   * dying in the prctl stub localizes to the prctl BPF route; dying here
