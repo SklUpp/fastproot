@@ -4252,6 +4252,31 @@ expect_rc "wave1.6 overlay mode12 identity + utf8 + long names" 0 \
 [ "$(stat -c '%a' "$TD/w1ov-lower/work/repl")" = "644" ] ||
     fail "wave1.6 overlay: replacement file mode mutated"
 
+# ---------------------------------------------------------------- wave-2 overlay O_TMPFILE
+# openat(lower_dir, ".", O_TMPFILE|O_RDWR) must materialize the directory in
+# upper so the anonymous inode lives on the upper filesystem; lower untouched.
+mkdir -p "$TD/w2ov-lower/otdir" "$TD/w2ov-upper"
+printf 'K\n' > "$TD/w2ov-lower/otdir/keep"
+build_probe w6_overlay_link_probe "$(dirname "$SELF")/w6_overlay_link_probe.c"
+cp "$TD/w6_overlay_link_probe" "$TD/w2ov-lower/w6_overlay_link_probe"
+expect_rc "wave2 overlay O_TMPFILE lower-dir open" 0 \
+    "$FP" --clean-env --overlay="$TD/w2ov-upper" -0 -k 6.6.0-fastproot \
+    -r "$TD/w2ov-lower" /w6_overlay_link_probe otmp-open
+[ -d "$TD/w2ov-upper/otdir" ] ||
+    fail "wave2 overlay O_TMPFILE: upper directory not materialized"
+[ "$(cat "$TD/w2ov-lower/otdir/keep")" = "K" ] ||
+    fail "wave2 overlay O_TMPFILE: lower keep changed"
+[ ! -e "$TD/w2ov-lower/otdir/linked" ] ||
+    fail "wave2 overlay O_TMPFILE: link leaked into lower"
+mkdir -p "$TD/w2ov-upper2"
+expect_rc "wave2 overlay O_TMPFILE lower-dir linkat" 0 \
+    "$FP" --clean-env --overlay="$TD/w2ov-upper2" -0 -k 6.6.0-fastproot \
+    -r "$TD/w2ov-lower" /w6_overlay_link_probe otmp-link
+[ "$(cat "$TD/w2ov-lower/otdir/keep")" = "K" ] ||
+    fail "wave2 overlay O_TMPFILE linkat: lower keep changed"
+[ ! -e "$TD/w2ov-lower/otdir/linked" ] ||
+    fail "wave2 overlay O_TMPFILE linkat: link leaked into lower"
+
 # ---------------------------------------------------------------- wave-1 (plan W1.2-W1.5, W1.7) agent probes
 build_probe w1_trap_probe w1_trap_probe.c
 cp "$TD/w1_trap_probe" "$ROOT/w1_trap_probe"

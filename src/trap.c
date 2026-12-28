@@ -5253,6 +5253,11 @@ static int overlay_write_syscall(long nr, long a2)
         }
         int wr = (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_TRUNC | FP_O_APPEND)) != 0;
         int cr = (fl & FP_O_CREAT) != 0;
+        /* O_TMPFILE creates an anonymous inode inside the named directory:
+         * treat it as creation so a lower-only directory is materialized
+         * (empty) in upper and the inode lives on the upper filesystem,
+         * leaving the lower tree and its directory untouched. */
+        if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE) return 1;
         if (cr && (fl & FP_O_EXCL)) return 5;
         if (cr) return 3;
         if (wr) return 4;
