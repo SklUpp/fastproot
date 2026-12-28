@@ -1358,7 +1358,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 if (r < 0 && r != -FP_EEXIST) return r;
             } else if (type == 0140000U || type == 0020000U ||
                        type == 0060000U) {
-                r = 0;
+                /* sockets/devices: intentionally not copied up */
             } else {
                 r = (int)fp_sc4(FP_NR_mknodat, ufd, (long)nm,
                                 (long)cst.st_mode, (long)cst.st_rdev);
