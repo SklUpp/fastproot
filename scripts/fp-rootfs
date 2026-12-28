@@ -6,6 +6,9 @@ set -euo pipefail
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 FP=${FP:-$(command -v fastproot 2>/dev/null || echo "$SELF_DIR/../bin/fastproot")}
 ROOTDIR=${FP_ROOTFS_DIR:-${PREFIX:-/data/data/com.termux/files/usr}/var/lib/proot-distro/installed-rootfs}
+while [ "${ROOTDIR%/}" != "$ROOTDIR" ] && [ -n "${ROOTDIR%/}" ]; do
+    ROOTDIR=${ROOTDIR%/}
+done
 PD_VER=${FP_PD_VER:-v4.29.0}
 ARCH=aarch64
 
@@ -56,7 +59,11 @@ ensure_runtime_dirs() { # <root>: add missing dev/proc/sys/tmp without disturbin
             break
         fi
         mkdir -- "$root/$d" || { rc=1; break; }
-        chmod 0755 -- "$root/$d" || { rc=1; break; }
+        if [ "$d" = tmp ]; then
+            chmod 1777 -- "$root/$d" || { rc=1; break; }
+        else
+            chmod 0755 -- "$root/$d" || { rc=1; break; }
+        fi
     done
     if [ "$saved" = 1 ] && ! chmod "$mode" -- "$root"; then
         rc=1
@@ -163,7 +170,7 @@ acquire_mutation_lock() { # <name>: reentrant; rename holds two names
         [ "${LOCK_NAMES[$i]}" = "$name" ] && return 0
     done
     local lock="$ROOTDIR/.lock.$name"
-    local start deadline now owner check
+    local start deadline now owner check lockmtime
     start=$(date +%s)
     deadline=$((start + LOCK_TIMEOUT))
     while ! mkdir -- "$lock" 2>/dev/null; do
@@ -185,10 +192,20 @@ acquire_mutation_lock() { # <name>: reentrant; rename holds two names
                         fi
                         ;;
                 esac
-            elif [ $((now - start)) -ge 2 ]; then
-                if [ ! -f "$lock/pid" ] && reclaim_lock_dir "$lock"; then
-                    continue
-                fi
+            else
+                # Age an ownerless lock by its own mtime, not by how long this
+                # waiter has been waiting: a short-lived waiter must not steal
+                # a lock whose owner is between mkdir and writing its PID.
+                lockmtime=$(stat -c '%Y' -- "$lock" 2>/dev/null || :)
+                case $lockmtime in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if [ $((now - lockmtime)) -ge 2 ] &&
+                           [ ! -f "$lock/pid" ] && reclaim_lock_dir "$lock"; then
+                            continue
+                        fi
+                        ;;
+                esac
             fi
         fi
         [ "$now" -lt "$deadline" ] ||
@@ -630,6 +647,10 @@ ref_to_host() {
         *) printf '%s' "$arg" ;;
     esac
 }
+restore_glob_settings() { # <nullglob_was> <dotglob_was>
+    [ "${1:-0}" = 1 ] || shopt -u nullglob
+    [ "${2:-0}" = 1 ] || shopt -u dotglob
+}
 sync_tree() {
     local src=$1 dst=$2 checksum=$3 entry base s d need
     mkdir -p -- "$dst" || return 1
@@ -646,15 +667,15 @@ sync_tree() {
             # ln -sfn onto an existing directory would create the link
             # INSIDE it instead of replacing it.
             if [ -d "$d" ] && [ ! -L "$d" ]; then
-                rm -rf -- "$d" || { shopt -u nullglob dotglob; return 1; }
+                rm -rf -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             fi
             [ -L "$d" ] && [ "$(readlink -- "$s")" = "$(readlink -- "$d")" ] ||
-                ln -sfn -- "$(readlink -- "$s")" "$d" || { shopt -u nullglob dotglob; return 1; }
+                ln -sfn -- "$(readlink -- "$s")" "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
         elif [ -d "$s" ]; then
             # [ -e ] is false for a dangling symlink: test -L too or the
             # recursive mkdir below fails on the stale link.
             { [ -e "$d" ] || [ -L "$d" ]; } && [ ! -d "$d" ] && rm -f -- "$d"
-            sync_tree "$s" "$d" "$checksum" || { shopt -u nullglob dotglob; return 1; }
+            sync_tree "$s" "$d" "$checksum" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             chmod --reference="$s" "$d" 2>/dev/null || :
             touch -r "$s" "$d" 2>/dev/null || :
         elif [ -f "$s" ]; then
@@ -673,16 +694,15 @@ sync_tree() {
                 # mv -f onto an existing directory would move the staged
                 # file INSIDE it instead of replacing it.
                 if [ -d "$d" ] && [ ! -L "$d" ]; then
-                    rm -rf -- "$d" || { shopt -u nullglob dotglob; return 1; }
+                    rm -rf -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
                 fi
                 cp --preserve=mode,timestamps -- "$s" "$d.fp-sync.$$" &&
-                mv -f -- "$d.fp-sync.$$" "$d" || { shopt -u nullglob dotglob; return 1; }
+                mv -f -- "$d.fp-sync.$$" "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             fi
         fi
         # Explicitly skip block/char devices, FIFOs and sockets.
     done
-    [ "$nullglob_was" = 1 ] || shopt -u nullglob
-    [ "$dotglob_was" = 1 ] || shopt -u dotglob
+    restore_glob_settings "$nullglob_was" "$dotglob_was"
     return 0
 }
 cmd_copy() {
@@ -704,9 +724,6 @@ cmd_copy() {
     dst=$(ref_to_host "${rest_args[1]}")
     [ -e "$src" ] || [ -L "$src" ] || die "no such source: ${rest_args[0]}"
     lock_refs "${rest_args[0]}" "${rest_args[1]}"
-    if [ -d "$src" ] && [ ! -L "$src" ] && [ -d "$dst" ]; then
-        :
-    fi
     cp -R -P --preserve=mode,timestamps -- "$src" "$dst" || die "copy failed"
     if [ "$move" = 1 ]; then
         remove_tree "$src" || die "move cleanup failed"

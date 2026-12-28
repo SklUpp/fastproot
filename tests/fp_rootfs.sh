@@ -196,6 +196,8 @@ if ! run_lifecycle install life "file://$TD/life.tar.gz" >"$TD/install.out" 2>"$
     lifecycle_fail "install from local archive failed"
 fi
 [ -f "$TD/life-roots/life/etc/os-release" ] || lifecycle_fail "installed rootfs is missing os-release"
+[ "$(stat -c '%a' "$TD/life-roots/life/tmp")" = 1777 ] ||
+    lifecycle_fail "installed rootfs tmp mode is not 1777"
 if ! run_lifecycle list | grep -q '^life[[:space:]]'; then
     lifecycle_fail "installed rootfs not listed"
 fi
