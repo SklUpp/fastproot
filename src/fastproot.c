@@ -8,7 +8,6 @@
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <signal.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,10 +35,18 @@ static volatile sig_atomic_t g_child_pid = -1;
 static volatile sig_atomic_t g_snapshot_signal = 0;
 static char g_unix_cleanup[PATH_MAX];
 static char g_rt_cleanup[PATH_MAX];
-static void forward_signal(int sig) {
+static void forward_signal(int sig, siginfo_t *info, void *uctx) {
+    (void)uctx;
     pid_t p = (pid_t)g_child_pid;
-    if (p > 0) kill(p, sig);
-    else if (sig != SIGWINCH) g_snapshot_signal = sig;
+    if (p > 0) {
+        /* A kernel-generated signal addressed to our own process
+         * group (e.g. terminal SIGINT) already reaches the child
+         * directly when it shares the group; forwarding would
+         * deliver it twice. */
+        if (info && info->si_code == SI_KERNEL && getpgid(p) == getpgrp())
+            return;
+        kill(p, sig);
+    } else if (sig != SIGWINCH) g_snapshot_signal = sig;
 }
 static void die(const char *msg) {
     fprintf(stderr, "fastproot: %s: %s\n", msg, strerror(errno));
@@ -48,6 +55,12 @@ static void die(const char *msg) {
 
 static int adopted_descendants_alive(void) {
     pid_t me = getpid();
+    /* Reap adopted zombies first: they are dead, and counting them
+     * as alive blocks --diff/--ephemeral cleanup forever. */
+    int zst;
+    pid_t zw;
+    while ((zw = waitpid(-1, &zst, WNOHANG)) > 0) {}
+    if (zw < 0 && errno == ECHILD) return 0; /* no children at all */
     int alive = 0;
     DIR *d = opendir("/proc");
     if (!d) return 0;
@@ -66,6 +79,8 @@ static int adopted_descendants_alive(void) {
         if (!pp) continue;
         long ppid = strtol(pp + 7, NULL, 10);
         if (ppid == (long)me) {
+            const char *st = strstr(buf, "\nState:\t");
+            if (st && st[8] == 'Z') continue;
             alive++;
             break;
         }
@@ -169,7 +184,10 @@ static int cmp_bind_desc(const void *a, const void *b) {
     const FpBind *bb = (const FpBind *)b;
     if (ba->glen != bb->glen)
         return (bb->glen > ba->glen) ? 1 : -1;
-    return strcmp(ba->guest, bb->guest);
+    int g = strcmp(ba->guest, bb->guest);
+    /* Deterministic order for duplicate guests without an FpBind
+     * index field (adding one would bump FP_LAUNCH_ABI). */
+    return g != 0 ? g : strcmp(ba->host, bb->host);
 }
 
 static void find_loader_and_preload(const char *cli_loader, const char *cli_preload,
@@ -1621,22 +1639,45 @@ done:
  * are D, and an opaque upper dir makes every lower-only child D.
  * Marker paths mirror ov_marker_path() in src/overlay.c (the launcher
  * cannot link it): upper/.fp-wh/<percent-encoded guest path><suffix>. */
+/* Mirror of ov_enc_component in src/overlay.c (keep in sync): raw
+ * non-ASCII bytes pass through, ASCII '.' stays %2E, components whose
+ * encoding exceeds 240 bytes collapse to H.<16 lowercase hex FNV-1a64>. */
 static int ov_diff_enc(char *out, size_t cap, size_t *len, const char *s, size_t n)
 {
     static const char hex[] = "0123456789ABCDEF";
+    static const char hexlo[] = "0123456789abcdef";
     size_t l = *len;
+    size_t elen = 0;
+    uint64_t h = 14695981039346656037ULL; /* FNV-1a 64 offset basis */
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
-        int plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                    (c >= 'a' && c <= 'z') || c == '_' || c == '-';
-        if (plain) {
-            if (l + 1 >= cap) return 0;
-            out[l++] = (char)c;
-        } else {
-            if (l + 3 >= cap) return 0;
-            out[l++] = '%';
-            out[l++] = hex[c >> 4];
-            out[l++] = hex[c & 15];
+        h ^= c;
+        h *= 1099511628211ULL;
+        int plain = c >= 0x80 || (c >= '0' && c <= '9') ||
+                    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    c == '_' || c == '-';
+        elen += plain ? 1 : 3;
+    }
+    if (elen > 240) {
+        if (l + 18 >= cap) return 0;
+        out[l++] = 'H';
+        out[l++] = '.';
+        for (int shift = 60; shift >= 0; shift -= 4)
+            out[l++] = hexlo[(h >> shift) & 15];
+    } else {
+        if (l + elen >= cap) return 0;
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)s[i];
+            int plain = c >= 0x80 || (c >= '0' && c <= '9') ||
+                        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        c == '_' || c == '-';
+            if (plain) {
+                out[l++] = (char)c;
+            } else {
+                out[l++] = '%';
+                out[l++] = hex[c >> 4];
+                out[l++] = hex[c & 15];
+            }
         }
     }
     *len = l;
@@ -2240,6 +2281,11 @@ int main(int argc, char **argv) {
         snprintf(rootfs_tmp, sizeof(rootfs_tmp), "%s/tmp", cfg.rootfs);
         if (access(rootfs_tmp, W_OK | X_OK) == 0) tmp = rootfs_tmp;
     }
+    if ((!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) &&
+        getenv("PREFIX") && getenv("PREFIX")[0]) {
+        snprintf(rootfs_tmp, sizeof(rootfs_tmp), "%s/tmp", getenv("PREFIX"));
+        if (access(rootfs_tmp, W_OK | X_OK) == 0) tmp = rootfs_tmp;
+    }
     if (!tmp || !tmp[0] || access(tmp, W_OK | X_OK) != 0) tmp = "/data/data/com.termux/files/usr/tmp";
     if (access(tmp, W_OK | X_OK) != 0) tmp = "/tmp";
     normalize_path(tmp, cfg.tmp_dir, sizeof(cfg.tmp_dir));
@@ -2324,9 +2370,9 @@ int main(int argc, char **argv) {
 
     struct sigaction sa_fwd, sa_ign;
     memset(&sa_fwd, 0, sizeof(sa_fwd));
-    sa_fwd.sa_handler = forward_signal;
+    sa_fwd.sa_sigaction = forward_signal;
     sigemptyset(&sa_fwd.sa_mask);
-    sa_fwd.sa_flags = SA_RESTART;
+    sa_fwd.sa_flags = SA_RESTART | SA_SIGINFO;
     sigaction(SIGTERM, &sa_fwd, NULL);
     sigaction(SIGINT, &sa_fwd, NULL);
     sigaction(SIGHUP, &sa_fwd, NULL);
@@ -2580,8 +2626,17 @@ int main(int argc, char **argv) {
             }
             if (!copied) {
                 const char *rc_env = getenv("FP_RESOLV_CONF");
-                const char *src_path = (rc_env && rc_env[0]) ? rc_env
-                                                             : "/data/data/com.termux/files/usr/etc/resolv.conf";
+                char pbuf[PATH_MAX];
+                const char *src_path = (rc_env && rc_env[0]) ? rc_env : NULL;
+                if (!src_path) {
+                    const char *prefix = getenv("PREFIX");
+                    if (prefix && prefix[0] &&
+                        snprintf(pbuf, sizeof(pbuf), "%s/etc/resolv.conf", prefix) > 0 &&
+                        access(pbuf, R_OK) == 0)
+                        src_path = pbuf;
+                    else
+                        src_path = "/data/data/com.termux/files/usr/etc/resolv.conf";
+                }
                 int hfd = open(src_path, O_RDONLY);
                 if (hfd >= 0) {
                     char rbuf[1024];
@@ -2595,6 +2650,8 @@ int main(int argc, char **argv) {
                 (void)write(rfd, rtxt, sizeof(rtxt) - 1);
             }
             close(rfd);
+        } else {
+            cfg.resolv_file[0] = '\0';
         }
         if (strcmp(cfg.rootfs, "/") != 0) {
             int user_bound_resolv = 0;
@@ -2605,6 +2662,12 @@ int main(int argc, char **argv) {
                 }
             }
             if (!user_bound_resolv) {
+                /* Explicit FP_DNS/FP_RESOLV_CONF always wins over the
+                 * guest's own resolv.conf. */
+                const char *fp_dns = getenv("FP_DNS");
+                const char *rc_env2 = getenv("FP_RESOLV_CONF");
+                if ((fp_dns && fp_dns[0]) || (rc_env2 && rc_env2[0]))
+                    cfg.resolv_override = 1;
                 const char *bases[2] = { cfg.rootfs, cfg.overlay_lower[0] ? cfg.overlay_lower : NULL };
                 int probed = 0;
                 for (int bi = 0; bi < 2 && !probed; bi++) {
@@ -2708,6 +2771,7 @@ int main(int argc, char **argv) {
             static const char *const internal_env[] = {
                 FP_PROBE_ENV, "__FP_MASK", "__FP_EXE", "__FP_EXE_FD",
                 "__FP_ROOT", "__FP_IDS", "__FP_ABI", "__FP_SECCOMP",
+                "__FP_FEATS",
                 "__FP_CWD", "FP_CFG_FD", "FP_CFG_FILE", FP_ABI_ENV,
             };
             for (size_t i = 0; i < sizeof(internal_env) / sizeof(internal_env[0]); i++)
