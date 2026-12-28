@@ -181,6 +181,14 @@ static inline volatile uint32_t *dir_epoch_word(void) {
             dir_epoch_map_init();
         st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
     }
+    /* Another thread is publishing the shared word: falling back to the
+     * process-private word here would stamp/invalidate a word no peer
+     * reads, silently dropping invalidations during the init window.
+     * Bounded wait, then the same fallback (never spin forever). */
+    for (int i = 0; st == 1 && i < 4096; i++) {
+        fp_cpu_relax();
+        st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
+    }
     if (st == 2 && g_dir_epoch_shm)
         return g_dir_epoch_shm;
     return &g_dir_epoch;
@@ -195,6 +203,14 @@ void fp_dircache_invalidate(void) {
 }
 
 void fp_locks_reset_after_fork(void) {
+    /* A fork during epoch-map init strands the child on state==1 forever
+     * (the initializing thread does not exist here): reset to uninitialized
+     * so the child re-maps.  A completed shared mapping (state==2) is
+     * inherited across fork and stays. */
+    if (__atomic_load_n(&g_dir_epoch_state, __ATOMIC_RELAXED) == 1U) {
+        g_dir_epoch_shm = NULL;
+        __atomic_store_n(&g_dir_epoch_state, 0U, __ATOMIC_RELAXED);
+    }
     for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
         /* Pins held by other threads die with the parent: a stale refs > 0 would
          * make the slot permanently un-evictable in the child. */
