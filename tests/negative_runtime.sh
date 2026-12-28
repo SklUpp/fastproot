@@ -4043,6 +4043,38 @@ void _start(void){
  for (int i = 0; i < 19; i++) w[i] = stubw[i];
  cache_flush((char *)p);
  mark("wf stub ready\n");
+ /* Control: same JIT-page trap shape with openat2 (traced, verdict is
+  * dispatch's EFAULT for the bad how pointer).  Surviving this stub but
+  * dying in the prctl stub localizes to the prctl BPF route; dying here
+  * too means JIT-page traps generally never reach the handler. */
+ {
+  static const unsigned int stub2w[17] = {
+    0xD503245FU, /* bti c */
+    0xD28036A8U, /* movz x8, #437 (openat2) */
+    0x92800FE0U, /* movn x0, #99 (dirfd = -100) */
+    0x10000161U, /* adr x1, +44 (path at stub2w[14]) */
+    0xD2800020U, /* movz x2, #1 (bad how pointer) */
+    0xD4000001U, /* svc #0 */
+    0xAA0003E9U, /* mov x9, x0 */
+    0xD2800808U, /* movz x8, #64 (write) */
+    0xD2800040U, /* movz x0, #2 */
+    0x100000E1U, /* adr x1, +28 ('2' at stub2w[16]) */
+    0xD2800022U, /* movz x2, #1 */
+    0xD4000001U, /* svc #0 */
+    0xAA0903E0U, /* mov x0, x9 */
+    0xD65F03C0U, /* ret */
+    0x2D66772FU, /* "/wf-" */
+    0x65706F6EU, /* "nope" */
+    0x00000032U, /* '2' */
+  };
+  unsigned int *w2 = (unsigned int *)p + 64;
+  for (int i = 0; i < 17; i++) w2[i] = stub2w[i];
+  cache_flush((char *)w2);
+  long (*fn2)(void) = (long (*)(void))w2;
+  long fr2 = fn2();
+  if (fr2 >= 0) { mark("wf2 unexpected ok\n"); ex(5); }
+  mark("wf2 ok\n");
+ }
  long (*fn)(void) = (long (*)(void))p;
  long fr = fn();
  if (fr != 0) { mark("wf stub rc != 0\n"); ex(4); } /* native would answer 2 */
