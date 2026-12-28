@@ -335,6 +335,8 @@ static void setup(void)
     g_ro_global_lock = 0;
     g_ro_file[0] = '\0';
     g_ro_file_on = 0;
+    g_has_ro_binds = 0;
+    g_ro_rd_fd = -1;
     g_ro_seen = NULL;
     g_ro_seen_n = 0;
     g_ro_scan_off = 0;
@@ -461,6 +463,7 @@ static void t_registry_init(void)
     add_bind("/rw", "/rw", 0);
     fp_ro_registry_init();
     EXPECT(g_ro_file_on == 0);
+    EXPECT(g_has_ro_binds == 0);
     EXPECT(g_ro_seen == NULL);
     EXPECT(strncmp(g_ro_file, "/tmp/.fp-ro-", 12) == 0);
     EXPECT(hex16(g_ro_file + 12));
@@ -477,6 +480,7 @@ static void t_registry_init(void)
     add_bind("/ro", "/ro", 1);
     fp_ro_registry_init();
     EXPECT(g_ro_file_on == 1);
+    EXPECT(g_has_ro_binds == 1);
     EXPECT(g_ro_seen != NULL);
     EXPECT(strncmp(g_ro_file, "/rt/.fp-ro-", 11) == 0);
     EXPECT(hex16(g_ro_file + 11));
@@ -627,6 +631,7 @@ static void t_fd_guest_ro(void)
     add_bind("/rw", "/rw", 0);
     add_bind("/elsewhere", "/mnt", 1);
     add_bind("/wr2/sub", "/mnt/sub", 0);
+    fp_ro_registry_init();
 
     EXPECT(fd_guest_ro(-1, ts) == 0);
     EXPECT(fd_guest_ro(1, NULL) == 1); /* fail closed without scratch */
@@ -681,6 +686,19 @@ static void t_fd_guest_ro_registry(void)
     g_ro_sentinel = 0;
     EXPECT(fd_guest_ro(46, ts) == 1);
     EXPECT(g_ro_seen_n == 1);
+    ENDCASE();
+}
+
+static void t_fd_guest_ro_no_ro(void)
+{
+    CASE("fd-guest-ro-no-ro");
+    setup();
+    ts = &scratch_store;
+    add_bind("/rw", "/rw", 0);
+    fp_ro_registry_init();
+    EXPECT(g_has_ro_binds == 0);
+    EXPECT(fd_guest_ro(40, ts) == 0); /* fast return, no fstat needed */
+    EXPECT(fd_guest_ro(40, NULL) == 1);
     ENDCASE();
 }
 
@@ -799,6 +817,7 @@ int main(void)
     t_global_partial_tail();
     t_fd_guest_ro();
     t_fd_guest_ro_registry();
+    t_fd_guest_ro_no_ro();
     t_fd_overlay_upper();
     SUMMARY("ro_bind");
 }

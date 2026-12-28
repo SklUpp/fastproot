@@ -71,6 +71,7 @@ static int ro_ino_lookup_locked(unsigned long dev, unsigned long ino) {
 #define FP_RO_GLOBAL_SLOTS (FP_RO_GLOBAL_MAX * 2)
 static char g_ro_file[FP_PATH_MAX + 80];
 static int g_ro_file_on;
+static int g_has_ro_binds;
 /* In-memory mirror of the registry file, synced incrementally: each
  * sync fstats the file and reads only the records past the consumed
  * offset, so repeat lookups for absent inodes cost one tail read at
@@ -89,6 +90,7 @@ static uint32_t g_ro_seen_n;
 static uint64_t g_ro_scan_off;
 static uint64_t g_ro_file_sz;
 static int g_ro_sentinel;
+static long g_ro_rd_fd = -1;
 
 static uint32_t ro_global_hash(uint64_t dev, uint64_t ino) {
     uint64_t h = dev * 0x9E3779B97F4A7C15ULL ^
@@ -152,6 +154,16 @@ static void ro_global_seen_add(uint64_t dev, uint64_t ino) {
 void fp_ro_registry_init(void) {
     g_ro_file[0] = '\0';
     g_ro_file_on = 0;
+    g_has_ro_binds = 0;
+    if (g_ro_rd_fd >= 0) {
+        fp_sc1(FP_NR_close, g_ro_rd_fd);
+        g_ro_rd_fd = -1;
+    }
+    if (g_cfg) {
+        uint32_t nb = g_cfg->nbinds;
+        for (uint32_t i = 0; i < nb && i < FP_MAX_BINDS; i++)
+            if (g_cfg->binds[i].ro) g_has_ro_binds = 1;
+    }
     if (!g_cfg || !g_cfg->tmp_dir[0] || !g_cfg->rootfs[0])
         return;
     uint64_t h = 1469598103934665603ULL;
@@ -159,7 +171,7 @@ void fp_ro_registry_init(void) {
     for (const char *q = g_cfg->rootfs; *q; q++) FP_RO_MIX_BYTE(*q);
     FP_RO_MIX_BYTE(0);
     uint32_t nb = g_cfg->nbinds;
-    int any_ro = 0;
+    int any_ro = g_has_ro_binds;
     for (uint32_t i = 0; i < nb && i < FP_MAX_BINDS; i++) {
         const FpBind *b = &g_cfg->binds[i];
         if (b->ro) any_ro = 1;
@@ -209,12 +221,28 @@ void ro_global_after_fork(void) {
 
 static void ro_global_sync(void) {
     if (!g_ro_file_on || !g_ro_seen) return;
-    long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
-                     FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    if (fd < 0) return;
+    long fd = g_ro_rd_fd;
+    if (fd < 0) {
+        fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                    FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        if (fd < 0) return;
+        g_ro_rd_fd = fd;
+    }
     struct fp_stat st;
     uint64_t sz = 0;
-    if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0)
+    int st_ok = fp_sc2(FP_NR_fstat, fd, (long)&st) == 0;
+    if (!st_ok) {
+        /* The descriptor was closed/replaced behind our back (guest
+         * close_range or fd reuse): drop it and reopen once. */
+        fp_sc1(FP_NR_close, fd);
+        g_ro_rd_fd = -1;
+        fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                    FP_O_RDONLY | FP_O_CLOEXEC, 0);
+        if (fd < 0) return;
+        g_ro_rd_fd = fd;
+        st_ok = fp_sc2(FP_NR_fstat, fd, (long)&st) == 0;
+    }
+    if (st_ok)
         fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
     if (sz < g_ro_scan_off) {
         /* Truncated/recreated by a peer: drop the stale mirror. */
@@ -249,7 +277,6 @@ static void ro_global_sync(void) {
          * re-read the same offset forever. */
         if (recs == 0 || n < (long)want) break;
     }
-    fp_sc1(FP_NR_close, fd);
 }
 
 /* Caller holds g_ro_global_lock. */
@@ -301,16 +328,20 @@ static void ro_global_add_stat(uint64_t dev, uint64_t ino) {
     tid_lock_release(&g_ro_global_lock);
 }
 
+static int ro_ino_has_stat(const struct fp_stat *st) {
+    if (!tid_lock_acquire(&g_ro_lock, fp_thread_token()))
+        return 1; /* fail closed on self re-entry/contention */
+    int found = g_ro_ino_n != 0 &&
+                ro_ino_lookup_locked(st->st_dev, st->st_ino);
+    tid_lock_release(&g_ro_lock);
+    return found;
+}
+
 int ro_ino_has(long fd) {
     struct fp_stat st;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0)
         return 0;
-    if (!tid_lock_acquire(&g_ro_lock, fp_thread_token()))
-        return 1; /* fail closed on self re-entry/contention */
-    int found = g_ro_ino_n != 0 &&
-                ro_ino_lookup_locked(st.st_dev, st.st_ino);
-    tid_lock_release(&g_ro_lock);
-    return found;
+    return ro_ino_has_stat(&st);
 }
 
 void ro_ino_add(long fd) {
@@ -422,13 +453,17 @@ int fd_guest_ro(long fd, FpScratch *s) {
         return 0;
     if (!s)
         return 1; /* fail closed: never mutate when scratch is exhausted */
-    if (ro_ino_has(fd))
-        return 1;
-    if (g_ro_file_on) {
+    if (!g_has_ro_binds)
+        return 0; /* no read-only bind exists: nothing to deny */
+    if (g_ro_ino_n != 0 || g_ro_file_on) {
         struct fp_stat st;
-        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0 &&
-            ro_global_has_stat(st.st_dev, st.st_ino))
-            return 1;
+        if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0) {
+            if (g_ro_ino_n != 0 && ro_ino_has_stat(&st))
+                return 1;
+            if (g_ro_file_on &&
+                ro_global_has_stat(st.st_dev, st.st_ino))
+                return 1;
+        }
     }
     char link[64];
     fp_snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
