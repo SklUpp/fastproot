@@ -673,7 +673,11 @@ static int shm_lock(void) {
         if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
             return 1;
     }
-    for (unsigned y = 0; y < 1024U; y++) {
+    /* 65536 yield turns: under heavy thread contention (8+ threads doing
+     * shmget/shmat/shmdt loops) 1024 turns still surfaced spurious EBUSY
+     * on low-core runners; the bound stays finite (~subsecond worst case)
+     * so a thread killed mid-section cannot wedge later calls forever. */
+    for (unsigned y = 0; y < 65536U; y++) {
         (void)fp_call(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
         if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
             return 1;
