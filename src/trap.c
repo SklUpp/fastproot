@@ -91,11 +91,16 @@ static int guest_fprog_has_trap(uintptr_t fprog) {
 static void *volatile g_guest_sigsys_fn = NULL;
 
 /* Virtualized brk heap (2 GiB anonymous reservation, committed/released
- * on demand; the reservation itself costs only VA). */
+ * on demand; the reservation itself costs only VA).  On hosts where a
+ * 2 GiB reservation is refused (low overcommit/VA limits), degrade to
+ * 256 MiB and then 32 MiB instead of failing brk outright. */
 #define FP_BRK_MAX (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define FP_BRK_MID (256ULL * 1024ULL * 1024ULL)
+#define FP_BRK_MIN (32ULL * 1024ULL * 1024ULL)
 static uintptr_t g_brk_base = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_committed = 0;
+static uintptr_t g_brk_limit = 0;
 static volatile uint64_t g_brk_word = 0;
 
 /* Loader records the guest initial argv/envp/auxv before jumping, so the
@@ -121,8 +126,16 @@ static long emulate_brk(uintptr_t req) {
     if (!brk_lock_acquire(my_tid))
         return (long)__atomic_load_n(&g_brk_cur, __ATOMIC_RELAXED);
     if (g_brk_base == 0) {
-        long p = fp_sc6(FP_NR_mmap, 0, (long)FP_BRK_MAX,
-                        FP_PROT_NONE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        static const uintptr_t sizes[3] = { FP_BRK_MAX, FP_BRK_MID, FP_BRK_MIN };
+        long p = -1;
+        for (int i = 0; i < 3; i++) {
+            p = fp_sc6(FP_NR_mmap, 0, (long)sizes[i],
+                       FP_PROT_NONE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+            if (p >= 0) {
+                g_brk_limit = sizes[i];
+                break;
+            }
+        }
         if (p < 0) {
             brk_lock_release();
             return 0;
@@ -131,7 +144,7 @@ static long emulate_brk(uintptr_t req) {
         g_brk_cur = g_brk_base;
         g_brk_committed = g_brk_base;
     }
-    if (req == 0 || req < g_brk_base || req > g_brk_base + FP_BRK_MAX) {
+    if (req == 0 || req < g_brk_base || req > g_brk_base + g_brk_limit) {
         uintptr_t cur = g_brk_cur;
         brk_lock_release();
         return (long)cur;
@@ -1300,6 +1313,98 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
     return NULL;
 }
 
+/* Resolve a link2symlink target to the host path of its backing file.
+ * Supports relative "./.fp.l2s.*" targets (next to link_host) and absolute
+ * guest targets containing "/.fp.l2s." (e.g. "/work/.fp.l2s.<id>"). */
+static int l2s_resolve_target(const char *link_host, const char *target,
+                              char *out_host) {
+    if (!target || !target[0]) return -1;
+    if (fp_strncmp(target, "./.fp.l2s.", 10) == 0) {
+        const char *sl = fp_strrchr(link_host, '/');
+        if (!sl) return -1;
+        size_t dlen = (size_t)(sl - link_host);
+        size_t tlen = fp_strlen(target);
+        if (dlen == 0) {
+            if (1 + tlen >= FP_PATH_MAX) return -1;
+            out_host[0] = '/';
+            fp_memcpy(out_host + 1, target, tlen + 1);
+        } else {
+            if (dlen + 1 + tlen >= FP_PATH_MAX) return -1;
+            fp_memcpy(out_host, link_host, dlen);
+            out_host[dlen] = '/';
+            fp_memcpy(out_host + dlen + 1, target, tlen + 1);
+        }
+        return 0;
+    }
+    if (target[0] == '/' && fp_strstr(target, "/.fp.l2s.") != NULL &&
+        fp_guest_to_host(target, out_host) == 0)
+        return 0;
+    return -1;
+}
+
+/* W5.1: CAP_DAC_OVERRIDE emulation under fake_id0 (-0).  Only host paths
+ * inside the rootfs upper layer are considered; read-only binds,
+ * overlay_lower and /proc, /sys, /dev stay untouched. */
+static int dac_path_prefix(const char *prefix, const char *path) {
+    size_t plen = fp_strlen(prefix);
+    if (plen == 0) return 0;
+    if (fp_strncmp(prefix, path, plen) != 0) return 0;
+    if (plen == 1 && prefix[0] == '/') return 1;
+    return path[plen] == '\0' || path[plen] == '/';
+}
+
+static int dac_override_eligible(const char *host, const char *guest) {
+    if (!g_cfg || !g_cfg->fake_id0 || g_state.euid != 0 || g_state.fsuid != 0)
+        return 0;
+    if (!host || !guest || host[0] != '/' || guest[0] != '/') return 0;
+    if (dac_path_prefix("/proc", guest) || dac_path_prefix("/sys", guest) ||
+        dac_path_prefix("/dev", guest))
+        return 0;
+    if (fp_guest_is_ro_bind(guest) || fp_host_is_ro_prefix(host)) return 0;
+    if (g_cfg->overlay_lower[0] &&
+        dac_path_prefix(g_cfg->overlay_lower, host))
+        return 0;
+    if (!g_cfg->rootfs[0] || !dac_path_prefix(g_cfg->rootfs, host)) return 0;
+    return 1;
+}
+
+/* On -EACCES for an open-family call under -0, temporarily add the owner
+ * permission bits the open needs, retry once, and unconditionally restore
+ * the original mode.  The returned fd keeps the access it was granted. */
+static long dac_open_override(const char *host, const char *guest, int fl,
+                              long mode, const struct fp_open_how *open2,
+                              long res) {
+    if (res != -FP_EACCES || !dac_override_eligible(host, guest)) return res;
+    if (fl & FP_O_PATH) return res;
+    struct fp_stat st;
+    int stflags = (fl & FP_O_NOFOLLOW) ? FP_AT_SYMLINK_NOFOLLOW : 0;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, stflags) != 0)
+        return res;
+    if (FP_S_ISLNK(st.st_mode)) return res;
+    uint32_t need = 0;
+    int acc = fl & FP_O_ACCMODE;
+    if (acc != FP_O_WRONLY) need |= 0400U;
+    if (acc != FP_O_RDONLY || (fl & (FP_O_TRUNC | FP_O_APPEND))) need |= 0200U;
+    if (FP_S_ISDIR(st.st_mode) || (st.st_mode & 0111)) need |= 0100U;
+    if (need == 0) return res;
+    uint32_t orig = (uint32_t)st.st_mode & 07777U;
+    uint32_t want = orig | need;
+    if (want == orig) return res;
+    if (fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)host, (long)want, 0) != 0)
+        return res;
+    long r2;
+    if (open2) {
+        r2 = fp_sc4(FP_NR_openat2, FP_AT_FDCWD, (long)host,
+                    (long)open2, (long)sizeof(*open2));
+        if (r2 == -FP_ENOSYS)
+            r2 = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host, fl, mode);
+    } else {
+        r2 = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host, fl, mode);
+    }
+    (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)host, (long)orig, 0);
+    return r2;
+}
+
 /* Shared tail of every open path: recoverable host errors may be a compat
  * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
  * vdir registration.  Kept in one place so openat's fast/slow paths and
@@ -1401,10 +1506,12 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
                           const struct fp_open_how *open2) {
     long res;
     int used_override = 0;
+    const char *attempt_host = s->host1;
     if (magic_fd_open_denied(s->host1, fl)) return -FP_EACCES;
     if (g_cfg->resolv_override && fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
         android_compat_host_override(s->guest1, s->host2)) {
         used_override = 1;
+        attempt_host = s->host2;
         res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2, fl, mode);
     } else if (open2) {
         res = fp_sc4(FP_NR_openat2, FP_AT_FDCWD, (long)s->host1,
@@ -1420,7 +1527,8 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
         if (n > 0) {
             s->scratch[n] = '\0';
             if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                fp_guest_to_host(s->scratch, s->host2) == 0) {
+                l2s_resolve_target(s->host1, s->scratch, s->host2) == 0) {
+                attempt_host = s->host2;
                 if (open2) {
                     struct fp_open_how retry = *open2;
                     res = fp_sc4(FP_NR_openat2, FP_AT_FDCWD, (long)s->host2,
@@ -1434,6 +1542,8 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
             }
         }
     }
+    if (res == -FP_EACCES)
+        res = dac_open_override(attempt_host, s->guest1, fl, mode, open2, res);
     long out = open_tail(res, fl, mode, open2 && (open2->resolve & FP_RESOLVE_CACHED), s);
     if (out >= 0 && (fl & FP_O_CREAT) && !used_override &&
         special == FP_SPECIAL_NONE && g_cfg->overlay_lower[0])
@@ -1608,60 +1718,54 @@ int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
     return next >= p1 ? 1 : 0;
 }
 
-/* Copy to guest memory through the kernel: an invalid guest pointer must
- * produce -EFAULT, not a loader SIGSEGV. process_vm_writev on self needs no
- * privilege; if the host denies it, fail closed rather than write blindly. */
-long copy_to_guest(void *dst, const void *src, size_t len) {
-    /* An installed guest filter may deny process_vm_writev; validate the
-     * range against /proc/self/maps and copy directly (those gate syscalls
-     * survive kill-on-deny sandboxes that reject memfd_create), falling
-     * back to the memfd kernel-copy path only when maps is unavailable. */
-    if (fp_guest_seccomp_active()) {
-        int ok = fp_guest_range_ok(dst, len, 1);
-        if (ok == 0) return -FP_EFAULT;
-        if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
-        long r = fp_safe_copy_to_guest(dst, src, len);
-        if (r == 0) return 0;
-        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
-            return r;
-        fp_memcpy(dst, src, len);
-        return 0;
+/* Unified guest-memory copy fallback.  process_vm_* on self needs no
+ * privilege, but Linux 4.4 without CONFIG_CROSS_MEMORY_ATTACH (or a sandbox
+ * filter) may return ENOSYS/EPERM/EACCES; latch that once and use the same
+ * maps-validated direct copy + memfd fallback as the guest-seccomp path. */
+static volatile int g_pvm_unavailable = 0;
+
+long fp_copy_guest_safe(void *dst, const void *src, size_t len, int to_guest) {
+    if (len == 0) return 0;
+    if (!fp_guest_seccomp_active() &&
+        !__atomic_load_n(&g_pvm_unavailable, __ATOMIC_RELAXED)) {
+        struct { void *base; size_t len; } local;
+        struct { void *base; size_t len; } remote;
+        local.base = to_guest ? (void *)src : dst;
+        local.len = len;
+        remote.base = to_guest ? dst : (void *)src;
+        remote.len = len;
+        /* vfork children differ from g_proc_pid; fp_in_vfork_child is
+         * syscall-free unless a vfork is actually active. */
+        long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
+        if (pid == 0) pid = fp_sc0(FP_NR_getpid);
+        long r = fp_sc6(to_guest ? FP_NR_process_vm_writev
+                                 : FP_NR_process_vm_readv,
+                        pid, (long)&local, 1, (long)&remote, 1, 0);
+        if (r == (long)len) return 0;
+        if (r == -FP_ENOSYS || r == -FP_EPERM || r == -FP_EACCES)
+            __atomic_store_n(&g_pvm_unavailable, 1, __ATOMIC_RELAXED);
+        else
+            return r < 0 ? r : -FP_EFAULT;
     }
-    struct { void *base; size_t len; } local = { (void *)src, len };
-    struct { void *base; size_t len; } remote = { dst, len };
-    /* vfork children differ from g_proc_pid; fp_in_vfork_child is
-     * syscall-free unless a vfork is actually active. */
-    long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
-    if (pid == 0) pid = fp_sc0(FP_NR_getpid);
-    long r = fp_sc6(FP_NR_process_vm_writev, pid, (long)&local, 1,
-                    (long)&remote, 1, 0);
-    if (r == (long)len) return 0;
-    return r < 0 ? r : -FP_EFAULT;
+    int ok = fp_guest_range_ok(to_guest ? (const void *)dst : src, len,
+                               to_guest ? 1 : 0);
+    if (ok == 0) return -FP_EFAULT;
+    if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
+    long r = to_guest ? fp_safe_copy_to_guest(dst, src, len)
+                      : fp_safe_copy_from_guest(dst, src, len);
+    if (r == 0) return 0;
+    if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
+        return r;
+    fp_memcpy(dst, src, len);
+    return 0;
+}
+
+long copy_to_guest(void *dst, const void *src, size_t len) {
+    return fp_copy_guest_safe(dst, src, len, 1);
 }
 
 long copy_from_guest(void *dst, const void *src, size_t len) {
-    if (fp_guest_seccomp_active()) {
-        int ok = fp_guest_range_ok(src, len, 0);
-        if (ok == 0) return -FP_EFAULT;
-        if (ok > 0) { fp_memcpy(dst, src, len); return 0; }
-        long r = fp_safe_copy_from_guest(dst, src, len);
-        if (r == 0) return 0;
-        if (r != -FP_ENOSYS && r != -FP_EPERM && r != -FP_EACCES)
-            return r;
-        fp_memcpy(dst, src, len);
-        return 0;
-    }
-    /* Reading from the guest mirror of copy_to_guest: process_vm_readv
-     * takes local=dst (us), remote=src (guest), matching copy_in()
-     * and guest_read_mem(). */
-    struct { void *base; size_t len; } local = { dst, len };
-    struct { void *base; size_t len; } remote = { (void *)src, len };
-    long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
-    if (pid == 0) pid = fp_sc0(FP_NR_getpid);
-    long r = fp_sc6(FP_NR_process_vm_readv, pid, (long)&local, 1,
-                    (long)&remote, 1, 0);
-    if (r == (long)len) return 0;
-    return r < 0 ? r : -FP_EFAULT;
+    return fp_copy_guest_safe(dst, src, len, 0);
 }
 
 /* Stage a guest pathname into s->scratch without dereferencing the guest
@@ -1892,26 +1996,30 @@ static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmas
 static volatile uint32_t g_l2s_seq;
 
 /* -L hardlink emulation for a regular source file: move the source to a
- * .fp.l2s.<pid>.<seq> sibling, then point both the source name and the
- * destination at the tag's guest path as symlinks, so stat NOFOLLOW on
- * either name swaps to the target (l2s postprocessing) and the pair
- * reads as one regular file with nlink >= 2.  Preflights the
- * destination directory with a probe symlink before mutating the
- * source; rolls the conversion back if the final link cannot be
- * created.  Returns 0 on success, -1 when the conversion could not be
- * performed (callers keep their original errno). */
+ * hidden sibling, then point both names at it as symlinks, so stat NOFOLLOW
+ * on either swaps to the target (l2s postprocessing) and the pair reads as
+ * one regular file with nlink >= 2.  Same-directory pairs use a relative
+ * "./.fp.l2s.<pid>.<seq>" target so a later rename of the directory keeps
+ * the links valid; cross-directory pairs use a ".fp.l2s.x.<pid>.<seq>"
+ * backing and an absolute guest target.  Preflights the destination
+ * directory before mutating the source and rolls back on failure. */
 static int l2s_convert_and_link(FpScratch *s) {
     const char *hsl = fp_strrchr(s->host1, '/');
     const char *gsl = fp_strrchr(s->guest1, '/');
     const char *tsl = fp_strrchr(s->host2, '/');
-    if (!hsl || !gsl || !tsl) return -1;
-    uint32_t seq = __atomic_add_fetch(&g_l2s_seq, 1U, __ATOMIC_RELAXED);
-    long pid = fp_sc0(FP_NR_getpid);
+    const char *dgsl = fp_strrchr(s->guest2, '/');
+    if (!hsl || !gsl || !tsl || !dgsl) return -1;
     size_t hdlen = (size_t)(hsl - s->host1);
     size_t gdlen = (size_t)(gsl - s->guest1);
     size_t tdlen = (size_t)(tsl - s->host2);
+    size_t dgdlen = (size_t)(dgsl - s->guest2);
+    int same_dir = gdlen == dgdlen &&
+                   fp_memcmp(s->guest1, s->guest2, gdlen) == 0;
+    uint32_t seq = __atomic_add_fetch(&g_l2s_seq, 1U, __ATOMIC_RELAXED);
+    long pid = fp_sc0(FP_NR_getpid);
     char tag[64], probe[96];
-    fp_snprintf(tag, sizeof(tag), ".fp.l2s.%ld.%u", pid, seq);
+    fp_snprintf(tag, sizeof(tag),
+                same_dir ? ".fp.l2s.%ld.%u" : ".fp.l2s.x.%ld.%u", pid, seq);
     fp_snprintf(probe, sizeof(probe), ".fp.l2s.probe.%ld.%u", pid, seq);
     /* Preflight the target directory before mutating the source: a
      * permission error on link(2) must not turn the source into an l2s
@@ -1934,15 +2042,25 @@ static int l2s_convert_and_link(FpScratch *s) {
             td_ok = 0;
         }
     }
-    if (!td_ok || hdlen + 1 + fp_strlen(tag) >= FP_PATH_MAX ||
-        gdlen + 1 + fp_strlen(tag) >= FP_PATH_MAX)
+    size_t taglen = fp_strlen(tag);
+    if (!td_ok || hdlen + 1 + taglen >= FP_PATH_MAX) return -1;
+    if (same_dir) {
+        if (2 + taglen >= FP_PATH_MAX) return -1;
+    } else if (gdlen + 1 + taglen >= FP_PATH_MAX) {
         return -1;
+    }
     fp_memcpy(s->scratch, s->host1, hdlen);
     s->scratch[hdlen] = '/';
-    fp_strcpy(s->scratch + hdlen + 1, tag);
-    fp_memcpy(s->scratch2, s->guest1, gdlen);
-    s->scratch2[gdlen] = '/';
-    fp_strcpy(s->scratch2 + gdlen + 1, tag);
+    fp_memcpy(s->scratch + hdlen + 1, tag, taglen + 1);
+    if (same_dir) {
+        s->scratch2[0] = '.';
+        s->scratch2[1] = '/';
+        fp_memcpy(s->scratch2 + 2, tag, taglen + 1);
+    } else {
+        fp_memcpy(s->scratch2, s->guest1, gdlen);
+        s->scratch2[gdlen] = '/';
+        fp_memcpy(s->scratch2 + gdlen + 1, tag, taglen + 1);
+    }
     if (fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
                FP_AT_FDCWD, (long)s->scratch) != 0)
         return -1;
@@ -1962,6 +2080,100 @@ static int l2s_convert_and_link(FpScratch *s) {
         return -1;
     }
     return 0;
+}
+
+/* A relative local target "./.fp.l2s.<id>" (not a cross-dir backing or a
+ * marker-suffixed name) is eligible for reference-counted GC. */
+static int l2s_local_base(const char *target) {
+    if (!target || fp_strncmp(target, "./.fp.l2s.", 10) != 0) return 0;
+    const char *b = target + 2;
+    if (fp_strncmp(b, ".fp.l2s.", 8) != 0) return 0;
+    if (fp_strncmp(b, ".fp.l2s.x.", 10) == 0) return 0;
+    size_t bl = fp_strlen(b);
+    if (bl > 2 && b[bl - 2] == '.' && b[bl - 1] == 'x') return 0;
+    return 1;
+}
+
+/* Try to remove a local backing file after an unlink left a directory with
+ * no remaining "./.fp.l2s.<id>" symlink.  A ".fp.l2s.<id>.x" marker pins the
+ * backing while a cross-directory link references it. */
+static void l2s_gc_after_unlink(FpScratch *s) {
+    if (!l2s_local_base(s->host2)) return;
+    const char *base = s->host2 + 2;
+    size_t blen = fp_strlen(base);
+    const char *hsl = fp_strrchr(s->host1, '/');
+    if (!hsl) return;
+    size_t hdlen = (size_t)(hsl - s->host1);
+    size_t plen;
+    if (hdlen == 0) {
+        s->guest2[0] = '/';
+        s->guest2[1] = '\0';
+        plen = 1;
+    } else {
+        if (hdlen >= FP_PATH_MAX) return;
+        fp_memcpy(s->guest2, s->host1, hdlen);
+        s->guest2[hdlen] = '\0';
+        plen = hdlen;
+    }
+    if (plen + 1 + blen + 2 >= FP_PATH_MAX) return;
+    fp_memcpy(s->scratch, s->guest2, plen);
+    s->scratch[plen] = '/';
+    fp_memcpy(s->scratch + plen + 1, base, blen);
+    s->scratch[plen + 1 + blen] = '.';
+    s->scratch[plen + 1 + blen + 1] = 'x';
+    s->scratch[plen + 1 + blen + 2] = '\0';
+    struct fp_stat mst;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch, (long)&mst,
+               FP_AT_SYMLINK_NOFOLLOW) == 0)
+        return;
+    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->guest2,
+                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+    if (dfd < 0) return;
+    int ref = 0;
+    for (;;) {
+        long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
+        if (dn < 0) { ref = 1; break; }
+        if (dn == 0) break;
+        size_t off = 0;
+        while (off + 20 <= (size_t)dn) {
+            struct fp_linux_dirent64 *de =
+                (struct fp_linux_dirent64 *)(s->scratch + off);
+            size_t rl = de->d_reclen;
+            if (rl < 20 || off + rl > (size_t)dn) { ref = 1; break; }
+            if (fp_strcmp(de->d_name, ".") != 0 &&
+                fp_strcmp(de->d_name, "..") != 0) {
+                long tn = fp_sc4(FP_NR_readlinkat, dfd, (long)de->d_name,
+                                 (long)s->scratch2, FP_PATH_MAX - 1);
+                if (tn > 0) {
+                    s->scratch2[tn] = '\0';
+                    if (fp_strcmp(s->scratch2, s->host2) == 0) {
+                        ref = 1;
+                        break;
+                    }
+                }
+            }
+            off += rl;
+        }
+        if (ref) break;
+    }
+    fp_sc1(FP_NR_close, dfd);
+    if (ref) return;
+    if (plen + 1 + blen >= FP_PATH_MAX) return;
+    fp_memcpy(s->scratch, s->guest2, plen);
+    s->scratch[plen] = '/';
+    fp_memcpy(s->scratch + plen + 1, base, blen + 1);
+    (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch, 0);
+}
+
+/* rmdir cleanup may delete local l2s backing files, but never cross-dir
+ * ".fp.l2s.x.*" backings or marker ".x" files: those pin a cross-directory
+ * link that survives the source directory. */
+static int l2s_rmdir_removable(const char *name) {
+    if (fp_strncmp(name, ".fp.l2s.", 8) != 0) return 0;
+    if (fp_strncmp(name, ".fp.l2s.x.", 10) == 0) return 0;
+    size_t l = fp_strlen(name);
+    if (l > 2 && name[l - 2] == '.' && name[l - 1] == 'x') return 0;
+    return 1;
 }
 
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
@@ -2368,6 +2580,23 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         long r = fp_sc2(FP_NR_fstat, a0, a1);
         if (r == 0 && a1) {
             struct fp_stat *st = (struct fp_stat *)a1;
+            if (g_cfg->link2symlink && FP_S_ISREG(st->st_mode) &&
+                st->st_nlink < 2) {
+                FpScratch *fprev = NULL;
+                FpScratch *fs = fp_scratch_acquire_save(&fprev);
+                if (fs) {
+                    char fdlink[48];
+                    fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", (int)a0);
+                    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
+                                    (long)fs->scratch, FP_PATH_MAX - 1);
+                    if (n > 0) {
+                        fs->scratch[n] = '\0';
+                        if (fp_strstr(fs->scratch, "/.fp.l2s.") != NULL)
+                            st->st_nlink = 2;
+                    }
+                    fp_scratch_release_restore(fs, fprev);
+                }
+            }
             st->st_uid = guest_owner_uid(st->st_uid);
             st->st_gid = guest_owner_gid(st->st_gid);
         }
@@ -2812,6 +3041,9 @@ clone_dispatch:;
                 } else {
                     res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
                 }
+                if (res == -FP_EACCES)
+                    res = dac_open_override(s->host1, s->guest1,
+                                            (int)a2 | FP_O_NOFOLLOW, a3, NULL, res);
                 if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
                     res = open_tail(res, (int)a2, a3, 0, s);
                     break;
@@ -3044,8 +3276,22 @@ clone_dispatch:;
                              (long)s->scratch, FP_PATH_MAX - 1);
                 if (n > 0) {
                     s->scratch[n] = '\0';
-                    if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                        fp_guest_to_host(s->scratch, s->host2) == 0) {
+                    const char *link_host = s->host1;
+                    int can_resolve = 1;
+                    if (l2s_empty_fd) {
+                        can_resolve = 0;
+                        long hn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                         (long)s->host1, (long)s->xhost1,
+                                         FP_PATH_MAX - 1);
+                        if (hn > 0) {
+                            s->xhost1[hn] = '\0';
+                            link_host = s->xhost1;
+                            can_resolve = 1;
+                        }
+                    }
+                    if (can_resolve &&
+                        fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                        l2s_resolve_target(link_host, s->scratch, s->host2) == 0) {
                         struct fp_stat tgt;
                         long rr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
                                          (long)&tgt, 0);
@@ -3176,8 +3422,22 @@ clone_dispatch:;
                              (long)s->scratch, FP_PATH_MAX - 1);
                 if (n > 0) {
                     s->scratch[n] = '\0';
-                    if (fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                        fp_guest_to_host(s->scratch, s->host2) == 0) {
+                    const char *link_host = s->host1;
+                    int can_resolve = 1;
+                    if (l2s_empty_fd) {
+                        can_resolve = 0;
+                        long hn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                         (long)s->host1, (long)s->xhost1,
+                                         FP_PATH_MAX - 1);
+                        if (hn > 0) {
+                            s->xhost1[hn] = '\0';
+                            link_host = s->xhost1;
+                            can_resolve = 1;
+                        }
+                    }
+                    if (can_resolve &&
+                        fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                        l2s_resolve_target(link_host, s->scratch, s->host2) == 0) {
                         struct fp_statx tgtx;
                         long rr = host_statx(FP_AT_FDCWD, s->host2, 0,
                                              (uint32_t)a3, &tgtx);
@@ -3347,6 +3607,15 @@ clone_dispatch:;
             if (dr > 0) { fp_dircache_invalidate(); res = 0; break; }
             if (dr < 0) { res = dr; break; }
         }
+        int l2s_rel = 0;
+        if (g_cfg->link2symlink && !(a2 & FP_AT_REMOVEDIR)) {
+            long tn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                             (long)s->host2, FP_PATH_MAX - 1);
+            if (tn > 0) {
+                s->host2[tn] = '\0';
+                if (l2s_local_base(s->host2)) l2s_rel = 1;
+            }
+        }
         res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
         if (res == -FP_ENOTEMPTY && g_cfg->link2symlink && (a2 & FP_AT_REMOVEDIR)) {
             long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
@@ -3363,7 +3632,7 @@ clone_dispatch:;
                         size_t rl = de->d_reclen;
                         if (rl < 20 || off + rl > (size_t)dn) { only_l2s = 0; break; }
                         if (fp_strcmp(de->d_name, ".") != 0 && fp_strcmp(de->d_name, "..") != 0) {
-                            if (rl >= 28 && fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) any_l2s = 1;
+                            if (l2s_rmdir_removable(de->d_name)) any_l2s = 1;
                             else { only_l2s = 0; break; }
                         }
                         off += rl;
@@ -3379,7 +3648,7 @@ clone_dispatch:;
                             struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
                             size_t rl = de->d_reclen;
                             if (rl < 20 || off + rl > (size_t)dn) break;
-                            if (rl >= 28 && fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0)
+                            if (l2s_rmdir_removable(de->d_name))
                                 fp_sc3(FP_NR_unlinkat, dfd, (long)de->d_name, 0);
                             off += rl;
                         }
@@ -3390,6 +3659,7 @@ clone_dispatch:;
             }
         }
         if (res == 0) {
+            if (l2s_rel) l2s_gc_after_unlink(s);
             fp_dircache_invalidate();
             if (g_cfg->overlay_lower[0]) (void)fp_overlay_whiteout(s->guest1);
         }
@@ -3941,7 +4211,64 @@ clone_dispatch:;
                                     (long)s->scratch, FP_PATH_MAX - 1);
                     if (n > 0) {
                         s->scratch[n] = '\0';
-                        res = fp_sc3(FP_NR_symlinkat, (long)s->scratch, FP_AT_FDCWD, (long)s->host2);
+                        if (l2s_local_base(s->scratch)) {
+                            const char *gsl = fp_strrchr(s->guest1, '/');
+                            const char *dgsl = fp_strrchr(s->guest2, '/');
+                            int same_dir = gsl && dgsl &&
+                                (size_t)(gsl - s->guest1) ==
+                                    (size_t)(dgsl - s->guest2) &&
+                                fp_memcmp(s->guest1, s->guest2,
+                                          (size_t)(gsl - s->guest1)) == 0;
+                            if (same_dir) {
+                                res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
+                                             FP_AT_FDCWD, (long)s->host2);
+                            } else {
+                                const char *hsl = fp_strrchr(s->host1, '/');
+                                const char *base = s->scratch + 2;
+                                size_t blen = fp_strlen(base);
+                                res = -FP_EPERM;
+                                if (hsl && gsl) {
+                                    size_t hdlen = (size_t)(hsl - s->host1);
+                                    size_t gdlen = (size_t)(gsl - s->guest1);
+                                    if (hdlen + 1 + blen + 2 < FP_PATH_MAX &&
+                                        gdlen + 1 + blen < FP_PATH_MAX) {
+                                        /* Marker pins the local backing while
+                                         * this cross-dir link references it. */
+                                        fp_memcpy(s->xhost1, s->host1, hdlen);
+                                        s->xhost1[hdlen] = '/';
+                                        fp_memcpy(s->xhost1 + hdlen + 1, base, blen);
+                                        s->xhost1[hdlen + 1 + blen] = '.';
+                                        s->xhost1[hdlen + 1 + blen + 1] = 'x';
+                                        s->xhost1[hdlen + 1 + blen + 2] = '\0';
+                                        long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                                                          (long)s->xhost1,
+                                                          FP_O_WRONLY | FP_O_CREAT | FP_O_CLOEXEC,
+                                                          0600);
+                                        if (mfd >= 0) {
+                                            (void)fp_sc1(FP_NR_close, mfd);
+                                            if (gdlen == 0) {
+                                                s->xguest1[0] = '/';
+                                                fp_memcpy(s->xguest1 + 1, base, blen + 1);
+                                            } else {
+                                                fp_memcpy(s->xguest1, s->guest1, gdlen);
+                                                s->xguest1[gdlen] = '/';
+                                                fp_memcpy(s->xguest1 + gdlen + 1, base,
+                                                          blen + 1);
+                                            }
+                                            res = fp_sc3(FP_NR_symlinkat,
+                                                         (long)s->xguest1,
+                                                         FP_AT_FDCWD,
+                                                         (long)s->host2);
+                                        } else {
+                                            res = mfd;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
+                                         FP_AT_FDCWD, (long)s->host2);
+                        }
                     } else {
                         res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
                     }

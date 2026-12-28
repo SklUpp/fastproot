@@ -174,6 +174,11 @@ void fp_dircache_invalidate(void);
 void fp_locks_reset_after_fork(void);
 int fp_guest_range_ok(const void *ptr, size_t len, int want_write);
 int fp_in_vfork_child(void);
+/* Unified guest-memory copy: process_vm_* while allowed, then /proc/self/maps
+ * validation + direct copy, memfd fallback, or direct copy.  to_guest=1
+ * copies host src -> guest dst; 0 copies guest src -> host dst.  Returns 0,
+ * -FP_EFAULT for a bad guest pointer, or another negative errno. */
+long fp_copy_guest_safe(void *dst, const void *src, size_t len, int to_guest);
 /* --- Syscall policy (nr_policy.c) ---------------------------------------
  * Pure decision logic used by the dispatcher: no syscalls, no signal context,
  * no mutable runtime state beyond the lazily built fail-closed bitmap.

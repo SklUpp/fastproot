@@ -730,7 +730,7 @@ for R in "${ROOTS[@]}"; do
         need l2s-guess l2s_alias_payload 1
         if [ -L "$WORK/l2s_alias" ]; then
             case "$(readlink "$WORK/l2s_alias")" in
-            /work/.fp.l2s.*) ;;
+            ./.fp.l2s.*|/work/.fp.l2s.*) ;;
             *) bad l2s-guess "$RUNLABEL alias target escapes guest /work" ;;
             esac
         else
