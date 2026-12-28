@@ -31,8 +31,7 @@ struct fp_ov_thread_slot {
     volatile unsigned long fd_dev;
     volatile unsigned long fd_ino;
     volatile uint32_t tmp_id;
-    volatile int tmp_fd;  /* high fd when rlimit allows, stored as fd + 1 */
-    volatile int tmp_fd;       /* high fd when rlimit allows, stored as fd + 1 */
+    volatile int tmp_fd; /* high fd when rlimit allows, stored as fd + 1 */
     volatile int tmp_detached; /* latest mode-12 map returned tmp_fd */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
@@ -892,24 +891,17 @@ static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
  * instead of being consumed as a lost race.  tmp is consumed on success and
  * left for the caller to unlink on error. */
 static int ov_publish_link_strict(const char *tmp, const char *dst) {
-    long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
-                    FP_AT_FDCWD, (long)dst, 1);
     long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst, 1);
     if (r == 0) return 0;
     if (r == -FP_EEXIST) return -FP_EEXIST;
-    if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP)
-        return (int)r;
-    r = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
-               FP_AT_FDCWD, (long)dst, 0);
     if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP) return (int)r;
     r = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst, 0);
     if (r == 0) {
         (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
         return 0;
     }
+    if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP) return (int)r;
     if (r == -FP_EEXIST) return -FP_EEXIST;
-    if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV &&
-        r != -FP_EINVAL && r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
     if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV && r != -FP_EINVAL &&
         r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
         return (int)r;
@@ -919,8 +911,6 @@ static int ov_publish_link_strict(const char *tmp, const char *dst) {
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)dst, (long)&st,
                FP_AT_SYMLINK_NOFOLLOW) == 0)
         return -FP_EEXIST;
-    r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
-               FP_AT_FDCWD, (long)dst);
     r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst);
     return (int)r;
 }
@@ -1979,23 +1969,17 @@ int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
     if (plen > 0) fp_memcpy(tmp, dst, plen);
     int tn;
     if (plen == 0)
-        tn = fp_snprintf(tmp, FP_PATH_MAX, "/.fp-cu.%ld.%u",
-                         fp_sc0(FP_NR_getpid), ov_temp_seq());
         tn = fp_snprintf(tmp, FP_PATH_MAX, "/.fp-cu.%ld.%u", fp_sc0(FP_NR_getpid),
                          ov_temp_seq());
     else
         tn = fp_snprintf(tmp + plen, FP_PATH_MAX - plen, "/.fp-cu.%ld.%u",
                          fp_sc0(FP_NR_getpid), ov_temp_seq());
-    if (tn < 0 || (size_t)tn >= FP_PATH_MAX - plen)
-        return -FP_ENAMETOOLONG;
     if (tn < 0 || (size_t)tn >= FP_PATH_MAX - plen) return -FP_ENAMETOOLONG;
     struct fp_stat dstst;
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)dst, (long)&dstst,
                FP_AT_SYMLINK_NOFOLLOW) == 0)
         return -FP_EEXIST;
     long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
-                      FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC,
-                      0600);
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) return (int)out;
     long src = fd;
