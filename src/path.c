@@ -156,7 +156,16 @@ static void dir_epoch_map_init(void) {
         return;
     }
     long pg = g_page_size ? (long)g_page_size : 4096L;
-    if (fp_sc2(FP_NR_ftruncate, fd, pg) != 0) {
+    /* Another process may already have sized (and mapped) this file:
+     * truncating it under a live MAP_SHARED page would SIGBUS the owner.
+     * Size it only when still empty. */
+    struct fp_stat est;
+    if (fp_sc4(FP_NR_newfstatat, fd, 0, (long)&est, FP_AT_EMPTY_PATH) != 0) {
+        fp_sc1(FP_NR_close, fd);
+        __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
+        return;
+    }
+    if (est.st_size == 0 && fp_sc2(FP_NR_ftruncate, fd, pg) != 0) {
         fp_sc1(FP_NR_close, fd);
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
         return;
