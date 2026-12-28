@@ -1893,7 +1893,14 @@ static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
         long in = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
                          FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (in < 0) return (int)in;
-        (void)fp_sc2(FP_NR_ftruncate, fd, 0);
+        /* ftruncate(0) keeps the file offset: a reused cached temp would
+         * otherwise write the next copy at the previous copy's end. */
+        long tr = fp_sc2(FP_NR_ftruncate, fd, 0);
+        long ls = tr == 0 ? fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_SET) : 0;
+        if (tr != 0 || ls < 0) {
+            fp_sc1(FP_NR_close, in);
+            return tr != 0 ? (int)tr : (int)ls;
+        }
         int err = ov_copy_fd_data(in, fd, s);
         if (!err) ov_copy_xattrs(in, fd, s);
         fp_sc1(FP_NR_close, in);

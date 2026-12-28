@@ -263,6 +263,17 @@ static long probe_gate(long a0, long a1, long a2, long a3, long a4,
         nodes[f->node].len = (size_t)a1;
         return 0;
     }
+    case FP_NR_lseek: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f) return -FP_EBADF;
+        long off = (long)a1;
+        if (a2 == 1) off += (long)f->off;
+        else if (a2 == 2) off += (long)nodes[f->node].len;
+        else if (a2 != 0) return -FP_EINVAL;
+        if (off < 0) return -FP_EINVAL;
+        f->off = (size_t)off;
+        return off;
+    }
     case FP_NR_utimensat: {
         if (a0 >= 0 && a1 == 0) return 0;
         return -FP_ENOENT;
@@ -346,6 +357,12 @@ static int node_read(const char *path, void *out, size_t cap)
     size_t n = nodes[i].len < cap ? nodes[i].len : cap;
     memcpy(out, nodes[i].data, n);
     return (int)n;
+}
+static long fd_read_from_zero(int fd, void *buf, size_t cap)
+{
+    long off = fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_SET);
+    if (off < 0) return off;
+    return fp_sc3(FP_NR_read, fd, (long)buf, (long)cap);
 }
 static void node_put(const char *path, const void *data, size_t len)
 {
@@ -503,6 +520,31 @@ int main(void)
     int lowm = ov_mode12_temp("/l/lowrlim", &lowst, 1, host_out, &scratch_store);
     chk(lowm == 1 && fp_overlay_tmp_fd() == lowfd,
         "mode-12 detached fd below RLIMIT floor stays exposed");
+
+    /* ---- two mode-12 copies on one cached temp (no FICLONE/CFR) ---- */
+    fp_overlay_after_fork();
+    test_cfg.rlim_nofile = 32768;
+    int t1 = fs_add("/l/two1", FP_S_IFREG | 0644);
+    int t2 = fs_add("/l/two2", FP_S_IFREG | 0644);
+    node_put("/l/two1", "AAAAAAAAAA", 10);
+    node_put("/l/two2", "BBBBB", 5);
+    struct fp_stat st1, st2;
+    memset(&st1, 0, sizeof(st1));
+    memset(&st2, 0, sizeof(st2));
+    st1.st_dev = st2.st_dev = 7;
+    st1.st_ino = nodes[t1].ino;
+    st2.st_ino = nodes[t2].ino;
+    st1.st_mode = nodes[t1].mode;
+    st2.st_mode = nodes[t2].mode;
+    host_out[0] = '\0';
+    int m1 = ov_mode12_temp("/l/two1", &st1, 1, host_out, &scratch_store);
+    int m2 = ov_mode12_temp("/l/two2", &st2, 1, host_out, &scratch_store);
+    int twofd = ov_tmp_fd_get(&scratch_store);
+    char twobuf[32];
+    memset(twobuf, 0, sizeof(twobuf));
+    long twon = fd_read_from_zero(twofd, twobuf, sizeof(twobuf));
+    chk(m1 == 1 && m2 == 1 && twon == 5 && memcmp(twobuf, "BBBBB", 5) == 0,
+        "two mode-12 copies rewind the temp offset (no FICLONE/CFR)");
 
     printf("SUMMARY w6_overlay_probe: checks %d, failed %d\n", checks, fails);
     return fails ? 1 : 0;
