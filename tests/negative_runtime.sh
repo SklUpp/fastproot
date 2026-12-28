@@ -2536,13 +2536,19 @@ import time; time.sleep(0.01)
 PY
 SLEEPER=$!
 sleep 0.6
-TMPDIR="$RBASE" "$FP" --clean-env -r "$TD/deepdiff/lower" /neg_tc 0 >/dev/null 2>&1
+TMPDIR="$RBASE" FP_PRUNE_DEBUG=1 "$FP" --clean-env -r "$TD/deepdiff/lower" /neg_tc 0 >/dev/null 2>"$TD/prune.err"
 rc=$?
 kill "$SLEEPER" 2>/dev/null || true
 wait "$SLEEPER" 2>/dev/null || true
 [ "$rc" -eq 0 ] || fail "prune test fastproot run failed rc=$rc"
-[ -d "$RBASE/.fp-rt-livex" ] || fail "prune removed a live runtime dir (FP_CFG_FILE past 8 KiB environ)"
-[ ! -d "$RBASE/.fp-rt-deadx" ] || fail "prune kept an unreferenced stale runtime dir"
+if [ ! -d "$RBASE/.fp-rt-livex" ]; then
+    sed 's/^/  prune: /' "$TD/prune.err" >&2
+    fail "prune removed a live runtime dir (FP_CFG_FILE past 8 KiB environ)"
+fi
+if [ -d "$RBASE/.fp-rt-deadx" ]; then
+    sed 's/^/  prune: /' "$TD/prune.err" >&2
+    fail "prune kept an unreferenced stale runtime dir"
+fi
 ok "runtime-dir prune streams long environ"
 
 mkdir -p "$TD/lonely"
@@ -3996,15 +4002,24 @@ static void cache_flush(char *p){
     __asm__ volatile("dsb ish" ::: "memory");
     __asm__ volatile("isb" ::: "memory");
 }
+static void mark(const char *s){
+ long n=0; while(s[n]) n++;
+ sc6(64,2,(long)s,n,0,0,0);
+}
 void _start(void){
- if (sc6(167,21,0,0,0,0,0) != 0) ex(2); /* control: patched svc path */
+ long cr = sc6(167,21,0,0,0,0,0);
+ if (cr != 0) { mark("wf control rc != 0\n"); ex(2); } /* control: patched svc path */
+ mark("wf control ok\n");
  long p = sc6(222,0,4096,7,0x22,-1,0); /* mmap PROT_READ|WRITE|EXEC, PRIVATE|ANON */
- if (p <= 0) ex(3);
+ if (p <= 0) { mark("wf mmap failed\n"); ex(3); }
  unsigned int *w = (unsigned int *)p;
  for (int i = 0; i < 4; i++) w[i] = stubw[i];
  cache_flush((char *)p);
+ mark("wf stub ready\n");
  long (*fn)(void) = (long (*)(void))p;
- if (fn() != 0) ex(4); /* native would answer 2 */
+ long fr = fn();
+ if (fr != 0) { mark("wf stub rc != 0\n"); ex(4); } /* native would answer 2 */
+ mark("wf stub ok\n");
  ex(0);
 }
 EOF
