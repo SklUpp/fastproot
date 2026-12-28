@@ -4185,6 +4185,18 @@ clone_dispatch:;
         fp_strcpy(s->guest1, s->xguest1);
         long ro = ro_deny(s->guest2);
         if (ro) { res = ro; break; }
+        /* Native linkat resolves the source first: a missing source is
+         * -ENOENT even when the host fs (or a foreign filter above the
+         * loader) would deny the link itself with EPERM/EACCES.  Plain
+         * translate maps a missing leaf without error (overlay mode-1
+         * translate already ENOENTs on whiteouts), so check the source
+         * explicitly before the host call. */
+        {
+            struct fp_stat st_src;
+            long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                             (long)&st_src, follow ? 0 : FP_AT_SYMLINK_NOFOLLOW);
+            if (sr != 0) { res = (int)sr; break; }
+        }
         res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
         if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
             /* Android app storage refuses hardlinks across its FUSE/SELinux
