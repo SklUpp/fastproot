@@ -12,7 +12,7 @@ tutorial, how-to, reference, explanation; формулировки — в дух
 | [`README.md`](../README.md) | Tutorial + индекс | установка релизов через `install.sh`, быстрый старт, ссылки |
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Explanation | назначение, топология, три уровня перехвата, путь, компоненты, интеграция, производительность |
 | [`LIMITATIONS.md`](../LIMITATIONS.md) | Explanation | осознанные границы и обходные пути |
-| [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость Android/Linux 4.14–6.12, 4/16 KiB страницы, seccomp/SELinux |
+| [`KERNELS.md`](../KERNELS.md) | Explanation + reference | совместимость Android/Linux 4.4–6.12, 4/16 KiB страницы, seccomp/SELinux |
 | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | Reference | сторонние лицензии, происхождение идей и границы заимствования |
 | [`docs/STATE-MODEL.md`](STATE-MODEL.md) | Reference | контракты владения разделяемым состоянием загрузчика и trap-слоя |
 | [`docs/how-to/rootfs-lifecycle.md`](how-to/rootfs-lifecycle.md) | How-to | `scripts/fp-rootfs`: install, login, backup, restore, copy, sync, rename, ps/kill |

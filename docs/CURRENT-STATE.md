@@ -1,7 +1,7 @@
 # Current project state
 
-Snapshot: 2026-12-28. HEAD at snapshot time: `51753aa`
-(plus this documentation commit). Branch: `main`, pushed to origin.
+Snapshot: 2026-12-28. HEAD at snapshot time: `e244462`
+(plus the waves 2–5 integration commits). Branch: `main`, pushed to origin.
 
 ## What fastproot is
 
@@ -104,7 +104,34 @@ bounds-checked).
   detection, tight-altstack scratch dispatch, close_range/vdir
   fixes, overlay mode-12 provenance and encoding rules, fake-proc
   maps/stat fixes, launcher zombie/DNS/termux-exec/SIGINT fixes,
-  fp-rootfs lock and mode fixes. Waves 2–5 of the plan not started.
+  fp-rootfs lock and mode fixes.
+- Plan waves 2–5 (W2.1–W5.3): link2symlink relative targets, GC and
+  `fstat` nlink; unified `fp_copy_guest_safe` fallback (Linux 4.4
+  without `CONFIG_CROSS_MEMORY_ATTACH`); doctor `< 5.4` warning and
+  synthesized `/proc/sys/kernel/osrelease`; kernel floor 4.4 in docs;
+  svc-stats 32 `pid & 31` buckets without eviction scan, svc tables on
+  temporary mmap; BPF JA trampoline (8-bit `jt` margin) and launcher
+  `main()` frame 704 B (`ulimit -s 64` exits 126); path/preload hot
+  paths (`path_copy_user` self-copy, lazy cwd calibration, batched
+  vector check, single-`pread` phdrs, direct gate `sendto`);
+  overlay/ro/unix/brk performance incl. `ro_global_sync` partial-tail
+  spin fix; synthetic `android-zygote`/`linux-4.4` CI profiles
+  (`tests/android_emu_harness.c`, job `android-44-emu`); QEMU
+  Linux 4.4/6.12-16K nightly and Bionic probe scripts/jobs (first
+  executions CI-pending; GSI provisioning not yet seeded); unit tests
+  for cred/ro_bind/vdir/overlay; ADR 0009 (`CAP_DAC_OVERRIDE` under
+  `-0`), ADR 0010 (file-backed SysV SHM in preload), ADR 0011
+  (targetSdk 34/35 W^X, `--wx-so-fallback` via `__FP_WXSO=1` marker).
+  The licensing decision remains deferred by the owner.
+- Waves 2–5 local verification: full plan §9 protocol on Termux —
+  build (LOAD align 16 KiB), unit, lint `new=0`, docs-check,
+  diff-check, probe/negative (incl. `tests/w2_trap_probe.c`
+  modes)/fallback/compat/security/parallel_cache/fp_rootfs (22/0)/
+  overlay_fuzz/features/fuzz_args (100 cases)/workloads (78)/
+  perf-gate, both emu profiles launching guests, `tests/w2_fast_probe.sh`,
+  SysV SHM roundtrip probe. QEMU boot and GSI Bionic probe are
+  CI-executed only (see `scripts/ci-qemu-test.sh`,
+  `scripts/ci-bionic-probe.sh`).
 
 ## Location
 
