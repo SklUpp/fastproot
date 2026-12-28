@@ -700,6 +700,8 @@ struct fp_seen_ent { const char *p; size_t n; };
 /* Overlay directory merge is kept out of handle_getdents64's own frame:
  * the dispatch stack is 32 KiB and the merge needs several path buffers.
  * Callers only enter here when --overlay is active. */
+int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
+                              int *wh_dir_exists);
 static __attribute__((noinline)) long overlay_merge_dirents(
         int fd, char *buf, size_t sz, const char *dir_guest, size_t dlen,
         struct fp_seen_ent *seen, int nseen, uint32_t *idx, uint32_t emitted,
@@ -725,8 +727,13 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         other = up; own = lo;
     }
     if (!other) return 0;
-    /* Opaque dir: the lower side contributes nothing (all hidden). */
-    if (other == lo && fp_overlay_is_opaque(dir_guest)) return 0;
+    /* W3.5: walk dir_guest's ancestors + check its marker dir once before
+     * the getdents loop.  A hidden/opaque dir means the lower side
+     * contributes nothing; with no upper/.fp-wh/<dir_guest> dir no
+     * per-child whiteout can exist, so fp_overlay_hidden() is skipped. */
+    int wh_dir_exists = 0;
+    int dir_hidden = fp_overlay_merge_precheck(dir_guest, s, &wh_dir_exists);
+    if (other == lo && dir_hidden) return 0;
     long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)other,
                       FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
     if (ofd < 0) return 0;
@@ -761,7 +768,8 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             if (nlen == 0 || nlen >= 256 || fp_strcmp(nm, ".") == 0 ||
                 fp_strcmp(nm, "..") == 0 ||
                 (fp_strcmp(dir_guest, "/") == 0 && fp_strcmp(nm, ".fp-wh") == 0) ||
-                (other == lo && fp_overlay_hidden(dir_guest, nm))) {
+                (other == lo && wh_dir_exists &&
+                 fp_overlay_hidden(dir_guest, nm))) {
                 next_off = cur_off;
                 continue;
             }
@@ -797,7 +805,8 @@ static __attribute__((noinline)) long overlay_merge_dirents(
                 /* other == up: skip only a visible own entry.  A hidden
                  * own name (whiteout/opaque over lower) must not suppress
                  * the upper file being merged. */
-                if (other != up || !fp_overlay_hidden(dir_guest, nm)) {
+                if (other != up || !wh_dir_exists ||
+                    !fp_overlay_hidden(dir_guest, nm)) {
                     next_off = cur_off;
                     continue;
                 }

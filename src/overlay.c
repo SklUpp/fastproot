@@ -122,13 +122,26 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
 void fp_overlay_invalidate_tls_key(uint64_t tp) {
     if (!g_cfg || !g_cfg->overlay_lower[0]) return;
     uint64_t key = ov_key_from_tp(tp);
+    /* Most clone(CLONE_SETTLS) children carry a fresh TPIDR_EL0 that has
+     * no slot yet: scan before any calibration syscall so the common
+     * no-hit case costs no getpid/gettid/tgkill calls. */
+    size_t first = FP_OV_THREAD_SLOTS;
+    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_ACQUIRE) == key) {
+            first = i;
+            break;
+        }
+    }
+    if (first == FP_OV_THREAD_SLOTS) return;
     long my_tgid = fp_sc0(FP_NR_getpid);
     long my_tid = fp_sc0(FP_NR_gettid);
     /* Calibrate tgkill first: under a guest seccomp filter that fakes
      * ESRCH, ov_owner_dead would call live owners dead and stealing
      * their slot here would corrupt a running thread's mode word. */
     if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0) return;
-    for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+    /* Start at the hit found above; continue through the table in case a
+     * stale duplicate key exists (the loop below unlinks only one). */
+    for (size_t i = first; i < FP_OV_THREAD_SLOTS; i++) {
         if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_ACQUIRE) != key)
             continue;
         uint64_t own = __atomic_load_n(&g_ov_threads[i].owner, __ATOMIC_ACQUIRE);
@@ -633,6 +646,40 @@ int fp_overlay_is_opaque(const char *guest) {
     if (ov_is_opaque(guest) || ov_marker_shadowed(guest)) return 1;
     int anc = ov_ancestor_state(guest);
     return anc == ANC_OPAQUE || anc == ANC_SHADOWED;
+}
+/* One-shot precheck for overlay_merge_dirents(): checks dir_guest's
+ * ancestors and its own .wh/.opaque markers once before the per-entry
+ * listing loop, and reports whether the encoded marker directory
+ * upper/.fp-wh/<dir_guest> exists (when absent no child marker can exist,
+ * so per-entry fp_overlay_hidden() calls cannot hide anything).
+ * Returns 1 when every lower child is hidden (upper entries still win
+ * through the caller's own-tree stat), 0 otherwise. */
+int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
+                              int *wh_dir_exists) {
+    if (wh_dir_exists) *wh_dir_exists = 0;
+    if (!g_cfg || !g_cfg->overlay_lower[0] || !dir_guest ||
+        dir_guest[0] != '/' || !s)
+        return 0;
+    int hidden = ov_ancestor_state_s(dir_guest, s) != ANC_NONE;
+    if (!hidden && (ov_marker_is_file_s(dir_guest, ".wh", s) ||
+                    ov_marker_is_file_s(dir_guest, ".opaque", s)))
+        hidden = 1;
+    char *wh = s->ov_tmp1;
+    struct fp_stat st;
+    int wd = 0;
+    if (dir_guest[1] == '\0') {
+        if (ov_join(wh, FP_PATH_MAX, g_cfg->rootfs, "/.fp-wh") &&
+            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)wh, (long)&st,
+                   FP_AT_SYMLINK_NOFOLLOW) == 0)
+            wd = (st.st_mode & 0170000U) == 0040000U;
+    } else if (ov_marker_path_n(dir_guest, fp_strlen(dir_guest), wh,
+                                FP_PATH_MAX, "") &&
+               fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)wh, (long)&st,
+                      FP_AT_SYMLINK_NOFOLLOW) == 0) {
+        wd = (st.st_mode & 0170000U) == 0040000U;
+    }
+    if (wh_dir_exists) *wh_dir_exists = wd;
+    return hidden;
 }
 
 static int fp_overlay_whiteout_s(const char *guest, FpScratch *s) {

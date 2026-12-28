@@ -23,11 +23,36 @@ long ro_deny_open(const char *guest, int flags) {
 /* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
  * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
 #define FP_RO_INO_MAX 1024
-/* Renaming or unlinking an fd does not change its inode, so identity is kept
- * by (dev, ino) rather than by fd number or current pathname. */
-static struct { unsigned long dev, ino; } g_ro_ino[FP_RO_INO_MAX];
+/* Fixed-size open-addressing table keyed (dev, ino): linear probing over
+ * twice FP_RO_INO_MAX slots (load factor <= 1/2, no tombstones since entries
+ * live for the process), no resizing because FP_RO_INO_MAX is the existing
+ * fail-closed cap (beyond it only the shared registry is written). */
+#define FP_RO_INO_SLOTS (FP_RO_INO_MAX * 2)
+struct fp_ro_ino_slot {
+    unsigned long dev, ino;
+    uint32_t used;
+};
+static struct fp_ro_ino_slot g_ro_ino[FP_RO_INO_SLOTS];
 static uint32_t g_ro_ino_n;
 volatile uint64_t g_ro_lock;
+
+static uint32_t ro_ino_hash(unsigned long dev, unsigned long ino) {
+    uint64_t h = (uint64_t)dev * 0x9E3779B97F4A7C15ULL ^
+                 (uint64_t)ino * 0xC2B2AE3D27D4EB4FULL;
+    h ^= h >> 29;
+    return (uint32_t)h & (FP_RO_INO_SLOTS - 1);
+}
+
+static int ro_ino_lookup_locked(unsigned long dev, unsigned long ino) {
+    uint32_t h = ro_ino_hash(dev, ino);
+    for (uint32_t i = 0; i < FP_RO_INO_SLOTS; i++) {
+        uint32_t idx = (h + i) & (FP_RO_INO_SLOTS - 1);
+        if (!g_ro_ino[idx].used) return 0;
+        if (g_ro_ino[idx].dev == dev && g_ro_ino[idx].ino == ino)
+            return 1;
+    }
+    return 0;
+}
 
 /* Cross-process read-only inode registry.  A descriptor can cross process
  * boundaries (SCM_RIGHTS) or change its pathname after a read-only open; the
@@ -38,6 +63,12 @@ volatile uint64_t g_ro_lock;
  * fail-closed. */
 #define FP_RO_GLOBAL_REC 16UL
 #define FP_RO_GLOBAL_MAX 65536UL
+/* Open-addressing index (record index + 1) over g_ro_seen, also lazily
+ * mmap'd so the no-RO configuration keeps no BSS.  If a second mmap
+ * aliases the mirror (unit-test syscall model returns one small buffer for
+ * every mmap) the index stays off and lookups/dedup fall back to a linear
+ * scan of the mirror. */
+#define FP_RO_GLOBAL_SLOTS (FP_RO_GLOBAL_MAX * 2)
 static char g_ro_file[FP_PATH_MAX + 80];
 static int g_ro_file_on;
 /* In-memory mirror of the registry file, synced incrementally: each
@@ -53,10 +84,70 @@ volatile uint64_t g_ro_global_lock;
 /* Lazily mmap'd mirror of the registry file (only when any RO bind exists),
  * so the common no-RO configuration does not carry 1 MiB of BSS. */
 static uint64_t *g_ro_seen;
+static uint32_t *g_ro_hidx;
 static uint32_t g_ro_seen_n;
 static uint64_t g_ro_scan_off;
 static uint64_t g_ro_file_sz;
 static int g_ro_sentinel;
+
+static uint32_t ro_global_hash(uint64_t dev, uint64_t ino) {
+    uint64_t h = dev * 0x9E3779B97F4A7C15ULL ^
+                 ino * 0xC2B2AE3D27D4EB4FULL;
+    h ^= h >> 29;
+    return (uint32_t)h & (uint32_t)(FP_RO_GLOBAL_SLOTS - 1);
+}
+
+static void ro_global_seen_clear(void) {
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_sentinel = 0;
+    if (g_ro_hidx)
+        fp_memset(g_ro_hidx, 0, FP_RO_GLOBAL_SLOTS * sizeof(uint32_t));
+}
+
+static int ro_global_seen_has(uint64_t dev, uint64_t ino) {
+    if (g_ro_hidx) {
+        uint32_t h = ro_global_hash(dev, ino);
+        for (uint32_t i = 0; i < FP_RO_GLOBAL_SLOTS; i++) {
+            uint32_t slot =
+                g_ro_hidx[((uint32_t)h + i) & (uint32_t)(FP_RO_GLOBAL_SLOTS - 1)];
+            if (!slot) return 0;
+            uint32_t idx = slot - 1;
+            if (idx >= g_ro_seen_n) continue;
+            if (g_ro_seen[2 * (size_t)idx] == dev &&
+                g_ro_seen[2 * (size_t)idx + 1] == ino)
+                return 1;
+        }
+        return 0;
+    }
+    for (uint32_t i = 0; i < g_ro_seen_n; i++)
+        if (g_ro_seen[2 * i] == dev && g_ro_seen[2 * i + 1] == ino)
+            return 1;
+    return 0;
+}
+
+static void ro_global_seen_add(uint64_t dev, uint64_t ino) {
+    if (g_ro_seen_n >= FP_RO_GLOBAL_MAX) {
+        /* Mirror capacity reached: fail closed instead of silently
+         * dropping the tail of the registry. */
+        g_ro_sentinel = 1;
+        return;
+    }
+    uint32_t idx = g_ro_seen_n++;
+    g_ro_seen[2 * (size_t)idx] = dev;
+    g_ro_seen[2 * (size_t)idx + 1] = ino;
+    if (g_ro_hidx) {
+        uint32_t h = ro_global_hash(dev, ino);
+        for (uint32_t i = 0; i < FP_RO_GLOBAL_SLOTS; i++) {
+            uint32_t pos =
+                ((uint32_t)h + i) & (uint32_t)(FP_RO_GLOBAL_SLOTS - 1);
+            if (!g_ro_hidx[pos]) {
+                g_ro_hidx[pos] = idx + 1;
+                break;
+            }
+        }
+    }
+}
 
 void fp_ro_registry_init(void) {
     g_ro_file[0] = '\0';
@@ -85,10 +176,8 @@ void fp_ro_registry_init(void) {
      * per-mutation file scan in fd_guest_ro is pure overhead: keep the
      * registry completely off in that configuration. */
     g_ro_file_on = any_ro;
-    g_ro_seen_n = 0;
-    g_ro_scan_off = 0;
+    ro_global_seen_clear();
     g_ro_file_sz = 0;
-    g_ro_sentinel = 0;
     if (any_ro && !g_ro_seen) {
         long p = fp_sc6(FP_NR_mmap, 0,
                         (long)(2 * FP_RO_GLOBAL_MAX * sizeof(uint64_t)),
@@ -96,6 +185,14 @@ void fp_ro_registry_init(void) {
                         FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
         if (p > 0)
             g_ro_seen = (uint64_t *)p;
+    }
+    if (any_ro && g_ro_seen && !g_ro_hidx) {
+        long p = fp_sc6(FP_NR_mmap, 0,
+                        (long)(FP_RO_GLOBAL_SLOTS * sizeof(uint32_t)),
+                        FP_PROT_READ | FP_PROT_WRITE,
+                        FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if (p > 0 && (uint64_t *)p != g_ro_seen)
+            g_ro_hidx = (uint32_t *)p;
     }
 }
 
@@ -106,6 +203,8 @@ void fp_ro_registry_init(void) {
 void ro_global_after_fork(void) {
     g_ro_seen_n = 0;
     g_ro_scan_off = 0;
+    if (g_ro_hidx)
+        fp_memset(g_ro_hidx, 0, FP_RO_GLOBAL_SLOTS * sizeof(uint32_t));
 }
 
 static void ro_global_sync(void) {
@@ -117,16 +216,18 @@ static void ro_global_sync(void) {
     uint64_t sz = 0;
     if (fp_sc2(FP_NR_fstat, fd, (long)&st) == 0)
         fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
-    g_ro_file_sz = sz;
     if (sz < g_ro_scan_off) {
         /* Truncated/recreated by a peer: drop the stale mirror. */
-        g_ro_seen_n = 0;
-        g_ro_scan_off = 0;
-        g_ro_sentinel = 0;
+        ro_global_seen_clear();
     }
+    g_ro_file_sz = sz;
     char buf[512];
     while (g_ro_scan_off < sz) {
-        uint64_t want = sz - g_ro_scan_off;
+        uint64_t remaining = sz - g_ro_scan_off;
+        /* Slow peer mid-append: wait for a whole record instead of
+         * re-reading a partial tail forever. */
+        if (remaining < FP_RO_GLOBAL_REC) break;
+        uint64_t want = remaining;
         if (want > sizeof(buf)) want = sizeof(buf);
         long n = fp_sc4(FP_NR_pread64, fd, (long)buf, (long)want,
                         (long)g_ro_scan_off);
@@ -135,22 +236,18 @@ static void ro_global_sync(void) {
         for (size_t i = 0; i < recs; i++) {
             uint64_t rec[2];
             fp_memcpy(rec, buf + i * FP_RO_GLOBAL_REC, sizeof(rec));
-            if (rec[0] == ~(uint64_t)0 && rec[1] == ~(uint64_t)0)
+            if (rec[0] == ~(uint64_t)0 && rec[1] == ~(uint64_t)0) {
                 g_ro_sentinel = 1;
-            else if (g_ro_seen_n < FP_RO_GLOBAL_MAX) {
-                g_ro_seen[2 * g_ro_seen_n] = rec[0];
-                g_ro_seen[2 * g_ro_seen_n + 1] = rec[1];
-                g_ro_seen_n++;
-            } else {
-                /* Mirror capacity reached: fail closed instead of
-                 * silently dropping the tail of the registry. */
-                g_ro_sentinel = 1;
+            } else if (!ro_global_seen_has(rec[0], rec[1])) {
+                ro_global_seen_add(rec[0], rec[1]);
             }
         }
         /* Advance over whole records only: a partial tail record (peer
          * crashed mid-write) is re-read once completed. */
         g_ro_scan_off += (uint64_t)recs * FP_RO_GLOBAL_REC;
-        if (n < (long)want) break;
+        /* Short read with no whole record (or a sub-record tail) must not
+         * re-read the same offset forever. */
+        if (recs == 0 || n < (long)want) break;
     }
     fp_sc1(FP_NR_close, fd);
 }
@@ -159,10 +256,7 @@ static void ro_global_sync(void) {
 static int ro_global_has_stat_locked(uint64_t dev, uint64_t ino) {
     ro_global_sync();
     if (g_ro_sentinel) return 1;
-    for (uint32_t i = 0; i < g_ro_seen_n; i++)
-        if (g_ro_seen[2 * i] == dev && g_ro_seen[2 * i + 1] == ino)
-            return 1;
-    return 0;
+    return ro_global_seen_has(dev, ino);
 }
 
 static int ro_global_has_stat(uint64_t dev, uint64_t ino) {
@@ -213,12 +307,8 @@ int ro_ino_has(long fd) {
         return 0;
     if (!tid_lock_acquire(&g_ro_lock, fp_thread_token()))
         return 1; /* fail closed on self re-entry/contention */
-    int found = 0;
-    for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
-        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
-            found = 1;
-            break;
-        }
+    int found = g_ro_ino_n != 0 &&
+                ro_ino_lookup_locked(st.st_dev, st.st_ino);
     tid_lock_release(&g_ro_lock);
     return found;
 }
@@ -232,18 +322,28 @@ void ro_ino_add(long fd) {
         ro_global_add_stat(st.st_dev, st.st_ino);
         return;
     }
-    for (uint32_t i = 0; i < g_ro_ino_n && i < FP_RO_INO_MAX; i++)
-        if (g_ro_ino[i].dev == st.st_dev && g_ro_ino[i].ino == st.st_ino) {
-            /* repeated opens of one inode must not evict others */
-            tid_lock_release(&g_ro_lock);
-            return;
+    uint32_t h = ro_ino_hash(st.st_dev, st.st_ino);
+    uint32_t empty = (uint32_t)-1;
+    int dup = 0;
+    for (uint32_t i = 0; i < FP_RO_INO_SLOTS; i++) {
+        uint32_t idx = (h + i) & (FP_RO_INO_SLOTS - 1);
+        if (!g_ro_ino[idx].used) {
+            empty = idx;
+            break;
         }
-    if (g_ro_ino_n < FP_RO_INO_MAX) {
-        g_ro_ino[g_ro_ino_n].dev = st.st_dev;
-        g_ro_ino[g_ro_ino_n].ino = st.st_ino;
-        g_ro_ino_n++;
-        added = 1;
-    } else {
+        if (g_ro_ino[idx].dev == st.st_dev && g_ro_ino[idx].ino == st.st_ino) {
+            /* repeated opens of one inode must not evict others */
+            dup = 1;
+            break;
+        }
+    }
+    if (!dup) {
+        if (g_ro_ino_n < FP_RO_INO_MAX && empty != (uint32_t)-1) {
+            g_ro_ino[empty].dev = st.st_dev;
+            g_ro_ino[empty].ino = st.st_ino;
+            g_ro_ino[empty].used = 1;
+            g_ro_ino_n++;
+        }
         added = 1;
     }
     tid_lock_release(&g_ro_lock);
