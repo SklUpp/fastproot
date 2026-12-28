@@ -947,51 +947,89 @@ struct snap_hardlink {
     ino_t ino;
     char *dst;
 };
+/* Open-addressing table keyed (dev, ino), power-of-two slots, load <= 1/2;
+ * entries live until snap_hardlinks_free(), so no tombstones are needed. */
 static struct snap_hardlink *g_snap_hardlinks;
 static size_t g_snap_hardlinks_n;
 static size_t g_snap_hardlinks_cap;
 
+static uint64_t snap_hardlink_hash(dev_t dev, ino_t ino) {
+    uint64_t h = (uint64_t)dev * 0x9E3779B97F4A7C15ULL ^
+                 (uint64_t)ino * 0xC2B2AE3D27D4EB4FULL;
+    h ^= h >> 29;
+    h *= 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 32;
+    return h;
+}
+
 static void snap_hardlinks_free(void) {
-    for (size_t i = 0; i < g_snap_hardlinks_n; i++)
-        free(g_snap_hardlinks[i].dst);
-    free(g_snap_hardlinks);
+    if (g_snap_hardlinks) {
+        for (size_t i = 0; i < g_snap_hardlinks_cap; i++)
+            free(g_snap_hardlinks[i].dst);
+        free(g_snap_hardlinks);
+    }
     g_snap_hardlinks = NULL;
     g_snap_hardlinks_n = 0;
     g_snap_hardlinks_cap = 0;
 }
 
+static int snap_hardlinks_rehash(size_t newcap) {
+    struct snap_hardlink *p = calloc(newcap, sizeof(*p));
+    if (!p) return -1;
+    size_t mask = newcap - 1;
+    for (size_t i = 0; i < g_snap_hardlinks_cap; i++) {
+        struct snap_hardlink *e = &g_snap_hardlinks[i];
+        if (!e->dst) continue;
+        size_t idx = (size_t)snap_hardlink_hash(e->dev, e->ino) & mask;
+        while (p[idx].dst)
+            idx = (idx + 1) & mask;
+        p[idx] = *e;
+    }
+    free(g_snap_hardlinks);
+    g_snap_hardlinks = p;
+    g_snap_hardlinks_cap = newcap;
+    return 0;
+}
+
 static int snap_hardlink_try(const struct stat *st, const char *dst) {
-    if (st->st_nlink <= 1) return 0;
-    for (size_t i = 0; i < g_snap_hardlinks_n; i++) {
-        if (g_snap_hardlinks[i].dev == st->st_dev &&
-            g_snap_hardlinks[i].ino == st->st_ino) {
-            if (link(g_snap_hardlinks[i].dst, dst) == 0) return 1;
+    if (st->st_nlink <= 1 || !g_snap_hardlinks_cap) return 0;
+    size_t mask = g_snap_hardlinks_cap - 1;
+    size_t idx = (size_t)snap_hardlink_hash(st->st_dev, st->st_ino) & mask;
+    for (size_t i = 0; i < g_snap_hardlinks_cap; i++) {
+        struct snap_hardlink *e = &g_snap_hardlinks[idx];
+        if (!e->dst) return 0;
+        if (e->dev == st->st_dev && e->ino == st->st_ino) {
+            if (link(e->dst, dst) == 0) return 1;
             return 0;   /* unsupported/failed hardlink: copy the file */
         }
+        idx = (idx + 1) & mask;
     }
     return 0;
 }
 
 static void snap_hardlink_remember(const struct stat *st, const char *dst) {
     if (st->st_nlink <= 1) return;
-    for (size_t i = 0; i < g_snap_hardlinks_n; i++) {
-        if (g_snap_hardlinks[i].dev == st->st_dev &&
-            g_snap_hardlinks[i].ino == st->st_ino)
-            return;
-    }
-    if (g_snap_hardlinks_n == g_snap_hardlinks_cap) {
+    if (g_snap_hardlinks_n >= g_snap_hardlinks_cap / 2) {
         size_t cap = g_snap_hardlinks_cap ? g_snap_hardlinks_cap * 2 : 64;
-        struct snap_hardlink *p = realloc(g_snap_hardlinks, cap * sizeof(*p));
-        if (!p) return;
-        g_snap_hardlinks = p;
-        g_snap_hardlinks_cap = cap;
+        if (snap_hardlinks_rehash(cap) != 0) return;
     }
-    char *copy = strdup(dst);
-    if (!copy) return;
-    g_snap_hardlinks[g_snap_hardlinks_n].dev = st->st_dev;
-    g_snap_hardlinks[g_snap_hardlinks_n].ino = st->st_ino;
-    g_snap_hardlinks[g_snap_hardlinks_n].dst = copy;
-    g_snap_hardlinks_n++;
+    size_t mask = g_snap_hardlinks_cap - 1;
+    size_t idx = (size_t)snap_hardlink_hash(st->st_dev, st->st_ino) & mask;
+    for (;;) {
+        struct snap_hardlink *e = &g_snap_hardlinks[idx];
+        if (!e->dst) {
+            char *copy = strdup(dst);
+            if (!copy) return;
+            e->dev = st->st_dev;
+            e->ino = st->st_ino;
+            e->dst = copy;
+            g_snap_hardlinks_n++;
+            return;
+        }
+        if (e->dev == st->st_dev && e->ino == st->st_ino)
+            return;
+        idx = (idx + 1) & mask;
+    }
 }
 
 /* Rootfs trees built as an unprivileged user can contain execute-only files
