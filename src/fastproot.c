@@ -3071,6 +3071,18 @@ int main(int argc, char **argv) {
     }
     g_child_pid = -1;
     if (kill_on_exit) kill_adopted_descendants();
+    /* Adopted zombies parented to us while the child ran are not
+     * reaped until now (waitpid above targeted only the child), and a
+     * grandchild that exited a moment ago may still be visible in
+     * /proc as alive/zombie for a few ms after its parent died.  Poll
+     * briefly so a just-dead descendant does not block cleanup, while
+     * a genuinely live one (seconds) still keeps its runtime tree. */
+    if (!kill_on_exit) {
+        for (int i = 0; i < 40 && adopted_descendants_alive(); i++) {
+            struct timespec ts = {0, 25 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+        }
+    }
     if (!kill_on_exit && adopted_descendants_alive()) {
         /* A background guest descendant still owns runtime state (cwd/fds,
          * possibly an ephemeral snapshot).  Removing it now would corrupt the
