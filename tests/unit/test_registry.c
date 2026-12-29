@@ -198,6 +198,12 @@ static void t_bpf_budget(void)
     EXPECT(max_jt == 217);
     EXPECT(max_jt <= 255);
     EXPECT(prog_len <= 512);
+    /* W6.1 decision (2026-12-29): equality jumps ride the 8-bit jt field
+     * (max 217/255, headroom for ~19 more traced nrs).  A 32-bit BPF_JA
+     * trampoline for equality is only needed past that; until then the
+     * overflow path in install_seccomp fails installation loudly instead
+     * of emitting a truncated jump.  Revisit when max_jt approaches 255. */
+    EXPECT(255 - max_jt >= 19 * 2);
     ENDCASE();
 }
 
