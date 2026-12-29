@@ -45,9 +45,13 @@ process; requested `shmat` addresses and `SHM_RND`/`SHM_REMAP` are accepted but
 the kernel chooses the address; permission bits are reported in `IPC_STAT`
 but only host-file `0600` access is enforced; `SHM_LOCK`, `SHM_INFO`/`IPC_INFO`
 and `SHM_STAT` return `EINVAL`; named keys that differ only in bit 31 collide
-after masking to a positive identifier; segments are visible across `fork`
-but a new launcher invocation has a fresh runtime `shm_dir` and `shmget`
-state.
+after masking to a positive identifier; recreating a named key with
+`shmget(key, size, IPC_CREAT)` after `IPC_RMID` while an old attachment still
+pins the backing file returns `EBUSY` (the deterministic key-to-`shmid`
+mapping cannot host two live generations) until the last detach reaps the
+backing file, after which the key recreates normally; segments are visible
+across `fork` but a new launcher invocation has a fresh runtime `shm_dir` and
+`shmget` state.
 
 ## Consequences
 

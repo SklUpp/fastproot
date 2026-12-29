@@ -14,6 +14,10 @@
  *            (EBUSY) while two threads hammer shmget/shmat/shmdt/IPC_RMID
  *   deleted  shmget must not hand a deleted segment to a new caller by key
  *   set      shmctl(IPC_SET) rejects a nonexistent shmid with EINVAL
+ *   xdeleted cross-process RMID + child detach: stale local record must not
+ *            wedge recreation of the same key
+ *   setx     fresh self-exec image: IPC_SET on a foreign-created id is
+ *            visible via IPC_STAT; nonexistent id returns EINVAL
  *
  * Guest build (glibc rootfs, no crt needed):
  *   clang --target=aarch64-linux-gnu -O2 -fPIE -pie -nostdlib \
@@ -43,6 +47,7 @@ extern long write(int fd, const void *buf, usize len);
 extern int close(int fd);
 extern int symlink(const char *target, const char *linkpath);
 extern int unlink(const char *path);
+extern int execve(const char *path, char *const argv[], char *const envp[]);
 extern int alarm(unsigned int seconds);
 extern unsigned long pthread_create(unsigned long *tid, const void *attr,
                                     void *(*start)(void *), void *arg);
@@ -143,6 +148,20 @@ static void pass(const char *scenario) {
     out_str("PASS w6-shm2 ");
     out_str(scenario);
     out_str("\n");
+}
+
+static void read_all(int fd, void *buf, usize len) {
+    char *p = (char *)buf;
+    usize done = 0;
+    while (done < len) {
+        long r = read(fd, p + done, len - done);
+        if (r <= 0) fail("pipe read");
+        done += (usize)r;
+    }
+}
+
+static void write_one(int fd, char c) {
+    if (write(fd, &c, 1) != 1) fail("pipe write");
 }
 
 #define IPC_PRIVATE 0
@@ -723,6 +742,152 @@ static void run_set(void) {
     pass("set-bad-id");
 }
 
+/* --------------------------------------- deleted segment across processes */
+static void run_xdeleted(void) {
+    int key = 0x51a86101;
+    int id = expected_id(key);
+    char path[96], marker[96];
+    cleanup_key(key);
+    int sid = shmget(key, 8192, IPC_CREAT | 0600);
+    if (sid != id) fail_num("xdeleted create", sid);
+
+    int to_child[2], to_parent[2];
+    if (pipe(to_child) != 0 || pipe(to_parent) != 0) fail("xdeleted pipe");
+    int pid = fork();
+    if (pid < 0) fail("xdeleted fork");
+    if (pid == 0) {
+        close(to_child[1]);
+        close(to_parent[0]);
+        char *p = (char *)shmat(sid, 0, 0);
+        if (p == (char *)-1) _exit(11);
+        p[0] = 0x5a;
+        write_one(to_parent[1], 'A');
+        char c = 0;
+        read_all(to_child[0], &c, 1);
+        if (shmdt(p) != 0) _exit(12);
+        write_one(to_parent[1], 'D');
+        _exit(0);
+    }
+    close(to_child[0]);
+    close(to_parent[1]);
+    char ack = 0;
+    read_all(to_parent[0], &ack, 1);
+    if (ack != 'A') fail("xdeleted child attach");
+    /* Parent has no local attachment; RMID leaves backing+marker because
+     * the child holds the SH flock, and leaves parent's record deleted. */
+    if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("xdeleted RMID", ERRNO);
+    write_one(to_child[1], 'G');
+    char det = 0;
+    read_all(to_parent[0], &det, 1);
+    if (det != 'D') fail("xdeleted child detach signal");
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("xdeleted wait");
+    if (st != 0) {
+        out_str("  xdeleted child status ");
+        out_num(st);
+        out_str("\n");
+        fail("xdeleted child failed");
+    }
+    close(to_child[1]);
+    close(to_parent[0]);
+    seg_path(id, path, sizeof(path), 0);
+    seg_path(id, marker, sizeof(marker), 1);
+    if (path_exists(path) || path_exists(marker))
+        fail("xdeleted child detach left backing files");
+
+    /* Child reaped the backing file; parent must not wedge on its stale
+     * deleted record when recreating the key. */
+    ERRNO = 0;
+    int sid2 = shmget(key, 8192, IPC_CREAT | 0600);
+    if (sid2 < 0) fail_num("xdeleted recreate", ERRNO);
+    if (sid2 != id) fail("xdeleted recreate shmid");
+    char *q = (char *)shmat(sid2, 0, 0);
+    if (q == (char *)-1) fail_num("xdeleted recreate shmat", ERRNO);
+    if (q[0] != 0 || q[8191] != 0) fail("xdeleted segment data reused");
+    int again = shmget(key, 0, 0);
+    if (again != sid2) fail("xdeleted reopen");
+    if (shmdt(q) != 0) fail_num("xdeleted recreate shmdt", ERRNO);
+    if (shmctl(sid2, IPC_RMID, 0) != 0) fail_num("xdeleted recreate RMID", ERRNO);
+    cleanup_key(key);
+    pass("xproc-deleted-reuse");
+}
+
+/* ------------------------------------------------ IPC_SET across exec image */
+#define XSET_GOOD_KEY 0x51a89d01
+#define XSET_BAD_KEY  0x51a89f01
+
+static void run_setx_child(void) {
+    int sid = expected_id(XSET_GOOD_KEY);
+    int badid = expected_id(XSET_BAD_KEY);
+    unsigned char ds[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+    unsigned int mode = 0640;
+    __builtin_memcpy(ds + 20, &mode, 4);
+
+    ERRNO = 0;
+    int r = shmctl(sid, IPC_SET, ds);
+    if (r != 0) {
+        out_str("  setx child IPC_SET errno ");
+        out_num(ERRNO);
+        out_str("\n");
+        _exit(20);
+    }
+    unsigned char st[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) st[i] = 0;
+    if (shmctl(sid, IPC_STAT, st) != 0) _exit(21);
+    unsigned int got = 0;
+    __builtin_memcpy(&got, st + 20, 4);
+    if ((got & 0777U) != 0640U) {
+        out_str("  setx child mode ");
+        out_num((long)(got & 0777U));
+        out_str("\n");
+        _exit(22);
+    }
+    ERRNO = 0;
+    r = shmctl(badid, IPC_SET, ds);
+    if (r != -1 || ERRNO != 22 /* EINVAL */) {
+        out_str("  setx child bad r=");
+        out_num(r);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        _exit(23);
+    }
+    _exit(0);
+}
+
+static void run_setx(char **argv, char **envp) {
+    int sid_id = expected_id(XSET_GOOD_KEY);
+    cleanup_key(XSET_GOOD_KEY);
+    cleanup_key(XSET_BAD_KEY);
+    int sid = shmget(XSET_GOOD_KEY, 4096, IPC_CREAT | 0600);
+    if (sid < 0) fail_num("setx shmget", ERRNO);
+    if (sid != sid_id) fail("setx shmid");
+
+    char *cargv[3];
+    cargv[0] = argv[0];
+    cargv[1] = (char *)"setx-child";
+    cargv[2] = 0;
+    int pid = fork();
+    if (pid < 0) fail("setx fork");
+    if (pid == 0) {
+        execve(argv[0], cargv, envp);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("setx wait");
+    if (st != 0) {
+        out_str("  setx child status ");
+        out_num(st);
+        out_str("\n");
+        fail("setx child failed");
+    }
+    if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("setx RMID", ERRNO);
+    cleanup_key(XSET_GOOD_KEY);
+    cleanup_key(XSET_BAD_KEY);
+    pass("xproc-ipc-set");
+}
+
 static int str_eq(const char *a, const char *b) {
     while (*a && *a == *b) {
         a++;
@@ -732,7 +897,6 @@ static int str_eq(const char *a, const char *b) {
 }
 
 static int probe_main(int argc, char **argv, char **envp) {
-    (void)envp;
     const char *which = argc > 1 ? argv[1] : "all";
     int all = str_eq(which, "all");
     if (all || str_eq(which, "mt")) run_mt();
@@ -743,10 +907,14 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "fork")) run_fork();
     if (all || str_eq(which, "deleted")) run_deleted();
     if (all || str_eq(which, "set")) run_set();
+    if (all || str_eq(which, "xdeleted")) run_xdeleted();
+    if (str_eq(which, "setx-child")) run_setx_child();
+    if (all || str_eq(which, "setx")) run_setx(argv, envp);
     if (!all && !str_eq(which, "errno") && !str_eq(which, "fork") &&
         !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
         !str_eq(which, "symlink") && !str_eq(which, "deleted") &&
-        !str_eq(which, "set"))
+        !str_eq(which, "set") && !str_eq(which, "xdeleted") &&
+        !str_eq(which, "setx") && !str_eq(which, "setx-child"))
         fail("unknown scenario");
     return 0;
 }
