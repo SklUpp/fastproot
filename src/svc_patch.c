@@ -356,7 +356,8 @@ static int emit_relay(uint32_t *code, uint32_t *site, uint32_t *branch_out) {
         !encode_b((uintptr_t)(code + 5), (uintptr_t)(site + 1), &back))
         return 0;
 
-    /* Assemble prologue locally and copy to relay page (integer-backed mmap). */
+    /* Assemble prologue locally and copy to relay page (integer-backed mmap;
+     * direct stores trigger a false analyzer fixed-address finding). */
     uint32_t pro[6];
     pro[0] = 0xa9bf47f0U; /* stp x16, x17, [sp, #-16]! */
     pro[1] = 0x580000f0U; /* ldr x16, [pc, #28] -> code[8] */

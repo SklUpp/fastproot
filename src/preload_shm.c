@@ -108,7 +108,9 @@ static unsigned int g_shm_priv_seq;
 static unsigned int g_shm_tmp_seq;
 /* Process-local lock (owner = (pid<<32)|tid): fork-inherited lock from
  * another pid is stolen; same-thread reentry returns EBUSY; same-pid waits
- * on futex event after spin with 5s slices, ~60s EBUSY failsafe. */
+ * on futex event after spin with 5s slices, ~60s EBUSY failsafe. Sections
+ * never call guest code (file I/O only); ctl flock is always taken after
+ * this lock and released before returning to guest code. */
 static uint64_t g_shm_lock;
 /* Unlock event counter used as the futex word (32-bit aligned). */
 static uint32_t g_shm_wake_seq;

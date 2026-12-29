@@ -189,7 +189,9 @@ static inline volatile uint32_t *dir_epoch_word(void) {
             dir_epoch_map_init();
         st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
     }
-    /* Another thread is publishing: bounded wait, then local fallback (never spin). */
+    /* Another thread is publishing: bounded wait, then local fallback (never
+     * spin). Immediate fallback would silently drop sibling invalidations
+     * during the init window. */
     for (int i = 0; st == 1 && i < 4096; i++) {
         fp_cpu_relax();
         st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);

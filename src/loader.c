@@ -1719,7 +1719,8 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
 }
 
 /* 16-byte aligned bump allocation in scratch stack_pad (128 KiB) held for
- * fp_loader_main; NULL unless whole request fits (callers fall back to mmap). */
+ * fp_loader_main (slot in_use, so it is neither the SIGSYS altstack nor the
+ * separately acquired dispatch stack). NULL unless the whole request fits. */
 static void *loader_arena_alloc(char *base, size_t *off, size_t cap, size_t n) {
     size_t a = (*off + 15U) & ~(size_t)15U;
     if (a > cap || n > cap - a) return NULL;
@@ -2051,7 +2052,9 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_vroot_strip(canon_guest, execfn_guest, FP_PATH_MAX);
     size_t fn_len = fp_strlen(execfn_guest) + 1;
     /* Budget only bytes actually written below sp_top before first write:
-     * AT_EXECFN, rewritten/injected LD_PRELOAD, pointer block. */
+     * AT_EXECFN, rewritten/injected LD_PRELOAD, pointer block. Kept env
+     * strings stay in place (only pointers move); summing all original
+     * strings rejects runnable large-env guests. */
     if (stack_floor) {
         size_t pglen = fp_strlen(FP_PRELOAD_GUEST_PATH);
         size_t lp_need = 11 + pglen + 1; /* injected-entry form */
