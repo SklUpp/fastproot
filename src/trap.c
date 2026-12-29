@@ -2176,7 +2176,7 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
 }
 
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                            struct fp_ucontext *uc) {
+                            struct fp_ucontext *uc, int ov_mode_init) {
     if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
         /* Never returns: exit without taking a scratch slot (leaked slots
          * would make siblings' trapped syscalls fail with ENOMEM). */
@@ -2855,6 +2855,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         s_owned = 1;
     }
     if (!s) return -FP_ENOMEM;
+    /* Slotless threads read overlay mode from this dispatch scratch. */
+    s->ov_mode = ov_mode_init;
 
     long res = -FP_ENOSYS;
     int special = FP_SPECIAL_NONE;
@@ -3745,12 +3747,13 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                              struct fp_ucontext *uc)
 {
     int ov = g_cfg->overlay_lower[0] != 0;
+    int init_mode = ov ? overlay_write_syscall(nr, a2) : FP_OV_MODE_READ;
     int saved_ov_mode = ov ? fp_overlay_mode() : FP_OV_MODE_READ;
     FpScratch *saved_bound = fp_overlay_bound_scratch();
     fp_overlay_bind_scratch(NULL);
     if (ov)
-        fp_overlay_set_write(overlay_write_syscall(nr, a2));
-    long r = dispatch_syscall_inner(nr, a0, a1, a2, a3, a4, a5, uc);
+        fp_overlay_set_write(init_mode);
+    long r = dispatch_syscall_inner(nr, a0, a1, a2, a3, a4, a5, uc, init_mode);
     if (ov)
         fp_overlay_set_write(saved_ov_mode);
     fp_overlay_bind_scratch(saved_bound);

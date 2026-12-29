@@ -30,10 +30,10 @@ struct fp_ov_thread_slot {
     volatile int tmp_detached; /* latest mode-12 map returned tmp_fd */
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
-static volatile int g_ov_mode_fallback;
 /* Single-CAS slot claim on the owner word (carries live identity, so dead
  * threads are reclaimable by liveness).  Fork child memsets the table; live
- * owners are never evicted; fallback mode when all slots are occupied. */
+ * owners are never evicted.  Slotless threads carry mode in their bound
+ * FpScratch (never a shared word). */
 static volatile uint64_t g_ov_seq;
 
 /* TPIDR_EL0 == 0 (unset TLS) must use kernel tid, not a shared key. */
@@ -80,8 +80,10 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
     __atomic_store_n(&g_ov_threads[idx].key, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ov_threads[idx].tid, tid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tgid, tgid, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ov_threads[idx].mode, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ov_threads[idx].scratch, NULL, __ATOMIC_RELAXED);
+    FpScratch *bound = fp_scratch_find_bound(key);
+    __atomic_store_n(&g_ov_threads[idx].mode,
+                     bound ? bound->ov_mode : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ov_threads[idx].scratch, bound, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].fd_id_valid, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].fd_dev, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].fd_ino, 0, __ATOMIC_RELAXED);
@@ -199,7 +201,7 @@ static volatile int *ov_mode_slot(void) {
             /* Initializing live owners are never evicted. */
         }
         if (own_claiming)
-            return &g_ov_mode_fallback;
+            return NULL;
         if (empty_idx != (size_t)-1) {
             uint64_t exp = 0;
             if (__atomic_compare_exchange_n(&g_ov_threads[empty_idx].owner, &exp,
@@ -222,13 +224,13 @@ static volatile int *ov_mode_slot(void) {
         /* All slots occupied: reclaim only dead owners (never live), after
          * calibrating tgkill (a fake ESRCH filter must disable reclaim). */
         if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0)
-            return &g_ov_mode_fallback;
+            return NULL;
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
             size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
             uint64_t own = __atomic_load_n(&g_ov_threads[idx].owner, __ATOMIC_RELAXED);
             if (!own) continue;
             if ((own & ~FP_OV_OWNER_INIT) == my_owner)
-                return &g_ov_mode_fallback;
+                return NULL;
             if (ov_owner_dead(own, my_tgid)) {
                 uint64_t exp = own;
                 if (__atomic_compare_exchange_n(&g_ov_threads[idx].owner, &exp,
@@ -238,9 +240,9 @@ static volatile int *ov_mode_slot(void) {
                                          (uint64_t)my_tid, (uint64_t)my_tgid);
             }
         }
-        return &g_ov_mode_fallback;
+        return NULL;
     }
-    return &g_ov_mode_fallback;
+    return NULL;
 }
 
 /* Without --overlay, skip the slot table scan on every dispatch; g_cfg is set before first dispatch. */
@@ -250,12 +252,21 @@ static int ov_active(void) {
 
 void fp_overlay_set_write(int mode) {
     if (!ov_active()) return;
-    *ov_mode_slot() = mode;
+    volatile int *mp = ov_mode_slot();
+    if (mp) {
+        *mp = mode;
+        return;
+    }
+    FpScratch *s = fp_scratch_find_bound(ov_thread_key());
+    if (s) s->ov_mode = mode;
 }
 
 int fp_overlay_mode(void) {
     if (!ov_active()) return 0;
-    return *ov_mode_slot();
+    volatile int *mp = ov_mode_slot();
+    if (mp) return *mp;
+    FpScratch *s = fp_scratch_find_bound(ov_thread_key());
+    return s ? s->ov_mode : FP_OV_MODE_READ;
 }
 
 static struct fp_ov_thread_slot *ov_find_my_slot(void) {
@@ -289,7 +300,8 @@ void fp_overlay_set_fd_identity(int valid, unsigned long dev,
 FpScratch *fp_overlay_bound_scratch(void) {
     if (!ov_active()) return NULL;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
-    return sl ? __atomic_load_n(&sl->scratch, __ATOMIC_ACQUIRE) : NULL;
+    if (sl) return __atomic_load_n(&sl->scratch, __ATOMIC_ACQUIRE);
+    return fp_scratch_find_bound(ov_thread_key());
 }
 
 void fp_overlay_bind_scratch(FpScratch *s) {
@@ -299,7 +311,15 @@ void fp_overlay_bind_scratch(FpScratch *s) {
         (void)ov_mode_slot();   /* materialize this thread's slot */
         sl = ov_find_my_slot();
     }
-    if (sl) __atomic_store_n(&sl->scratch, s, __ATOMIC_RELEASE);
+    if (sl) {
+        __atomic_store_n(&sl->scratch, s, __ATOMIC_RELEASE);
+        return;
+    }
+    uint64_t key = ov_thread_key();
+    if (s)
+        fp_scratch_bind_key(s, key);
+    else
+        fp_scratch_unbind_key(key);
 }
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
@@ -2004,7 +2024,9 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, g_cfg->rootfs);
         return 1;
     }
-    int mode = fp_overlay_mode();
+    struct fp_ov_thread_slot *msl = ov_find_my_slot();
+    int mode = msl ? __atomic_load_n(&msl->mode, __ATOMIC_RELAXED)
+                   : (s ? s->ov_mode : FP_OV_MODE_READ);
     char *up = s->ov_up, *lo = s->ov_lo;
     if (!ov_join(up, FP_PATH_MAX, g_cfg->rootfs, guest) ||
         !ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest))
