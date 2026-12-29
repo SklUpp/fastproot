@@ -532,6 +532,11 @@ rc=0
 bash "$ROOT_DIR/tests/overlay_fuzz.sh" || rc=$?
 [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
 
+echo "[9d/11] Tier parity differential (default vs --no-preload vs Tier C only)"
+rc=0
+bash "$ROOT_DIR/tests/tier_parity.sh" || rc=$?
+[ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
+
 echo "[10/11] Runtime ENOSYS fallbacks (openat2/renameat2/statx/access/chmod/close_range)"
 rc=0
 bash "$ROOT_DIR/tests/fallback_runtime.sh" || rc=$?
