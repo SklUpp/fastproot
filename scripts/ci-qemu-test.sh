@@ -339,19 +339,21 @@ build_probe fallback_probe "$WORK/fallback_probe.c" -Wl,-z,max-page-size=16384
 # libc.musl-aarch64.so.1) so libfp_preload / svc-patch paths run on real kernels.
 [ -e "$INITROOT/lib/libc.musl-aarch64.so.1" ] ||
     fail "Alpine minirootfs lacks lib/libc.musl-aarch64.so.1"
-build_dyn_probe() { # <name> <src>
+build_dyn_probe() { # <name> <src> [extra link args...]
     local name=$1 src=$2
+    shift 2
     "$CC" ${probe_target[@]+"${probe_target[@]}"} -O2 -fPIE -pie -nostdlib \
+        -mgeneral-regs-only -mno-outline-atomics -fno-builtin \
         -fno-stack-protector -Wl,-e,_start \
         -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
         -Wl,-z,max-page-size=16384 \
-        -o "$INITROOT/opt/$name" "$src" \
+        -o "$INITROOT/opt/$name" "$src" "$@" \
         -L"$INITROOT/lib" -Wl,-l:libc.musl-aarch64.so.1 ||
         fail "cannot build dynamic probe $name"
     chmod 755 "$INITROOT/opt/$name"
 }
 build_dyn_probe w6_shm_probe "$ROOT/tests/w6_shm_probe.c"
-build_dyn_probe w6_shm_recheck2 "$ROOT/tests/w6_shm_recheck2.c"
+build_dyn_probe w6_shm_recheck2 "$ROOT/tests/w6_shm_recheck2.c" -lgcc
 
 # Rootfs fixture for the -r, pvm, neg_clr, fallback and overlay checks.
 mkdir -p "$INITROOT/rootfs/etc" "$INITROOT/rootfs/opt" "$INITROOT/rootfs/work" ||
