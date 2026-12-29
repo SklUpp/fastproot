@@ -831,8 +831,76 @@ cmd_ps() {
     done
     [ "$shown" = 1 ] || printf 'no active sessions\n'
 }
+rootfs_flag_value() {
+    # Emit the value of the last rootfs flag (-r/--rootfs=) before the
+    # command.  Mirrors fastproot's option grammar: flag parsing stops at
+    # "--" or the first non-option word, and value-taking options consume
+    # the next word even when it looks like a flag.
+    local -a argv=("$@")
+    local i=1 arg next val=''
+    while [ "$i" -lt "${#argv[@]}" ]; do
+        arg=${argv[$i]}
+        case "$arg" in
+            --) break ;;
+            -*) ;;
+            *) break ;;
+        esac
+        case "$arg" in
+            -r)
+                if [ $((i + 1)) -lt "${#argv[@]}" ]; then
+                    val=${argv[$((i + 1))]}
+                    i=$((i + 2))
+                    continue
+                fi
+                break ;;
+            --rootfs=*) val=${arg#--rootfs=} ;;
+            -r=*) val=${arg#-r=} ;;
+            -i|--change-id|-b|--diag|--fake-proc-stat|--distro|-w|-k|--upper)
+                i=$((i + 1)) ;;
+            --overlay)
+                if [ $((i + 1)) -lt "${#argv[@]}" ]; then
+                    next=${argv[$((i + 1))]}
+                    case $next in
+                        -*) ;;
+                        *)
+                            # fastproot takes the next word as the overlay
+                            # directory only when it is an existing dir.
+                            if [ -d "$next" ]; then
+                                i=$((i + 1))
+                            fi ;;
+                    esac
+                fi ;;
+        esac
+        i=$((i + 1))
+    done
+    printf '%s\n' "$val"
+}
+rootfs_under_rootdir() { # <rootfs flag value> [process cwd]
+    local value=$1 cwd=${2:-} root canon
+    [ -n "$value" ] || return 1
+    root=$(realpath -m -- "$ROOTDIR" 2>/dev/null) || root=${ROOTDIR%/}
+    [ -n "$root" ] || return 1
+    if [ "${value#/}" != "$value" ]; then
+        canon=$(realpath -m -- "$value" 2>/dev/null) || canon=${value%/}
+    elif [ -n "$cwd" ]; then
+        canon=$(realpath -m -- "$cwd/$value" 2>/dev/null) || canon=''
+    else
+        canon=''
+    fi
+    [ -n "$canon" ] || return 1
+    if [ "$root" = / ]; then
+        case $canon in
+            /*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    case $canon in
+        "$root"|"$root"/*) return 0 ;;
+    esac
+    return 1
+}
 cmd_kill() {
-    local pid=${1:-} sig=${2:-TERM} w inside_root=0
+    local pid=${1:-} sig=${2:-TERM} rootfs_val='' proc_cwd=''
     [ -n "$pid" ] || die "kill PID [SIGNAL]"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "invalid pid: $pid"
     local -a argv=()
@@ -842,19 +910,12 @@ cmd_kill() {
         *fastproot*) ;;
         *) die "refusing to signal non-fastproot process: $pid" ;;
     esac
-    # Whole-word containment: the old substring test matched any
-    # process merely mentioning $ROOTDIR somewhere in its cmdline.
-    for w in "${argv[@]}"; do
-        case "$w" in
-            "$ROOTDIR"/*) inside_root=1 ;;
-            "--rootfs="*)
-                case "${w#--rootfs=}" in
-                    "$ROOTDIR"|"$ROOTDIR"/*) inside_root=1 ;;
-                esac
-                ;;
-        esac
-    done
-    [ "$inside_root" = 1 ] || die "refusing to signal process outside $ROOTDIR: $pid"
+    # Only the rootfs flag value identifies the session root; guest argv
+    # and -b/option values may legitimately mention paths under $ROOTDIR.
+    rootfs_val=$(rootfs_flag_value "${argv[@]}")
+    proc_cwd=$(readlink -- "/proc/$pid/cwd" 2>/dev/null || :)
+    rootfs_under_rootdir "$rootfs_val" "$proc_cwd" ||
+        die "refusing to signal process outside $ROOTDIR: $pid"
     kill -s "$sig" "$pid" || die "kill failed"
     printf 'signalled %s with %s\n' "$pid" "$sig"
 }
