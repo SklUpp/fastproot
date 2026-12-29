@@ -33,4 +33,4 @@ fastproot --clean-env -r /path/to/rootfs -b "$PWD:/work" -w /work /bin/sh
 
 ## Лицензия
 
-Собственный `LICENSE` в репозитории не указан. Решение о лицензии сознательно отложено владельцем до релизного решения (триаж волны 4 внешнего аудита); до его принятия условия распространения не заданы. Сторонние компоненты и происхождение идей — [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+Собственный код fastproot распространяется по лицензии MIT — см. [LICENSE](./LICENSE). Сторонние компоненты и происхождение идей — [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
