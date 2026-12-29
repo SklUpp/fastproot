@@ -639,6 +639,15 @@ jobs:
           FP_ENVS_CACHE: ${{ runner.temp }}/envs/cache
         run: tests/envs/prepare_envs.sh --only alpine --install
 
+      - name: Edge-case workload battery
+        env:
+          ENVROOT: ${{ runner.temp }}/envs/roots
+          FP_EDGE_ROOT: ${{ runner.temp }}/envs/roots/alpine
+          TMPDIR: ${{ runner.temp }}
+          CC: clang
+        timeout-minutes: 20
+        run: bash tests/edge_cases.sh
+
       - name: Guest tool matrix and chains
         env:
           ENVROOT: ${{ runner.temp }}/envs/roots
