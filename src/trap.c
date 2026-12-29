@@ -788,8 +788,13 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
         res = dac_open_override(attempt_host, s->guest1, fl, mode, open2, res, s);
     long out = open_tail(res, fl, mode, open2 && (open2->resolve & FP_RESOLVE_CACHED), s);
     if (out >= 0 && (fl & FP_O_CREAT) && !used_override &&
-        special == FP_SPECIAL_NONE && g_cfg->overlay_lower[0])
+        special == FP_SPECIAL_NONE && g_cfg->overlay_lower[0]) {
         (void)fp_overlay_clear_whiteout(s->guest1);
+        /* A successful create can add a regular file under upper/.fp-wh/
+         * through the guest-visible marker namespace; publish the epoch
+         * only after the mutation so sibling ancestor caches miss. */
+        fp_dircache_invalidate();
+    }
     return out;
 }
 

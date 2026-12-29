@@ -222,11 +222,16 @@ static inline uint32_t dir_epoch_load(void) {
 
 uint32_t fp_dir_epoch_snapshot(int *shared) {
     volatile uint32_t *w = dir_epoch_word();
+    uint32_t epoch = __atomic_load_n(w, __ATOMIC_ACQUIRE);
     if (shared) {
+        /* Acquire on the state load pairs with the release store that
+         * published state 2 and g_dir_epoch_shm together; re-reading the
+         * pointer after that check and comparing it to the returned word
+         * keeps the flag coherent with this snapshot. */
         uint32_t st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
-        *shared = (st == 2U && g_dir_epoch_shm != NULL);
+        *shared = (st == 2U && g_dir_epoch_shm == w);
     }
-    return __atomic_load_n(w, __ATOMIC_ACQUIRE);
+    return epoch;
 }
 
 void fp_dircache_invalidate(void) {

@@ -591,9 +591,10 @@ static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
      * the per-component walker checks O(1) each).  Copy-up provenance
      * markers live under upper/.fp-cu/ and never affect visibility, so
      * pure copy-ups without deletions keep this ANC_NONE fast path.
-     * The result is cached per parent prefix + dir_epoch: any marker
-     * creation bumps the epoch after the marker exists, so an epoch match
-     * proves the cached absence still holds across processes. */
+     * The result is cached per parent prefix + dir_epoch: marker creation
+     * publishes a new epoch after the marker exists, so an epoch match has
+     * the same visibility window as the dircache across processes (a
+     * creator racing the reader's snapshot still races as usual). */
     if (!g_cfg->overlay_lower[0]) return ANC_NONE;
     size_t klen = ov_anc_prefix_len(guest);
     if (klen == 0) return ANC_NONE;
