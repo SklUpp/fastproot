@@ -288,14 +288,18 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
  * Patching is a 3-step pipeline over a batch of ELFs (e.g. interpreter and
  * main executable): (A) scan/plan and emit all relays into shared RW anonymous
  * relay pages, (B) seal the relay pool RX once, (C) publish branch words into
- * guest .text pages briefly mapped RW (never RWX).  Seal failure unmaps the
- * relay pool and skips publish, leaving guest .text untouched. */
+ * guest .text.  Anonymous copy mappings use a brief RW window without X then
+ * restore their ELF protection; file-backed mappings write through
+ * /proc/self/mem without mprotect so SELinux execmod never fires.  Seal
+ * failure unmaps the relay pool and skips publish, leaving guest .text
+ * untouched. */
 typedef struct {
     uintptr_t load_bias;
     const Elf64_Ehdr *ehdr;
     const Elf64_Phdr *phdrs;
     const char *path_hint;
     uintptr_t relay_hint;
+    int is_file_backed; /* 1: map came from the file, publish via /proc/self/mem */
 } FpSvcPatchReq;
 #define FP_SVC_PATCH_BATCH_MAX 4
 /* guaranteed_st=1: caller knows the process is single-threaded (the loader

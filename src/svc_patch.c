@@ -690,13 +690,52 @@ static uint32_t page_restore_prot(const Elf64_Phdr *ph, uint16_t phnum,
     return prot ? prot : (FP_PROT_READ | FP_PROT_EXEC);
 }
 
+/* Phase C (Publish) for file-backed ELF mappings: SELinux execmod denies
+ * restoring PROT_EXEC after an mprotect RW window, so page protections are
+ * never changed and each branch word is written through /proc/self/mem,
+ * which breaks COW for the private mapping.  An open failure skips this ELF
+ * entirely (.text stays pristine and its svc sites fall back to SIGSYS); a
+ * mid-ELF write failure stops publishing because every branch already
+ * written still targets a valid sealed relay. */
+static void __attribute__((noinline)) publish_sites_mem(FpSvcSite *sites,
+                                                        size_t n) {
+    long mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
+                      FP_O_RDWR | FP_O_CLOEXEC, 0);
+    if (mem < 0)
+        return;
+    for (size_t k = 0; k < n; k++) {
+        char *dst = (char *)sites[k].site;
+        const char *src = (const char *)&sites[k].branch;
+        size_t done = 0;
+        while (done < sizeof(uint32_t)) {
+            long w = fp_sc4(FP_NR_pwrite64, mem, (long)(src + done),
+                            (long)(sizeof(uint32_t) - done),
+                            (long)(uintptr_t)(dst + done));
+            if (w == -FP_EINTR)
+                continue; /* done unchanged: retry the same remainder */
+            if (w <= 0)
+                break;
+            done += (size_t)w;
+        }
+        if (done != sizeof(uint32_t))
+            break;
+        fp_icache_flush((char *)sites[k].site, (char *)(sites[k].site + 1));
+    }
+    fp_sc1(FP_NR_close, mem);
+}
+
 /* Phase C (Publish): branch words were already emitted into sealed relay
- * pages; here guest .text pages are briefly mapped PROT_READ|PROT_WRITE
- * (never RWX), patched, flushed, and restored to their ELF protection. */
+ * pages.  Anonymous copy mappings briefly take PROT_READ|PROT_WRITE (never
+ * RWX), patch, and restore their ELF protection; file-backed mappings use
+ * publish_sites_mem() so no mprotect ever touches their executable pages. */
 static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n,
                           const Elf64_Phdr *ph, uint16_t phnum,
-                          uintptr_t load_bias) {
+                          uintptr_t load_bias, int is_file_backed) {
     if (n == 0) return;
+    if (is_file_backed) {
+        publish_sites_mem(sites, n);
+        return;
+    }
     size_t page = (size_t)g_page_size;
     long mem = -1;
 
@@ -936,8 +975,10 @@ static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
  *   B seal every relay page RX once (on any mprotect failure the whole
  *     relay pool is unmapped and C is skipped: guest .text stays pristine
  *     and syscalls fall back to the seccomp trap),
- *   C publish branch words into guest .text pages mapped RW without X,
- *     restoring each page's ELF protection and flushing the I-cache. */
+ *   C publish branch words into guest .text: anonymous copy mappings use
+ *     a temporary RW window without X then restore their ELF protection;
+ *     file-backed mappings write through /proc/self/mem without mprotect
+ *     (SELinux execmod denies restoring PROT_EXEC on those). */
 void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_st) {
     if (!g_cfg || !g_cfg->svc_patch || !reqs || nreqs == 0) return;
     if (nreqs > FP_SVC_PATCH_BATCH_MAX) nreqs = FP_SVC_PATCH_BATCH_MAX;
@@ -981,7 +1022,8 @@ void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_
         for (size_t i = 0; i < nreqs; i++) {
             FpSvcSite *sites = (FpSvcSite *)(tables + i * sites_bytes);
             publish_sites(sites, counts[i], reqs[i].phdrs,
-                          reqs[i].ehdr->e_phnum, reqs[i].load_bias);
+                          reqs[i].ehdr->e_phnum, reqs[i].load_bias,
+                          reqs[i].is_file_backed);
         }
     }
     fp_sc2(FP_NR_munmap, (long)tables, (long)tables_len);
@@ -996,6 +1038,7 @@ void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
     req.phdrs = phdrs;
     req.path_hint = path_hint;
     req.relay_hint = relay_hint;
+    req.is_file_backed = 0;
     fp_svc_patch_batch(&req, 1, 0);
 }
 

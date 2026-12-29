@@ -218,7 +218,7 @@ static const struct FNode *find_node(const char *p)
 struct FFd {
     int used;
     int num;
-    int kind; /* 0 = path dir, 1 = memfile, 2 = /proc/self/stat */
+    int kind; /* 0 = path dir, 1 = memfile, 2 = /proc/self/stat, 3 = /proc/self/mem */
     int memidx;
     char path[FP_PATH_MAX];
     size_t off;
@@ -300,6 +300,13 @@ static int w2_calls;
 /* ---- unexpected syscall counter ---- */
 static long unexpected_n;
 static int stat_opens;
+static int mem_opens;
+static int mem_open_fail;
+static int pwrite_calls;
+static int pwrite_ok;
+static int pwrite_fail_after = -1;
+static int pwrite_eintr_left;
+static int pwrite_short_once = -1; /* >=0: next kind-3 pwrite returns this count */
 
 /* ---- fixed /proc/self/stat: single-threaded (num_threads = 1) ----
  * Field 20 after ")" must read 1; the module parses it by counting tokens. */
@@ -455,6 +462,17 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
             }
             p = full;
         }
+        if (fp_strcmp(p, "/proc/self/mem") == 0) {
+            mem_opens++;
+            if (mem_open_fail)
+                return -FP_EACCES;
+            struct FFd *f = fd_alloc_num(0);
+            if (!f)
+                return -FP_EMFILE;
+            f->num = 200 + (int)(f - ffds);
+            f->kind = 3;
+            return f->num;
+        }
         if (fp_strstr(p, ".tmp.") != NULL) {
             if (mem_find(p))
                 return -FP_EEXIST;
@@ -560,6 +578,30 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
             return -FP_ENOSPC;
         fp_memcpy(m->buf + m->len, (const void *)a1, n);
         m->len += n;
+        return a2;
+    }
+    case FP_NR_pwrite64: {
+        struct FFd *f = fd_by_num((int)a0);
+        if (!f || f->kind != 3)
+            return -FP_EBADF;
+        pwrite_calls++;
+        if (pwrite_eintr_left > 0) {
+            pwrite_eintr_left--;
+            return -FP_EINTR;
+        }
+        if (pwrite_fail_after >= 0 && pwrite_ok >= pwrite_fail_after)
+            return -FP_EIO;
+        if (pwrite_short_once >= 0) {
+            int n = pwrite_short_once;
+            pwrite_short_once = -1;
+            if ((size_t)n)
+                fp_memcpy((void *)(uintptr_t)a3, (const void *)a1, (size_t)n);
+            pwrite_ok++;
+            return n;
+        }
+        if ((size_t)a2)
+            fp_memcpy((void *)(uintptr_t)a3, (const void *)a1, (size_t)a2);
+        pwrite_ok++;
         return a2;
     }
     case FP_NR_close: {
@@ -680,6 +722,7 @@ void stubs_reset_cfg(void)
     copy_from_guest_n = 0;
     copy_from_guest_fail_lo = copy_from_guest_fail_hi = 0;
     stat_opens = 0;
+    stub_mem_reset();
 }
 
 void stub_write_reset(void)
@@ -783,6 +826,24 @@ long stub_unexpected(void)
 
 void stub_stat_reset(void) { stat_opens = 0; }
 int stub_stat_opens(void) { return stat_opens; }
+
+void stub_mem_reset(void)
+{
+    mem_opens = 0;
+    mem_open_fail = 0;
+    pwrite_calls = 0;
+    pwrite_ok = 0;
+    pwrite_fail_after = -1;
+    pwrite_eintr_left = 0;
+    pwrite_short_once = -1;
+}
+int stub_mem_opens(void) { return mem_opens; }
+void stub_mem_open_fail(int fail) { mem_open_fail = fail; }
+void stub_pwrite_fail_after(int n) { pwrite_fail_after = n; }
+void stub_pwrite_eintr(int count) { pwrite_eintr_left = count; }
+void stub_pwrite_short_once(int n) { pwrite_short_once = n; }
+int stub_pwrite_calls(void) { return pwrite_calls; }
+int stub_pwrite_ok(void) { return pwrite_ok; }
 
 void fp_overlay_set_write(int on) { (void)on; }
 int fp_overlay_mode(void) { return 0; }

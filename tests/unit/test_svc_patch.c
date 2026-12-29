@@ -16,6 +16,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fp_icache.h"
+static int icache_flush_calls;
+static uintptr_t icache_flush_lo, icache_flush_hi;
+static void test_icache_flush(void *s, void *e)
+{
+    icache_flush_calls++;
+    icache_flush_lo = (uintptr_t)s;
+    icache_flush_hi = (uintptr_t)e;
+}
+static void icache_reset(void)
+{
+    icache_flush_calls = 0;
+    icache_flush_lo = icache_flush_hi = 0;
+}
+#define fp_icache_flush(s, e) test_icache_flush((s), (e))
+
 #include "../../src/svc_patch.c"
 
 /* Layout contract: gen replaced the spare word without growing the header. */
@@ -420,6 +436,22 @@ static void patch_synth(uintptr_t bias, uint8_t *elf, const char *hint)
     fp_svc_patch_elf(bias, eh, ph, hint, 0);
 }
 
+static void patch_synth_fb(uintptr_t bias, uint8_t *elf, const char *hint,
+                           int is_file_backed)
+{
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + eh->e_phoff);
+    FpSvcPatchReq req;
+    fp_memset(&req, 0, sizeof(req));
+    req.load_bias = bias;
+    req.ehdr = eh;
+    req.phdrs = ph;
+    req.path_hint = hint;
+    req.is_file_backed = is_file_backed;
+    g_relay_page_count = 0;
+    fp_svc_patch_batch(&req, 1, 1);
+}
+
 /* Cache path the module derives from the note descriptor. */
 static void cache_path_for(const uint8_t *desc20, char *out, size_t out_sz)
 {
@@ -746,7 +778,7 @@ static void t_group_runs(void)
     ph.p_flags = PF_R | PF_X;
     ph.p_vaddr = 0;
     ph.p_memsz = P + 0x6000;
-    publish_sites(sites, 4, &ph, 1, 0);
+    publish_sites(sites, 4, &ph, 1, 0, 0);
     {
         /* One RW window per run of contiguous pages: [P,P+2k), then gap. */
         uintptr_t addrs[8];
@@ -767,7 +799,7 @@ static void t_group_runs(void)
     sites[1].site = (uint32_t *)(P + 0);
     sites[2].site = (uint32_t *)(P + 0x2000);
     stub_mprot_reset();
-    publish_sites(sites, 3, &ph, 1, 0);
+    publish_sites(sites, 3, &ph, 1, 0, 0);
     {
         uintptr_t addrs[8];
         size_t lens[8];
@@ -786,7 +818,7 @@ static void t_group_empty(void)
     CASE("group-empty");
     FpSvcSite sites[1];
     stub_mprot_reset();
-    publish_sites(sites, 0, NULL, 0, 0);
+    publish_sites(sites, 0, NULL, 0, 0, 1);
     EXPECT(stub_mprot_count() == 0);
     ENDCASE();
 }
@@ -910,6 +942,186 @@ static void t_pipeline_prot(void)
     EXPECT(g_relay_page_count ? g_relay_pages[0].sealed == 1 : 0);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(elf, RO_OFF + 64);
+    ENDCASE();
+}
+
+static void t_file_backed_mem_publish(void)
+{
+    CASE("file-backend-mem-publish");
+    stub_cache_clear();
+    stub_mem_reset();
+    stub_mprot_reset();
+    icache_reset();
+    uint32_t text[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t desc[20];
+    for (int i = 0; i < 20; i++)
+        desc[i] = (uint8_t)(0x30 + i);
+    uint8_t *elf = mkelf_note(text, desc);
+    uintptr_t bias = (uintptr_t)elf;
+    patch_synth_fb(bias, elf, "unit-fb", 1);
+    uint32_t w = *(uint32_t *)(bias + TEXT_OFF + 4);
+    EXPECT((w & 0xfc000000U) == 0x14000000U);
+    EXPECT(stub_mem_opens() == 1);
+    EXPECT(stub_pwrite_calls() == 1);
+    EXPECT(stub_pwrite_ok() == 1);
+    /* File-backed .text is never mprotected: only the relay page is (RX). */
+    uintptr_t tpg = (bias + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
+    int text_mprot = 0;
+    for (int i = 0; i < stub_mprot_count(); i++) {
+        uintptr_t a;
+        size_t l;
+        long p;
+        stub_mprot_get(i, &a, &l, &p);
+        if (a <= tpg && tpg < a + l)
+            text_mprot++;
+    }
+    EXPECT(text_mprot == 0);
+    EXPECT(g_relay_page_count == 1);
+    uintptr_t rbase = g_relay_page_count ? g_relay_pages[0].base : 0;
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_EXEC) == 1);
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_WRITE) == 0);
+    EXPECT(mprot_had_rwx() == 0);
+    /* I-cache flushed for the published branch site. */
+    uintptr_t site = (uintptr_t)(bias + TEXT_OFF + 4);
+    EXPECT(icache_flush_calls == 2); /* relay seal flush + site publish flush */
+    EXPECT(icache_flush_lo <= site && site + sizeof(uint32_t) <= icache_flush_hi);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf, RO_OFF + 64);
+    ENDCASE();
+}
+
+static void t_file_backed_mem_open_fail(void)
+{
+    CASE("file-backend-mem-open-fail");
+    stub_cache_clear();
+    stub_mem_reset();
+    stub_mprot_reset();
+    icache_reset();
+    uint32_t ta[3] = { MOVZ(56), SVCW, NOPW };
+    uint32_t tb[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t da[20], db[20];
+    for (int i = 0; i < 20; i++) {
+        da[i] = (uint8_t)(0xa0 + i);
+        db[i] = (uint8_t)(0xb0 + i);
+    }
+    uint8_t *ea = mkelf_note(ta, da);
+    uint8_t *eb = mkelf_note(tb, db);
+    uintptr_t ba = (uintptr_t)ea, bb = (uintptr_t)eb;
+    FpSvcPatchReq reqs[2];
+    fp_memset(reqs, 0, sizeof(reqs));
+    reqs[0].load_bias = ba;
+    reqs[0].ehdr = (const Elf64_Ehdr *)ea;
+    reqs[0].phdrs = (const Elf64_Phdr *)(ea + 64);
+    reqs[0].path_hint = "unit-fb-fail";
+    reqs[0].is_file_backed = 1;
+    reqs[1].load_bias = bb;
+    reqs[1].ehdr = (const Elf64_Ehdr *)eb;
+    reqs[1].phdrs = (const Elf64_Phdr *)(eb + 64);
+    reqs[1].path_hint = "unit-anon-ok";
+    reqs[1].is_file_backed = 0;
+    g_relay_page_count = 0;
+    stub_mem_open_fail(1);
+    fp_svc_patch_batch(reqs, 2, 1);
+    /* File-backed ELF skipped cleanly: pristine text, zero pwrite/mprotect. */
+    EXPECT(*(uint32_t *)(ba + TEXT_OFF + 4) == SVCW);
+    EXPECT(stub_mem_opens() == 1);
+    EXPECT(stub_pwrite_calls() == 0);
+    uintptr_t tpa = (ba + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
+    int text_mprot_a = 0;
+    uintptr_t tpb = (bb + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
+    int text_rw_b = 0, text_rx_b = 0;
+    for (int i = 0; i < stub_mprot_count(); i++) {
+        uintptr_t a;
+        size_t l;
+        long p;
+        stub_mprot_get(i, &a, &l, &p);
+        if (a <= tpa && tpa < a + l)
+            text_mprot_a++;
+        if (a == tpb && l == g_page_size) {
+            if (p == (FP_PROT_READ | FP_PROT_WRITE))
+                text_rw_b++;
+            if (p == (FP_PROT_READ | FP_PROT_EXEC))
+                text_rx_b++;
+        }
+    }
+    EXPECT(text_mprot_a == 0);
+    /* Batch continues: anon ELF still gets the RW->publish->RX path. */
+    EXPECT((*(uint32_t *)(bb + TEXT_OFF + 4) & 0xfc000000U) == 0x14000000U);
+    EXPECT(text_rw_b == 1);
+    EXPECT(text_rx_b == 1);
+    EXPECT(mprot_had_rwx() == 0);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(ea, RO_OFF + 64);
+    unit_unmap(eb, RO_OFF + 64);
+    ENDCASE();
+}
+
+static void t_file_backed_mem_write_fail(void)
+{
+    CASE("file-backend-write-fail");
+    void *mem = unit_map(8192);
+    uintptr_t P = (uintptr_t)mem;
+    uint32_t *w0 = (uint32_t *)(P + 0x10);
+    uint32_t *w1 = (uint32_t *)(P + 0x1010);
+    uint32_t *w2 = (uint32_t *)(P + 0x1020);
+    *w0 = *w1 = *w2 = SVCW;
+    FpSvcSite sites[3];
+    sites[0].site = w0;
+    sites[0].branch = 0x14000011U;
+    sites[1].site = w1;
+    sites[1].branch = 0x14000022U;
+    sites[2].site = w2;
+    sites[2].branch = 0x14000033U;
+    stub_mem_reset();
+    stub_mprot_reset();
+    icache_reset();
+    stub_pwrite_eintr(1);      /* first attempt retried */
+    stub_pwrite_fail_after(1); /* second site fails */
+    publish_sites(sites, 3, NULL, 0, 0, 1);
+    EXPECT(*w0 == 0x14000011U); /* first site published */
+    EXPECT(*w1 == SVCW);        /* failure stops the loop */
+    EXPECT(*w2 == SVCW);        /* remaining site left pristine */
+    EXPECT(stub_mem_opens() == 1);
+    EXPECT(stub_pwrite_calls() == 3); /* EINTR, write ok, write fail */
+    EXPECT(stub_pwrite_ok() == 1);
+    EXPECT(stub_mprot_count() == 0);
+    EXPECT(icache_flush_calls == 1);
+    EXPECT(icache_flush_lo <= (uintptr_t)w0 &&
+           (uintptr_t)w0 + 4 <= icache_flush_hi);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(mem, 8192);
+    ENDCASE();
+}
+
+static void t_file_backed_mem_short_write(void)
+{
+    CASE("file-backend-mem-short-write");
+    void *mem = unit_map(8192);
+    uintptr_t P = (uintptr_t)mem;
+    FpSvcSite sites[2];
+    sites[0].site = (uint32_t *)(P + 0x10);
+    sites[0].branch = 0x14000011U;
+    sites[1].site = (uint32_t *)(P + 0x1010);
+    sites[1].branch = 0x14000022U;
+    *(uint32_t *)sites[0].site = SVCW;
+    *(uint32_t *)sites[1].site = SVCW;
+    stub_mem_reset();
+    stub_mprot_reset();
+    icache_reset();
+    stub_pwrite_short_once(2); /* first pwrite copies 2 of 4 bytes */
+    publish_sites(sites, 2, NULL, 0, 0, 1);
+    EXPECT(*(uint32_t *)sites[0].site == 0x14000011U); /* remainder retry completed it */
+    EXPECT(*(uint32_t *)sites[1].site == 0x14000022U); /* loop continued to site 1 */
+    EXPECT(stub_mem_opens() == 1);
+    /* site0: short(2) + remainder(2); site1: full 4. */
+    EXPECT(stub_pwrite_calls() == 3);
+    EXPECT(stub_pwrite_ok() == 3);
+    EXPECT(stub_mprot_count() == 0);
+    EXPECT(icache_flush_calls == 2); /* one flush per completed site */
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(mem, 8192);
     ENDCASE();
 }
 
@@ -1078,6 +1290,10 @@ int main(void)
     t_shared_page_prot();
     t_pipeline_prot();
     t_relay_reuse();
+    t_file_backed_mem_publish();
+    t_file_backed_mem_open_fail();
+    t_file_backed_mem_write_fail();
+    t_file_backed_mem_short_write();
     t_st_guaranteed_skip_stat();
     t_seal_fail_atomic();
     SUMMARY("svc_patch");

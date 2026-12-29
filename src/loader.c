@@ -2132,6 +2132,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
             r->phdrs = interp_elf.phdrs;
             r->path_hint = host_interp;
             r->relay_hint = interp_elf.end_va;
+            r->is_file_backed = interp_elf.is_file_backed;
         }
     }
 
@@ -2143,6 +2144,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         r->phdrs = main_elf.phdrs;
         r->path_hint = host_target;
         r->relay_hint = main_elf.end_va;
+        r->is_file_backed = main_elf.is_file_backed;
     }
     if (svc_nreqs > 0)
         fp_svc_patch_batch(svc_reqs, svc_nreqs, 1 /* execve leaves one thread */);

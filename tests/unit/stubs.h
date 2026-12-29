@@ -29,6 +29,16 @@ int stub_munmap_count(void);
 void stub_stat_reset(void);
 int stub_stat_opens(void);
 
+/* /proc/self/mem + pwrite64 recorder (file-backed svc publish). */
+void stub_mem_reset(void);
+int stub_mem_opens(void);
+void stub_mem_open_fail(int fail);
+void stub_pwrite_fail_after(int n); /* 0-based successful-write limit; <0 off */
+void stub_pwrite_eintr(int count);  /* first count attempts return -EINTR */
+void stub_pwrite_short_once(int n); /* next pwrite copies+returns n (<4 short write) */
+int stub_pwrite_calls(void);
+int stub_pwrite_ok(void);
+
 /* In-memory file store backing cache-file openat/read/write/rename. */
 void stub_cache_inject(const char *path, const void *data, size_t len);
 int stub_cache_exists(const char *path);
