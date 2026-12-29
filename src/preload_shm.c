@@ -1160,7 +1160,8 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
          * cleared the deleted-with-attachments case.  Filesystems without
          * flock support simply skip the attachment marker. */
         long lr = shm_flock(lockf.fd, FP_SHM_LOCK_SH);
-        if (lr == -FP_ENOSYS || lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL) {
+        if (lr == -FP_ENOSYS || lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL ||
+            lr == -FP_ENOLCK) {
             sysv_fd_guard_cleanup(&lockf);
         } else if (lr != 0) {
             sysv_fd_guard_cleanup(&lockf);
