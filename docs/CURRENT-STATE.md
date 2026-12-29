@@ -73,16 +73,17 @@ bounds-checked).
 - Local ASan execution is not available on Termux (missing ASan
   runtime); sanitizer coverage is CI-only.
 
-## Repomix bundles (untracked, regenerated at HEAD)
+## Repomix bundles (untracked; `make repomix`)
 
-- `repomix-main.1..N.xml`: every tracked file except `tests/envs`
-  (99 files at snapshot: all sources, unit tests, configs, scripts,
-  docs). Split at 300 KB.
-- `repomix-trap.xml`: `src/trap.c` only.
-- `repomix-fastproot.xml`: `src/fastproot.c` only.
-- Binary artifacts (`bin/fastproot`, `bin/fastproot-loader`) and
-  `tests/envs/**` are not embedded (repomix binary detection /
-  explicit exclusion).
+- `make repomix` builds six `repomix-main.1..6.xml` packs with
+  `--no-security-check`: `include`+`src`, `tests/unit`, top-level
+  `tests/*.{sh,c,h,inc,py,md}`, test fragments/manual/fuzz plus
+  `tests/envs` sources, `scripts`+`contrib`+`docs`, and root build/CI
+  files. Output XML is git-ignored and must stay untracked (the target
+  fails if any `repomix-*.xml` is tracked).
+- Binary artifacts (`bin/fastproot`, `bin/fastproot-loader`) and env
+  rootfs payloads (`tests/envs/roots/**`, `tests/envs/cache/**`) are
+  not embedded (binary detection / explicit exclusion).
 
 ## Completed waves
 
