@@ -11,6 +11,9 @@
  *   l2s-cross   -L + linkat EPERM: cross-directory links survive rmdir of the
  *               source directory (backing/marker not deleted).
  *   l2s-fstat   -L fstat(fd) through a link2symlink name reports nlink==2.
+ *   l2s-empty-readlink
+ *               -L readlinkat(fd,"") on a link2symlink name is EINVAL,
+ *               matching the path form and never leaking .fp.l2s.*.
  *   dac         -0: EACCES on a rootfs file is bypassed by temporary owner
  *               bits; mode restored; bind/proc exclusions stay EACCES.
  *               Expects /work/w2d only; optional /mnt/locked and /ro/locked
@@ -51,6 +54,8 @@ static void ex(long c) { sc6(94, c, 0, 0, 0, 0, 0); for (;;) {} }
 #define O_WRONLY 1
 #define O_CREAT 0100
 #define O_TRUNC 01000
+#define O_NOFOLLOW 0100000
+#define O_PATH 010000000
 #define O_CLOEXEC 02000000
 #define SYS_openat 56
 #define SYS_close 57
@@ -249,6 +254,26 @@ static void run_l2s_fstat(void) {
     ex(0);
 }
 
+static void run_l2s_empty_readlink(void) {
+    mkdir_ok("/work/w2e");
+    if (make_file("/work/w2e/a", "ER\n", 3) != 0) ex(57);
+    install_linkat_eperm();
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2e/a",
+            AT_FDCWD, (long)"/work/w2e/b", 0, 0) != 0) ex(58);
+    long fd = sc6(SYS_openat, AT_FDCWD, (long)"/work/w2e/a",
+                  O_PATH | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) ex(59);
+    for (long i = 0; i < 256; i++) g_io[i] = 0;
+    long rl = sc6(SYS_readlinkat, fd, (long)"", (long)g_io,
+                  (long)sizeof(g_io), 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (rl != -22) ex(60);
+    /* Path form keeps the same EINVAL answer. */
+    if (sc6(SYS_readlinkat, AT_FDCWD, (long)"/work/w2e/a", (long)g_io,
+            (long)sizeof(g_io), 0, 0) != -22) ex(61);
+    ex(0);
+}
+
 /* ------------------------------------------------------------------ W5.1 */
 static void run_dac(void) {
     mkdir_ok("/work");
@@ -375,6 +400,7 @@ void probe_main(long *sp) {
     else if (eqs(mode, "l2s-gc")) run_l2s_gc();
     else if (eqs(mode, "l2s-cross")) run_l2s_cross();
     else if (eqs(mode, "l2s-fstat")) run_l2s_fstat();
+    else if (eqs(mode, "l2s-empty-readlink")) run_l2s_empty_readlink();
     else if (eqs(mode, "dac")) run_dac();
     else if (eqs(mode, "dac-neg")) run_dac_neg();
     else if (eqs(mode, "brk-degrade")) run_brk_degrade();

@@ -1783,6 +1783,7 @@ for name, data in (('rofd', b'data\n'), ('repl', b'old\n'),
     with open(p, 'wb') as f:
         f.write(data)
     os.chmod(p, 0o644)
+os.makedirs(os.path.join(td, 'w1ov-lower', 'ovdir'), exist_ok=True)
 PYEOF
 build_probe w1_overlay_probe w1_overlay_probe.c
 cp "$TD/w1_overlay_probe" "$TD/w1ov-lower/w1_overlay_probe"
