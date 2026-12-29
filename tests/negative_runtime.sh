@@ -2146,11 +2146,19 @@ if [ -f "$WX_LIB/ld-musl-aarch64.so.1" ] && [ -f "$WX_LIB/libc.musl-aarch64.so.1
         -L "$WX_LIB" -Wl,-l:libc.musl-aarch64.so.1 \
         "$FPROOT_REPO/tests/wxso_probe.c" -o "$TD/wxso_probe" ||
         fail "cannot build musl wxso_probe"
+    "$CC" --target=aarch64-linux-gnu -O1 -Wall -DWXSO_NO_CRT \
+        -fPIE -pie -nostdlib -fno-stack-protector -Wl,-e,_start \
+        -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+        -L "$WX_LIB" -Wl,-l:libc.musl-aarch64.so.1 \
+        "$FPROOT_REPO/tests/wxso_svc_probe.c" -o "$TD/wxso_svc_probe" ||
+        fail "cannot build musl wxso_svc_probe"
     WXLIB=(-b "$WX_LIB:/lib")
     WXRUN=1
 elif "$CC" -dumpmachine 2>/dev/null | grep -q -- '-linux-gnu'; then
     "$CC" -O1 -Wall "$FPROOT_REPO/tests/wxso_probe.c" -o "$TD/wxso_probe" ||
         fail "cannot build wxso_probe"
+    "$CC" -O1 -Wall "$FPROOT_REPO/tests/wxso_svc_probe.c" -o "$TD/wxso_svc_probe" ||
+        fail "cannot build wxso_svc_probe"
     WXLIB=()
     for p in /lib /lib64 /usr/lib /usr/lib64; do
         [ -d "$p" ] && WXLIB+=(-b "$p")
@@ -2161,11 +2169,18 @@ else
 fi
 if [ "$WXRUN" = 1 ]; then
     cp "$TD/wxso_probe" "$ROOT/work/wxso_probe"
+    cp "$TD/wxso_svc_probe" "$ROOT/work/wxso_svc_probe"
     expect_rc "wxso preload mmap fallback eof/fixed/shared" 0 \
         "$FP" --clean-env --wx-so-fallback -0 -k 6.6.0-fastproot \
         -r "$ROOT" "${WXLIB[@]}" /work/wxso_probe
+    expect_rc "wxso file-backed main svc patch skipped" 0 \
+        "$FP" --clean-env --wx-so-fallback -0 -k 6.6.0-fastproot \
+        -r "$ROOT" "${WXLIB[@]}" /work/wxso_svc_probe unpatched
+    expect_rc "svc patch applied to file-backed main without wx-so-fallback" 0 \
+        "$FP" --clean-env -0 -k 6.6.0-fastproot \
+        -r "$ROOT" "${WXLIB[@]}" /work/wxso_svc_probe patched
 else
-    echo "  SKIP: wxso preload probe (no musl lib or glibc host target)"
+    echo "  SKIP: wxso preload/svc probes (no musl lib or glibc host target)"
 fi
 
 . "$(dirname "$SELF")/neg_fragments/neg_overlay_d.inc"

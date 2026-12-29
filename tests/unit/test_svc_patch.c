@@ -112,6 +112,24 @@ static void t_arg_clobber(void)
     EXPECT(svc_arg_insn(0x10000000U) == 0); /* adr x0: not in walk list */
     /* stp writeback through x8 as base updates x8, so it stops the scan. */
     EXPECT(svc_arg_insn(0xa8810500U) == 0); /* stp x0, x1, [x8], #16 */
+    /* 32-bit and 64-bit ldr/str pre/post-index writeback with Rn == x8
+     * clobbers x8 (encodings assembled with clang aarch64). */
+    EXPECT(svc_arg_insn(0xb8404500U) == 0); /* ldr w0, [x8], #4   post */
+    EXPECT(svc_arg_insn(0xb8404d00U) == 0); /* ldr w0, [x8, #4]!  pre */
+    EXPECT(svc_arg_insn(0xb8004500U) == 0); /* str w0, [x8], #4   post */
+    EXPECT(svc_arg_insn(0xb8004d00U) == 0); /* str w0, [x8, #4]!  pre */
+    EXPECT(svc_arg_insn(0xf8408500U) == 0); /* ldr x0, [x8], #8   post */
+    EXPECT(svc_arg_insn(0xf8408d00U) == 0); /* ldr x0, [x8, #8]!  pre */
+    EXPECT(svc_arg_insn(0xf8008500U) == 0); /* str x0, [x8], #8   post */
+    EXPECT(svc_arg_insn(0xf8008d00U) == 0); /* str x0, [x8, #8]!  pre */
+    {
+        uint32_t t[] = { MOVZ(56), 0xb8404500U, SVCW };
+        EXPECT(svc_site_nr(t, 2) == -1); /* ldr w writeback stops scan */
+    }
+    {
+        uint32_t t[] = { MOVZ(56), 0xb8004500U, SVCW };
+        EXPECT(svc_site_nr(t, 2) == -1); /* str w writeback stops scan */
+    }
     ENDCASE();
 }
 
@@ -670,12 +688,42 @@ static int mprot_write_runs(uintptr_t *addrs, size_t *lens, int cap)
         size_t l;
         long p;
         stub_mprot_get(i, &a, &l, &p);
-        /* publish opens each run RWX, then restores RX. */
-        if (p == (FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC)) {
+        /* publish opens each run PROT_READ|PROT_WRITE (no EXEC), then
+         * restores the ELF protection (PROT_READ|PROT_EXEC for .text). */
+        if (p == (FP_PROT_READ | FP_PROT_WRITE)) {
             addrs[n] = a;
             lens[n] = l;
             n++;
         }
+    }
+    return n;
+}
+
+static int mprot_had_rwx(void)
+{
+    for (int i = 0; i < stub_mprot_count(); i++) {
+        uintptr_t a;
+        size_t l;
+        long p;
+        stub_mprot_get(i, &a, &l, &p);
+        (void)a; (void)l;
+        if ((p & (FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC)) ==
+            (FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC))
+            return 1;
+    }
+    return 0;
+}
+
+static int mprot_count_exact(uintptr_t addr, size_t len, long prot)
+{
+    int n = 0;
+    for (int i = 0; i < stub_mprot_count(); i++) {
+        uintptr_t a;
+        size_t l;
+        long p;
+        stub_mprot_get(i, &a, &l, &p);
+        if (a == addr && l == len && p == prot)
+            n++;
     }
     return n;
 }
@@ -689,6 +737,8 @@ static void t_group_runs(void)
     sites[1].site = (uint32_t *)(P + 0x100);
     sites[2].site = (uint32_t *)(P + 0x1000);
     sites[3].site = (uint32_t *)(P + 0x5000);
+    for (int i = 0; i < 4; i++)
+        sites[i].branch = 0x14000000U + (uint32_t)i;
     stub_mprot_reset();
     Elf64_Phdr ph;
     memset(&ph, 0, sizeof(ph));
@@ -696,7 +746,7 @@ static void t_group_runs(void)
     ph.p_flags = PF_R | PF_X;
     ph.p_vaddr = 0;
     ph.p_memsz = P + 0x6000;
-    publish_sites(sites, 4, 0, &ph, 1, 0);
+    publish_sites(sites, 4, &ph, 1, 0);
     {
         /* One RW window per run of contiguous pages: [P,P+2k), then gap. */
         uintptr_t addrs[8];
@@ -707,6 +757,9 @@ static void t_group_runs(void)
             EXPECT(addrs[0] == P && lens[0] == 0x2000);
             EXPECT(addrs[1] == P + 0x5000 && lens[1] == 0x1000);
         }
+        EXPECT(mprot_had_rwx() == 0); /* .text never mapped RWX */
+        /* restore_prot for .text is RX, not RW. */
+        EXPECT(mprot_count_exact(P, 0x2000, FP_PROT_READ | FP_PROT_EXEC) == 1);
     }
     /* Unsorted input stops the run at the first out-of-order page: the
      * grouping assumes scan order, and this pins that contract. */
@@ -714,7 +767,7 @@ static void t_group_runs(void)
     sites[1].site = (uint32_t *)(P + 0);
     sites[2].site = (uint32_t *)(P + 0x2000);
     stub_mprot_reset();
-    publish_sites(sites, 3, 0, &ph, 1, 0);
+    publish_sites(sites, 3, &ph, 1, 0);
     {
         uintptr_t addrs[8];
         size_t lens[8];
@@ -722,6 +775,7 @@ static void t_group_runs(void)
         EXPECT(n >= 1);
         if (n >= 1)
             EXPECT(addrs[0] == P + 0x1000 && lens[0] == 0x1000);
+        EXPECT(mprot_had_rwx() == 0);
     }
     EXPECT(stub_unexpected() == 0);
     ENDCASE();
@@ -732,7 +786,7 @@ static void t_group_empty(void)
     CASE("group-empty");
     FpSvcSite sites[1];
     stub_mprot_reset();
-    publish_sites(sites, 0, 0, NULL, 0, 0);
+    publish_sites(sites, 0, NULL, 0, 0);
     EXPECT(stub_mprot_count() == 0);
     ENDCASE();
 }
@@ -759,41 +813,171 @@ static void t_shared_page_prot(void)
 
 static void t_relay_reuse(void)
 {
-    CASE("relay-reuse");
+    CASE("relay-batch-share");
     g_relay_page_count = 0;
-    uintptr_t P = (uintptr_t)sitemem;
-    FpSvcSite s1[1], s2[1];
-    s1[0].site = (uint32_t *)(P + 0x80);
+    stub_cache_clear();
+    uint32_t ta[3] = { MOVZ(56), SVCW, NOPW };
+    uint32_t tb[3] = { MOVZ(56), SVCW, NOPW };
+    uint32_t tc[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t da[20], db[20], dc[20];
+    for (int i = 0; i < 20; i++) {
+        da[i] = (uint8_t)(0x10 + i);
+        db[i] = (uint8_t)(0x30 + i);
+        dc[i] = (uint8_t)(0x50 + i);
+    }
+    uint8_t *ea = mkelf_note(ta, da);
+    uint8_t *eb = mkelf_note(tb, db);
+    uintptr_t ba = (uintptr_t)ea, bb = (uintptr_t)eb;
+
+    /* Interpreter + main in one batch share relay pages while they are RW
+     * (page economy preserved without any RX->RW re-mprotect). */
+    FpSvcPatchReq reqs[2];
+    fp_memset(reqs, 0, sizeof(reqs));
+    reqs[0].load_bias = ba;
+    reqs[0].ehdr = (const Elf64_Ehdr *)ea;
+    reqs[0].phdrs = (const Elf64_Phdr *)(ea + 64);
+    reqs[0].path_hint = "unit-a";
+    reqs[1].load_bias = bb;
+    reqs[1].ehdr = (const Elf64_Ehdr *)eb;
+    reqs[1].phdrs = (const Elf64_Phdr *)(eb + 64);
+    reqs[1].path_hint = "unit-b";
     stub_mprot_reset();
-    publish_sites(s1, 1, 0, NULL, 0, 0);
+    fp_svc_patch_batch(reqs, 2);
     EXPECT(g_relay_page_count == 1);
-    EXPECT(g_relay_pages[0].used == RELAY_SLOT_BYTES);
-    uintptr_t rbase = g_relay_pages[0].base;
+    uintptr_t rbase = g_relay_page_count ? g_relay_pages[0].base : 0;
     EXPECT(rbase != 0);
-    EXPECT((uintptr_t)s1[0].site + dec_b(s1[0].branch) == rbase);
+    EXPECT(g_relay_page_count ? g_relay_pages[0].used == 2 * RELAY_SLOT_BYTES : 0);
+    EXPECT(g_relay_page_count ? g_relay_pages[0].sealed == 1 : 0);
+    uint32_t wa = *(uint32_t *)(ba + TEXT_OFF + 4);
+    uint32_t wb = *(uint32_t *)(bb + TEXT_OFF + 4);
+    EXPECT((wa & 0xfc000000U) == 0x14000000U);
+    EXPECT((wb & 0xfc000000U) == 0x14000000U);
+    EXPECT((uintptr_t)(ba + TEXT_OFF + 4) + dec_b(wa) == rbase);
+    EXPECT((uintptr_t)(bb + TEXT_OFF + 4) + dec_b(wb) == rbase + RELAY_SLOT_BYTES);
+    /* Relay page sealed RX exactly once, never made RW, never RWX. */
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_EXEC) == 1);
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_WRITE) == 0);
+    EXPECT(mprot_had_rwx() == 0);
+    /* Text page: RW publish window without X, then RX restore. */
+    uintptr_t tpg = (ba + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
+    EXPECT(mprot_count_exact(tpg, g_page_size, FP_PROT_READ | FP_PROT_WRITE) == 1);
+    EXPECT(mprot_count_exact(tpg, g_page_size, FP_PROT_READ | FP_PROT_EXEC) == 1);
 
-    s2[0].site = (uint32_t *)(P + 0x100);
-    publish_sites(s2, 1, 0, NULL, 0, 0);
+    /* A later batch never re-mprotects the sealed relay page RW: it maps a
+     * fresh relay page and leaves the sealed one untouched. */
+    uint8_t *ec = mkelf_note(tc, dc);
+    uintptr_t bc = (uintptr_t)ec;
+    stub_mprot_reset();
+    patch_synth(bc, ec, "unit-c");
+    EXPECT(g_relay_page_count == 2);
+    EXPECT((uintptr_t)(bc + TEXT_OFF + 4) +
+           dec_b(*(uint32_t *)(bc + TEXT_OFF + 4)) != rbase);
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_WRITE) == 0);
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_EXEC) == 0);
+    EXPECT(mprot_had_rwx() == 0);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(ea, RO_OFF + 64);
+    unit_unmap(eb, RO_OFF + 64);
+    unit_unmap(ec, RO_OFF + 64);
+    ENDCASE();
+}
+
+static void t_pipeline_prot(void)
+{
+    CASE("pipeline-no-rwx");
+    stub_cache_clear();
+    uint32_t text[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t desc[20];
+    for (int i = 0; i < 20; i++)
+        desc[i] = (uint8_t)(0x90 + i);
+    uint8_t *elf = mkelf_note(text, desc);
+    uintptr_t bias = (uintptr_t)elf;
+    g_relay_page_count = 0;
+    stub_mprot_reset();
+    patch_synth(bias, elf, "unit-pipe");
+    EXPECT((*(uint32_t *)(bias + TEXT_OFF + 4) & 0xfc000000U) == 0x14000000U);
+    EXPECT(mprot_had_rwx() == 0);
     EXPECT(g_relay_page_count == 1);
-    EXPECT(g_relay_pages[0].base == rbase);
-    EXPECT(g_relay_pages[0].used == 2 * RELAY_SLOT_BYTES);
-    EXPECT((uintptr_t)s2[0].site + dec_b(s2[0].branch) ==
-           rbase + RELAY_SLOT_BYTES);
+    uintptr_t rbase = g_relay_page_count ? g_relay_pages[0].base : 0;
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_WRITE) == 0);
+    EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
+                                      FP_PROT_READ | FP_PROT_EXEC) == 1);
+    EXPECT(g_relay_page_count ? g_relay_pages[0].sealed == 1 : 0);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf, RO_OFF + 64);
+    ENDCASE();
+}
 
-    int saw_rw = 0, saw_rx = 0;
+static void t_seal_fail_atomic(void)
+{
+    CASE("seal-fail-atomic");
+    stub_cache_clear();
+    uint32_t text[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t desc[20];
+    for (int i = 0; i < 20; i++)
+        desc[i] = (uint8_t)(0xc0 + i);
+    uint8_t *elf = mkelf_note(text, desc);
+    uintptr_t bias = (uintptr_t)elf;
+    g_relay_page_count = 0;
+    stub_mprot_reset();
+    stub_munmap_reset();
+    stub_mprot_fail_prot(FP_PROT_READ | FP_PROT_EXEC);
+    patch_synth(bias, elf, "unit-seal-fail");
+    stub_mprot_clear_fail();
+    /* Seal failed: guest .text untouched, relay pool fully unmapped. */
+    EXPECT(*(uint32_t *)(bias + TEXT_OFF + 4) == SVCW);
+    EXPECT(g_relay_page_count == 0);
+    EXPECT(stub_munmap_count() >= 1);
+    uintptr_t tpg = (bias + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
+    int touched = 0, failed_rx = 0;
     for (int i = 0; i < stub_mprot_count(); i++) {
         uintptr_t a;
         size_t l;
-        long prot;
-        stub_mprot_get(i, &a, &l, &prot);
-        if (a == rbase && l == g_page_size) {
-            if (prot == (FP_PROT_READ | FP_PROT_WRITE)) saw_rw = 1;
-            if (prot == (FP_PROT_READ | FP_PROT_EXEC)) saw_rx = 1;
-        }
+        long p;
+        stub_mprot_get(i, &a, &l, &p);
+        if (a <= tpg && tpg < a + l)
+            touched = 1;
+        if (p == (FP_PROT_READ | FP_PROT_EXEC))
+            failed_rx++;
     }
-    EXPECT(saw_rw == 1);
-    EXPECT(saw_rx == 1);
+    EXPECT(touched == 0);
+    EXPECT(failed_rx >= 1);
+    EXPECT(mprot_had_rwx() == 0);
     EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf, RO_OFF + 64);
+
+    /* Same guarantee when the plan came from a valid build-id cache. */
+    uint32_t text2[3] = { MOVZ(221), SVCW, NOPW };
+    uint8_t desc2[20];
+    for (int i = 0; i < 20; i++)
+        desc2[i] = (uint8_t)(0xd0 + i);
+    uint8_t *elf2 = mkelf_note(text2, desc2);
+    uint64_t off = TEXT_OFF + 4;
+    unsigned char blob[64];
+    size_t blen = 0;
+    cache_blob(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1,
+               (uint32_t)FP_VERSION << 8, MAX_SVC_SITES, &off, sizeof(off),
+               blob, 0, &blen);
+    char cpath2[FP_PATH_MAX];
+    cache_path_for(desc2, cpath2, sizeof(cpath2));
+    stub_cache_inject(cpath2, blob, blen);
+    g_relay_page_count = 0;
+    stub_mprot_reset();
+    stub_munmap_reset();
+    stub_mprot_fail_prot(FP_PROT_READ | FP_PROT_EXEC);
+    patch_synth((uintptr_t)elf2, elf2, "unit-seal-fail-hit");
+    stub_mprot_clear_fail();
+    EXPECT(*(uint32_t *)((uintptr_t)elf2 + TEXT_OFF + 4) == SVCW);
+    EXPECT(g_relay_page_count == 0);
+    EXPECT(stub_munmap_count() >= 1);
+    EXPECT(mprot_had_rwx() == 0);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf2, RO_OFF + 64);
     ENDCASE();
 }
 
@@ -819,6 +1003,8 @@ int main(void)
     t_group_runs();
     t_group_empty();
     t_shared_page_prot();
+    t_pipeline_prot();
     t_relay_reuse();
+    t_seal_fail_atomic();
     SUMMARY("svc_patch");
 }

@@ -283,7 +283,22 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
 
 /* Binary svc #0 patcher (svc_patch.c).  ehdr/phdrs are the loader's safe
  * file-read copies (LoadedElf.ehdr_copy/phdrs), never pointers derived from
- * guest mappings that may be PROT_NONE or unreadable. */
+ * guest mappings that may be PROT_NONE or unreadable.
+ *
+ * Patching is a 3-step pipeline over a batch of ELFs (e.g. interpreter and
+ * main executable): (A) scan/plan and emit all relays into shared RW anonymous
+ * relay pages, (B) seal the relay pool RX once, (C) publish branch words into
+ * guest .text pages briefly mapped RW (never RWX).  Seal failure unmaps the
+ * relay pool and skips publish, leaving guest .text untouched. */
+typedef struct {
+    uintptr_t load_bias;
+    const Elf64_Ehdr *ehdr;
+    const Elf64_Phdr *phdrs;
+    const char *path_hint;
+    uintptr_t relay_hint;
+} FpSvcPatchReq;
+#define FP_SVC_PATCH_BATCH_MAX 4
+void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs);
 void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
                       const Elf64_Phdr *phdrs, const char *path_hint,
                       uintptr_t relay_hint);

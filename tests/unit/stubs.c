@@ -288,6 +288,9 @@ static struct {
     long prot;
 } mprot_log[MPROT_MAX];
 static int mprot_n;
+static int mprot_fail_armed;
+static long mprot_fail_prot;
+static int munmap_n;
 
 /* ---- fd-2 write recorder ---- */
 static char last_w2[1024];
@@ -599,6 +602,7 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
     }
     case FP_NR_munmap:
         munmap((void *)a0, (size_t)a1);
+        munmap_n++;
         return 0;
     case FP_NR_mprotect: {
         if (mprot_n < MPROT_MAX) {
@@ -607,6 +611,8 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
             mprot_log[mprot_n].prot = a2;
             mprot_n++;
         }
+        if (mprot_fail_armed && a2 == mprot_fail_prot)
+            return -FP_EACCES;
         return 0;
     }
     case FP_NR_renameat: {
@@ -664,6 +670,9 @@ void stubs_reset_cfg(void)
     stub_cache_clear();
     stub_write_reset();
     stub_mprot_reset();
+    mprot_fail_armed = 0;
+    mprot_fail_prot = 0;
+    munmap_n = 0;
     unexpected_n = 0;
     scratch_used[0] = scratch_used[1] = 0;
     copy_from_guest_n = 0;
@@ -692,6 +701,24 @@ const char *stub_last_write(int fd, long *len_out)
 void stub_mprot_reset(void)
 {
     mprot_n = 0;
+}
+void stub_mprot_fail_prot(long prot)
+{
+    mprot_fail_armed = 1;
+    mprot_fail_prot = prot;
+}
+void stub_mprot_clear_fail(void)
+{
+    mprot_fail_armed = 0;
+    mprot_fail_prot = 0;
+}
+void stub_munmap_reset(void)
+{
+    munmap_n = 0;
+}
+int stub_munmap_count(void)
+{
+    return munmap_n;
 }
 int stub_mprot_count(void)
 {

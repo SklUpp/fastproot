@@ -1110,6 +1110,12 @@ typedef struct {
     uint16_t  phnum;
     char      interp[FP_PATH_MAX];
     int       has_interp;
+    /* 1 when the image was mapped from the file (MAP_PRIVATE file-backed),
+     * 0 when map_elf_fd took the anonymous copy path or the file mapping was
+     * denied and retried as a copy.  Under --wx-so-fallback a file-backed
+     * executable mapping must not be made writable by svc patching
+     * (SELinux execmod). */
+    int       is_file_backed;
     Elf64_Ehdr ehdr_copy;
     Elf64_Phdr phdrs[64];  /* whole table, one pread in map_elf_fd */
 } LoadedElf;
@@ -1424,6 +1430,7 @@ copy_path:;
         }
     }
 
+    out->is_file_backed = !needs_copy;
     out->load_bias = bias;
     out->entry = bias + eh.e_entry;
     out->phent = eh.e_phentsize;
@@ -2046,6 +2053,15 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     uintptr_t entry_pc = main_elf.entry;
     uintptr_t interp_base = 0;
 
+    /* svc patching is batched over interpreter + main ELF so relays are
+     * emitted into shared RW pages, sealed RX once, and only then published
+     * into .text (3-step pipeline in svc_patch.c).  Under --wx-so-fallback
+     * skip file-backed ELFs: mprotecting their executable file mapping
+     * writable would require SELinux execmod; copy-mapped (anonymous) ELFs
+     * remain patchable. */
+    FpSvcPatchReq svc_reqs[2];
+    size_t svc_nreqs = 0;
+
     if (main_elf.has_interp) {
         char *host_interp = s->ov_up;
         char *guest_interp = s->ov_lo;
@@ -2060,14 +2076,28 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         }
         interp_base = interp_elf.load_bias;
         entry_pc = interp_elf.entry;
-        if (g_cfg->svc_patch)
-            fp_svc_patch_elf(interp_elf.load_bias, &interp_elf.ehdr_copy,
-                             interp_elf.phdrs, host_interp, interp_elf.end_va);
+        if (g_cfg->svc_patch &&
+            !(g_wx_so_fallback && interp_elf.is_file_backed)) {
+            FpSvcPatchReq *r = &svc_reqs[svc_nreqs++];
+            r->load_bias = interp_elf.load_bias;
+            r->ehdr = &interp_elf.ehdr_copy;
+            r->phdrs = interp_elf.phdrs;
+            r->path_hint = host_interp;
+            r->relay_hint = interp_elf.end_va;
+        }
     }
 
-    if (g_cfg->svc_patch)
-        fp_svc_patch_elf(main_elf.load_bias, &main_elf.ehdr_copy,
-                         main_elf.phdrs, host_target, main_elf.end_va);
+    if (g_cfg->svc_patch &&
+        !(g_wx_so_fallback && main_elf.is_file_backed)) {
+        FpSvcPatchReq *r = &svc_reqs[svc_nreqs++];
+        r->load_bias = main_elf.load_bias;
+        r->ehdr = &main_elf.ehdr_copy;
+        r->phdrs = main_elf.phdrs;
+        r->path_hint = host_target;
+        r->relay_hint = main_elf.end_va;
+    }
+    if (svc_nreqs > 0)
+        fp_svc_patch_batch(svc_reqs, svc_nreqs);
 
     /* Place guest stack on the real kernel [stack] VMA safely below
      * loader frames.  The reserve covers the pointer arrays built below
