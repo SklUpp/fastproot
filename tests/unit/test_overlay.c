@@ -23,6 +23,7 @@
 /* ---- shared runtime globals ---- */
 static FpConfig test_cfg;
 FpConfig *g_cfg = &test_cfg;
+FpProcState g_state; /* ov_can_trunc reads euid/fsuid (B3) */
 fp_gate_t g_fp_gate;
 
 int fp_snprintf(char *buf, size_t size, const char *fmt, ...)

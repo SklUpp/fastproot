@@ -4407,10 +4407,20 @@ expect_rc "wave1.3 foreign TRAP + guest RET_TRAP + SIG_IGN -> SIGSYS" 159 \
 build_probe seccomp_proxy_probe "$FPROOT_REPO/tests/seccomp_proxy_probe.c"
 cp "$TD/seccomp_proxy_probe" "$ROOT/seccomp_proxy_probe"
 printf 'Z' > "$ROOT/work/seccomp_probe.txt"
-expect_rc "seccomp strict rejected, process alive" 0 \
-    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe strict
+"$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe strict \
+    >"$TD/strict.out" 2>/dev/null; src_rc=$?
+[ "$src_rc" -eq 0 ] || fail "seccomp strict: rc=$src_rc want=0"
+grep -q STRICTOK "$TD/strict.out" ||
+    fail "seccomp strict: STRICTOK marker missing (strict branch not taken?)"
+ok "seccomp strict rejected, process alive"
 expect_rc "guest ERRNO filter proxied, open works" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe killallow
+# C1: has_trap latch is monotonic -- a second ALLOW_ALL filter must not
+# erase the first filter's RET_TRAP; stacked getpid still dies by SIGSYS.
+"$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe mono \
+    >/dev/null 2>&1; mrc=$?
+[ "$mrc" -eq 159 ] || fail "C1 monotonic has_trap: rc=$mrc want=159 (SIGSYS death)"
+ok "C1 monotonic guest seccomp has_trap"
 
 # W6.5/ADR 0011: preload mmap fallback under a guest seccomp filter that
 # returns EACCES for file-backed PROT_EXEC mmap (EOF tail, MAP_FIXED,

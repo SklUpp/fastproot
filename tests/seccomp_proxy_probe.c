@@ -24,6 +24,25 @@ static void install_trap_getpid(void){
  struct sprog pr; pr.len=4; pr.filter=filt;
  if(sc6(277,1,0,(long)&pr,0,0,0)<0) ex(95);   /* seccomp(SECCOMP_SET_MODE_FILTER) */
 }
+static struct sf mfilt[4];
+static struct sf afilt[1];
+static void run_mono(void){
+ /* C1: filter1 TRAPs getpid, filter2 ALLOWs everything.  Kernel
+  * filters stack, so getpid must still TRAP; with SIG_DFL the
+  * process dies by SIGSYS.  A non-monotonic has_trap latch makes
+  * the loader answer -ENOSYS instead and getpid returns -> ex(70). */
+ mfilt[0].code=0x20; mfilt[0].jt=0; mfilt[0].jf=0; mfilt[0].k=0;
+ mfilt[1].code=0x15; mfilt[1].jt=0; mfilt[1].jf=1; mfilt[1].k=172; /* getpid */
+ mfilt[2].code=0x06; mfilt[2].jt=0; mfilt[2].jf=0; mfilt[2].k=0x00030000; /* RET_TRAP */
+ mfilt[3].code=0x06; mfilt[3].jt=0; mfilt[3].jf=0; mfilt[3].k=0x7fff0000; /* ALLOW */
+ struct sprog pr; pr.len=4; pr.filter=mfilt;
+ if(sc6(277,1,0,(long)&pr,0,0,0)<0) ex(95);
+ afilt[0].code=0x06; afilt[0].jt=0; afilt[0].jf=0; afilt[0].k=0x7fff0000;
+ struct sprog pr2; pr2.len=1; pr2.filter=afilt;
+ if(sc6(277,1,0,(long)&pr2,0,0,0)<0) ex(96);
+ sc6(172,0,0,0,0,0,0);
+ ex(70);
+}
 struct k_sa { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 __attribute__((naked)) static void sig_restorer(void){
  __asm__ volatile("mov x8, #139\n\tsvc #0\n\tret\n");
@@ -55,6 +74,7 @@ void _start_c(long *sp) {
    sc6(64,1,(long)"STRICTOK\n",9,0,0,0);
    ex(0);
  }
+ if (argc >= 2 && argv[1][0] == 'm') run_mono();
  if(sc6(64,1,(long)"ARMED\n",6,0,0,0)!=6) ex(96);
  struct k_sa sa; sa.handler=(void*)on_sigsys; sa.flags=0x4UL; /* SA_SIGINFO */
  sa.restorer=(void*)sig_restorer; sa.mask=0;

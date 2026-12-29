@@ -160,8 +160,13 @@ static void proxy_emit_range(struct fp_bpf_insn *p, int *pos, uint64_t lo, uint6
                                     (uint32_t)(lo >> 32)};        /* JEQ hi, else out */
     p[i + 2] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 8}; /* LD ip_lo */
     p[i + 3] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 0, 2, lo32}; /* JGE lo */
-    p[i + 4] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 1, 0,
-                                     hi32 + 1}; /* JGE hi_end -> out (wrap ok) */
+    /* JGE hi_end -> out.  At a 4GiB boundary hi32==0xffffffff and
+     * hi32+1 wraps to 0 (always >=, would skip ALLOW): use jt=0 there
+     * (fall through to ALLOW; the JGE lo above already bounds below
+     * and every 32-bit ip_lo is < 2^32). */
+    p[i + 4] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00,
+                                     hi32 == 0xffffffffU ? 0 : 1, 0,
+                                     hi32 + 1};
     p[i + 5] = (struct fp_bpf_insn){0x06 | 0x00, 0, 0, 0x7fff0000U}; /* ALLOW */
     *pos = i + 6;
 }
@@ -178,9 +183,11 @@ static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) 
     }
     if (tried) return 0;
     tried = 1;
-    char exepath[512];
+    /* No >=512B stack buffer in freestanding code: the exe path goes
+     * into the scratch host1 field (maps scan below uses scratch). */
+    char *exepath = s->host1;
     long en = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/exe", (long)exepath,
-                     (long)sizeof(exepath) - 1);
+                     (long)FP_PATH_MAX - 1);
     if (en <= 0) return 0;
     exepath[en] = 0;
     long fd = fp_sc3(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps", FP_O_RDONLY);
@@ -286,13 +293,15 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     if (!filter || len == 0 || len > FP_PROXY_MAX_INSNS) return -FP_EINVAL;
     int prologue = 0;
     uint64_t llo = 0, lhi = 0;
-    int have_loader = proxy_loader_range(s, &llo, &lhi);
-    /* Serialize proxy build: installs are rare; a bounded spin is fine. */
+    /* Serialize build + first range scan: installs are rare; a bounded
+     * spin is fine.  The scan runs under the lock so racing first
+     * installs cannot observe a half-published loader range. */
     unsigned spins = 0;
     while (__atomic_exchange_n(&g_proxy_lock, 1U, __ATOMIC_ACQUIRE)) {
         __asm__ __volatile__("yield" ::: "memory");
         if (++spins > 1000000U) return -FP_EBUSY;
     }
+    int have_loader = proxy_loader_range(s, &llo, &lhi);
     struct fp_bpf_insn *p = g_proxy_filter;
     int pos = 0;
     /* nr/len pre-check (indices 0..5; IPCHECKS starts at 6):
@@ -3033,8 +3042,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             }
             if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
-                __atomic_store_n(&g_guest_seccomp_has_trap,
-                                 has_trap ? 1U : 0U, __ATOMIC_SEQ_CST);
+                /* Monotonic (C1): kernel filters stack cumulatively, so a
+                 * later non-TRAP filter must not erase an earlier TRAP. */
+                if (has_trap)
+                    __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
+                                     __ATOMIC_SEQ_CST);
             }
             __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
             return r;
@@ -3045,6 +3057,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         /* SECCOMP_SET_MODE_FILTER = 1.  Publish "pending" for the duration of
          * the call so concurrent trap handlers use the safe fallback, but only
          * latch `installed` when the kernel accepts the filter. */
+        if (a0 == 0) return -FP_EINVAL; /* SET_MODE_STRICT: never forward */
         int installing = (a0 == 1);
         /* SECCOMP_FILTER_FLAG_NEW_LISTENER (8): forward unproxied. */
         int listener = installing && (a1 & 8L);
@@ -3066,8 +3079,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
              * SECCOMP_FILTER_FLAG_NEW_LISTENER; only negative is failure. */
             if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
-                __atomic_store_n(&g_guest_seccomp_has_trap,
-                                 has_trap ? 1U : 0U, __ATOMIC_SEQ_CST);
+                /* Monotonic (C1): kernel filters stack cumulatively, so a
+                 * later non-TRAP filter must not erase an earlier TRAP. */
+                if (has_trap)
+                    __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
+                                     __ATOMIC_SEQ_CST);
             }
             __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
         }
@@ -3274,17 +3290,19 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 }
                 if (is_l2s) st->st_nlink = 2;
             }
-            if (FP_S_ISDIR(st->st_mode) && st->st_nlink == 2 &&
-                g_cfg->overlay_lower[0]) {
+            if (FP_S_ISDIR(st->st_mode) && g_cfg->overlay_lower[0]) {
                 FpScratch *nprev = NULL;
                 FpScratch *ns = fp_scratch_acquire_save(&nprev);
                 if (ns) {
                     int fixed = 0;
-                    if (fp_vdir_guest((int)a0, ns->guest1, FP_PATH_MAX))
+                    int got_vdir = fp_vdir_guest((int)a0, ns->guest1, FP_PATH_MAX);
+                    if (got_vdir)
                         fixed = overlay_dir_nlink_fix(ns->guest1);
-                    if (!fixed) {
+                    if (!got_vdir) {
                         /* Unregistered dirfd: resolve via the fd link and
-                         * strip the upper (rootfs) prefix. */
+                         * strip the upper (rootfs) prefix, with boundary
+                         * checks so sibling prefixes (/upper2 for rootfs
+                         * /upper) never synthesize a false guest path. */
                         fp_snprintf(ns->host1, FP_PATH_MAX, "/proc/self/fd/%d",
                                     (int)a0);
                         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
@@ -3293,17 +3311,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         if (n > 0) {
                             ns->guest1[n] = '\0';
                             size_t rl = g_cfg->rootfs_len;
-                            if (rl == 1 && ns->guest1[0] == '/') {
-                                fixed = overlay_dir_nlink_fix(ns->guest1);
-                            } else if (rl > 0 && rl < (size_t)n &&
-                                       fp_strncmp(ns->guest1, g_cfg->rootfs, rl) == 0) {
-                                const char *gp = ns->guest1 + rl;
-                                if (gp[0] != '/') {
-                                    fp_snprintf(ns->host1, FP_PATH_MAX, "/%s", gp);
+                            const char *gp = NULL;
+                            if (rl > 0 && fp_strncmp(ns->guest1, g_cfg->rootfs, rl) == 0) {
+                                if ((size_t)n == rl)
+                                    gp = "/";
+                                else if (ns->guest1[rl] == '/')
+                                    gp = ns->guest1 + rl;
+                                else if (rl == 1)
+                                    gp = ns->guest1; /* rootfs "/" */
+                                else if (g_cfg->rootfs[rl - 1] == '/') {
+                                    fp_snprintf(ns->host1, FP_PATH_MAX, "/%s",
+                                                ns->guest1 + rl);
                                     gp = ns->host1;
                                 }
-                                fixed = overlay_dir_nlink_fix(gp);
                             }
+                            if (gp) fixed = overlay_dir_nlink_fix(gp);
                         }
                     }
                     if (fixed) st->st_nlink = 1;
@@ -4041,8 +4063,7 @@ clone_dispatch:;
             if (FP_S_ISDIR(sp->st_mode) && special == FP_SPECIAL_NONE) {
                 if (!l2s_empty_fd) {
                     if (overlay_dir_nlink_fix(s->guest1)) sp->st_nlink = 1;
-                } else if (sp->st_nlink == 2 &&
-                           fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
+                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
                            overlay_dir_nlink_fix(s->guest1)) {
                     sp->st_nlink = 1;
                 }
@@ -4194,8 +4215,7 @@ clone_dispatch:;
             if (FP_S_ISDIR(spx->stx_mode) && special == FP_SPECIAL_NONE) {
                 if (!l2s_empty_fd) {
                     if (overlay_dir_nlink_fix(s->guest1)) spx->stx_nlink = 1;
-                } else if (spx->stx_nlink == 2 &&
-                           fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
+                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
                            overlay_dir_nlink_fix(s->guest1)) {
                     spx->stx_nlink = 1;
                 }
