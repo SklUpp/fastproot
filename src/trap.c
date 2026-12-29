@@ -2479,6 +2479,20 @@ static int l2s_rmdir_removable(const char *name) {
     return 1;
 }
 
+/* FpScratch field map for dispatch (see include/fp_runtime.h):
+ *   host1/guest1   translated src path (primary)    host2/guest2  dst path
+ *   xhost1/xguest1 saved src path across dst translation (two-path calls)
+ *   scratch/scratch2 generic staging (fdlink text, copies, probes)
+ *   ov_up/ov_lo    overlay upper/lower paths        ov_tmp1/2_tmp2  temps
+ *   ov_data        file content staging (materialize/copy paths)
+ *   ov_guest       guest path seen by overlay layer (must survive nested
+ *                  validate translates — hence dedicated upath below)
+ *   upath          validated copy of the incoming user path
+ *   dent_stage     synthetic dirent emission (copy_to_guest only)
+ *   l2s_hit        walker resolved a link2symlink backing file
+ * Discipline: a helper that borrows scratch/scratch2 must not assume the
+ * caller still needs them afterwards unless saved via trap_scratch_get;
+ * ov_* fields are owned by the overlay layer for the call duration. */
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
