@@ -1155,6 +1155,30 @@ static void t_anc_cache(void)
     ENDCASE();
 }
 
+/* ---- post-fork repair of interrupted ancestor-cache writers ---- */
+static void t_anc_cache_after_fork(void)
+{
+    CASE("anc-cache-after-fork");
+    setup();
+    memset(g_ov_anc_cache, 0, sizeof(g_ov_anc_cache));
+    /* Odd seq = store interrupted at fork: child must publish an empty
+     * slot with an even sequence.  Committed slots stay untouched. */
+    g_ov_anc_cache[0].seq = 7;
+    g_ov_anc_cache[0].epoch = 42;
+    g_ov_anc_cache[1].seq = 8;
+    g_ov_anc_cache[1].epoch = 99;
+    g_ov_anc_cache[OV_ANC_SETS * OV_ANC_WAYS - 1].seq = 11;
+    g_ov_anc_cache[OV_ANC_SETS * OV_ANC_WAYS - 1].epoch = 77;
+    fp_overlay_after_fork();
+    EXPECT(g_ov_anc_cache[0].seq == 8);
+    EXPECT(g_ov_anc_cache[0].epoch == 0);
+    EXPECT(g_ov_anc_cache[1].seq == 8);
+    EXPECT(g_ov_anc_cache[1].epoch == 99);
+    EXPECT(g_ov_anc_cache[OV_ANC_SETS * OV_ANC_WAYS - 1].seq == 12);
+    EXPECT(g_ov_anc_cache[OV_ANC_SETS * OV_ANC_WAYS - 1].epoch == 0);
+    ENDCASE();
+}
+
 /* ---- B1: strict publish fallthrough (renameat2 ENOSYS + linkat EPERM) ---- */
 static void t_publish_link_strict(void)
 {
@@ -1185,6 +1209,7 @@ int main(void)
 {
     t_publish_link_strict();
     t_anc_cache();
+    t_anc_cache_after_fork();
     t_encoding();
     t_join_and_paths();
     t_owner_and_slots();
