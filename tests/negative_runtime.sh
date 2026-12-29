@@ -795,6 +795,32 @@ expect_rc "unix bind creates overlay socket in upper" 0 \
 [ -S "$U15/s15" ] || fail "overlay bind did not create upper socket"
 [ ! -e "$L15/s15" ] || fail "overlay bind created socket in lower"
 
+# Long AF_UNIX basename: translated host path exceeds sun_path, exercising
+# alias/pin snprintf truncation. Regression: fp_vsnprintf %s copy spun
+# forever when the string exceeded the buffer. Bind must answer promptly
+# (success via pin, or ENAMETOOLONG), never hang.
+cat > "$TD/neg_r15_bindlong.c" <<EOF
+$PRELUDE
+struct { unsigned short fam; char path[108]; } sa;
+void _start(void){
+ long fd=sc6(198,1,1,0,0,0,0);
+ if(fd<0) ex(90);
+ sa.fam=1; long i=0; sa.path[i++]='/';
+ for(int k=0;k<55;k++) sa.path[i++]='s';
+ const char *suf=".sock"; long j=0;
+ while(suf[j]) sa.path[i++]=suf[j++];
+ sa.path[i]=0;
+ long r=sc6(200,fd,(long)&sa,2+i+1,0,0,0);
+ if(r==0 || r==-36) ex(0);
+ ex(100-r);
+}
+EOF
+build_probe neg_r15_bindlong "$TD/neg_r15_bindlong.c"
+cp "$TD/neg_r15_bindlong" "$L15/neg_r15_bindlong"
+expect_rc "unix bind long basename answers promptly (no snprintf hang)" 0 \
+    timeout 20 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$L15" /neg_r15_bindlong
+rm -f "$L15"/sssssssssssssssssssssssssssssssssssssssssssssssssssssss.sock
+
 # Trailing "/./" on file is ENOTDIR; reopening deleted file via /proc/self/fd/N works.
 cat > "$TD/neg_r15_deleted.c" <<EOF
 $PRELUDE
