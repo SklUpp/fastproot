@@ -778,4 +778,202 @@ grep -q ' de ' "$TD/ps2.out" &&
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS copy_sync_ps\n'
 
+# fp-rootfs kill must read only the rootfs flag value (-r/--rootfs), never
+# match root paths appearing in bind values or guest argv.
+mkdir -p "$TD/kill-outside" "$TD/roots2/demo" \
+         "$TD/distro-prefix/var/lib/proot-distro" \
+         "$TD/other-prefix/var/lib/proot-distro/installed-rootfs/demo" || exit 2
+ln -s "$TD/roots" "$TD/distro-prefix/var/lib/proot-distro/installed-rootfs" ||
+    lifecycle_fail "cannot create distro prefix fixture"
+cat > "$TD/fakeproc.c" <<'EOF'
+static inline long sc2(long nr, long a0, long a1) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory", "cc");
+    return x0;
+}
+void _start(void) {
+    long ts[2] = {60, 0};
+    for (;;) sc2(101, (long)ts, 0);
+}
+EOF
+"$CC" -O2 -fno-builtin -nostdlib -static -fno-pie "$TD/fakeproc.c" \
+    -o "$TD/fastproot-fake" || {
+    echo "fp_rootfs: failed to build fake fastproot fixture" >&2
+    exit 2
+}
+FAKE_PREFIX="$TD/distro-prefix"
+FAKE_PID=''
+stop_fake() {
+    [ -n "${FAKE_PID:-}" ] || return 0
+    kill -KILL "$FAKE_PID" 2>/dev/null || :
+    wait "$FAKE_PID" 2>/dev/null || :
+    FAKE_PID=''
+}
+spawn_fake() {
+    local cwd=$1 prev_dir saved_prefix='' had_prefix=0
+    shift
+    prev_dir=$PWD
+    if [ "${PREFIX+x}" = x ]; then
+        had_prefix=1
+        saved_prefix=$PREFIX
+    fi
+    cd "$cwd" || return 1
+    if [ -n "${FAKE_PREFIX:-}" ]; then
+        PREFIX="$FAKE_PREFIX" "$TD/fastproot-fake" "$@" >/dev/null 2>&1 &
+    else
+        unset PREFIX
+        "$TD/fastproot-fake" "$@" >/dev/null 2>&1 &
+    fi
+    FAKE_PID=$!
+    if [ "$had_prefix" = 1 ]; then
+        PREFIX=$saved_prefix
+        export PREFIX
+    fi
+    cd "$prev_dir" || return 1
+    local i=0
+    local -a fargv=()
+    while [ "$i" -lt 100 ]; do
+        fargv=()
+        mapfile -d '' -t fargv 2>/dev/null < "/proc/$FAKE_PID/cmdline" || :
+        if [ "${fargv[0]:-}" = "$TD/fastproot-fake" ] &&
+           [ "${#fargv[@]}" -gt 0 ]; then
+            return 0
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    stop_fake
+    return 1
+}
+KILL_SCRIPT_CWD=''
+run_fp_rootfs_kill() {
+    if [ -n "$KILL_SCRIPT_CWD" ]; then
+        ( cd "$KILL_SCRIPT_CWD" || exit 1
+          run_fp_rootfs "$@" )
+    else
+        run_fp_rootfs "$@"
+    fi
+}
+expect_kill_refused() {
+    local label=$1 cwd=$2 rc=0 err=''
+    shift 2
+    spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
+    err=$(run_fp_rootfs_kill kill "$FAKE_PID" TERM 2>&1 >/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        stop_fake
+        lifecycle_fail "$label: kill accepted a non-matching rootfs flag"
+    fi
+    case $err in
+        *"refusing to signal process outside"*) ;;
+        *) stop_fake; lifecycle_fail "$label: unexpected kill error: $err" ;;
+    esac
+    [ -d "/proc/$FAKE_PID" ] ||
+        { stop_fake; lifecycle_fail "$label: refused kill still terminated process"; }
+    stop_fake
+}
+expect_killed() {
+    local label=$1 cwd=$2 out='' rc=0
+    shift 2
+    spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
+    out=$(run_fp_rootfs_kill kill "$FAKE_PID" TERM 2>"$TD/kill.err") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        stop_fake
+        lifecycle_fail "$label: kill refused: $(cat "$TD/kill.err" 2>/dev/null)"
+    fi
+    [ "$out" = "signalled $FAKE_PID with TERM" ] ||
+        { stop_fake; lifecycle_fail "$label: unexpected kill output: $out"; }
+    wait "$FAKE_PID" 2>/dev/null || :
+    if [ -d "/proc/$FAKE_PID" ]; then
+        stop_fake
+        lifecycle_fail "$label: signalled process is still running"
+    fi
+    FAKE_PID=''
+}
+
+# False positives: root path under $TD/roots appears in -b value, guest argv,
+# overridden -r value, or after the flag terminator / command word.
+expect_kill_refused "kill bind value under rootdir" "$TD" \
+    -b "$TD/roots/demo/bin" -r "$TD/kill-outside" /bin/true
+expect_kill_refused "kill guest arg under rootdir" "$TD" \
+    -r "$TD/kill-outside" /bin/echo "$TD/roots/demo/etc/os-release"
+expect_kill_refused "kill overridden -r value" "$TD" \
+    -r "$TD/roots/demo" -r "$TD/kill-outside" /bin/true
+expect_kill_refused "kill flags after --" "$TD" \
+    -r "$TD/kill-outside" -- /bin/true -r "$TD/roots/demo"
+expect_kill_refused "kill rootfs flag after command" "$TD" \
+    -r "$TD/kill-outside" /bin/true --rootfs="$TD/roots/demo"
+expect_kill_refused "kill sibling prefix rootdir" "$TD" \
+    -r "$TD/roots2/demo" /bin/true
+# Forms fastproot's C parser rejects, plus incomplete flags.
+expect_kill_refused "kill -r= inline form" "$TD" \
+    -r="$TD/roots/demo" /bin/true
+expect_kill_refused "kill combined short flag" "$TD" \
+    -0L -r "$TD/roots/demo" /bin/true
+expect_kill_refused "kill attached -k value" "$TD" \
+    -k6.6.0 -r "$TD/roots/demo" /bin/true
+expect_kill_refused "kill attached -b value" "$TD" \
+    -b/dev -r "$TD/roots/demo" /bin/true
+expect_kill_refused "kill trailing -r missing value" "$TD" \
+    -r "$TD/roots/demo" -r
+expect_kill_refused "kill --distro explicit outside -r" "$TD" \
+    --distro demo -r "$TD/kill-outside" /bin/true
+expect_kill_refused "kill explicit outside -r before --distro" "$TD" \
+    -r "$TD/kill-outside" --distro demo /bin/true
+expect_kill_refused "kill --distro invalid name" "$TD" \
+    --distro demo/../demo /bin/true
+
+# Legitimate matches: -r with separate value, --rootfs=, --distro default,
+# trailing slash, wrapper-style flags before -r, relative -r resolved against
+# the process cwd, and every no-argument/inline flag accepted by the C parser.
+expect_killed "kill -r separate value" "$TD" \
+    -r "$TD/roots/demo" /bin/true
+expect_killed "kill --rootfs= value" "$TD" \
+    --rootfs="$TD/roots/demo" /bin/true
+expect_killed "kill -r trailing slash" "$TD" \
+    -r "$TD/roots/demo/" /bin/true
+expect_killed "kill wrapper-style flags" "$TD" \
+    -0 -L --clean-env -b /dev -b /proc -b /sys -r "$TD/roots/demo" /bin/true
+expect_killed "kill --distro default rootfs" "$TD" \
+    --distro demo /bin/true
+expect_killed "kill --distro= default rootfs" "$TD" \
+    --distro=demo /bin/true
+FAKE_PREFIX="$TD/other-prefix"
+expect_kill_refused "kill --distro outside target prefix" "$TD" \
+    --distro demo /bin/true
+FAKE_PREFIX=''
+expect_kill_refused "kill --distro missing target PREFIX" "$TD" \
+    --distro demo /bin/true
+expect_killed "kill -r ignores missing target PREFIX" "$TD" \
+    -r "$TD/roots/demo" /bin/true
+FAKE_PREFIX="$TD/distro-prefix"
+expect_killed "kill value flags before -r" "$TD" \
+    -i 0:0 -w /tmp -r "$TD/roots/demo" /bin/true
+expect_killed "kill relative -r resolved from process cwd" "$TD/roots" \
+    -r demo /bin/true
+expect_killed "kill recognized C flags" "$TD" \
+    -0 --root-id -L --link2symlink --no-link2symlink --no-svc-patch \
+    --no-preload --no-android-compat --wx-so-fallback \
+    --isolate-abstract-sockets --share-abstract-sockets --track-close \
+    --ephemeral --diff -v --verbose --kill-on-exit --no-kill-on-exit \
+    --sysvipc --no-sysvipc --ashmem-memfd --shared-tmp -p --clean-env \
+    --probe --doctor --loader=/x --preload=/x --change-id=0:0 --overlay= \
+    --upper=/x --umask=022 --pwd=/ --cwd=/ --kernel-release=6.6 --bind=/dev \
+    --diag=json --fake-proc-stat=off -i 0:0 -w /tmp -k 6.6.0 -b /dev \
+    -r "$TD/roots/demo" /bin/true
+
+# Bare --overlay resolves a relative directory against the target process
+# cwd, not fp-rootfs's cwd.
+mkdir -p "$TD/overlay-script-cwd/only-script" \
+         "$TD/overlay-target-cwd/only-target" || exit 2
+KILL_SCRIPT_CWD="$TD/overlay-script-cwd"
+expect_kill_refused "kill overlay dir only in script cwd" "$TD/overlay-target-cwd" \
+    --overlay only-script -r "$TD/roots/demo" /bin/true
+expect_killed "kill overlay dir only in target cwd" "$TD/overlay-target-cwd" \
+    --overlay only-target -r "$TD/roots/demo" /bin/true
+KILL_SCRIPT_CWD=''
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS kill_flag_parsing\n'
+
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"

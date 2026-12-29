@@ -75,7 +75,7 @@ uninstall:
 	rm -f "$(MANDIR)/fastproot.1" "$(BASHCOMPDIR)/fastproot"
 	-rmdir "$(LIBEXECDIR)" 2>/dev/null || true
 
-unit:
+unit: bin/fastproot-loader bin/libfp_preload.so
 	bash tests/unit/run.sh
 
 docs-check: bin/fastproot

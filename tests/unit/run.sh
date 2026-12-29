@@ -139,6 +139,70 @@ registry_shell() {
 }
 registry_shell
 
+# Freestanding artifact invariants: bin/fastproot-loader must have no dynamic
+# undefined symbols or NEEDED libraries; bin/libfp_preload.so may reference
+# only the weak hooks declared in include/fp_preload_internal.h
+# (__errno_location, malloc, __chk_fail) plus `environ` (src/preload.c).
+# FP/NEON: the Makefile's -mgeneral-regs-only flags are the primary
+# enforcement; this scan catches attribute-emitting flag regressions by
+# looking for Tag_FP/Tag_Advanced_SIMD/NEON/SIMD in readelf -n -A output
+# (AArch64 FP/SIMD live in build attributes, not GNU property notes).
+# Missing artifacts or readelf fail closed so the check cannot silently skip.
+freestanding_check() {
+    loader=$ROOT/bin/fastproot-loader
+    preload=$ROOT/bin/libfp_preload.so
+    if [ ! -f "$loader" ] || [ ! -f "$preload" ]; then
+        echo "  FAIL freestanding: bin/fastproot-loader or bin/libfp_preload.so missing (run 'make all' first)"
+        echo "=== freestanding-artifacts: FAIL ==="
+        fail=1
+        return
+    fi
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "  FAIL freestanding: readelf not found"
+        echo "=== freestanding-artifacts: FAIL ==="
+        fail=1
+        return
+    fi
+    bad=0
+    loader_und=$(readelf --dyn-syms -W "$loader" |
+        awk '$7 == "UND" && $1 != "0:" { print $8 }' | sed 's/@.*$//' | sort -u)
+    if [ -n "$loader_und" ]; then
+        echo "  FAIL freestanding: fastproot-loader has undefined symbols:"
+        printf '%s\n' "$loader_und" | sed 's/^/    /'
+        bad=1
+    fi
+    if readelf -d -W "$loader" 2>/dev/null | grep -q '(NEEDED)'; then
+        echo "  FAIL freestanding: fastproot-loader has DT_NEEDED entries"
+        bad=1
+    fi
+    expected_preload='__chk_fail
+__errno_location
+environ
+malloc'
+    preload_und=$(readelf --dyn-syms -W "$preload" |
+        awk '$7 == "UND" && $1 != "0:" { print $8 }' | sed 's/@.*$//' | sort -u)
+    if [ "$preload_und" != "$expected_preload" ]; then
+        echo "  FAIL freestanding: libfp_preload.so undefined symbol allowlist mismatch"
+        echo "    expected: $(printf '%s' "$expected_preload" | tr '\n' ' ')"
+        echo "    actual:   $(printf '%s' "$preload_und" | tr '\n' ' ')"
+        bad=1
+    fi
+    for f in "$loader" "$preload"; do
+        notes=$(readelf -n -A -W "$f" 2>/dev/null || true)
+        if printf '%s\n' "$notes" | grep -E 'Tag_FP|Tag_Advanced_SIMD|NEON|SIMD'; then
+            echo "  FAIL freestanding: $(basename "$f") has FP/SIMD attributes or notes"
+            bad=1
+        fi
+    done
+    if [ "$bad" -ne 0 ]; then
+        echo "=== freestanding-artifacts: FAIL ==="
+        fail=1
+    else
+        echo "=== freestanding-artifacts: PASS (loader und=none, preload und=__chk_fail __errno_location environ malloc; no FP/SIMD attributes or notes) ==="
+    fi
+}
+freestanding_check
+
 if [ "$fail" -eq 0 ]; then
     echo "UNIT SUMMARY: all test binaries passed"
 else
