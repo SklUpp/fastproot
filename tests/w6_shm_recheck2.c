@@ -8,6 +8,10 @@
  *            segment (no transient st_size == 0)
  *   symlink  a dangling symlink at the backing path must fail fast with
  *            ELOOP/EEXIST instead of recursing shmget()
+ *   errno    shmget failures report positive errnos in both the private
+ *            (IPC_PRIVATE) and named paths (EINVAL and EFBIG)
+ *   fork     child immediately after fork must not inherit a stuck SHM lock
+ *            (EBUSY) while two threads hammer shmget/shmat/shmdt/IPC_RMID
  *
  * Guest build (glibc rootfs, no crt needed):
  *   clang --target=aarch64-linux-gnu -O2 -fPIE -pie -nostdlib \
@@ -18,7 +22,7 @@
  * Guest run:
  *   bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot -r <root> \
  *     -b /dev -b /proc -b <dir>:/probe -b <shm-dir>:/dev/shm \
- *     /probe/w6_shm_recheck2 [mt|rmid|get|symlink]
+ *     /probe/w6_shm_recheck2 [mt|rmid|get|symlink|errno|fork]
  */
 typedef unsigned long usize;
 typedef unsigned int u32;
@@ -430,6 +434,186 @@ static void run_symlink(void) {
     pass("symlink-loop");
 }
 
+/* --------------------------------------------------- errno: positive errno */
+struct k_rlimit {
+    unsigned long cur;
+    unsigned long max;
+};
+struct k_sigaction {
+    unsigned long handler;
+    unsigned long flags;
+    unsigned long restorer;
+    unsigned long mask;
+};
+
+static void ignore_sigxfsz(void) {
+    struct k_sigaction sa;
+    sa.handler = 1; /* SIG_IGN */
+    sa.flags = 0;
+    sa.restorer = 0;
+    sa.mask = 0;
+    (void)sc6(134 /* rt_sigaction */, 25 /* SIGXFSZ */, (long)&sa, 0, 8, 0, 0);
+}
+
+static int limit_fsize(unsigned long lim) {
+    struct k_rlimit rl;
+    rl.cur = lim;
+    rl.max = lim;
+    return (int)sc6(164 /* setrlimit */, 1 /* RLIMIT_FSIZE */, (long)&rl, 0, 0, 0, 0);
+}
+
+static void run_errno(void) {
+    /* key==0 private branch: size 0 must fail with EINVAL, positive. */
+    ERRNO = 0;
+    int r = shmget(IPC_PRIVATE, 0, IPC_CREAT | 0600);
+    if (r != -1) fail("errno private size0 accepted");
+    if (ERRNO != 22 /* EINVAL */) fail_num("errno private size0", ERRNO);
+
+    /* Backing-file creation failure in both shmget branches: RLIMIT_FSIZE
+     * makes ftruncate fail with EFBIG, which sysv_create_published returns
+     * as -EFBIG and must reach the caller as positive EFBIG. */
+    int key = 0x51a87001;
+    cleanup_key(key);
+    int pid = fork();
+    if (pid < 0) fail("errno fork");
+    if (pid == 0) {
+        alarm(5);
+        ignore_sigxfsz();
+        if (limit_fsize(1024) != 0) _exit(10);
+
+        ERRNO = 0;
+        int nr = shmget(key, 4096, IPC_CREAT | 0600);
+        int ne = ERRNO;
+        if (nr != -1) _exit(11);
+        if (ne != 27 /* EFBIG */) {
+            out_str("  named create errno ");
+            out_num(ne);
+            out_str("\n");
+            _exit(12);
+        }
+
+        ERRNO = 0;
+        nr = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+        ne = ERRNO;
+        if (nr != -1) _exit(13);
+        if (ne != 27 /* EFBIG */) {
+            out_str("  private create errno ");
+            out_num(ne);
+            out_str("\n");
+            _exit(14);
+        }
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("errno wait");
+    cleanup_key(key);
+    if (st != 0) {
+        out_str("  errno child status ");
+        out_num(st);
+        out_str("\n");
+        fail("shmget reported non-positive errno");
+    }
+    pass("errno-positive");
+}
+
+/* --------------------------------------------------- fork: lock inheritance */
+#define FK_THREADS 2
+#define FK_ROUNDS 300
+#define FK_SIZE 4096UL
+
+static volatile int fk_live;
+static volatile int fk_stop_ack;
+
+static void *fk_worker(void *arg) {
+    int idx = (int)(long)arg;
+    int key = 0x51a88100 + idx;
+    while (__atomic_load_n(&fk_live, __ATOMIC_ACQUIRE)) {
+        int id = shmget(key, FK_SIZE, IPC_CREAT | 0600);
+        if (id < 0) continue;
+        char *p = (char *)shmat(id, 0, 0);
+        if (p != (char *)-1) {
+            p[0] = (char)(0x10 + idx);
+            p[FK_SIZE - 1] = (char)(0x20 + idx);
+            (void)shmdt(p);
+        }
+        (void)shmctl(id, IPC_RMID, 0);
+        /* Cheap shmdt misses take the SHM table lock without doing file
+         * I/O; repeating them widens the critical-section window so a
+         * fork is likely to land while the lock word is owned. */
+        for (int j = 0; j < 1024; j++) (void)shmdt((const void *)1);
+    }
+    __atomic_fetch_add(&fk_stop_ack, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void fk_child_check(int key) {
+    alarm(5);
+    ERRNO = 0;
+    int id = shmget(key, FK_SIZE, IPC_CREAT | 0600);
+    if (id < 0) {
+        out_str("  fork child shmget errno ");
+        out_num(ERRNO);
+        out_str("\n");
+        _exit(1);
+    }
+    char *p = (char *)shmat(id, 0, 0);
+    if (p == (char *)-1) {
+        out_str("  fork child shmat errno ");
+        out_num(ERRNO);
+        out_str("\n");
+        _exit(2);
+    }
+    p[0] = 0x5a;
+    p[FK_SIZE - 1] = 0x5b;
+    if (p[0] != 0x5a || p[FK_SIZE - 1] != 0x5b) _exit(3);
+    if (shmdt(p) != 0) {
+        out_str("  fork child shmdt errno ");
+        out_num(ERRNO);
+        out_str("\n");
+        _exit(4);
+    }
+    if (shmctl(id, IPC_RMID, 0) != 0) {
+        out_str("  fork child RMID errno ");
+        out_num(ERRNO);
+        out_str("\n");
+        _exit(5);
+    }
+    _exit(0);
+}
+
+static void run_fork(void) {
+    int key = 0x51a88201;
+    cleanup_key(key);
+    __atomic_store_n(&fk_live, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&fk_stop_ack, 0, __ATOMIC_RELEASE);
+    unsigned long tids[FK_THREADS];
+    for (long t = 0; t < FK_THREADS; t++) {
+        if (pthread_create(&tids[t], 0, fk_worker, (void *)t) != 0)
+            fail("fork pthread_create");
+    }
+    for (int round = 1; round <= FK_ROUNDS; round++) {
+        int pid = fork();
+        if (pid < 0) fail("fork stress fork");
+        if (pid == 0) fk_child_check(key);
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid) fail("fork stress wait");
+        if (st != 0) {
+            out_str("  fork round ");
+            out_num(round);
+            out_str(" child status ");
+            out_num(st);
+            out_str("\n");
+            __atomic_store_n(&fk_live, 0, __ATOMIC_RELEASE);
+            fail("fork child saw SHM lock state from parent");
+        }
+    }
+    __atomic_store_n(&fk_live, 0, __ATOMIC_RELEASE);
+    for (int t = 0; t < FK_THREADS; t++)
+        if (pthread_join(tids[t], 0) != 0) fail("fork pthread_join");
+    cleanup_key(key);
+    pass("fork-lock");
+}
+
 static int str_eq(const char *a, const char *b) {
     while (*a && *a == *b) {
         a++;
@@ -446,7 +630,10 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "rmid")) run_rmid();
     if (all || str_eq(which, "get")) run_get();
     if (all || str_eq(which, "symlink")) run_symlink();
-    if (!all && !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
+    if (all || str_eq(which, "errno")) run_errno();
+    if (all || str_eq(which, "fork")) run_fork();
+    if (!all && !str_eq(which, "errno") && !str_eq(which, "fork") &&
+        !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
         !str_eq(which, "symlink"))
         fail("unknown scenario");
     return 0;

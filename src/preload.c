@@ -791,34 +791,56 @@ static FpShmSeg g_shm_segs[FP_SYSV_MAX_SEGS];
 static FpShmMap g_shm_maps[FP_SYSV_MAX_MAPS];
 static unsigned int g_shm_priv_seq;
 static unsigned int g_shm_tmp_seq;
-static uint32_t g_shm_lock;
-
-/* One process-local spinlock protects the segment/map tables and the private
+/* One process-local lock protects the segment/map tables and the private
  * sequence counter.  Critical sections are tiny and never issue syscalls or
- * call guest code.  Acquisition is bounded so a thread killed asynchronously
- * mid-section cannot hang every later shm call forever: after a short spin
- * and a bounded number of sched_yield turns the caller gets EBUSY. */
+ * call guest code.  The owner word encodes ((pid << 32) | tid) so a lock
+ * inherited across fork (owner pid differs from ours) can be stolen instead
+ * of wedging the child for the whole yield budget, while a same-thread
+ * reentry (owner == self, e.g. from a signal handler) fails immediately.
+ * Acquisition stays bounded so a thread killed mid-section cannot hang
+ * every later shm call: after a short spin and up to 65536 sched_yield
+ * turns the caller gets EBUSY. */
+static uint64_t g_shm_lock;
+
+static uint64_t shm_self_owner(void) {
+    uint32_t pid = (uint32_t)raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+    uint32_t tid = (uint32_t)raw_sc(FP_NR_gettid, 0, 0, 0, 0, 0, 0);
+    if (!pid) pid = 1;
+    if (!tid) tid = pid;
+    uint64_t owner = ((uint64_t)pid << 32) | tid;
+    return owner ? owner : 1ULL;
+}
+
 static int shm_lock(void) {
-    if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
-        return 1;
-    for (unsigned i = 0; i < 64U; i++) {
-        if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
-            return 1;
-    }
-    /* 65536 yield turns: under heavy thread contention (8+ threads doing
-     * shmget/shmat/shmdt loops) 1024 turns still surfaced spurious EBUSY
-     * on low-core runners; the bound stays finite (~subsecond worst case)
-     * so a thread killed mid-section cannot wedge later calls forever. */
-    for (unsigned y = 0; y < 65536U; y++) {
-        (void)fp_call(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
-        if (__atomic_exchange_n(&g_shm_lock, 1U, __ATOMIC_ACQUIRE) == 0U)
-            return 1;
+    uint64_t self = shm_self_owner();
+    uint32_t self_pid = (uint32_t)(self >> 32);
+    for (unsigned attempt = 0; attempt < 64U + 65536U; attempt++) {
+        uint64_t cur = __atomic_load_n(&g_shm_lock, __ATOMIC_RELAXED);
+        if (cur == 0) {
+            if (__atomic_compare_exchange_n(&g_shm_lock, &cur, self, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 1;
+            continue;
+        }
+        if (cur == self) return 0; /* same-thread reentry: caller gets EBUSY */
+        if ((uint32_t)(cur >> 32) != self_pid) {
+            /* Owner is a different pid: a lock inherited across fork. */
+            if (__atomic_compare_exchange_n(&g_shm_lock, &cur, self, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 1;
+            continue;
+        }
+        /* Same pid, different thread.  After a short spin yield to let the
+         * holder finish; 65536 yield turns keeps the bound comparable to
+         * the previous behavior under heavy multi-thread contention. */
+        if (attempt >= 64U)
+            (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
     }
     return 0;
 }
 
 static void shm_unlock(void) {
-    __atomic_store_n(&g_shm_lock, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shm_lock, 0ULL, __ATOMIC_RELEASE);
 }
 
 static int shm_fail(int e) {
@@ -832,7 +854,7 @@ static void sysv_close_fd(long fd) {
 
 static long sysv_now(void) {
     struct fp_timespec ts;
-    long r = fp_call(FP_NR_clock_gettime, 0, (long)&ts, 0, 0, 0, 0);
+    long r = raw_sc(FP_NR_clock_gettime, 0, (long)&ts, 0, 0, 0, 0);
     return r == 0 ? ts.tv_sec : 0;
 }
 
@@ -864,7 +886,7 @@ static long sysv_open(const char *path, int flags, unsigned int mode) {
 }
 
 static long shm_flock(long fd, int op) {
-    return fp_call(FP_SHM_NR_FLOCK, fd, op, 0, 0, 0, 0);
+    return raw_sc(FP_SHM_NR_FLOCK, fd, op, 0, 0, 0, 0);
 }
 
 /* IPC_RMID deletion is persisted as a "<path>.del" marker file: the
@@ -999,7 +1021,7 @@ static int sysv_tmp_path(const char *path, char *out, size_t cap, unsigned int p
  * opening the same key can never observe a half-initialised segment. */
 static long sysv_create_published(const char *path, long size, unsigned int mode) {
     char tmp[FP_SYSV_PATH_MAX];
-    long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+    long pid = raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
     if (pid < 0) pid = 0;
     long tfd = -1;
     for (int attempt = 0; attempt < 8; attempt++) {
@@ -1099,7 +1121,7 @@ int shmget(int key, size_t size, int shmflg) {
     unsigned int mode = (unsigned int)shmflg & 0777U;
     if (key == 0) {
         if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
-        long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+        long pid = raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
         if (pid < 0) pid = 0;
         int shmid = 0;
         for (int tries = 0; tries < 256; tries++) {
@@ -1118,7 +1140,7 @@ int shmget(int key, size_t size, int shmflg) {
                 break;
             }
             if (cr == -FP_EEXIST) continue;
-            return shm_fail((int)cr);
+            return shm_fail((int)-cr);
         }
         if (!shmid) return shm_fail(FP_ENOSPC);
         if (!shm_lock()) {
@@ -1170,7 +1192,7 @@ int shmget(int key, size_t size, int shmflg) {
         if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
         long cr = sysv_create_published(path, (long)size, 0600);
         if (cr == 0) {
-            long pid = fp_call(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
+            long pid = raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
             if (!shm_lock()) {
                 (void)fp_call(FP_NR_unlinkat, FP_AT_FDCWD, (long)path, 0, 0, 0, 0);
                 return shm_fail(FP_EBUSY);
@@ -1185,7 +1207,7 @@ int shmget(int key, size_t size, int shmflg) {
             return shmid;
         }
         if (cr == -FP_ELOOP) return shm_fail(FP_ELOOP);
-        if (cr != -FP_EEXIST) return shm_fail((int)cr);
+        if (cr != -FP_EEXIST) return shm_fail((int)-cr);
         if (shmflg & FP_SHM_IPC_EXCL) {
             long pf = sysv_open(path, FP_O_RDWR | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
             if (pf >= 0) {
@@ -1249,7 +1271,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         /* A concurrent IPC_STAT probe holds LOCK_EX for a few instructions;
          * retry briefly without ever blocking unboundedly. */
         for (int tries = 0; lr == -FP_EAGAIN && tries < 32; tries++) {
-            (void)fp_call(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
+            (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
             lr = shm_flock(lock_fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
         }
         if (lr != 0) {
@@ -1260,7 +1282,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         }
     }
     int prot = FP_PROT_READ | ((shmflg & FP_SHM_SHM_RDONLY) ? 0 : FP_PROT_WRITE);
-    long m = fp_call(FP_NR_mmap, 0, (long)len, prot, FP_MAP_SHARED, fd, 0);
+    long m = raw_sc(FP_NR_mmap, 0, (long)len, prot, FP_MAP_SHARED, fd, 0);
     sysv_close_fd(fd);
     if (m < 0 && m >= -4095) {
         if (lock_fd >= 0) sysv_close_fd(lock_fd);
@@ -1269,7 +1291,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     }
     void *addr = (void *)(uintptr_t)m;
     if (!shm_lock()) {
-        (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
         if (lock_fd >= 0) sysv_close_fd(lock_fd);
         set_err_int(FP_EBUSY);
         return (void *)(uintptr_t)-1;
@@ -1277,14 +1299,14 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     seg = sysv_seg_find(shmid);
     if (seg && seg->deleted && seg->nattch == 0) {
         shm_unlock();
-        (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
         if (lock_fd >= 0) sysv_close_fd(lock_fd);
         set_err_int(FP_SHM_EIDRM);
         return (void *)(uintptr_t)-1;
     }
     if (sysv_record_map(addr, len, shmid, lock_fd) != 0) {
         shm_unlock();
-        (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+        (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
         if (lock_fd >= 0) sysv_close_fd(lock_fd);
         set_err_int(FP_ENOMEM);
         return (void *)(uintptr_t)-1;
@@ -1301,7 +1323,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
                     g_shm_maps[i].lock_fd = -1;
                 }
             shm_unlock();
-            (void)fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
             if (lock_fd >= 0) sysv_close_fd(lock_fd);
             set_err_int(FP_ENOSPC);
             return (void *)(uintptr_t)-1;
@@ -1346,7 +1368,7 @@ int shmdt(const void *shmaddr) {
         }
     }
     shm_unlock();
-    long r = fp_call(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+    long r = raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
     if (lock_fd >= 0) sysv_close_fd(lock_fd);
     char path[FP_SYSV_PATH_MAX];
     if (sysv_path(shmid, path, sizeof(path)) == 0) sysv_reap_deleted(shmid, path);
