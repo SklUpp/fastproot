@@ -219,6 +219,10 @@ extern volatile uint64_t g_ro_lock;
 extern volatile uint64_t g_ro_global_lock;
 void ro_global_after_fork(void);
 
+/* trap.c lock/in-flight words (fork reset needs them) */
+extern volatile uint64_t g_proxy_lock;
+extern volatile uint32_t g_guest_seccomp_pending;
+
 /* fake_proc.c / sock_unix.c helpers also used by trap.c dispatch */
 int is_proc_leaf(const char *p);
 long abstract_autobind(long sockfd);

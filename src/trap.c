@@ -22,7 +22,9 @@ volatile uint64_t g_sigact_word = 0;
  * marker.  Trap helpers use process_vm_* only while both are clear, since a
  * guest filter may block process_vm_* (or any other syscall we consume). */
 static volatile uint32_t g_guest_seccomp_installed = 0;
-static volatile uint32_t g_guest_seccomp_pending = 0;
+/* In-flight install count; clone.c resets it to 0 in a fork child (only
+ * the forking thread survives, so a peer's pending install is gone). */
+volatile uint32_t g_guest_seccomp_pending = 0;
 
 int fp_guest_seccomp_active(void) {
     return __atomic_load_n(&g_guest_seccomp_installed, __ATOMIC_ACQUIRE) != 0 ||
@@ -102,7 +104,10 @@ struct fp_bpf_insn { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };
 #define FP_PROXY_PROLOGUE 32
 #define FP_PROXY_MMAP_LEN_MAX 0x01000000U /* 16 MiB, below FP_BRK_MIN */
 static struct fp_bpf_insn g_proxy_filter[FP_PROXY_MAX_INSNS];
-static volatile uint32_t g_proxy_lock;
+/* Owner-tagged lock word (same encoding as g_brk_word/g_vdir_word).  Reset
+ * in the fork child by clone.c: a fork during another thread's proxy build
+ * must not leave the child with a lock whose owner does not exist. */
+volatile uint64_t g_proxy_lock = 0;
 static uint64_t g_loader_lo, g_loader_hi; /* cached image range, 0 = unset */
 
 static void proxy_emit_range(struct fp_bpf_insn *p, int *pos, uint64_t lo, uint64_t hi) {
@@ -248,13 +253,10 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     int prologue = 0;
     uint64_t llo = 0, lhi = 0;
     /* Serialize build + first range scan: installs are rare; a bounded
-     * spin is fine.  The scan runs under the lock so racing first
-     * installs cannot observe a half-published loader range. */
-    unsigned spins = 0;
-    while (__atomic_exchange_n(&g_proxy_lock, 1U, __ATOMIC_ACQUIRE)) {
-        __asm__ __volatile__("yield" ::: "memory");
-        if (++spins > 1000000U) return -FP_EBUSY;
-    }
+     * owner-tagged spin is fine.  The scan runs under the lock so racing
+     * first installs cannot observe a half-published loader range; self
+     * re-entry and an exhausted bound fail closed with EBUSY. */
+    if (!tid_lock_acquire(&g_proxy_lock, fp_thread_token())) return -FP_EBUSY;
     int have_loader = proxy_loader_range(s, &llo, &lhi);
     struct fp_bpf_insn *p = g_proxy_filter;
     int pos = 0;
@@ -294,7 +296,7 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     p[3].jf = (uint8_t)(prologue - 4);
     p[5].jt = (uint8_t)(prologue - 6);
     if ((unsigned int)prologue + len > FP_PROXY_MAX_INSNS) {
-        __atomic_store_n(&g_proxy_lock, 0U, __ATOMIC_RELEASE);
+        tid_lock_release(&g_proxy_lock);
         return -FP_EINVAL;
     }
     for (unsigned int off = 0; off < len;) {
@@ -302,7 +304,7 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
         if (chunk > 64) chunk = 64;
         if (copy_from_guest(&p[prologue + off], (void *)(filter + (uintptr_t)off * 8),
                             chunk * 8) != 0) {
-            __atomic_store_n(&g_proxy_lock, 0U, __ATOMIC_RELEASE);
+            tid_lock_release(&g_proxy_lock);
             return -FP_EFAULT;
         }
         off += chunk;
@@ -317,7 +319,7 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     long r = fp_sc3(FP_NR_seccomp, 1, gflags | 4L, (long)&pf);
     if (r == -FP_EINVAL && (gflags & 4L) == 0)
         r = fp_sc3(FP_NR_seccomp, 1, gflags, (long)&pf);
-    __atomic_store_n(&g_proxy_lock, 0U, __ATOMIC_RELEASE);
+    tid_lock_release(&g_proxy_lock);
     return r;
 }
 
