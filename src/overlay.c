@@ -500,6 +500,84 @@ static int ov_upper_exists_guest_n(const char *guest_prefix,
 
 
 enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
+/* Epoch-keyed negative cache for the ancestor classifier.  An entry records
+ * that the ancestor prefix K (the parent directory of the queried guest) and
+ * every prefix above it carried no .wh/.opaque marker at `epoch`.  Only
+ * ANC_NONE results are stored, so marker removals or shadow-status changes
+ * never stale-fill it.  Invalidation is the shared dir_epoch alone (no TTL):
+ * every mutation that can create a visibility marker bumps the epoch after
+ * the marker exists (trap.c), and the cache is disabled when the shared
+ * cross-process word is unavailable (process-local fallback epoch cannot
+ * observe sibling mutations). */
+#define OV_ANC_CACHE_SZ 32
+typedef struct {
+    volatile uint32_t seq;
+    uint32_t epoch;
+    uint32_t hash;
+    uint32_t klen;
+    char key[FP_PATH_MAX];
+} OvAncCacheEntry;
+static OvAncCacheEntry g_ov_anc_cache[OV_ANC_CACHE_SZ];
+
+static uint32_t ov_anc_hash(const char *s, size_t n) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+/* Length of the deepest ancestor prefix the classifier checks: the parent
+ * directory of `guest` (trailing slashes ignored), or 0 when guest has no
+ * non-final component. */
+static size_t ov_anc_prefix_len(const char *guest) {
+    if (!guest || guest[0] != '/') return 0;
+    const char *p = guest;
+    while (*p == '/') p++;
+    size_t keylen = 0;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        const char *q = e;
+        while (*q == '/') q++;
+        if (*q == '\0') break;
+        keylen = (size_t)(e - guest);
+        p = q;
+    }
+    return keylen;
+}
+
+static int ov_anc_cache_hit(const char *guest, size_t klen, uint32_t epoch) {
+    uint32_t h = ov_anc_hash(guest, klen);
+    OvAncCacheEntry *e = &g_ov_anc_cache[h & (OV_ANC_CACHE_SZ - 1)];
+    uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1U) return 0;
+    if (e->epoch != epoch || e->hash != h || e->klen != (uint32_t)klen)
+        return 0;
+    if (fp_memcmp(e->key, guest, klen) != 0) return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != s1)
+        return 0;
+    return 1;
+}
+
+static void ov_anc_cache_store(const char *guest, size_t klen, uint32_t epoch) {
+    if (klen == 0 || klen >= FP_PATH_MAX) return;
+    uint32_t h = ov_anc_hash(guest, klen);
+    OvAncCacheEntry *e = &g_ov_anc_cache[h & (OV_ANC_CACHE_SZ - 1)];
+    uint32_t s0 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED) & ~1U;
+    if (!__atomic_compare_exchange_n(&e->seq, &s0, s0 + 1U, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->epoch = epoch;
+    e->hash = h;
+    e->klen = (uint32_t)klen;
+    fp_memcpy(e->key, guest, klen);
+    __atomic_store_n(&e->seq, s0 + 2U, __ATOMIC_RELEASE);
+}
+
 /* Single-pass ancestor classifier: one walk over the non-final prefixes
  * returns the strongest marker state.  A .wh whose prefix exists in upper
  * is shadowed (ANC_SHADOWED): it hides lower children exactly like an
@@ -513,16 +591,25 @@ static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
      * the per-component walker checks O(1) each).  Copy-up provenance
      * markers live under upper/.fp-cu/ and never affect visibility, so
      * pure copy-ups without deletions keep this ANC_NONE fast path.
-     * Statted per call, never cached, so guest/host marker creation is
-     * always seen. */
+     * The result is cached per parent prefix + dir_epoch: any marker
+     * creation bumps the epoch after the marker exists, so an epoch match
+     * proves the cached absence still holds across processes. */
     if (!g_cfg->overlay_lower[0]) return ANC_NONE;
+    size_t klen = ov_anc_prefix_len(guest);
+    if (klen == 0) return ANC_NONE;
+    int shared = 0;
+    uint32_t epoch = fp_dir_epoch_snapshot(&shared);
+    if (shared && ov_anc_cache_hit(guest, klen, epoch))
+        return ANC_NONE;
     {
         char *whdir = s->ov_tmp1;
         struct fp_stat wst;
         if (ov_join(whdir, FP_PATH_MAX, g_cfg->rootfs, "/.fp-wh") &&
             fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)whdir, (long)&wst,
-                   FP_AT_SYMLINK_NOFOLLOW) != 0)
+                   FP_AT_SYMLINK_NOFOLLOW) != 0) {
+            if (shared) ov_anc_cache_store(guest, klen, epoch);
             return ANC_NONE;
+        }
     }
     /* Prefixes are referenced as (guest, pl) slices, never copied:
      * the input buffer may live in any scratch field of a caller
@@ -550,7 +637,9 @@ static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
         }
         p = q;
     }
-    return shadowed ? ANC_SHADOWED : ANC_NONE;
+    if (shadowed) return ANC_SHADOWED;
+    if (shared) ov_anc_cache_store(guest, klen, epoch);
+    return ANC_NONE;
 }
 
 static int ov_ancestor_state(const char *guest) {
