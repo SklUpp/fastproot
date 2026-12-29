@@ -2798,14 +2798,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_uname: {
-        long r = fp_sc1(FP_NR_uname, a0);
-        if (r == 0 && g_cfg->compat_uname && a0) {
-            struct fp_utsname *u = (struct fp_utsname *)a0;
-            fp_memset(u->release, 0, sizeof(u->release));
-            fp_memcpy(u->release, g_cfg->uts_release,
-                      fp_strnlen(g_cfg->uts_release, sizeof(u->release) - 1));
-        }
-        return r;
+        if (!a0) return fp_sc1(FP_NR_uname, a0);
+        if (!g_cfg->compat_uname) return fp_sc1(FP_NR_uname, a0);
+        /* Local buffer + copy_to_guest: a bad guest pointer gives
+         * -EFAULT, never a loader fault (W6.3). */
+        struct fp_utsname buf;
+        long r = fp_sc1(FP_NR_uname, (long)&buf);
+        if (r != 0) return r;
+        fp_memset(buf.release, 0, sizeof(buf.release));
+        fp_memcpy(buf.release, g_cfg->uts_release,
+                  fp_strnlen(g_cfg->uts_release, sizeof(buf.release) - 1));
+        return copy_to_guest((void *)a0, &buf, sizeof(buf)) < 0 ? -FP_EFAULT : 0;
     }
 
     case FP_NR_rt_sigprocmask:
@@ -2931,9 +2934,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                    : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
     }
     case FP_NR_fstat: {
-        long r = fp_sc2(FP_NR_fstat, a0, a1);
+        /* Local buffer + copy_to_guest (W6.3): direct guest dereferences
+         * below would fault the loader on a bad stat pointer. */
+        struct fp_stat stbuf;
+        long r = fp_sc2(FP_NR_fstat, a0, (long)&stbuf);
+        if (r == 0 && !a1) return -FP_EFAULT; /* kernel NULL-buf semantics */
         if (r == 0 && a1) {
-            struct fp_stat *st = (struct fp_stat *)a1;
+            struct fp_stat *st = &stbuf;
             if (g_cfg->link2symlink && FP_S_ISREG(st->st_mode) &&
                 st->st_nlink == 1) {
                 int cacheable = a0 >= 0 && a0 < FP_L2S_FD_MAX &&
@@ -2992,6 +2999,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             }
             st->st_uid = guest_owner_uid(st->st_uid);
             st->st_gid = guest_owner_gid(st->st_gid);
+            if (copy_to_guest((void *)a1, &stbuf, sizeof(stbuf)) < 0)
+                return -FP_EFAULT;
         }
         return r;
     }
