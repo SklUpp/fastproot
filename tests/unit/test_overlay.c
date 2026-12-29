@@ -76,6 +76,7 @@ struct Node {
     int used;
     char path[NODE_PATH_MAX];
     unsigned int mode;
+    char target[NODE_PATH_MAX];
 };
 static struct Node nodes[NODES_MAX];
 
@@ -120,6 +121,7 @@ static int fs_del(const char *path)
         return -FP_ENOENT;
     nodes[i].used = 0;
     nodes[i].path[0] = '\0';
+    nodes[i].target[0] = '\0';
     return 0;
 }
 static int fs_mkdir(const char *path, unsigned int mode)
@@ -127,6 +129,63 @@ static int fs_mkdir(const char *path, unsigned int mode)
     if (fs_find(path) >= 0)
         return -FP_EEXIST;
     return fs_add(path, FP_S_IFDIR | (mode & 07777));
+}
+static int fs_symlink(const char *target, const char *path)
+{
+    if (!target || target[0] != '/')
+        return -FP_EINVAL;
+    int r = fs_add(path, FP_S_IFLNK | 0777);
+    if (r < 0)
+        return r;
+    int idx = fs_find(path);
+    snprintf(nodes[idx].target, sizeof(nodes[idx].target), "%s", target);
+    return 0;
+}
+/* Resolve symlinks in an absolute path like the kernel: each existing
+ * component that is a symlink is replaced by its absolute target; the final
+ * component is followed unless follow_final is 0 (AT_SYMLINK_NOFOLLOW). */
+static int fs_resolve(const char *path, char *out, size_t cap, int follow_final)
+{
+    if (!path || path[0] != '/' || strlen(path) >= cap)
+        return 0;
+    snprintf(out, cap, "%s", path);
+    for (int hop = 0; hop < 8; hop++) {
+        int replaced = 0;
+        char prefix[FP_PATH_MAX];
+        size_t plen = 0;
+        prefix[0] = '\0';
+        const char *p = out;
+        while (*p) {
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *e = p;
+            while (*e && *e != '/') e++;
+            size_t nlen = (size_t)(e - p);
+            if (plen + 1 + nlen + 1 > sizeof(prefix)) return 0;
+            prefix[plen++] = '/';
+            memcpy(prefix + plen, p, nlen);
+            plen += nlen;
+            prefix[plen] = '\0';
+            const char *q = e;
+            while (*q == '/') q++;
+            int final = (*q == '\0');
+            int idx = fs_find(prefix);
+            if (idx >= 0 && FP_S_ISLNK(nodes[idx].mode) &&
+                (!final || follow_final)) {
+                if (nodes[idx].target[0] != '/') return 0;
+                char next[FP_PATH_MAX];
+                int n = snprintf(next, sizeof(next), "%s%s%s",
+                                 nodes[idx].target, *q ? "/" : "", q);
+                if (n < 0 || (size_t)n >= sizeof(next)) return 0;
+                snprintf(out, cap, "%s", next);
+                replaced = 1;
+                break;
+            }
+            p = e;
+        }
+        if (!replaced) return 1;
+    }
+    return 0;
 }
 static struct OpenFd *ofd_find(int fd)
 {
@@ -188,6 +247,13 @@ static long overlay_gate(long a0, long a1, long a2, long a3, long a4,
         return gate_tgkill_other;
     case FP_NR_newfstatat: {
         const char *p = (const char *)a1;
+        char resolved[FP_PATH_MAX];
+        if (p && p[0] == '/') {
+            if (!fs_resolve(p, resolved, sizeof(resolved),
+                            (a3 & FP_AT_SYMLINK_NOFOLLOW) == 0))
+                return -FP_ENOENT;
+            p = resolved;
+        }
         int idx = fs_find(p);
         if (idx < 0)
             return -FP_ENOENT;
@@ -739,6 +805,15 @@ static void make_marker(const char *guest, const char *suffix)
     char p[FP_PATH_MAX];
     (void)fs_mkdir("/u/.fp-wh", 0700);
     EXPECT(ov_marker_path(guest, p, sizeof(p), suffix) == 1);
+    /* Mirror tree: marker creation mkdir -p's every intermediate component
+     * under upper/.fp-wh (fp_overlay_whiteout_s / fp_overlay_mark_opaque_s). */
+    char *base = p + strlen("/u/.fp-wh");
+    for (char *q = base; *q; q++) {
+        if (*q != '/' || q == base) continue;
+        *q = '\0';
+        (void)fs_mkdir(p, 0700);
+        *q = '/';
+    }
     fs_add(p, FP_S_IFREG | 0600);
 }
 
@@ -840,6 +915,33 @@ static void t_markers(void)
     EXPECT(fp_overlay_gone("/sh") == 0);
     EXPECT(fp_overlay_gone("/sh/child") == 1);
     EXPECT(fp_overlay_hidden("/sh", "child") == 1);
+
+    /* Deep marker under the mirror tree: the ancestor walk descends through
+     * the existing .fp-wh/<prefix> directory chain and finds it. */
+    make_lower("/m1/m2/child", 0);
+    make_marker("/m1/m2", ".wh");
+    EXPECT(fp_overlay_gone("/m1/m2") == 1);
+    EXPECT(fp_overlay_gone("/m1/m2/child") == 1);
+    /* Sibling subtree without a marker directory stays visible. */
+    make_lower("/m1/other", 0);
+    EXPECT(fp_overlay_gone("/m1/other") == 0);
+
+    /* Symlinked intermediate mirror directory: the guest-visible marker
+     * namespace can hold upper/.fp-wh/<prefix> as a symlink to a real dir
+     * carrying deeper markers.  The descent probe must follow that final
+     * symlink (flags=0), otherwise it breaks early and caches ANC_NONE,
+     * resurrecting /msym/m2/child. */
+    EXPECT(fs_mkdir("/u/.fp-wh/realdir", 0700) == 0);
+    EXPECT(fs_symlink("/u/.fp-wh/realdir", "/u/.fp-wh/msym") == 0);
+    EXPECT(fs_add("/u/.fp-wh/realdir/m2.wh", FP_S_IFREG | 0600) == 0);
+    make_lower("/msym/m2", 0);
+    make_lower("/msym/m2/child", 0);
+    EXPECT(fp_overlay_gone("/msym/m2") == 1);
+    EXPECT(fp_overlay_gone("/msym/m2/child") == 1);
+    /* Symlink to a regular file is not a directory: descent may stop. */
+    EXPECT(fs_add("/u/.fp-wh/realfile", FP_S_IFREG | 0600) == 0);
+    EXPECT(fs_symlink("/u/.fp-wh/realfile", "/u/.fp-wh/fsym") == 0);
+    EXPECT(fp_overlay_gone("/fsym/x") == 0);
 
     /* delete_lower: lower-only file gets whiteouted, then is ENOENT. */
     make_lower("/del", 0);
@@ -992,6 +1094,67 @@ static void t_map_modes(void)
     ENDCASE();
 }
 
+/* ---- 2-way ancestor negative cache ---- */
+static void t_anc_cache(void)
+{
+    CASE("anc-cache");
+    setup();
+    memset(g_ov_anc_cache, 0, sizeof(g_ov_anc_cache));
+    memset(g_ov_anc_rr, 0, sizeof(g_ov_anc_rr));
+    const uint32_t ep = 42;
+
+    /* Prefixes >= OV_ANC_KEY_MAX bypass (no truncation aliasing); key 511
+     * bytes fits and caches; epoch and zero key behave as misses. */
+    char big[OV_ANC_KEY_MAX + 16];
+    memset(big, 'a', sizeof(big));
+    big[0] = '/';
+    ov_anc_cache_store(big, OV_ANC_KEY_MAX, ep);
+    EXPECT(ov_anc_cache_hit(big, OV_ANC_KEY_MAX, ep) == 0);
+    size_t maxk = OV_ANC_KEY_MAX - 1;
+    ov_anc_cache_store(big, maxk, ep);
+    EXPECT(ov_anc_cache_hit(big, maxk, ep) == 1);
+    EXPECT(ov_anc_cache_hit(big, maxk, ep + 1) == 0);
+    ov_anc_cache_store(big, 0, ep);
+    EXPECT(ov_anc_cache_hit(big, 0, ep) == 0);
+
+    /* Three keys hashing into the same set: two coexist in the 2 ways and
+     * the third evicts exactly one of them. */
+    char k[3][16];
+    uint32_t h[3] = {0, 0, 0};
+    int found = 0;
+    size_t kl = 8; /* "/c%06d" */
+    for (int i = 0; i < 100000 && found < 3; i++) {
+        char t[16];
+        snprintf(t, sizeof(t), "/c%06d", i);
+        uint32_t hh = ov_anc_hash(t, kl);
+        if (found == 0) {
+            memcpy(k[0], t, sizeof(t));
+            h[0] = hh;
+            found = 1;
+            continue;
+        }
+        if ((hh & (OV_ANC_SETS - 1)) != (h[0] & (OV_ANC_SETS - 1)))
+            continue;
+        if (hh == h[0] || (found == 2 && hh == h[1]))
+            continue;
+        memcpy(k[found], t, sizeof(t));
+        h[found] = hh;
+        found++;
+    }
+    EXPECT(found == 3);
+    ov_anc_cache_store(k[0], kl, ep);
+    EXPECT(ov_anc_cache_hit(k[0], kl, ep) == 1);
+    ov_anc_cache_store(k[1], kl, ep);
+    EXPECT(ov_anc_cache_hit(k[0], kl, ep) == 1);
+    EXPECT(ov_anc_cache_hit(k[1], kl, ep) == 1);
+    ov_anc_cache_store(k[2], kl, ep);
+    EXPECT(ov_anc_cache_hit(k[2], kl, ep) == 1);
+    int h0 = ov_anc_cache_hit(k[0], kl, ep);
+    int h1 = ov_anc_cache_hit(k[1], kl, ep);
+    EXPECT(h0 + h1 == 1);
+    ENDCASE();
+}
+
 /* ---- B1: strict publish fallthrough (renameat2 ENOSYS + linkat EPERM) ---- */
 static void t_publish_link_strict(void)
 {
@@ -1021,6 +1184,7 @@ static void t_publish_link_strict(void)
 int main(void)
 {
     t_publish_link_strict();
+    t_anc_cache();
     t_encoding();
     t_join_and_paths();
     t_owner_and_slots();
