@@ -37,8 +37,11 @@ static void run_loader_range(void){
  if (sc6(277, 1, 0, (long)&pr, 0, 0, 0) < 0) ex(93);
  long fd = sc6(56, -100, (long)"/work/w.txt", 0, 0, 0, 0);
  if (fd < 0) ex(94);
- char c = 0; long nn = sc6(63, fd, (long)&c, 1, 0, 0, 0);
- if (nn != 1 || c != 'w') ex(95);
+ char c = 0; long nn = -4;
+ for (int t = 0; t < 3 && nn == -4; t++) nn = sc6(63, fd, (long)&c, 1, 0, 0, 0);
+ if (nn < 0) ex(120 + -nn);          /* 124=EINTR residue, 113=EFAULT... */
+ if (nn != 1) ex(50);                /* short/EOF read */
+ if (c != 'w') ex(60 + (long)(unsigned char)c); /* wrong first byte */
  ex(0);
 }
 static void install_trap_getpid(void){
