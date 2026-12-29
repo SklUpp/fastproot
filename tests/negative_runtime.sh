@@ -130,7 +130,9 @@ expect_rc "fchmodat2 AT_EMPTY_PATH on O_PATH lower fd" 0 \
     fail "upper opq/file mode not 600 (got $(stat -c %a "$UPPER/opq/file" 2>/dev/null))"
 
 # Overlay copy-up 0600 lower file: host upper mode must be 600 in -0, no -0,
-# and -L (l2s backing .fp.l2s.* must stay 600; upper path is a symlink).
+# and -L. Under -L the l2s backing (.fp.l2s.*) must stay 600 when l2s
+# conversion engages (host linkat EACCES/EPERM); on hardlink-capable hosts
+# the regular upper assertion below covers the mode check instead.
 cat > "$TD/neg_ov_cu_mode.c" <<EOF
 $PRELUDE
 static unsigned char g_st[144];
