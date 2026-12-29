@@ -1,15 +1,5 @@
-/* Logic-level unit tests for src/overlay.c.
- *
- * src/overlay.c is #included so its static helpers are testable directly:
- *  - marker path/component encoding, join/guest-from-lower, sibling temps;
- *  - thread mode slots, owner packing/liveness, TLS-key invalidation;
- *  - whiteout/opaque/gone marker semantics against a small in-memory node
- *    table, and the read/create paths of fp_overlay_map_guest().
- * tests/unit/stubs.c is not linked: it defines fixed fp_overlay_* stubs that
- * would collide with the real module.  Copy-up data paths and getdents-based
- * merged directory listing are intentionally outside this unit boundary
- * (they need a much larger syscall model and are covered by integration).
- */
+/* Logic-level tests for src/overlay.c (#included for statics; stubs.c not
+ * linked). Copy-up and getdents listing are covered by integration. */
 #include "unit.h"
 
 #include <stdarg.h>
@@ -23,11 +13,10 @@
 /* ---- shared runtime globals ---- */
 static FpConfig test_cfg;
 FpConfig *g_cfg = &test_cfg;
-FpProcState g_state; /* ov_can_trunc reads euid/fsuid (B3) */
+FpProcState g_state; /* ov_can_trunc reads euid/fsuid */
 fp_gate_t g_fp_gate;
 
-/* Unit syscall model has no shared runtime dir; report the local fallback
- * epoch so the epoch-keyed ancestor cache stays bypassed. */
+/* No shared runtime dir in unit model: epoch snapshot forces ancestor-cache bypass. */
 uint32_t fp_dir_epoch_snapshot(int *shared)
 {
     if (shared)
@@ -44,8 +33,7 @@ int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
     return n < 0 ? 0 : n;
 }
 
-/* Four scratch slots cover the deepest nested guard chain
- * (caller -> ancestor-state -> upper-exists). */
+/* Four scratch slots cover the deepest nested guard chain. */
 static FpScratch scratch_pool[4];
 static int scratch_used[4];
 FpScratch *fp_scratch_acquire_save(FpScratch **prev_out)
@@ -141,9 +129,8 @@ static int fs_symlink(const char *target, const char *path)
     snprintf(nodes[idx].target, sizeof(nodes[idx].target), "%s", target);
     return 0;
 }
-/* Resolve symlinks in an absolute path like the kernel: each existing
- * component that is a symlink is replaced by its absolute target; the final
- * component is followed unless follow_final is 0 (AT_SYMLINK_NOFOLLOW). */
+/* Resolve symlinks like the kernel: each component replaced by its absolute
+ * target; final followed unless follow_final is 0 (AT_SYMLINK_NOFOLLOW). */
 static int fs_resolve(const char *path, char *out, size_t cap, int follow_final)
 {
     if (!path || path[0] != '/' || strlen(path) >= cap)
@@ -215,8 +202,7 @@ static void ofd_close(int fd)
     }
 }
 
-/* Configurable publish-path results (B1): renameat2/linkat knobs.
- * -FP_ENOSYS default mirrors kernels/filesystems without the call. */
+/* Publish-path knobs: -FP_ENOSYS mirrors kernels/filesystems without the call. */
 static long gate_renameat2_ret = -FP_ENOSYS;
 static long gate_linkat_ret = -FP_ENOSYS;
 
@@ -445,7 +431,7 @@ static void t_encoding(void)
     out[0] = 'x';
     out[1] = 'y';
     len = 2;
-    EXPECT(fp_ov_enc_component(out, 4, &len, "ab", 2) == 0); /* no room left */
+    EXPECT(fp_ov_enc_component(out, 4, &len, "ab", 2) == 0);
     EXPECT(len == 2);
     EXPECT(fp_ov_enc_component(out, 5, &len, "ab", 2) == 1);
     out[len] = '\0';
@@ -471,7 +457,6 @@ static void t_encoding(void)
     EXPECT(len == 18);
     EXPECT(strcmp(buf300, want_hash) == 0);
 
-    /* Hash form capacity: 18 chars need cap >= 19. */
     len = 0;
     EXPECT(fp_ov_enc_component(buf300, 18, &len, plain241, 241) == 0);
     len = 0;
@@ -501,7 +486,7 @@ static void t_join_and_paths(void)
     char out[64];
     EXPECT(ov_join(out, sizeof(out), "/a", "b") == 3);
     EXPECT(strcmp(out, "/ab") == 0);
-    EXPECT(ov_join(out, 4, "ab", "c") == 3); /* exact fit with NUL */
+    EXPECT(ov_join(out, 4, "ab", "c") == 3);
     EXPECT(strcmp(out, "abc") == 0);
     out[0] = 'z';
     EXPECT(ov_join(out, 3, "ab", "c") == 0);
@@ -515,7 +500,6 @@ static void t_join_and_paths(void)
     EXPECT(ov_join_n(out, 9, "/u", "/guest/path", 6) == 8);
     EXPECT(strcmp(out, "/u/guest") == 0);
 
-    /* marker paths */
     char m[FP_PATH_MAX];
     EXPECT(ov_marker_path("/a/b", m, sizeof(m), ".wh") == 1);
     EXPECT(strcmp(m, "/u/.fp-wh/a/b.wh") == 0);
@@ -535,17 +519,14 @@ static void t_join_and_paths(void)
     EXPECT(ov_marker_path("/a", m, 4, ".wh") == 0);
     EXPECT(ov_marker_path("/a", m, 5, ".wh") == 0);
     EXPECT(ov_marker_path("/a", m, 6, ".wh") == 0);
-    /* needed: "/u/.fp-wh/a.wh" = 14 chars + NUL -> cap 15 */
     EXPECT(ov_marker_path("/a", m, 14, ".wh") == 0);
     EXPECT(ov_marker_path("/a", m, 15, ".wh") == 1);
     EXPECT(strcmp(m, "/u/.fp-wh/a.wh") == 0);
 
-    /* slice length ignores bytes after glen */
     const char buf[] = "/a/bXXXX";
     EXPECT(ov_marker_path_n(buf, 2, m, sizeof(m), ".wh") == 1);
     EXPECT(strcmp(m, "/u/.fp-wh/a.wh") == 0);
 
-    /* guest-from-lower */
     const char *guest = NULL;
     size_t glen = 0;
     EXPECT(ov_guest_from_lower("/l/a/b", &guest, &glen) == 1);
@@ -582,7 +563,6 @@ static void t_owner_and_slots(void)
     CASE("owner-and-slots");
     setup();
 
-    /* Inactive overlay: mode/slot/identity/scratch APIs are no-ops. */
     fp_strcpy(test_cfg.overlay_lower, "");
     fp_overlay_set_write(5);
     EXPECT(fp_overlay_mode() == 0);
@@ -623,14 +603,12 @@ static void t_owner_and_slots(void)
     fp_overlay_bind_scratch(NULL);
     EXPECT(fp_overlay_bound_scratch() == NULL);
 
-    /* Identity on a fresh table claims the thread slot. */
     fp_overlay_after_fork();
     fp_overlay_set_fd_identity(1, 7, 8);
     EXPECT(count_slots_by_key(key, &idx) == 1);
     EXPECT(g_ov_threads[idx].fd_id_valid == 1 &&
            g_ov_threads[idx].fd_dev == 7 && g_ov_threads[idx].fd_ino == 8);
 
-    /* fork clears all slots. */
     fp_overlay_after_fork();
     for (int i = 0; i < FP_OV_THREAD_SLOTS; i++)
         EXPECT(g_ov_threads[i].key == 0 && g_ov_threads[i].owner == 0);
@@ -659,7 +637,6 @@ static void t_owner_pack_dead(void)
     EXPECT(ov_owner_pack(0, 0, ~0ULL) == (FP_OV_OWNER_UNKNOWN | mask));
     EXPECT(ov_owner_pack(0, 0, 0) == FP_OV_OWNER_UNKNOWN);
 
-    /* tp folding */
     uint64_t tp = 0x123456789abcdef0ULL;
     EXPECT(ov_key_from_tp(tp) == (tp ^ (tp >> 32)));
     EXPECT(ov_key_from_tp(1) == 1);
@@ -676,7 +653,6 @@ static void t_owner_pack_dead(void)
     gate_gettid_ret = -1;
     EXPECT(ov_key_from_tp(0) == 1);
 
-    /* liveness checks */
     gate_tgkill_other = 0;
     gate_tgkill_calls = 0;
     EXPECT(ov_owner_dead(0, 1234) == 0);
@@ -695,8 +671,8 @@ static void t_owner_pack_dead(void)
     gate_tgkill_other = -FP_ESRCH;
     EXPECT(ov_owner_dead(own, 1234) == 1);
     gate_tgkill_other = -FP_EPERM;
-    EXPECT(ov_owner_dead(own, 1234) == 1); /* different process */
-    EXPECT(ov_owner_dead(own, 123) == 0);  /* my process: permission error */
+    EXPECT(ov_owner_dead(own, 1234) == 1);
+    EXPECT(ov_owner_dead(own, 123) == 0);
     /* INIT bit is ignored when extracting base owner. */
     gate_tgkill_other = -FP_ESRCH;
     EXPECT(ov_owner_dead(own | FP_OV_OWNER_INIT, 1234) == 1);
@@ -805,8 +781,7 @@ static void make_marker(const char *guest, const char *suffix)
     char p[FP_PATH_MAX];
     (void)fs_mkdir("/u/.fp-wh", 0700);
     EXPECT(ov_marker_path(guest, p, sizeof(p), suffix) == 1);
-    /* Mirror tree: marker creation mkdir -p's every intermediate component
-     * under upper/.fp-wh (fp_overlay_whiteout_s / fp_overlay_mark_opaque_s). */
+    /* Mirror tree: marker creation mkdir -p's every intermediate component under .fp-wh. */
     char *base = p + strlen("/u/.fp-wh");
     for (char *q = base; *q; q++) {
         if (*q != '/' || q == base) continue;
@@ -824,7 +799,6 @@ static void t_markers(void)
     fs_add("/u", FP_S_IFDIR | 0755);
     fs_add("/l", FP_S_IFDIR | 0755);
 
-    /* Inactive overlay answers 0 and never hides anything. */
     fp_strcpy(test_cfg.overlay_lower, "");
     EXPECT(fp_overlay_whiteout("/a") == 0);
     EXPECT(fp_overlay_hidden("/", "a") == 0);
@@ -832,7 +806,6 @@ static void t_markers(void)
     EXPECT(fp_overlay_is_opaque("/a") == 0);
     fp_strcpy(test_cfg.overlay_lower, "/l");
 
-    /* Argument guards. */
     EXPECT(fp_overlay_whiteout(NULL) == 0);
     EXPECT(fp_overlay_whiteout("/") == 0);
     EXPECT(fp_overlay_whiteout("rel") == 0);
@@ -867,7 +840,7 @@ static void t_markers(void)
     EXPECT(fp_overlay_hidden("/", "a") == 1);
     EXPECT(fp_overlay_hidden("/x", "a") == 0);
     EXPECT(fp_overlay_gone("/a") == 1);
-    EXPECT(fp_overlay_gone("/a/child") == 1); /* ancestor whiteout */
+    EXPECT(fp_overlay_gone("/a/child") == 1);
 
     /* Upper object wins over a stale whiteout marker. */
     make_upper("/a", 0);
@@ -878,10 +851,9 @@ static void t_markers(void)
     EXPECT(fp_overlay_whiteout("/a") == 0);
     EXPECT(fp_overlay_clear_whiteout("/a") == 0);
     EXPECT(!node_is("/u/.fp-wh/a.wh", FP_S_IFREG));
-    EXPECT(fp_overlay_clear_whiteout("/a") == 0); /* already gone */
+    EXPECT(fp_overlay_clear_whiteout("/a") == 0);
     EXPECT(fp_overlay_hidden("/", "a") == 0);
 
-    /* Encoded marker path for a multi-component guest path. */
     make_lower("/a b/c.d", 0);
     EXPECT(fp_overlay_whiteout("/a b/c.d") == 0);
     EXPECT(node_is("/u/.fp-wh/a%20b/c%2Ed.wh", FP_S_IFREG));
@@ -905,8 +877,7 @@ static void t_markers(void)
     EXPECT(fp_overlay_gone("/od/child") == 0);
     EXPECT(fp_overlay_clear_opaque("/od") == 0);
 
-    /* A whiteout on a prefix that exists in upper is shadowed: it hides
-     * lower children like an opaque dir, not the upper object itself. */
+    /* Whiteout on an upper-existing prefix is shadowed: hides lower children, not upper object. */
     make_lower("/sh", 1);
     make_upper("/sh", 1);
     make_lower("/sh/child", 0);
@@ -916,21 +887,16 @@ static void t_markers(void)
     EXPECT(fp_overlay_gone("/sh/child") == 1);
     EXPECT(fp_overlay_hidden("/sh", "child") == 1);
 
-    /* Deep marker under the mirror tree: the ancestor walk descends through
-     * the existing .fp-wh/<prefix> directory chain and finds it. */
+    /* Deep marker under the mirror tree: ancestor walk descends .fp-wh/<prefix> chain. */
     make_lower("/m1/m2/child", 0);
     make_marker("/m1/m2", ".wh");
     EXPECT(fp_overlay_gone("/m1/m2") == 1);
     EXPECT(fp_overlay_gone("/m1/m2/child") == 1);
-    /* Sibling subtree without a marker directory stays visible. */
     make_lower("/m1/other", 0);
     EXPECT(fp_overlay_gone("/m1/other") == 0);
 
-    /* Symlinked intermediate mirror directory: the guest-visible marker
-     * namespace can hold upper/.fp-wh/<prefix> as a symlink to a real dir
-     * carrying deeper markers.  The descent probe must follow that final
-     * symlink (flags=0), otherwise it breaks early and caches ANC_NONE,
-     * resurrecting /msym/m2/child. */
+    /* Symlinked .fp-wh/<prefix>: the descent probe must follow the final
+     * symlink (flags=0), else it caches ANC_NONE and resurrects the child. */
     EXPECT(fs_mkdir("/u/.fp-wh/realdir", 0700) == 0);
     EXPECT(fs_symlink("/u/.fp-wh/realdir", "/u/.fp-wh/msym") == 0);
     EXPECT(fs_add("/u/.fp-wh/realdir/m2.wh", FP_S_IFREG | 0600) == 0);
@@ -951,10 +917,8 @@ static void t_markers(void)
     EXPECT(fp_overlay_delete_lower("/del", 0) == 1);
     EXPECT(node_is("/u/.fp-wh/del.wh", FP_S_IFREG));
     EXPECT(fp_overlay_delete_lower("/del", 0) == -FP_ENOENT);
-    /* upper present: caller handles it */
     make_upper("/delu", 0);
     EXPECT(fp_overlay_delete_lower("/delu", 0) == 0);
-    /* missing lower: caller handles it */
     EXPECT(fp_overlay_delete_lower("/nolower", 0) == 0);
     /* lower directory without REMOVEDIR is EISDIR */
     make_lower("/ad", 1);
@@ -985,14 +949,12 @@ static void t_map_modes(void)
     fs_add("/l", FP_S_IFDIR | 0755);
     char out[FP_PATH_MAX];
 
-    /* Inactive overlay and non-absolute guest paths return 0. */
     fp_strcpy(test_cfg.overlay_lower, "");
     EXPECT(fp_overlay_map_guest("/x", out, map_scratch) == 0);
     fp_strcpy(test_cfg.overlay_lower, "/l");
     EXPECT(fp_overlay_map_guest("rel", out, map_scratch) == 0);
     EXPECT(fp_overlay_map_guest("", out, map_scratch) == 0);
 
-    /* Root maps to upper rootfs in every mode. */
     EXPECT(fp_overlay_map_guest("/", out, map_scratch) == 1);
     EXPECT(strcmp(out, "/u") == 0);
 
@@ -1015,7 +977,7 @@ static void t_map_modes(void)
     EXPECT(do_map("/missing", 0, out, sizeof(out)) == 1);
     EXPECT(strcmp(out, "/u/missing") == 0);
     EXPECT(do_map("/bw", 0, out, sizeof(out)) == 1);
-    EXPECT(strcmp(out, "/u/bw") == 0); /* upper beats whiteout */
+    EXPECT(strcmp(out, "/u/bw") == 0);
     EXPECT(do_map("/w", 0, out, sizeof(out)) == -FP_ENOENT);
     EXPECT(do_map("/w", 2, out, sizeof(out)) == -FP_ENOENT);
 
@@ -1029,8 +991,7 @@ static void t_map_modes(void)
     EXPECT(strcmp(out, "/u/f") == 0);
     fs_del("/u/f");
 
-    /* Mode 4 (write without O_CREAT): upper/lower-dir/missing paths do not
-     * copy up; directory hands lower to let the kernel answer EISDIR. */
+    /* Mode 4 (write without O_CREAT): no copy-up; lower dir handed back for EISDIR. */
     EXPECT(do_map("/uf", 4, out, sizeof(out)) == 1);
     EXPECT(strcmp(out, "/u/uf") == 0);
     EXPECT(do_map("/odd", 4, out, sizeof(out)) == 1);
@@ -1038,7 +999,6 @@ static void t_map_modes(void)
     EXPECT(do_map("/missing", 4, out, sizeof(out)) == 1);
     EXPECT(strcmp(out, "/u/missing") == 0);
 
-    /* Mode 5 (O_CREAT|O_EXCL). */
     EXPECT(do_map("/uf", 5, out, sizeof(out)) == 1);
     EXPECT(strcmp(out, "/u/uf") == 0);
     EXPECT(do_map("/f", 5, out, sizeof(out)) == -FP_EEXIST);
@@ -1054,8 +1014,7 @@ static void t_map_modes(void)
     make_marker("/hid", ".wh");
     EXPECT(do_map("/hid/new", 5, out, sizeof(out)) == -FP_ENOENT);
 
-    /* Mode 5 on a whiteouted name proceeds in upper and keeps the marker
-     * until the creating syscall clears it. */
+    /* Mode 5 on a whiteouted name proceeds in upper, marker kept until cleared. */
     make_lower("/cw", 0);
     make_marker("/cw", ".wh");
     EXPECT(do_map("/cw", 5, out, sizeof(out)) == 1);
@@ -1080,7 +1039,6 @@ static void t_map_modes(void)
     EXPECT(strcmp(out, "/u/missing") == 0);
     EXPECT(do_map("/f", 7, out, sizeof(out)) == -FP_ENOTDIR);
 
-    /* Mode 1 on a missing path defaults to upper. */
     EXPECT(do_map("/missing", 1, out, sizeof(out)) == 1);
     EXPECT(strcmp(out, "/u/missing") == 0);
 
@@ -1103,8 +1061,7 @@ static void t_anc_cache(void)
     memset(g_ov_anc_rr, 0, sizeof(g_ov_anc_rr));
     const uint32_t ep = 42;
 
-    /* Prefixes >= OV_ANC_KEY_MAX bypass (no truncation aliasing); key 511
-     * bytes fits and caches; epoch and zero key behave as misses. */
+    /* Prefixes >= OV_ANC_KEY_MAX bypass (no truncation aliasing); epoch/zero key miss. */
     char big[OV_ANC_KEY_MAX + 16];
     memset(big, 'a', sizeof(big));
     big[0] = '/';
@@ -1117,8 +1074,7 @@ static void t_anc_cache(void)
     ov_anc_cache_store(big, 0, ep);
     EXPECT(ov_anc_cache_hit(big, 0, ep) == 0);
 
-    /* Three keys hashing into the same set: two coexist in the 2 ways and
-     * the third evicts exactly one of them. */
+    /* Three keys in one set: two coexist in the 2 ways, third evicts one. */
     char k[3][16];
     uint32_t h[3] = {0, 0, 0};
     int found = 0;
@@ -1161,8 +1117,7 @@ static void t_anc_cache_after_fork(void)
     CASE("anc-cache-after-fork");
     setup();
     memset(g_ov_anc_cache, 0, sizeof(g_ov_anc_cache));
-    /* Odd seq = store interrupted at fork: child must publish an empty
-     * slot with an even sequence.  Committed slots stay untouched. */
+    /* Odd seq = store interrupted at fork: child publishes empty even-seq slot. */
     g_ov_anc_cache[0].seq = 7;
     g_ov_anc_cache[0].epoch = 42;
     g_ov_anc_cache[1].seq = 8;
@@ -1183,23 +1138,20 @@ static void t_anc_cache_after_fork(void)
 static void t_publish_link_strict(void)
 {
     setup();
-    /* Android storage: no RENAME_NOREPLACE, no hardlinks.  linkat -> EPERM
-     * must fall through to the stat+renameat fallback, not error out. */
+    /* Android storage: no RENAME_NOREPLACE/hardlinks; linkat EPERM falls through to stat+renameat. */
     gate_linkat_ret = -FP_EPERM;
     EXPECT(fs_add("/u/.fp-cu.tmp", FP_S_IFREG | 0600) == 0);
     EXPECT(ov_publish_link_strict("/u/.fp-cu.tmp", "/u/dst") == 0);
     EXPECT(fs_find("/u/dst") >= 0);
     EXPECT(fs_find("/u/.fp-cu.tmp") < 0);
 
-    /* Existing destination: strict publish must surface -EEXIST and
-     * leave the destination untouched. */
+    /* Existing destination: surface -EEXIST, leave destination untouched. */
     EXPECT(fs_add("/u/.fp-cu.t2", FP_S_IFREG | 0600) == 0);
     EXPECT(fs_add("/u/dst2", FP_S_IFREG | 0644) == 0);
     gate_linkat_ret = -FP_EEXIST;
     EXPECT(ov_publish_link_strict("/u/.fp-cu.t2", "/u/dst2") == -FP_EEXIST);
     EXPECT(fs_find("/u/dst2") >= 0);
 
-    /* renameat2 answering -EEXIST directly short-circuits. */
     gate_renameat2_ret = -FP_EEXIST;
     EXPECT(ov_publish_link_strict("/u/.fp-cu.t2", "/u/dst2") == -FP_EEXIST);
     ENDCASE();

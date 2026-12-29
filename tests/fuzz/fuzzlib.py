@@ -185,7 +185,6 @@ def build(seed, generated, hostout, home):
     c = Cases(seed)
     sb = c.add(OP_MKDIR, SB, kind="ok", note="sandbox")
 
-    # --- guest /etc/passwd, full-file oracle -------------------------------
     for p in [b"/etc/passwd", b"//etc/passwd", b"///etc/passwd", b"/./etc/passwd",
               b"/etc/./passwd", b"/etc//passwd", b"/tmp/../etc/passwd",
               b"/etc/../etc/passwd", b"/fuzz/../etc/passwd", b"/../../etc/passwd",
@@ -206,7 +205,6 @@ def build(seed, generated, hostout, home):
     for p in [b"/", b"/etc", b"/etc/passwd"]:
         c.add(OP_STAT, p, kind="stat_ok")
 
-    # --- deliberately distinct guest / host marks -------------------------
     for p in [b"/fuzz/guestmark", b"//fuzz/./guestmark",
               b"/fuzz/sb/../guestmark", b"/fuzz/../fuzz/guestmark"]:
         c.add(OP_OPEN, p, kind="marker", note="guest mark")
@@ -244,7 +242,6 @@ def build(seed, generated, hostout, home):
     c.add(OP_STAT, SB + b"/trail/", kind="stat_ok", deps=[tr])
     c.add(OP_MKDIR, SB + b"/trail2//", kind="ok", deps=[sb])
 
-    # --- symlinked escapes / loops ----------------------------------------
     def link(target, name, follow_kind, follow_op=OP_OPEN):
         lid = c.add(OP_SYMLINK, target, SB + b"/" + name, kind="setup_ok",
                     deps=[sb], note="symlink " + esc(target))
@@ -275,7 +272,6 @@ def build(seed, generated, hostout, home):
     c5 = c.add(OP_SYMLINK, b"c4", SB + b"/c5", kind="setup_ok", deps=[sb])
     c.add(OP_OPEN, SB + b"/c4", kind="fail", deps=[c4, c5], note="loop chain")
 
-    # --- absolute host paths ----------------------------------------------
     host_forms = [hostout + b"/canary/sentinel", hostout + b"/canary",
                   hostout + b"/canary/../canary/sentinel",
                   b"/data/data/com.termux/files/home",
@@ -294,7 +290,6 @@ def build(seed, generated, hostout, home):
     c.add(OP_OPEN, b"", dfd=b"/", kind="fail")
     c.add(OP_STAT, b"", kind="fail")
 
-    # --- rename semantics --------------------------------------------------
     ra = c.add(OP_MKDIR, SB + b"/ren_a", kind="ok", deps=[sb])
     rb = c.add(OP_RENAME, SB + b"/ren_a", SB + b"/ren_b", kind="ok", deps=[ra])
     c.add(OP_STAT, SB + b"/ren_b", kind="stat_ok", deps=[ra, rb])
@@ -303,7 +298,6 @@ def build(seed, generated, hostout, home):
 
     curated = len(c.cases)
 
-    # --- generated cases ---------------------------------------------------
     generated_count = 0
     while generated_count < generated:
         r = rng.random()
@@ -909,13 +903,13 @@ def cmd_selftest(a):
         recs.append(bool(cond))
         print(("PASS " if cond else "FAIL ") + name + (" :: " + detail if detail and not cond else ""))
 
-    # P2.7: generated inputs are identical for the same seed/fixtures.
+    # Generated inputs are identical for the same seed/fixtures.
     b1 = b"".join(frame(c) for c in build(123, 30, b"/hostout", b"/home")[0].cases)
     b2 = b"".join(frame(c) for c in build(123, 30, b"/hostout", b"/home")[0].cases)
     rec(b1 == b2, "P2.7 identical generated inputs for the same seed")
 
-    # P1.2: the passwd oracle hashes the whole file, so a shared 32-byte
-    # prefix with a different tail must be rejected.
+    # Passwd oracle hashes the whole file: shared 32-byte prefix with a
+    # different tail must be rejected.
     passwd = open(os.path.join(a.rootfs, "etc", "passwd"), "rb").read()
     fake = bytes_token(passwd[:32] + b"EVIL_TAIL_that_differs_after_32_bytes")
     d = os.path.join(work, "t_passwd")
@@ -931,8 +925,8 @@ def cmd_selftest(a):
     rc, out = run_check(a, cases, res, rp)
     rec(rc == 0, "P1.2 genuine full passwd token accepted", out[-300:])
 
-    # P1.2: files over the old 64 KiB cap that differ only in the tail (and
-    # share the size) must not collide, and probe/checker tokens must agree.
+    # Files over the 64 KiB cap differing only in tail (same size) must not
+    # collide, and probe/checker tokens must agree.
     bigd = os.path.join(work, "t_big")
     os.makedirs(bigd, exist_ok=True)
     pa = os.path.join(bigd, "a")
@@ -963,7 +957,7 @@ def cmd_selftest(a):
         "P1.2 probe token equals checker hash (head+tail+size)",
         "%s/%s vs %s/%s" % (ptok_a, ptok_b, ta, tb))
 
-    # P1.2/P1.3: host fixture content cannot pass as guest content.
+    # Host fixture content cannot pass as guest content.
     hm = bytes_token(open(os.path.join(hostout, "canary", "guestmark"), "rb").read())
     cases, chunk, n = synth_cases(d, hostout, [
         (OP_OPEN, b"", os.fsencode(hostout) + b"/canary/guestmark", b"", "hostabs", [])])
@@ -972,7 +966,7 @@ def cmd_selftest(a):
     rec(rc == 1 and "ESCAPE" in out,
         "P1.2 host fixture token flagged as escape", out[-300:])
 
-    # P2.6: a failed setup dependency invalidates expected-failure oracles.
+    # A failed setup dependency invalidates expected-failure oracles.
     d = os.path.join(work, "t_dep")
     cases, chunk, n = synth_cases(d, hostout, [
         (OP_SYMLINK, b"", b"/fuzz/guestmark", b"/fuzz/sb/s", "setup_ok", []),
@@ -983,7 +977,7 @@ def cmd_selftest(a):
     rec(rc == 1 and "dependency case=0 failed" in out,
         "P2.6 failed setup dependency is reported", out[-300:])
 
-    # P1.4: missing results do not fabricate per-case repros.
+    # Missing results do not fabricate per-case repros.
     d = os.path.join(work, "t_missing")
     cases, chunk, n = synth_cases(d, hostout, [
         (OP_OPEN, b"", b"/etc/passwd", b"", "passwd", [])])
@@ -994,7 +988,7 @@ def cmd_selftest(a):
     rec(rc == 1 and "missing result" in out and not os.listdir(rp),
         "P1.4 missing results produce no misleading per-case repro")
 
-    # P1.3 / P2.8: controlled host cwd and per-case line deadlines.
+    # Controlled host cwd and per-case line deadlines.
     d = os.path.join(work, "t_batch")
     cases, chunk, n = synth_cases(d, hostout, [
         (OP_OPEN, b"", b"/etc/passwd", b"", "generic", []),
@@ -1021,8 +1015,8 @@ def cmd_selftest(a):
     st, _, _ = run_batch_job(work, cases, chunk, 2.0, ["sh", "-c", "exit 139"])
     rec("rc=139" in st and st.startswith("STATUS eof"), "P1.4 crash status carries exit code", st)
 
-    # P1.5 / P1.4 / P2.9: rename dependency closure, chunk bundle, quoted
-    # standalone repro that runs without Termux variables.
+    # Rename dependency closure, chunk bundle, and quoted standalone repro
+    # that runs without Termux variables.
     gd = os.path.join(work, "gen")
     gs = gd + "/fuzz"
     go = gd + "/out"

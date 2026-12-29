@@ -1,7 +1,5 @@
-/* Compile-time + smoke checks for include/fp_sys.h and include/fp_config.h.
- * Only relational invariants (never tautologies): each assert fails if a
- * constant is mistyped, so the table cannot silently drift from Linux UAPI.
- */
+/* Compile-time + smoke checks for include/fp_sys.h and include/fp_config.h;
+ * asserts pin Linux UAPI values so constants cannot silently drift. */
 #include "fp_config.h"
 #include "fp_runtime.h"
 #include "fp_sys.h"

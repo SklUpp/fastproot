@@ -1,13 +1,6 @@
-/* Shared freestanding-probe boilerplate for tests/fuzz/probe.c,
- * tests/fuzz/args_probe.c and tests/syscall_bench.c.  Constants come
- * from include/fp_sys.h so an arm64 value mistyped in one probe fails
- * to match the pinned asserts in tests/unit/test_abi.c instead of
- * silently testing the wrong flag.
- *
- * sc6 here is a raw svc #0, NOT fp_sc6 from fp_sys.h: the fp_sc*
- * helpers dispatch through g_fp_gate (the loader's seccomp gate
- * trampoline), which guest probes neither link nor want -- a guest
- * svc #0 is exactly what the fuzzer exercises. */
+/* Shared freestanding-probe boilerplate; constants come from include/fp_sys.h.
+ * sc6 is a raw svc #0, NOT fp_sc6 (which dispatches through g_fp_gate): guest
+ * probes neither link nor want the loader's gate trampoline. */
 #ifndef FP_PROBE_COMMON_H
 #define FP_PROBE_COMMON_H
 
@@ -47,7 +40,7 @@ static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) 
     return x0;
 }
 
-/* Exit the whole process (exit_group). */
+/* exit_group. */
 static inline void ex(long code) {
     sc6(FP_NR_exit_group, code, 0, 0, 0, 0, 0);
     for (;;) {}

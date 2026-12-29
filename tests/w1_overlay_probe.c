@@ -1,15 +1,7 @@
-/* W1.6 overlay regression probe (freestanding aarch64, raw svc).
- *
- * Fixtures expected under the overlay lower rootfs:
- *   /work/rofd   mode 0644, content "data\n"
- *   /work/repl   mode 0644, content "old\n"
- *   /work/<60 x 'ж'>  (120 UTF-8 bytes), content "c"
- *   /work/<250 x 'A'> content "L"
- *   /ovdir       lower-only directory (no upper counterpart)
- * Run as: bin/fastproot --clean-env --overlay=UPPER -0 -k 6.6.0-fastproot \
- *            -r LOWER /w1_overlay_probe
- * Exit 0 on success; non-zero identifies the failing scenario.
- */
+/* Overlay regression probe (freestanding aarch64, raw svc).
+ * Lower fixtures: /work/rofd (0644 "data\n"), /work/repl (0644 "old\n"),
+ * /work/<60x'ж'> ("c"), /work/<250x'A'> ("L"), /ovdir lower-only dir.
+ * Run: fastproot --clean-env --overlay=UPPER -0 -k 6.6.0-fastproot -r LOWER /w1_overlay_probe */
 static long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     register long r8 __asm__("x8") = n;
     register long x0 __asm__("x0") = a0;
@@ -82,10 +74,8 @@ static long rd_all(const char *p, char *out, long cap) {
 }
 void _start(void) {
     char small[8];
-    /* (p2-3) lower-only overlay dir opened by fd BEFORE any getdents64:
-     * fstat, newfstatat(AT_EMPTY_PATH) and statx(AT_EMPTY_PATH) must all
-     * publish the merged-view st_nlink=1 contract, matching path stat and
-     * the post-getdents fd path. */
+    /* (p2-3) lower-only dir fd before any getdents64: fstat, newfstatat and
+     * statx (AT_EMPTY_PATH) all publish merged-view st_nlink=1. */
     long dfd = sc6(56, -100, (long)"/ovdir", 040000 | 02000000, 0, 0, 0);
     if (dfd < 0) ex(40);
     if (sc6(80, dfd, (long)stbuf, 0, 0, 0, 0) != 0) ex(41);
@@ -149,10 +139,8 @@ void _start(void) {
     if (sc6(35, -100, (long)longn, 0, 0, 0, 0) != 0) ex(34);
     if (st_mode(longn) != -2) ex(35);
 
-    /* (c1) mode-12 fd mutation after rmdir of the parent (ANC_WHITEOUT):
-     * fchmod/utimensat/linkat on the still-open lower fd must succeed via a
-     * detached copy-up with the full content, and the removed parent/name
-     * must not be resurrected in upper. */
+    /* (c1) mode-12 fd mutation after parent rmdir (ANC_WHITEOUT): fchmod/
+     * utimensat/linkat succeed via detached copy-up; nothing resurrected. */
     long ts[4] = {100000000, 0, 100000000, 0};
     char cbuf[16];
     fd = sc6(56, -100, (long)"/work/wdir/f", 0, 0, 0, 0);
@@ -175,10 +163,9 @@ void _start(void) {
     if (st_mode("/work/wdir/f") != -2) ex(50);
     if (st_mode("/work/wdir") != -2) ex(51);
 
-    /* (c2) mode-12 fd mutation after rmdir + mkdir of the parent (ANC_OPAQUE):
-     * the recreated dir hides lower children, but the open fd still carries
-     * the lower content; linkat must materialize that content (not an empty
-     * temp) and the lower name must stay hidden. */
+    /* (c2) mode-12 fd mutation after rmdir+mkdir of parent (ANC_OPAQUE): the
+     * recreated dir hides lower children, but linkat on the open fd must
+     * materialize the lower content (not an empty temp); name stays hidden. */
     fd = sc6(56, -100, (long)"/work/odir/g", 0, 0, 0, 0);
     if (fd < 0) ex(60);
     if (sc6(35, -100, (long)"/work/odir/g", 0, 0, 0, 0) != 0) ex(61);

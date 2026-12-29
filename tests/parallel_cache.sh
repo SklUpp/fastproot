@@ -36,7 +36,6 @@ case $ROOT in /*) ;; *) ROOT="$CALLER_PWD/$ROOT" ;; esac
 case $ROUNDS in ''|*[!0-9]*|0) printf 'invalid --rounds: %s\n' "$ROUNDS" >&2; exit 2 ;; esac
 case $WORKERS in ''|*[!0-9]*|0) printf 'invalid --workers: %s\n' "$WORKERS" >&2; exit 2 ;; esac
 
-# ---- prerequisites (2 = environment cannot host the test) -----------------
 [ -x "$FP" ] || { printf 'prerequisite: fastproot not executable: %s\n' "$FP" >&2; exit 2; }
 [ -d "$ROOT" ] || { printf 'prerequisite: missing rootfs: %s\n' "$ROOT" >&2; exit 2; }
 [ -e "$ROOT/bin/sh" ] || [ -L "$ROOT/bin/sh" ] || {
@@ -73,24 +72,19 @@ trap 'exit 143' TERM HUP
 
 CACHE="$WORK/cache"
 mkdir -p "$CACHE"
-# The start gate is a hard prerequisite: without FIFOs the workers cannot be
-# proven to start together, so refuse to run rather than produce a false PASS.
+# FIFO start gate is prerequisite: without it workers can't be proven to start together.
 FIFO_PROBE="$WORK/.fifo-probe"
 mkfifo "$FIFO_PROBE" 2>/dev/null || {
     printf 'prerequisite: cannot create a FIFO under %s\n' "$WORK" >&2; exit 2; }
 rm -f "$FIFO_PROBE"
 
-# Keep the cache out of the shared host/proot tmp dir for the whole run.
+# Keep cache out of shared host/proot tmp dir for the whole run.
 export FP_TMP_DIR="$CACHE" PROOT_TMP_DIR="$CACHE"
 
 ok()   { FP_PASS=$((FP_PASS + 1)); printf 'PASS %s\n' "$1"; }
 bad()  { FP_FAIL=$((FP_FAIL + 1)); FP_FAILED_NAMES+=("$1"); printf 'FAIL %-24s %s\n' "$1" "$2"; }
 
-# ---- cache header contract (parsed from src/svc_patch.c) ------------------
-# Layout (FpSvcCacheHdr): magic[8] count[4] flags[4] capacity[4] gen[4];
-# payload is count * 8 bytes of svc offsets. Parsing the defines keeps the
-# suite valid across deliberate format/version bumps instead of pinning one
-# build.
+# Layout (FpSvcCacheHdr): magic[8] count[4] flags[4] capacity[4] gen[4]; payload count*8 offsets.
 SVCSRC="$FPROOT_REPO/src/svc_patch.c"
 [ -r "$SVCSRC" ] || { printf 'prerequisite: cannot read %s\n' "$SVCSRC" >&2; exit 2; }
 magic_hex=$(sed -n 's/.*#define[[:space:]]\{1,\}SVC_CACHE_MAGIC[[:space:]]\{1,\}\(0x[0-9a-fA-F]\{1,\}\).*/\1/p' "$SVCSRC" | head -n1)
@@ -104,9 +98,7 @@ for ((b = 0; b < 8; b++)); do
     CACHE_MAGIC="$CACHE_MAGIC$(printf '%02x' $(((magic_val >> (8 * b)) & 0xff))) "
 done
 CACHE_MAGIC=${CACHE_MAGIC% }
-# fake_id0(1) | compat_uname(2) | FP_VERSION<<8; fp_guest passes -0 -k.
-# Derived from fp_config.h: a hard-coded 771 silently rotted at every
-# FP_VERSION bump.
+# fake_id0(1)|compat_uname(2)|FP_VERSION<<8; derived from fp_config.h (hard-coded 771 rots).
 REPO=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
 FP_VERSION=$(sed -n 's/^#define FP_VERSION[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$REPO/include/fp_config.h" | head -n 1)
 case $FP_VERSION in
@@ -114,7 +106,7 @@ case $FP_VERSION in
 esac
 CACHE_FLAGS=$((1 | 2 | (FP_VERSION << 8)))
 
-validate_cache() { # <file>; sets CACHE_ERR
+validate_cache() {
     local f=$1 magic count flags cap gen size
     CACHE_ERR=""
     magic=$(od -An -tx1 -N8 "$f" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')
@@ -136,7 +128,7 @@ validate_cache() { # <file>; sets CACHE_ERR
     return 0
 }
 
-round() { # <round-number>
+round() {
     local r=$1 d guestbin i p rc
     local -a pids rcs
     printf '\n--- round %d/%d (%d workers) ---\n' "$r" "$ROUNDS" "$WORKERS"
@@ -144,10 +136,7 @@ round() { # <round-number>
     rm -f "$CACHE"/.fp-svc-* 2>/dev/null
     d="$COPYDIR/r$r"
     mkdir -p "$d" || { bad "r$r/setup" "mkdir $d"; return; }
-    # Each worker spawns subprocess execs of the runner before printing:
-    # every exec writes .fp-svc-stats-<pid> on the cache-hit path, and the
-    # launcher only unlinks its direct child's file — so without the
-    # write-path trim these accumulate unbounded (the stats-bounded check).
+    # Each subprocess exec writes .fp-svc-stats-<pid> on cache hit; write-path trim bounds them.
     if [ "$MODE" = busybox ]; then
         cp -L "$RUNNER" "$d/sh" && chmod 755 "$d/sh" ||
             { bad "r$r/setup" "copy $RUNNER"; return; }
@@ -161,10 +150,7 @@ round() { # <round-number>
 
     local -a fpargs=(--clean-env -0 -L -k "$FP_KREL" -r "$ROOT" "${BINDS[@]}" "$@")
     local ready gofifo gate_ok
-    # True barrier: each worker first writes its private ready FIFO (blocking
-    # until the parent reads it), then blocks reading its release FIFO. The
-    # parent reads all ready signals before writing any release, so every
-    # worker is parked inside the gate before the first one can run.
+    # True barrier: workers write ready FIFO then block on release; parent waits all ready.
     pids=()
     for ((i = 0; i < WORKERS; i++)); do
         ready="$WORK/ready.$r.$i" gofifo="$WORK/go.$r.$i"
@@ -205,7 +191,6 @@ round() { # <round-number>
     done
     [ "${#rcs[@]}" -eq "$WORKERS" ] && [ "$allzero" -eq 1 ] && ok "r$r/rc-all-zero"
 
-    # Exactly one published cache file, nothing left mid-rename.
     shopt -s nullglob dotglob
     local -a finals tmps stats
     finals=() tmps=() stats=()
@@ -218,8 +203,7 @@ round() { # <round-number>
         esac
     done
     shopt -u nullglob dotglob
-    # Stats files are trimmed on every write (svc_stats_evict keeps the
-    # newest 32): warm-cache subprocesses must not accumulate them.
+    # Stats files trimmed on every write (newest 32); warm subprocesses must not accumulate.
     [ "${#stats[@]}" -le 32 ] ||
         bad "r$r/stats-bounded" "found ${#stats[@]} stats files"
     shopt -u nullglob dotglob

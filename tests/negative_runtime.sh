@@ -1,31 +1,6 @@
 #!/usr/bin/env bash
-# Negative/strict runtime matrix for fastproot.
-#
-# Each case pins one failure mode that happy-path suites missed, with an
-# exact expected errno (or exact success), a positive control, and a
-# host-side no-side-effect check where the bug mutated the wrong tree.
-# Cases are mutation-sensitive by construction: reverting the fix each
-# case names must turn the suite red (see plan step Verification 4).
-#
-#   - overlay: openat2 write-create/copy-up, O_EXCL on lower, whiteout
-#     resurrection via failed chmod/truncate/rename, EISDIR/ENOTEMPTY
-#   - overlay multithreaded guest: per-thread write mode under load
-#   - getdents64: SEEK_CUR position, continuation, rewind, tiny buffer
-#   - openat2 RESOLVE_BENEATH/IN_ROOT scoping incl. sub/../file
-#   - detranslate of lower-backed cwd/fd/maps paths (no host leak)
-#   - RO binds: fchmod/fchown/ftruncate EROFS, registry overflow >1024
-#   - /dev whitelist: fast-path stat must not pin the guest /dev files
-#   - --track-close: close trapping invalidates the fd cache on reuse
-#   - guest seccomp SIGSYS: handler replay, SIG_DFL death, host-trap ENOSYS
-#   - sendmmsg/recvmmsg incl. SCM_RIGHTS and abstract AF_UNIX isolation
-#   - launcher: small stack, missing loader, --probe JSON/PPid, env hygiene
-#   - ELF loader: truncated/phnum/phentsize lies rejected cleanly
-#   - overlay link/rename: copy-up before host op, merged-view
-#     NOREPLACE/EXCHANGE, whiteout-skip in tree copy-up, >128 thread churn
-#   - recvmmsg: WAITFORONE/timeout-partial/EFAULT element + timespec
-#   - guest SIGSYS SIG_DFL death is by signal (wait4 WIFSIGNALED)
-#   - openat2 ".." resolves against the symlink-resolved stack
-#   - ELF loader: cache flush per segment, not across PROT_NONE holes
+# Negative/strict runtime matrix: each case pins a failure mode (exact
+# errno/success, no host-side effect) and fails if the named fix regresses.
 #
 # Usage: tests/negative_runtime.sh
 # Exit: 0 all cases behave, 1 a case failed, 2 setup problem.
@@ -58,7 +33,6 @@ expect_rc() { fp_expect_rc "$@"; }
 . "$(dirname "$SELF")/prelude.inc"
 
 
-# ---------------------------------------------------------------- fixtures
 make_neg_fixtures "$TD"
 
 . "$(dirname "$SELF")/neg_fragments/neg_overlay_a.inc"
@@ -69,15 +43,6 @@ make_neg_fixtures "$TD"
 . "$(dirname "$SELF")/neg_fragments/neg_path_net_b.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_overlay_b.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_path_net_c.inc"
-# ---------------------------------------------------------------- neg_r11
-# Revision-11 regressions:
-#  * copy-up through a 0555 lower/upper directory (rename + sequential
-#    writes), with the parent mode restored afterwards;
-#  * fchmodat2(AT_EMPTY_PATH) on an O_PATH lower fd, O_PATH invariants;
-#  * sockaddr guest-pointer validation in sendto/bind/connect;
-#  * ftruncate(O_RDONLY lower fd) leaves upper absent;
-#  * getdents64 on a dup'd fd >= FP_DIRFD_SAFE_SZ filters whiteouts;
-#  * 160 concurrent threads under --overlay (slot churn).
 mkdir -p "$LOWER/rodir" "$LOWER/rpdir" "$LOWER/opq" "$LOWER/ftr" "$LOWER/vd2" "$LOWER/mt160"
 printf 'one\n' > "$LOWER/rodir/f1"
 printf 'two\n' > "$LOWER/rodir/f2"
@@ -332,11 +297,7 @@ chmod 755 "$LOWER/rodir" "$UPPER/rpdir" "$UPPER/rodir2" 2>/dev/null || true
 
 . "$(dirname "$SELF")/neg_fragments/neg_thread_signal_c.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_bind_launcher_b.inc"
-# ---------------------------------------------------------- round 12 tests
-# P1-6: fchmodat2(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW) on a regular lower file
-# under --overlay must work even without native fchmodat2 (host fchmodat
-# fallback), copying the file up and leaving lower untouched.  Also checks
-# renameat(AT_FDCWD, NULL, -1, "b") answers EFAULT before any newdirfd lookup.
+# fchmodat2(AT_EMPTY_PATH) without native fchmodat2 copies up; bad renameat newdirfd EFAULT.
 mkdir -p "$LOWER/fm2"
 printf 'm' > "$LOWER/fm2/f"
 chmod 644 "$LOWER/fm2/f"
@@ -362,10 +323,7 @@ expect_rc "overlay fchmodat2 empty-path fallback" 0 \
 [ "$(stat -c '%a' "$LOWER/fm2/f")" = "644" ] ||
     fail "fchmodat2 fallback mutated lower fm2/f mode"
 
-# P1-5: overlay multi-level 0555 ancestor materialization (both copy-up and
-# upper-parent creation): upper/ro=0555 must be widened for the operation and
-# restored afterwards; created ancestors must take their lower mode (0755),
-# not stay 0700 (spurious --diff M).
+# Multi-level 0555 ancestor: widen upper parent, restore mode, created dirs keep lower mode.
 P5L="$TD/p555lower"; P5U="$TD/p555upper"
 mkdir -p "$P5L/ro/rw_sub" "$P5U"
 printf 'f1\n' > "$P5L/ro/f1"
@@ -421,9 +379,7 @@ if printf '%s\n' "$p5out" | grep -qxF 'M ro' ||
 fi
 ok "overlay multi-level 0555 ancestor --diff clean"
 
-# P2: --overlay=DIR -w /dir where the dir exists only in lower: fastproot
-# must fall back to chdir(overlay_lower + cwd) instead of staying in the
-# host launch directory.
+# Overlay -w into lower-only dir falls back to chdir(overlay_lower + cwd).
 WU="$TD/wdirupper"; WL="$TD/wdirlower"
 mkdir -p "$WU" "$WL/wdir"
 printf 'W' > "$WL/wdir/f"
@@ -448,9 +404,6 @@ cp "$TD/neg_r12_cwd" "$WL/neg_r12_cwd"
 expect_rc "overlay -w lower-only dir fallback" 0 \
     "$FP" --clean-env --overlay="$WU" -w /wdir -0 -k 6.6.0-fastproot -r "$WL" /neg_r12_cwd
 
-# P0-2: per-thread FpScratch altstack pool reuse.  500 threads created and
-# exited in batches of 4 inside one guest: VmSize and VMA count after 500
-# threads must not grow like the ~128 KiB/thread leak (450*128 KiB = 57 MiB).
 cat > "$TD/neg_r12_thrleak.c" <<EOF
 $PRELUDE
 #define NTHR 500
@@ -557,18 +510,12 @@ cp "$TD/neg_r12_thrleak" "$LOWER/neg_r12_thrleak"
 expect_rc "thread altstack pool reuse (VA/VMA bound)" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" -b /proc -b /dev /neg_r12_thrleak
 
-# P0-4: signal without SA_ONSTACK interrupting Tier B (svc-patched openat
-# whose dispatch runs on the thread's FpScratch stack_pad); the handler calls
-# Tier A (gate +64 = fp_preload_dispatch, uc == NULL) for newfstatat("/other")
-# on that same stack.  Without the data_busy CAS the nested dispatch aliases
-# the interrupted slot and corrupts the outer path/stat.
+# Signal without SA_ONSTACK interrupting Tier B dispatch must not alias nested Tier A scratch.
 mkdir -p "$LOWER/r12dir"
 printf 'T' > "$LOWER/r12target"
 printf 'O' > "$LOWER/other"
 truncate -s 777 "$LOWER/other" 2>/dev/null || printf 'O' > "$LOWER/other"
-# Multi-component symlink chain: outer openat walks several userland
-# translation steps with s->host1/scratch live between native readlinkat
-# calls, so an aliasing handler stat("/other") corrupts the in-flight path.
+# Multi-component symlink chain: aliasing handler stat("/other") must not corrupt in-flight path.
 ln -sf /l2 "$LOWER/l1"
 ln -sf /l3 "$LOWER/l2"
 ln -sf /r12target "$LOWER/l3"
@@ -657,12 +604,7 @@ cp "$TD/neg_r12_sig" "$LOWER/neg_r12_sig"
 expect_rc "Tier B + Tier A signal scratch isolation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r12_sig
 
-# P0-1/P0-3: threads created under process-directed SIGUSR1 storm (no
-# SA_ONSTACK handler); with SVE present the parent activates SVE state before
-# clone so the SIGSYS frame carries sve_context (truncated frame copy made
-# rt_sigreturn fail and killed the child with SIGSEGV).  Signal mask is
-# blocked around clone so no handler frame can land below the child's resume
-# SP before rt_sigreturn.
+# SIGUSR1 storm with SVE: block signal mask around clone so no frame lands below child resume SP.
 cat > "$TD/neg_r12_thrsig.c" <<EOF
 $PRELUDE
 static unsigned char *stacks;
@@ -777,8 +719,6 @@ expect_rc "threads under SIGUSR1 storm (+SVE if present)" 0 \
 . "$(dirname "$SELF")/neg_fragments/neg_bind_launcher_c.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_bind_launcher_d.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_path_net_d.inc"
-# ---------------------------------------------------------- round 15 tests
-# P1: fake set*gid privilege is euid==0, not egid==0.
 cat > "$TD/neg_r15_cred.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -804,8 +744,7 @@ cp "$TD/neg_r15_cred" "$LOWER/neg_r15_cred"
 expect_rc "fake setgid privilege follows euid" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r15_cred
 
-# P1: unix bind() honours ro binds and overlay upper (mode 10), existing
-# lower object reports EADDRINUSE, and a new socket never lands in lower.
+# Unix bind honours ro binds/overlay upper: lower EADDRINUSE, new socket in upper.
 cat > "$TD/neg_r15_bindro.c" <<EOF
 $PRELUDE
 struct { unsigned short fam; char path[108]; } sa;
@@ -856,8 +795,7 @@ expect_rc "unix bind creates overlay socket in upper" 0 \
 [ -S "$U15/s15" ] || fail "overlay bind did not create upper socket"
 [ ! -e "$L15/s15" ] || fail "overlay bind created socket in lower"
 
-# P1: trailing "/./" on a file is ENOTDIR (compact fast path must defer to
-# the walker), and reopening a deleted file through /proc/self/fd/N works.
+# Trailing "/./" on file is ENOTDIR; reopening deleted file via /proc/self/fd/N works.
 cat > "$TD/neg_r15_deleted.c" <<EOF
 $PRELUDE
 static char buf[8192]; static char pbuf[64];
@@ -890,7 +828,6 @@ cp "$TD/neg_r15_deleted" "$ROOT/neg_r15_deleted"
 expect_rc "deleted fd reopen and trailing dot-slash" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_r15_deleted
 
-# P1: close_range(CLOSE_RANGE_CLOEXEC) must not drop vdir/dircache state.
 L15C="$TD/lower15c"; U15C="$TD/upper15c"
 mkdir -p "$L15C" "$U15C"
 printf 'x\n' > "$L15C/loweronly15"
@@ -926,10 +863,7 @@ cp "$TD/neg_r15_crcloexec" "$L15C/neg_r15_crcloexec"
 expect_rc "close_range cloexec keeps merged vdir" 0 \
     "$FP" --clean-env --overlay="$U15C" -0 -k 6.6.0-fastproot -r "$L15C" /neg_r15_crcloexec
 
-# ---------------------------------------------------------------- wave-1 audit
-# Bad guest pathname pointers (1) must answer -EFAULT on every path-taking
-# syscall that used to dereference upath before translation, in both the
-# svc-patch and SIGSYS-only tiers, and the process must stay alive.
+# Bad guest pathname pointers answer EFAULT on every path syscall in both tiers, process alive.
 cat > "$TD/neg_w1_badupath.c" <<EOF
 $PRELUDE
 struct how { unsigned long flags, mode, resolve; };
@@ -965,8 +899,6 @@ expect_rc "wave1 bad upath EFAULT (svc tier)" 0 \
 expect_rc "wave1 bad upath EFAULT (SIGSYS tier)" 0 \
     "$FP" --clean-env --no-svc-patch -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_badupath
 
-# -L + AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW on an l2s-symlink fd must report
-# the target as a regular file with nlink>=2, not the symlink itself.
 cat > "$TD/neg_w1_l2s_empty.c" <<EOF
 $PRELUDE
 static unsigned char buf[512];
@@ -998,9 +930,7 @@ cp "$TD/neg_w1_l2s_empty" "$ROOT/neg_w1_l2s_empty"
 expect_rc "wave1 -L empty-path stat reports target" 0 \
     "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_l2s_empty
 
-# getdents64 under --overlay with a 128 KiB guest buffer whose bytes past
-# 64 KiB are PROT_NONE: synthetic merged entries must publish through
-# copy_to_guest and stop at the boundary (partial count), never fault.
+# Overlay getdents64 with PROT_NONE tail past 64 KiB: merged entries stop at boundary.
 LWG="$TD/lowerw1g"; UWG="$TD/upperw1g"
 mkdir -p "$LWG" "$UWG"
 i=0
@@ -1046,9 +976,7 @@ cp "$TD/neg_w1_getdents" "$LWG/neg_w1_getdents"
 expect_rc "wave1 getdents guard-page partial" 0 \
     "$FP" --clean-env --overlay="$UWG" -0 -k 6.6.0-fastproot -r "$LWG" /neg_w1_getdents
 
-# Deleted descriptors: stat via /proc/self/fd/N must describe the unlinked
-# inode, not a recreated file at the same path; a deleted dirfd must not
-# resolve relative names into a recreated directory.
+# stat via /proc/self/fd/N on deleted fd describes unlinked inode, not recreated path.
 cat > "$TD/neg_w1_deleted.c" <<EOF
 $PRELUDE
 static char pbuf[64];
@@ -1102,10 +1030,7 @@ cp "$TD/neg_w1_deleted" "$ROOT/neg_w1_deleted"
 expect_rc "wave1 deleted fd no name substitution" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_deleted
 
-# execve permission boundaries: a 0644 ELF is a clean EACCES (never a
-# /proc-dependent verdict), execveat(AT_EMPTY_PATH) on a 0644 fd is
-# -EACCES with the process alive, and a +x memfd image execs under the
-# guest (or answers clean -EACCES under a host memfd_noexec policy).
+# execve: 0644 -> clean EACCES; +x memfd execs (or EACCES under memfd_noexec).
 cat > "$TD/exit7.c" <<EOF
 $PRELUDE
 void _start(void){ sc6(94,7,0,0,0,0,0); for(;;){} }
@@ -1161,7 +1086,6 @@ elif [ "$rc" -ne 0 ] && [ "$rc" -ne 7 ]; then
 else
     ok "wave1 execfd 0644 EACCES + memfd exec"
 fi
-# exec after chroot into a subtree without /proc works the same.
 mkdir -p "$ROOT/noproc"
 cp "$TD/exit7" "$ROOT/noproc/exit7"; chmod 755 "$ROOT/noproc/exit7"
 cat > "$TD/neg_w1_chroot.c" <<EOF
@@ -1178,8 +1102,6 @@ cp "$TD/neg_w1_chroot" "$ROOT/neg_w1_chroot"
 expect_rc "wave1 exec after chroot without proc" 7 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w1_chroot
 
-# clone(CLONE_SETTLS) churn reusing one TPIDR buffer under --overlay:
-# each dead thread's slot must invalidate and be reclaimed cleanly.
 LCW="$TD/lowerw1c"; UCW="$TD/upperw1c"
 mkdir -p "$LCW" "$UCW"
 cat > "$TD/neg_w1_clonechurn.c" <<EOF
@@ -1244,9 +1166,7 @@ nchurn=$(find "$UCW" -maxdepth 1 -name 'churn*' | wc -l)
 [ "$nchurn" -eq 60 ] || fail "wave1 clone churn: $nchurn/60 upper files"
 ok "wave1 clone churn upper files=60"
 
-# ---------------------------------------------------------------- wave-2 audit
-# prctl(PR_SET_SECCOMP) installs through the same latch as seccomp();
-# a NULL program is EFAULT and strict mode is EINVAL.
+# prctl(PR_SET_SECCOMP) uses seccomp latch: NULL program EFAULT, strict EINVAL.
 cat > "$TD/neg_w2_prctl.c" <<EOF
 $PRELUDE
 struct sock_filter { unsigned short code; unsigned char jt, jf; unsigned int k; };
@@ -1271,8 +1191,7 @@ cp "$TD/neg_w2_prctl" "$ROOT/neg_w2_prctl"
 expect_rc "wave2 prctl SET_SECCOMP installs" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w2_prctl
 
-# recvfrom validates uaddrlen before consuming the datagram; negative
-# socklen_t values are EINVAL in recvfrom/getsockname.
+# recvfrom validates uaddrlen first; negative socklen_t is EINVAL.
 cat > "$TD/neg_w2_recvfrom.c" <<EOF
 $PRELUDE
 static int sv[2];
@@ -1300,9 +1219,7 @@ cp "$TD/neg_w2_recvfrom" "$ROOT/neg_w2_recvfrom"
 expect_rc "wave2 recvfrom uaddrlen prevalidation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w2_recvfrom
 
-# fchmod/utimensat on an open-but-whiteouted lower fd under --overlay
-# operate on a copy-up in upper, never ENOENT, and the lower file's
-# mode stays untouched.
+# fchmod/utimensat on open whiteouted lower fd copies up, never ENOENT, lower untouched.
 LR2="$TD/lowerw2"; UR2="$TD/upperw2"
 mkdir -p "$LR2/work" "$UR2"
 printf 'data\n' > "$LR2/work/rofd"
@@ -1336,8 +1253,7 @@ expect_rc "wave2 whiteouted fd fchmod/utimensat" 0 \
     fail "wave1.6 rofd: lower mode mutated ($(stat -c '%a' "$LR2/work/rofd") != 644)"
 ok "wave1.6 rofd lower untouched, no upper resurrection"
 
-# 90-level deep tree: --diff listing and ephemeral remove_tree must not
-# depend on stack depth (ulimit -s 512).
+# 90-level deep tree at ulimit -s 512: diff and ephemeral cleanup must not recurse.
 cat > "$TD/neg_w2_deep.c" <<EOF
 $PRELUDE
 static char path[512];
@@ -1371,7 +1287,6 @@ deepcount=$(grep -c '^A ' "$TD/out.txt")
 [ "$deepcount" -ge 90 ] || fail "wave2 deep diff: only $deepcount A-lines"
 ok "wave2 deep diff under ulimit -s 512 ($deepcount lines)"
 
-# HOST:GUEST:rw explicit suffix is stripped and writable.
 printf 'rw\n' > "$TD/bindrwfile"
 cat > "$TD/neg_w2_bindrw.c" <<EOF
 $PRELUDE
@@ -1391,9 +1306,7 @@ expect_rc "wave2 bind HOST:/guest:rw writable" 0 \
 [ "$(head -c 1 "$TD/bindrwfile")" = "R" ] || fail "wave2 bindrw: host file not written"
 ok "wave2 bind :rw suffix stripped + writable"
 
-# ---------------------------------------------------------------- wave-3 audit
-# clone3 plain shape (fork with exit_signal) translates to clone;
-# undersized clone_args stay EINVAL.
+# clone3 fork shape translates to clone; undersized clone_args EINVAL.
 cat > "$TD/neg_w3_clone3.c" <<EOF
 $PRELUDE
 static unsigned long ca[11];
@@ -1415,9 +1328,7 @@ cp "$TD/neg_w3_clone3" "$ROOT/neg_w3_clone3"
 expect_rc "wave3 clone3 fork translation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_clone3
 
-# futex_waitv forwards natively when the host probe sees the feature
-# (EINVAL for a zero-length waiters array), else stays fail-closed
-# ENOSYS -- both clean answers, never a crash.
+# futex_waitv forwards when host supports it, else fail-closed ENOSYS.
 cat > "$TD/neg_w3_futexw.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -1431,7 +1342,6 @@ cp "$TD/neg_w3_futexw" "$ROOT/neg_w3_futexw"
 expect_rc "wave3 futex_waitv feature-gated forward" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_futexw
 
-# Virtual brk heap extends past the old 256 MiB cap (300 MiB commit).
 cat > "$TD/neg_w3_brk.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -1451,10 +1361,7 @@ cp "$TD/neg_w3_brk" "$ROOT/neg_w3_brk"
 expect_rc "wave3 brk beyond 256MiB" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_brk
 
-# ---------------------------------------------------------------- wave-A audit regressions
-# Mid-path symlink whose target ends in '/': trailing-slash semantics
-# must apply only when the symlink is the final component, otherwise
-# every file below it wrongly fails with ENOTDIR.
+# Symlink target ending in '/' mid-path must not apply trailing-slash ENOTDIR to descendants.
 cat > "$TD/neg_wa_symslash.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -1478,11 +1385,7 @@ cp "$TD/neg_wa_symslash" "$ROOT/neg_wa_symslash"
 expect_rc "waveA symlink trailing slash mid-path" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_symslash
 
-# clone3 argument validation: signal bits in flags, CLONE_PIDFD with a
-# NULL pidfd slot, flags bits >= 32, out-of-range exit_signal, and
-# stack/stack_size mismatch are all EINVAL before any translation to
-# legacy clone; size > 88 accepts an all-zero tail (chunked scan) and
-# rejects a nonzero tail with E2BIG.
+# clone3 validation: bad flags/pidfd/exit_signal/stack -> EINVAL; nonzero tail -> E2BIG.
 cat > "$TD/neg_wa_clone3val.c" <<EOF
 $PRELUDE
 static unsigned long ca[11];
@@ -1519,9 +1422,7 @@ cp "$TD/neg_wa_clone3val" "$ROOT/neg_wa_clone3val"
 expect_rc "waveA clone3 argument validation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_clone3val
 
-# openat2: O_DIRECTORY carries the FP_O_TMPFILE directory bit, so the
-# mode-without-O_CREAT check must compare the whole FP_O_TMPFILE value,
-# not just test the bitmask overlap.
+# openat2 mode check compares whole FP_O_TMPFILE value (O_DIRECTORY shares bit).
 cat > "$TD/neg_wa_openat2mode.c" <<EOF
 $PRELUDE
 struct ohow { unsigned long long flags, mode, resolve; };
@@ -1542,10 +1443,7 @@ cp "$TD/neg_wa_openat2mode" "$ROOT/neg_wa_openat2mode"
 expect_rc "waveA openat2 mode with O_DIRECTORY" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_openat2mode
 
-# Large total envp (~240 KiB across 30 vars) under ulimit -s 8192 must
-# exec cleanly: the loader stack budget counts only bytes actually
-# written below sp_top (execfn + rewritten LD_PRELOAD + pointers),
-# not every original argv/envp string (wave1 W1.1).
+# ~240 KiB envp at ulimit -s 8192 execs: loader stack budget counts bytes below sp_top only.
 python3 - "$FP" "$ROOT" <<'PYEOF' || { echo "neg: wave1.1 big-env exec failed" >&2; exit 1; }
 import os, subprocess, sys
 fp, root = sys.argv[1], sys.argv[2]
@@ -1560,9 +1458,7 @@ sys.exit(0 if r.returncode == 0 else 1)
 PYEOF
 echo "neg: ok wave1.1 big env exec (240KiB env, ulimit -s 8192)"
 
-# Raw prctl from JIT code (no svc site to patch) must still reach the
-# BPF prctl block: PR_GET_SECCOMP is virtualized to 0 by dispatch,
-# while the native call under fastproot's own filter would return 2.
+# Raw prctl from JIT code still reaches BPF prctl block (PR_GET_SECCOMP virtualized to 0).
 cat > "$TD/neg_wf_prctl_bpf.c" <<EOF
 $PRELUDE
 static const unsigned int stubw[19] = {
@@ -1679,13 +1575,7 @@ void _start(void){
 EOF
 build_probe neg_wf_prctl_bpf "$TD/neg_wf_prctl_bpf.c"
 cp "$TD/neg_wf_prctl_bpf" "$ROOT/neg_wf_prctl_bpf"
-# Preflight: some 6.x kernels (CI runners) kill the process with SIGILL
-# at a prctl svc executed from an anonymous JIT page, before the SIGSYS
-# handler ever runs (openat2 from the same page shape traps fine, and
-# prctl from ELF text traps fine).  That is a host-kernel property, not
-# a routing property: patched prctl (the normal guest path) still
-# virtualizes there.  Only run the full waveF case where the preflight
-# stub survives and returns the virtualized 0.
+# Some 6.x kernels SIGILL JIT-page prctl svc before SIGSYS; preflight gates full case.
 cat > "$TD/neg_wf_prctl_pre.c" <<EOF
 $PRELUDE
 static const unsigned int stubw[19] = {
@@ -1723,7 +1613,6 @@ else
     ok "waveF raw prctl via BPF prctl block (skipped: host kernel preflight rc=$wf_pre_rc, anon-page prctl trap does not reach the handler)"
 fi
 
-# Explicit FP_DNS must override a non-empty guest /etc/resolv.conf.
 mkdir -p "$ROOT/etc"
 printf 'nameserver 5.5.5.5\n' > "$ROOT/etc/resolv.conf"
 cat > "$TD/neg_w18_resolv.c" <<EOF
@@ -1745,8 +1634,7 @@ cp "$TD/neg_w18_resolv" "$ROOT/neg_w18_resolv"
 expect_rc "wave1.8 FP_DNS overrides guest resolv.conf" 0 \
     env FP_DNS=9.9.9.9 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w18_resolv
 
-# A zombie grandchild adopted by the launcher (subreaper) must not
-# count as a live descendant: --ephemeral cleanup has to run.
+# Zombie grandchild adopted by subreaper must not block --ephemeral cleanup.
 cat > "$TD/neg_w18_zombie.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -1776,9 +1664,7 @@ cp "$TD/neg_w18_zombie" "$ROOT/neg_w18_zombie"
 mkdir -p "$TD/w18tmp"
 FP_TMP_DIR=$TD/w18tmp timeout 15 "$FP" --clean-env -0 -k 6.6.0-fastproot \
     --ephemeral -r "$ROOT" /neg_w18_zombie || { echo "neg: wave1.8 zombie guest failed" >&2; exit 1; }
-# Count only the private runtime tree: the shared base also accumulates
-# per-run .fp-svc-stats buckets (by design shared across launches, pruned
-# by age, not by exit), which are not ephemeral-cleanup leftovers.
+# Shared base accumulates .fp-svc-stats buckets; count only private .fp-rt-* trees.
 left=$(find "$TD/w18tmp" -mindepth 1 -name '.fp-rt-*' | wc -l)
 if [ "$left" -ne 0 ]; then
     echo "neg: wave1.8 zombie blocked cleanup, leftovers=$left" >&2
@@ -1787,8 +1673,7 @@ if [ "$left" -ne 0 ]; then
 fi
 echo "neg: ok wave1.8 zombie grandchild reaped (ephemeral cleanup ran)"
 
-# W1.6 overlay probe (agent): mode-12 identity/GC, .fp-cu temp names,
-# raw UTF-8 whiteout names, >240B hashed components.
+# Overlay mode-12 identity/GC, .fp-cu temp names, UTF-8 whiteouts, >240B hashed names.
 python3 - "$TD" <<'PYEOF'
 import os, sys
 td = sys.argv[1]
@@ -1815,8 +1700,7 @@ expect_rc "wave1.6 overlay mode12 identity + utf8 + long names" 0 \
     fail "wave1.6 overlay: rofd resurrected in upper"
 [ "$(stat -c '%a' "$TD/w1ov-lower/work/repl")" = "644" ] ||
     fail "wave1.6 overlay: replacement file mode mutated"
-# Mode-12 fd ops under removed/recreated parents: content preserved, no
-# resurrection of the whiteouted/opaque names in upper, lower untouched.
+# Mode-12 fd ops under removed/recreated parents: content preserved, no upper resurrection.
 [ ! -e "$TD/w1ov-upper/work/wdir" ] ||
     fail "wave1.6 overlay: whiteouted parent resurrected in upper"
 [ ! -e "$TD/w1ov-upper/work/wdir/f" ] ||
@@ -1837,7 +1721,6 @@ expect_rc "wave1.6 overlay mode12 identity + utf8 + long names" 0 \
     fail "wave1.6 overlay: lower content mutated by fd ops"
 
 . "$(dirname "$SELF")/neg_fragments/neg_overlay_c.inc"
-# ---------------------------------------------------------------- wave-1 (plan W1.2-W1.5, W1.7) agent probes
 build_probe w1_trap_probe w1_trap_probe.c
 cp "$TD/w1_trap_probe" "$ROOT/w1_trap_probe"
 expect_rc "wave1 close_range flags mask" 0 \
@@ -1871,10 +1754,7 @@ else
     echo "neg: ok wave1 fake_proc cpuN + environ boundary"
 fi
 
-# Foreign (zygote-style) SECCOMP_RET_TRAP on pkey_alloc(289) from an
-# outer wrapper: a guest filter WITHOUT RET_TRAP must answer ENOSYS
-# and stay alive; a guest RET_TRAP filter with SIG_IGN must still die
-# by SIGSYS (kernel default action).
+# Foreign SECCOMP_RET_TRAP: guest ERRNO filter -> ENOSYS alive; RET_TRAP+SIG_IGN -> SIGSYS death.
 cat > "$TD/neg_w13_wrap.c" <<'EOF'
 #include <stddef.h>
 #include <sys/prctl.h>
@@ -1936,9 +1816,7 @@ expect_rc "wave1.3 foreign TRAP + guest ERRNO filter -> ENOSYS alive" 0 \
 expect_rc "wave1.3 foreign TRAP + guest RET_TRAP + SIG_IGN -> SIGSYS" 159 \
     "$TD/neg_w13_wrap" "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w13_guest t
 
-# Phase 0.3 audit: guest seccomp installs are proxied (loader ip range
-# ALLOWed first) so a guest ERRNO allowlist cannot break the trap
-# handler's own syscalls; STRICT mode must never reach the kernel.
+# Guest seccomp installs are proxied (loader range allowed first); strict never reaches kernel.
 build_probe seccomp_proxy_probe "$FPROOT_REPO/tests/seccomp_proxy_probe.c"
 cp "$TD/seccomp_proxy_probe" "$ROOT/seccomp_proxy_probe"
 printf 'Z' > "$ROOT/work/seccomp_probe.txt"
@@ -1950,22 +1828,17 @@ grep -q STRICTOK "$TD/strict.out" ||
 ok "seccomp strict rejected, process alive"
 expect_rc "guest ERRNO filter proxied, open works" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe killallow
-# C1: has_trap latch is monotonic -- a second ALLOW_ALL filter must not
-# erase the first filter's RET_TRAP; stacked getpid still dies by SIGSYS.
+# has_trap latch is monotonic: later ALLOW_ALL filter keeps earlier RET_TRAP.
 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe mono \
     >/dev/null 2>&1; mrc=$?
 [ "$mrc" -eq 159 ] || fail "C1 monotonic has_trap: rc=$mrc want=159 (SIGSYS death)"
  ok "C1 monotonic guest seccomp has_trap"
 
-# Loader image range past >16 KiB of maps: the proxy prologue must still
-# find and allow-list the loader VMAs, so a guest filter killing
-# rt_sigreturn cannot kill the handler's restorer at the loader image IP.
+# Proxy prologue must allow-list loader VMAs past 16 KiB of maps so restorer survives.
 expect_rc "guest seccomp proxy loader range past 16KiB maps" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe range
 
-# P2-1: fork while sibling threads hammer proxied seccomp() installs.  The
-# forked child must inherit g_proxy_lock unlocked, install/call trapped
-# syscalls without EBUSY (pre-fix rc=40), and never hang on a dead owner.
+# Fork during proxied seccomp installs inherits g_proxy_lock unlocked, never hangs.
 set +e
 timeout 60 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" \
     /seccomp_proxy_probe fork >"$TD/fork.out" 2>"$TD/fork.err"
@@ -1984,10 +1857,7 @@ else
     ok "guest seccomp proxy fork during build resets lock"
 fi
 
-# C2: auxv AT_UID/EUID/GID/EGID must publish the live g_state ids
-# restored from __FP_IDS, not the static launch targets.  Probe:
-# setresgid+setresuid (in that order) then execve self; phase 2 walks
-# the stack auxv and requires 100/200/400/500.
+# auxv AT_UID/EUID/GID/EGID publish live g_state ids restored from __FP_IDS after exec.
 cat > "$TD/neg_auxv.c" <<EOF
 $PRELUDE
 static int seq2(const char*a,const char*b){ int i=0; while(a[i]&&a[i]==b[i]) i++; return a[i]==b[i]; }
@@ -2025,8 +1895,7 @@ cp "$TD/neg_auxv" "$ROOT/neg_auxv"
 expect_rc "C2 auxv AT_UID/EUID/GID/EGID from g_state" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_auxv
 
-# C4: statfs ST_RDONLY on :ro binds; security.capability EOPNOTSUPP
-# under -0; concurrent DAC widen refcount keeps 0555 dirs intact.
+# statfs ST_RDONLY on :ro binds; security.capability EOPNOTSUPP under -0; DAC widen keeps 0555.
 cat > "$TD/neg_statfs.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -2134,10 +2003,7 @@ expect_rc "C4 DAC refcount churn keeps 0555" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /work/neg_dac
 chmod 0755 "$ROOT/d0555"
 
-# W6.5/ADR 0011: preload mmap fallback under a guest seccomp filter that
-# returns EACCES for file-backed PROT_EXEC mmap (EOF tail, MAP_FIXED,
-# MAP_SHARED honesty).  Prefer the Alpine musl libc (host clang can cross
-# link the self-contained probe), else a glibc host target.
+# Preload mmap fallback under seccomp EACCES for PROT_EXEC mmap (EOF tail, MAP_FIXED).
 WX_LIB="$ENVROOT/alpine/lib"
 if [ -f "$WX_LIB/ld-musl-aarch64.so.1" ] && [ -f "$WX_LIB/libc.musl-aarch64.so.1" ]; then
     "$CC" --target=aarch64-linux-gnu -O1 -Wall -DWXSO_NO_CRT \

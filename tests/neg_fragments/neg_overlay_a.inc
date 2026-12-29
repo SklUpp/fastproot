@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_ov
 cat > "$TD/neg_ov.c" <<EOF
 $PRELUDE
 struct ohow { unsigned long long flags, mode; unsigned resolve, pad; };
@@ -60,11 +59,9 @@ expect_rc "overlay openat2/whiteout" 0 \
     fail "overlay mutated the lower tree (ovtest hash changed)"
 ok "lower tree untouched by overlay writes"
 
-# ---------------------------------------------------------------- neg_ov2
-# link/rename under --overlay: lower-only source must be copied up before
-# the host operation, creation destinations use mode 10 (whiteout-only
-# name linkable, lower-existing name EEXIST), NOREPLACE/EXCHANGE decide on
-# the merged view, and directory copy-up must skip whiteouted children.
+# Overlay link/rename: lower-only source copied up first; creation destinations
+# mode 10 (whiteout-only linkable, lower-existing EEXIST); NOREPLACE/EXCHANGE
+# use merged view; dir copy-up skips whiteouted children.
 printf 'L\n' > "$LOWER/etc/lsrc"
 printf 'M\n' > "$LOWER/etc/lsrc2"
 printf 'V\n' > "$LOWER/etc/victim"
@@ -193,7 +190,7 @@ chmod 0755 "$UPPER/mode1" 2>/dev/null || true
     fail "tree copy-up mutated lower tree/a"
 _ldst="$UPPER/etc/ldst"
 if [ -L "$_ldst" ]; then
-    # -L same-dir targets are relative (./.fp.l2s.*): resolve on the host
+    # -L same-dir targets are relative (./.fp.l2s.*): resolve on host.
     _ldst=$(readlink -f "$_ldst") || _ldst="$UPPER/etc/ldst"
 fi
 [ "$(cat "$_ldst" 2>/dev/null)" = "L" ] ||

@@ -25,25 +25,20 @@ typedef struct {
 
 static FpDirEntry g_dircache[FP_DIR_CACHE_SZ];
 static FpFdEntry g_fdcache[FP_FD_CACHE_SZ];
-/* Directory invalidation epoch.  A MAP_SHARED page in rt_dir lets a forked
- * or exec'd sibling invalidate this process's dircache/fdcache_pin view; the
- * local word is the fallback when the runtime page cannot be mapped. */
+/* Directory invalidation epoch: MAP_SHARED page lets siblings invalidate our
+ * dircache/pins; local word is the fallback when unmappable. */
 #define FP_DIR_EPOCH_FILE ".fp-dir-epoch"
 static volatile uint32_t g_dir_epoch = 1;         /* local fallback */
 static volatile uint32_t *g_dir_epoch_shm = NULL; /* shared page word */
 /* 0 = uninitialised, 1 = initialising, 2 = shared mapped, 3 = local only */
 static volatile uint32_t g_dir_epoch_state = 0;
 static uint64_t g_cntfrq = 0;
-/* Low 32 bits are the seqlock sequence; high 32 bits hold the writer's tid
- * while odd.  One aligned 64-bit atomic acquisition makes ownership and the
- * odd sequence visible together, so a signal handler interrupting its own
- * thread can recognise self re-entry instead of spinning forever. */
+/* Low 32 bits = seqlock sequence, high 32 = writer tid while odd; one 64-bit
+ * atomic makes ownership and odd sequence visible together (self re-entry). */
 static volatile uint64_t g_cwd_word = 0;
 static inline uint32_t cwd_word_seq(uint64_t w) { return (uint32_t)w; }
-/* A signal handler on the lock owner cannot wait for the interrupted outer
- * chdir writer, and must not overwrite its partially copied buffer.  Nested
- * updates are published here and drained by the outer writer before it
- * releases the seqlock.  Only the owner thread writes these slots. */
+/* Self-re-entrant updates buffered here and drained by the outer writer
+ * before releasing the seqlock (only the owner thread writes them). */
 #define FP_CWD_PENDING_SLOTS 8
 typedef struct {
     volatile uint64_t seq;
@@ -94,13 +89,11 @@ static void cwd_drain_pending(uint32_t tid, uint64_t *seen) {
         *seen = best;
     }
 }
-/* Double-buffered virtual root: the writer publishes a slot only after it is
- * fully copied, so a reader (or a forked child) always sees one coherent value
- * and never needs the seqlock retry that used to lose the chroot prefix. */
+/* Double-buffered virtual root: slot published only after full copy, so readers
+ * (and fork children) always see one coherent value. */
 static char g_vroot_slot[2][FP_PATH_MAX] = { "/", "/" };
 static volatile uint32_t g_vroot_cur = 0;
-/* Generous: a live holder's critical section is one fp_strcpy, so reaching
- * this bound means the owner thread is not running anymore. */
+/* One fp_strcpy critical section: reaching this bound means the owner is dead. */
 #define FP_VROOT_LOCK_MAX (1L << 22)
 static inline void fp_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
 /* Lock parity and owner tid+1 share one atomic word. */
@@ -131,11 +124,8 @@ static inline uint64_t ttl_ticks(void) {
     return f * 2ULL;
 }
 
-/* Map the shared epoch word once per process image.  After fork the
- * MAP_SHARED mapping is inherited directly; after exec the loader reopens
- * the same rt_dir file by path.  Uses raw syscalls only so a signal handler
- * on the first resolution cannot recurse into libc.  On any failure the
- * local g_dir_epoch word keeps working for this process. */
+/* Map shared epoch word once per image (fork inherits, exec reopens rt_dir);
+ * raw syscalls only so signal handlers cannot recurse.  Failure keeps local word. */
 static void dir_epoch_map_init(void) {
     if (!g_cfg || !g_cfg->rt_dir[0]) {
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
@@ -155,10 +145,7 @@ static void dir_epoch_map_init(void) {
         return;
     }
     long pg = g_page_size ? (long)g_page_size : 4096L;
-    /* Size a fresh/short file to at least one map page before mmap.  Only
-     * extension happens and every process grows to the same page-sized
-     * minimum, so no live MAP_SHARED mapping is ever truncated (which would
-     * SIGBUS its owner).  Re-stat to prove the size before mapping. */
+    /* Grow file to one page before mmap (never truncate a live mapping -> SIGBUS). */
     struct fp_stat est;
     if (fp_sc2(FP_NR_fstat, fd, (long)&est) != 0) {
         fp_sc1(FP_NR_close, fd);
@@ -181,8 +168,7 @@ static void dir_epoch_map_init(void) {
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
         return;
     }
-    /* A fresh page word is zero, which also means "no epoch" in cache
-     * entries: publish 1 before exposing the shared mapping. */
+    /* Page word 0 means "no epoch": publish 1 before exposing the mapping. */
     volatile uint32_t *word = (volatile uint32_t *)p;
     uint32_t expect = 0;
     (void)__atomic_compare_exchange_n(word, &expect, 1U, 0, __ATOMIC_ACQ_REL,
@@ -193,8 +179,7 @@ static void dir_epoch_map_init(void) {
 
 static inline volatile uint32_t *dir_epoch_word(void) {
     uint32_t st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
-    /* Steady state (shared word mapped): skip the init/wait branches.  The
-     * release store that published state 2 also published g_dir_epoch_shm. */
+    /* Steady state (state 2) already published g_dir_epoch_shm. */
     if (st == 2U)
         return g_dir_epoch_shm;
     if (st == 0) {
@@ -204,10 +189,7 @@ static inline volatile uint32_t *dir_epoch_word(void) {
             dir_epoch_map_init();
         st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
     }
-    /* Another thread is publishing the shared word: falling back to the
-     * process-private word here would stamp/invalidate a word no peer
-     * reads, silently dropping invalidations during the init window.
-     * Bounded wait, then the same fallback (never spin forever). */
+    /* Another thread is publishing: bounded wait, then local fallback (never spin). */
     for (int i = 0; st == 1 && i < 4096; i++) {
         fp_cpu_relax();
         st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
@@ -216,9 +198,7 @@ static inline volatile uint32_t *dir_epoch_word(void) {
     return &g_dir_epoch;
 }
 
-/* Cached directory entries and pinned dirfds rely on cross-process epoch
- * invalidation; in the local fallback mode (!shared) those caches cannot see
- * sibling mutations, so callers must disable them. */
+/* Local fallback (!shared) cannot see sibling mutations, so callers disable caches. */
 static inline int dir_epoch_is_shared(uint32_t *epoch_out) {
     int shared = 0;
     uint32_t epoch = fp_dir_epoch_snapshot(&shared);
@@ -230,10 +210,7 @@ uint32_t fp_dir_epoch_snapshot(int *shared) {
     volatile uint32_t *w = dir_epoch_word();
     uint32_t epoch = __atomic_load_n(w, __ATOMIC_ACQUIRE);
     if (shared) {
-        /* Acquire on the state load pairs with the release store that
-         * published state 2 and g_dir_epoch_shm together; re-reading the
-         * pointer after that check and comparing it to the returned word
-         * keeps the flag coherent with this snapshot. */
+        /* Acquire load pairs with state-2 release store; re-reading pointer keeps flag coherent. */
         uint32_t st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
         *shared = (st == 2U && g_dir_epoch_shm == w);
     }
@@ -241,8 +218,7 @@ uint32_t fp_dir_epoch_snapshot(int *shared) {
 }
 
 void fp_dircache_invalidate(void) {
-    /* Zero is the cache-entry "no epoch" sentinel: the CAS loop makes
-     * MAX -> 1 a single atomic transition (never exposes 0). */
+    /* Zero is the "no epoch" sentinel: CAS makes MAX -> 1 atomically. */
     volatile uint32_t *word = dir_epoch_word();
     uint32_t cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     for (;;) {
@@ -254,56 +230,42 @@ void fp_dircache_invalidate(void) {
 }
 
 void fp_locks_reset_after_fork(void) {
-    /* A fork during epoch-map init strands the child on state==1 forever
-     * (the initializing thread does not exist here): reset to uninitialized
-     * so the child re-maps.  A completed shared mapping (state==2) is
-     * inherited across fork and stays. */
+    /* Fork during init would strand child on state==1: reset to uninitialized. */
     if (__atomic_load_n(&g_dir_epoch_state, __ATOMIC_RELAXED) == 1U) {
         g_dir_epoch_shm = NULL;
         __atomic_store_n(&g_dir_epoch_state, 0U, __ATOMIC_RELAXED);
     }
     for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
-        /* Pins held by other threads die with the parent: a stale refs > 0 would
-         * make the slot permanently un-evictable in the child. */
+        /* Pins held by other threads die with parent; stale refs would block eviction. */
         __atomic_store_n(&g_fdcache[i].refs, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fdcache[i].lock, 0U, __ATOMIC_RELEASE);
     }
     uint64_t cw = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
     uint32_t cs = cwd_word_seq(cw);
     if (cs & 1U) {
-        /* A writer was mid-copy and its thread does not exist in the child: the
-         * lock can never be released here, so repair the buffer directly (a CAS
-         * would spin forever) and publish it with an even sequence. */
-        /* The child is single-threaded after fork, so shared COW buffers are
-         * safe here and keep 2*FP_PATH_MAX off the child's stack. */
+        /* Mid-copy parent writer is gone: repair buffer directly (CAS would spin)
+         * and publish an even sequence; child is single-threaded so COW buffers are safe. */
         static char host[FP_PATH_MAX];
         static char guest[FP_PATH_MAX];
         long n = fp_sc3(FP_NR_getcwd, (long)host, sizeof(host), 0);
-        /* fork() does not change the host cwd, so it is a valid source. */
+        /* fork() keeps host cwd: valid source. */
         uint32_t cidx = __atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_RELAXED) & 1U;
         if (n > 0 && fp_detranslate_path(host, guest) == 0) {
             fp_strcpy(g_state.guest_cwd[cidx], guest);
         } else if (n > 0 && fp_compat_guest_for_host(host, guest, sizeof(guest))) {
-            /* Compat spelling (/dev/shm alias, identity roots): still a
-             * real translation of the host cwd. */
+            /* Compat spelling still translates the host cwd. */
             fp_strcpy(g_state.guest_cwd[cidx], guest);
         }
-        /* else: leave the active buffer untouched.  The interrupted
-         * writer was copying into the inactive slot; the active slot
-         * still holds the last committed cwd, and guessing "/" would
-         * silently re-root the child. */
+        /* Leave active buffer untouched: last committed cwd is still valid. */
         __atomic_store_n(&g_cwd_word, (uint64_t)((cs & ~1U) + 2U),
                          __ATOMIC_RELEASE);
     }
-    /* Pending nested chdir slots belonged to threads that do not exist in the
-     * child; clear them so stale sequence numbers cannot be drained later. */
+    /* Clear pending nested slots (owner threads do not exist in child). */
     for (int i = 0; i < FP_CWD_PENDING_SLOTS; i++)
         __atomic_store_n(&g_cwd_pending[i].seq, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cwd_pending_seq, 0ULL, __ATOMIC_RELEASE);
-    /* The virtual root needs no data repair: a half-copied slot is never
-     * published, so the child inherits the last committed prefix.  Only the
-     * writer lock must be released, otherwise the child's next chroot() spins
-     * on a lock whose owner thread does not exist. */
+    /* Vroot needs no data repair (half-copied slot never published); release
+     * writer lock so the child's next chroot() does not spin. */
     uint64_t vw = __atomic_load_n(&g_vroot_word, __ATOMIC_RELAXED);
     if (vw & 1U) {
         uint64_t rel = (uint64_t)(((uint32_t)vw & ~1U) + 2U);
@@ -318,10 +280,8 @@ void fp_locks_reset_after_fork(void) {
     }
 }
 
-/* Readers spin briefly on an odd sequence (writer inside its critical section).
- * A guest signal handler that interrupts its own thread inside fp_cwd_set would
- * never see it turn even, so after a bounded spin the (possibly torn) buffer is
- * copied instead of hanging the guest. */
+/* Readers spin briefly on odd sequence; a self-interrupted handler would never
+ * see even, so after a bounded spin copy the possibly-torn buffer. */
 #define FP_SEQ_SPIN 4096
 
 __attribute__((noinline))
@@ -348,10 +308,8 @@ static int vfork_cwd_get(char *out, size_t out_sz) {
 void fp_cwd_get(char *out, size_t out_sz) {
     if (fp_in_vfork_child() && vfork_cwd_get(out, out_sz))
         return;
-    /* Double-buffered slot (mirrors g_vroot_slot): writers fill the
-     * inactive slot under the cwd word lock and flip the index with a
-     * release store, so a reader never spins on a writer interrupted by
-     * its own signal and never falls back to a torn copy. */
+    /* Double-buffered slot: writers fill inactive slot under lock, flip index with
+     * release store; readers never spin on a self-interrupted writer. */
     uint32_t idx = __atomic_load_n(&g_state.guest_cwd_cur, __ATOMIC_ACQUIRE) & 1U;
     size_t len = fp_strnlen(g_state.guest_cwd[idx], out_sz - 1);
     fp_memcpy(out, g_state.guest_cwd[idx], len);
@@ -361,11 +319,8 @@ void fp_cwd_get(char *out, size_t out_sz) {
 void fp_cwd_set(const char *cwd) {
     const uint32_t my_tid = (uint32_t)fp_sc0(FP_NR_gettid);
     const uint64_t owner = (uint64_t)my_tid << 32;
-    /* Stealing a dead owner's lock is only sound if tgkill itself
-     * works here: calibrate with a self-probe first (as in overlay.c
-     * and trap.c), otherwise a seccomp-denied tgkill could be
-     * misread as "owner dead".  Done lazily in the contended path so
-     * the common uncontended chdir pays no getpid/tgkill. */
+    /* Calibrate tgkill lazily before stealing: seccomp-denied tgkill must not look
+     * like a dead owner; uncontended chdir pays no getpid/tgkill. */
     long my_tgid = 0;
     int kill_ok = 0;
     uint64_t seen = __atomic_load_n(&g_cwd_pending_seq, __ATOMIC_ACQUIRE);
@@ -382,18 +337,12 @@ void fp_cwd_set(const char *cwd) {
                 continue;
             }
             if ((uint32_t)(s >> 32) == my_tid) {
-                /* Self re-entry on the lock owner: buffer the update for
-                 * the interrupted writer instead of touching its partial
-                 * copy or clearing its odd sequence. */
+                /* Self re-entry: buffer update for interrupted writer. */
                 cwd_enqueue_pending(cwd, my_tid);
                 return;
             }
-            /* A live foreign owner always releases; wait rather than
-             * overwriting its in-progress copy.  The wait is bounded:
-             * after FP_SEQ_SPIN rounds, steal only from a provably dead
-             * owner (tgkill ESRCH) via CAS on the exact observed word --
-             * a thread killed mid-copy must not wedge every later chdir
-             * in the process forever. */
+            /* Wait for live owner (bounded); after FP_SEQ_SPIN steal only from a
+             * dead owner (tgkill ESRCH) via CAS so a killed thread cannot wedge. */
             if (++cwd_spin >= FP_SEQ_SPIN) {
                 cwd_spin = 0;
                 if (!my_tgid) {
@@ -419,9 +368,7 @@ void fp_cwd_set(const char *cwd) {
             copied = 1;
             wrote = 1;
         }
-        /* Apply any nested chdir calls that interrupted our copy or an earlier
-         * drain (into the same inactive slot).  A signal arriving after this
-         * scan is caught after release. */
+        /* Drain nested updates into the same inactive slot; later signals caught after release. */
         {
             uint64_t seen0 = seen;
             cwd_drain_pending(my_tid, &seen);
@@ -459,11 +406,8 @@ void fp_virtual_root_set(const char *root) {
     size_t nl = fp_strlen(src);
     while (nl > 1 && src[nl - 1] == '/') nl--;
     if (nl >= FP_PATH_MAX) nl = FP_PATH_MAX - 1;
-    /* Serialise writers: two chroots must not fill the same inactive slot or
-     * publish a value interleaved with the other's copy.  Only provable
-     * self-re-entry (a guest signal handler that interrupted this thread's own
-     * set) may publish without the lock; a foreign holder always releases, so
-     * waiting for it cannot deadlock and must not be turned into a bypass. */
+    /* Serialise writers: only self re-entry may publish without the lock; a foreign
+     * holder always releases, so waiting cannot deadlock. */
     const int32_t my_tid = (int32_t)fp_sc0(FP_NR_gettid);
     const uint64_t owner_bits = ((uint64_t)(uint32_t)(my_tid + 1)) << 32;
     uint64_t s = 0;
@@ -521,10 +465,8 @@ int fp_is_mountpoint(const char *guest_path) {
     return 0;
 }
 
-/* Virtual mount identity for RESOLVE_NO_XDEV.  The host st_dev check cannot
- * see a bind mount whose source lives on the same filesystem as the rootfs or
- * another bind; the most-specific configured bind is the guest mount domain,
- * and crossing from it to the rootfs or a different bind is a mount crossing. */
+/* Virtual mount identity for RESOLVE_NO_XDEV: host st_dev cannot see binds sharing
+ * a fs; most-specific bind is the domain, crossing to rootfs/another bind crosses. */
 static int guest_mount_domain(const char *guest_path) {
     size_t glen = fp_strlen(guest_path);
     int best = -1;
@@ -539,9 +481,7 @@ static int guest_mount_domain(const char *guest_path) {
     return best;
 }
 
-/* Conservative check for descriptor paths: an fd opened through a read-only
- * bind must stay read-only even when the same host path is also reachable via
- * the writable rootfs and detranslation picks that spelling. */
+/* Fd opened through a read-only bind stays read-only even if another writable spelling exists. */
 int fp_host_is_ro_prefix(const char *host_path) {
     size_t hlen = fp_strlen(host_path);
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
@@ -566,11 +506,8 @@ int fp_guest_is_ro_bind(const char *guest_path) {
     return best >= 0 && g_cfg->binds[best].ro;
 }
 
-/* A dirfd whose target does not detranslate may still be a compat namespace we
- * expose with identical guest and host spelling (or /dev/shm).  Returns the
- * guest path for it and NULL otherwise; never returns a host-only path, so the
- * caller can keep walking components (which clamps ".." and keeps the
- * /proc/<pid>/root guard). */
+/* Compat namespace dirfd with identical guest/host spelling (or /dev/shm), else
+ * NULL; never returns a host-only path so the walker keeps clamps/guards. */
 const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz) {
     static const char *const idents[] = { "/proc", "/dev", "/sys", "/apex", "/linkerconfig" };
     size_t hl = fp_strlen(h);
@@ -593,8 +530,7 @@ const char *fp_compat_guest_for_host(const char *h, char *out, size_t out_sz) {
     return NULL;
 }
 
-/* Parse /proc/<id>[/task/<tid>]/<what> into its parts.  Returns 1 only when
- * the path has at least an id and a following component. */
+/* Parse /proc/<id>[/task/<tid>]/<what>; 1 when id + following component exist. */
 static int proc_path_parts(const char *path, const char **id, size_t *id_len,
                            const char **what) {
     if (!path || fp_strncmp(path, "/proc/", 6) != 0) return 0;
@@ -681,8 +617,7 @@ int fp_path_has_magiclink(const char *path) {
 }
 
 /* /proc/<self|thread-self|tid>[/task/<tid>]/{root,cwd,exe,fd/N,mem,map_files}
- * are magic links to host kernel objects; none may fall back to the host
- * /proc via android_compat. */
+ * are host magic links; never fall back to host /proc via android_compat. */
 int fp_proc_escape_subpath(const char *p) {
     const char *id, *what;
     size_t id_len;
@@ -711,8 +646,7 @@ int fp_is_virtual_bind_parent(const char *guest_path) {
     if (g_cfg->android_compat && fp_strcmp(guest_path, "/linkerconfig") == 0)
         return 1;
     if (g_cfg->android_compat && fp_strcmp(guest_path, "/dev") == 0) {
-        /* An explicit -b SRC:/dev is authoritative (compat with PRoot); without
-         * it the rootfs /dev is the directory that lists the device whitelist. */
+        /* Explicit -b SRC:/dev is authoritative; otherwise rootfs /dev lists whitelist. */
         for (uint32_t i = 0; i < g_cfg->nbinds; i++)
             if (g_cfg->binds[i].glen == 4 &&
                 fp_strcmp(g_cfg->binds[i].guest, "/dev") == 0)
@@ -729,9 +663,7 @@ int fp_is_virtual_bind_parent(const char *guest_path) {
     return 0;
 }
 
-/* 1 when an explicit bind covers guest_path.  Used to keep compat device/shm
- * fallbacks from overriding an authoritative -b SRC:/dev (or file bind) after
- * the bind's own path returns ENOENT. */
+/* 1 when an explicit bind covers guest_path: compat fallbacks must not override it. */
 int fp_guest_has_covering_bind(const char *guest_path) {
     size_t glen = fp_strlen(guest_path);
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
@@ -747,14 +679,10 @@ static int is_guest_dev_shm(const char *p) {
     return fp_strncmp(p, "/dev/shm", 8) == 0 && (p[8] == '\0' || p[8] == '/');
 }
 
-/* Android compat whitelist: without an explicit bind covering the path, guest
- * /dev leaves such as null/zero/console must resolve to the host device rather
- * than a rootfs-created regular file (O_CREAT redirections like 2>/dev/null
- * otherwise poison the rootfs /dev directory).  /dev itself stays rootfs-backed
- * so directory listings can be synthesized; unlisted names keep normal rootfs
- * translation and never expose arbitrary host device nodes.  Returns 1 when
- * mapped, 0 when not handled, or a negative errno when the translated host path
- * would exceed FP_PATH_MAX. */
+/* Android compat /dev whitelist (null/zero/console...): unbinded leaves map to
+ * host devices so 2>/dev/null cannot poison rootfs /dev.  /dev stays rootfs-backed
+ * for listings; unlisted names use normal translation.  Returns 1 mapped,
+ * 0 unhandled, negative errno if host path exceeds FP_PATH_MAX. */
 static int guest_dev_whitelist_host(const char *guest_path, char *host_out) {
     if (!g_cfg->android_compat) return 0;
     if (fp_strncmp(guest_path, "/dev/", 5) != 0) return 0;
@@ -781,8 +709,7 @@ static int guest_dev_whitelist_host(const char *guest_path, char *host_out) {
     if (fp_strcmp(leaf, "stderr") == 0) { fp_strcpy(host_out, "/proc/self/fd/2"); return 1; }
     if (fp_strcmp(leaf, "fd") == 0) { fp_strcpy(host_out, "/proc/self/fd"); return 1; }
     if (fp_strncmp(leaf, "fd/", 3) == 0) {
-        /* host = "/proc/self/fd" (13 bytes) + leaf+2 ("/<n>"); the result is
-         * 6 bytes longer than "/dev/<leaf>", so bound the actual destination. */
+        /* Result is 6 bytes longer than "/dev/<leaf>": bound actual destination. */
         size_t llen = fp_strlen(leaf);
         if (11 + llen >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
         fp_strcpy(host_out, "/proc/self/fd");
@@ -857,9 +784,7 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
     return guest_to_host_len(guest_path, fp_strlen(guest_path), host_out);
 }
 
-/* Component-walk lookup: resolve an existing upper/lower object without
- * applying write/create semantics (no copy-up, no EEXIST, no whiteout
- * errors).  The final path still uses fp_guest_to_host in the active mode. */
+/* Lookup walk: resolve existing upper/lower object without write/create semantics. */
 static int fp_guest_to_host_lookup(const char *guest_path, char *host_out) {
     if (!g_cfg->overlay_lower[0])
         return fp_guest_to_host(guest_path, host_out);
@@ -885,10 +810,8 @@ int fp_detranslate_path(const char *host_path, char *guest_out) {
             }
         }
     }
-    /* Rootfs (upper) and overlay lower root are both host prefixes for the
-     * same guest namespace; choose the longest matching virtual prefix so a
-     * lower-backed cwd/fd/maps path detranslates instead of leaking the host
-     * path or failing ENOENT. */
+    /* Rootfs(overlay upper) and overlay lower are host prefixes for the same guest
+     * namespace: pick longest match so lower-backed paths detranslate. */
     {
         const char *virt = NULL;
         uint32_t virt_len = 0;
@@ -1013,35 +936,25 @@ static void dircache_store(const char *guest_dir, size_t n, const char *host_dir
     __atomic_store_n(&e->seq, s0 + 2U, __ATOMIC_RELEASE);
 }
 
-/* Reclaim a poisoned pin; must hold e->lock.  The cached descriptor may now be
- * the guest's own fd, so it is orphaned, never closed. */
+/* Reclaim poisoned pin (caller holds lock); cached fd may now be guest's, never close. */
 static void fdcache_reclaim_poisoned(FpFdEntry *e) {
     if (!__atomic_load_n(&e->poisoned, __ATOMIC_RELAXED)) return;
     e->dirfd = -1;
     e->epoch = 0;
     e->hash = 0;
-    /* An in-flight pin may still hold refs and will release it later; never
-     * zero the count under it (a later release would underflow and kill the
-     * slot for the rest of the process). */
+    /* In-flight pin may still hold refs: never zero under it (underflow kills slot). */
     if (__atomic_load_n(&e->refs, __ATOMIC_RELAXED) == 0)
         __atomic_store_n(&e->poisoned, 0U, __ATOMIC_RELEASE);
 }
 
-/* Open host_dir component by component with O_PATH|O_NOFOLLOW, rejecting
- * any symlink component (final or intermediate) and proving every step is a
- * real directory.  A directory swapped for a symlink to a host path outside
- * the rootfs answers -FP_ELOOP instead of being pinned, without needing a
- * FP_PATH_MAX scratch buffer. */
+/* Open host_dir component-wise with O_PATH|O_NOFOLLOW, rejecting any symlink
+ * (returns -FP_ELOOP) and proving each step is a directory. */
 static long verified_dir_open(const char *host_dir) {
     if (!host_dir || host_dir[0] != '/') return -FP_EINVAL;
     size_t hlen = fp_strlen(host_dir);
-    /* Anchor at the longest configured host base that is a component prefix
-     * of host_dir: rootfs (the overlay upper when overlay_lower is set), the
-     * overlay lower, and each bind host (a file bind fails O_DIRECTORY below
-     * and the next candidate is tried).  Opening the trusted base in one
-     * openat may follow symlinks inside the configured base itself (e.g.
-     * /data/data on Android); the guest-derived tail is still walked with
-     * O_NOFOLLOW plus a per-component S_ISDIR check. */
+    /* Anchor at longest configured host base prefix (rootfs/overlay upper, lower,
+     * binds).  Trusted base open may follow symlinks inside it (e.g. /data/data);
+     * guest tail still walks O_NOFOLLOW with S_ISDIR per component. */
     uint64_t tried[3] = { 0, 0, 0 };
     uint32_t nbinds = 0;
     if (g_cfg) {
@@ -1086,8 +999,7 @@ static long verified_dir_open(const char *host_dir) {
         }
     }
     if (cur < 0) {
-        /* No candidate matched, or every matching candidate failed its
-         * O_DIRECTORY open: preserve the old walk from "/". */
+        /* No candidate matched: walk from "/". */
         cur = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/",
                      FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
         if (cur < 0) return cur;
@@ -1103,8 +1015,7 @@ static long verified_dir_open(const char *host_dir) {
             fp_sc1(FP_NR_close, cur);
             return -FP_ENAMETOOLONG;
         }
-        /* Normalized host paths never carry these; reject defensively so a
-         * tail can never walk out of the anchored base. */
+        /* Reject ".."/"//" defensively so tail cannot leave the anchored base. */
         if ((clen == 1 && p[0] == '.') ||
             (clen == 2 && p[0] == '.' && p[1] == '.')) {
             fp_sc1(FP_NR_close, cur);
@@ -1139,16 +1050,12 @@ static long verified_dir_open(const char *host_dir) {
     return cur;
 }
 
-/* verified_fd, when >= 0, is an already verified directory descriptor for
- * host_dir owned by the caller (borrowed here, then duplicated above
- * FP_FD_CACHE_MIN).  Otherwise the host path is opened component-wise with
- * O_NOFOLLOW, never blindly. */
+/* verified_fd >= 0: caller-owned verified dirfd (borrowed, duplicated above
+ * FP_FD_CACHE_MIN); else open host path component-wise with O_NOFOLLOW. */
 static int fdcache_pin(const char *guest_dir, size_t n, const char *host_dir,
                        int verified_fd, int *slot_out) {
     if (slot_out) *slot_out = -1;
-    /* Pinned host fds live at >= FP_FD_CACHE_MIN and there are up to
-     * FP_FD_CACHE_SZ of them: equality with FP_FD_CACHE_MIN would make the
-     * very first F_DUPFD_CLOEXEC fail with EMFILE. */
+    /* Pins live at >= FP_FD_CACHE_MIN + FP_FD_CACHE_SZ; exact equality would hit EMFILE. */
     if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ || fp_in_vfork_child()) return -1;
     uint32_t epoch;
     if (!dir_epoch_is_shared(&epoch)) return -1;
@@ -1256,23 +1163,18 @@ void fp_fdcache_drop_dirfd(int fd) {
         return;
     for (int i = 0; i < FP_FD_CACHE_SZ; i++) {
         FpFdEntry *e = &g_fdcache[i];
-        /* Bounded retry: the owner may be a thread inside fdcache_pin; spinning
-         * forever would deadlock if that thread is this one.  A slot that stays
-         * locked keeps its stale pin for one eviction cycle at worst. */
+        /* Bounded retry: owner may be this thread inside fdcache_pin. */
         int locked = 1;
         for (int tries = 0; tries < 64 && locked; tries++)
             locked = __atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0;
         if (locked) {
-            /* Give-up: the number now belongs to the guest.  Only set the
-             * poison byte; the owner may still be inside fdcache_pin writing
-             * the other fields, and it may yet install the guest's number here
-             * as a "pin".  A poisoned slot is reclaimed (never closed) by the
-             * next pin / invalidate that gets the lock. */
+            /* Give-up: set only poison (owner may still write other fields); next
+             * pin/invalidate reclaims without closing. */
             __atomic_store_n(&e->poisoned, 1U, __ATOMIC_RELEASE);
             continue;
         }
         if (e->dirfd == fd) {
-            /* The guest now owns this number: never close it, just forget the pin. */
+            /* Guest owns this number: never close, just forget pin. */
             e->dirfd = -1;
             e->epoch = 0;
         }
@@ -1297,10 +1199,8 @@ static void pop_component(char *path) {
     }
 }
 
-/* True when the first component of a relative path is "." or "..".  The
- * walker resolves those lexically ("." is a no-op, ".." pops) without ever
- * stat-ing the descriptor, which is exactly where a non-directory dirfd could
- * otherwise escape; the kernel still requires the dirfd to name a directory. */
+/* True when first component is "." / "..": lexical walk does not stat the dirfd,
+ * while the kernel still requires a directory dirfd (ENOTDIR). */
 static int first_component_is_dot(const char *p) {
     while (*p == '/') p++;
     if (p[0] != '.') return 0;
@@ -1321,8 +1221,7 @@ static int parse_proc_pid(const char *seg, long my_pid) {
     return v == my_pid;
 }
 
-/* Keep a scoped walk inside scope_base_guest after a '..' or relative symlink
- * pop.  BENEATH reports EXDEV on escape; IN_ROOT clamps at the scope root. */
+/* Keep scoped walk inside scope_base_guest; BENEATH -> EXDEV, IN_ROOT clamps. */
 static int scope_after_pop(char *cur_guest, const char *scope_base_guest,
                            unsigned flags, int scope_used) {
     if (!scope_used || !scope_base_guest) return 0;
@@ -1337,9 +1236,7 @@ static int scope_after_pop(char *cur_guest, const char *scope_base_guest,
     return -FP_EXDEV;
 }
 
-/* BENEATH must reject a magic-link target outside the dirfd scope at
- * resolution time, before later components can walk back inside.  IN_ROOT
- * keeps its existing clamping/final-path behavior. */
+/* BENEATH rejects off-scope magic-link targets immediately; IN_ROOT clamps. */
 static int scope_magic_target(const char *target, const char *scope_base_guest,
                               unsigned flags) {
     if (!scope_base_guest || (flags & FP_XLATE_IN_ROOT)) return 0;
@@ -1351,10 +1248,7 @@ static int scope_magic_target(const char *target, const char *scope_base_guest,
     return -FP_EXDEV;
 }
 
-/* Compact a clean-path candidate into `out`, appended to `prefix` (the guest
- * cwd, or NULL for an absolute input).  Returns the resulting length, or 0 when
- * the path is unusable (trailing '/', embedded "..", overflow): the caller then
- * falls back to the component walker. */
+/* Compact clean-path into out (prefix = guest cwd or NULL); 0 = fall back to walker. */
 static size_t compact_path(const char *prefix, const char *user_path, char *out) {
     size_t pos = 0;
     if (prefix) {
@@ -1388,11 +1282,8 @@ static size_t compact_path(const char *prefix, const char *user_path, char *out)
     return pos;
 }
 
-/* One-pass classifier for an absolute clean-path candidate.  Returns 1 when
- * the path is canonical (no empty, "." or ".." components), 0 when
- * compact_path() can normalise it (empty/"." components only), -1 when it
- * contains ".." and must use the component walker.  len_out is the string
- * length and last_slash_out the index of the last '/' (valid when >= 0). */
+/* Classify absolute clean-path: 1 canonical, 0 compact_path() can normalize,
+ * -1 contains ".." (use walker).  len_out/last_slash_out report geometry. */
 static int clean_abs_scan(const char *p, size_t *len_out, size_t *last_slash_out) {
     size_t i = 0, last = 0;
     int compact = 0;
@@ -1419,9 +1310,7 @@ static int clean_abs_scan(const char *p, size_t *len_out, size_t *last_slash_out
     return compact ? 0 : 1;
 }
 
-/* Check if path is clean (no '.', '..', '//', or '/proc') and try fast parent
- * verification via lock-free dircache or single O_PATH open.
- */
+/* Clean path (no '.', '..', '//', '/proc'): try fast parent verification. */
 static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
                           char *host_out, char *guest_out,
                           struct fp_stat *st_out, int *st_valid, int *st_rc,
@@ -1432,9 +1321,7 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     if (pinned_dirfd) *pinned_dirfd = -1;
     if (pinned_slot) *pinned_slot = -1;
     if (base_out) *base_out = NULL;
-    /* Overlay resolution can pick a lower child even when the parent exists
-     * only in upper; pinning/dircache would resolve the child against the
-     * upper parent only.  Always use the component walker for overlay paths. */
+    /* Overlay resolution may pick lower child under upper-only parent: always walk. */
     if (g_cfg->overlay_lower[0]) return 0;
 
     const char *full_guest = user_path;
@@ -1576,8 +1463,7 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     return 1;
 }
 
-/* Bytes available from p to the end of one of the current scratch slot's
- * valid buffers, or 0 when p is not inside such a buffer. */
+/* Bytes from p to end of its current scratch-slot buffer, or 0. */
 static size_t scratch_buf_avail(const FpScratch *s, const char *p) {
     if (!s || !p) return 0;
     static const struct { size_t off, len; } bufs[] = {
@@ -1601,20 +1487,13 @@ static size_t scratch_buf_avail(const FpScratch *s, const char *p) {
     return 0;
 }
 
-/* Validate and copy an incoming path pointer without dereferencing it in
- * loader space: chunked at page boundaries through copy_from_guest, so a
- * bad guest pointer answers -1 (EFAULT) and an overlong string -2
- * (ENAMETOOLONG) instead of a loader SIGSEGV.  Only addresses inside one
- * of the current scratch slot's live buffers bypass the kernel-mediated
- * copy (composed paths in scratch fields); any other address, including
- * other slots or guard pages in the pool range, goes through
- * copy_from_guest and fails with -EFAULT. */
+/* Validate/copy guest path pointer without dereferencing in loader space
+ * (page-chunked copy_from_guest): bad pointer -1 (EFAULT), too long -2.
+ * Only current scratch-slot buffers bypass; other slots/guards go via kernel. */
 static long path_copy_user(const char *user_path, const FpScratch *s,
                            char *dst, size_t dst_sz) {
     if (!user_path || !dst || dst_sz == 0) return -1;
-    /* The caller already staged the string in dst (e.g. a path that is
-     * passed back through translate after stage_guest_path): only measure
-     * the existing bytes instead of copying them over themselves. */
+    /* Already staged in dst: measure existing bytes instead of self-copying. */
     if (user_path == dst) {
         for (size_t i = 0; i < dst_sz; i++)
             if (dst[i] == '\0') return (long)i;
@@ -1622,8 +1501,7 @@ static long path_copy_user(const char *user_path, const FpScratch *s,
     }
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
     size_t total = 0;
-    /* Cap the first copy at 256 bytes: most pathnames terminate well before
-     * a full page, and the previous code copied a whole page per call. */
+    /* Cap first copy at 256 bytes: most pathnames terminate well before a page. */
     size_t chunk_cap = 256;
     while (total < dst_sz) {
         uintptr_t cur = (uintptr_t)user_path + total;
@@ -1645,20 +1523,14 @@ static long path_copy_user(const char *user_path, const FpScratch *s,
     }
     return -2;
 }
-/* Stage a guest pathname into a loader-owned buffer without ever
- * dereferencing the guest pointer in-process: predicates in trap.c
- * (fake-proc leaves, clean-component fast paths, magic-link scans)
- * run on this copy, so a bad guest pointer answers -1 (EFAULT)
- * instead of faulting the loader.  Returns the string length, -1 on
- * a copy fault, -2 when no NUL fits in dst_sz. */
+/* Stage guest pathname into loader buffer for trap.c predicates: returns
+ * length, -1 copy fault, -2 no NUL fits. */
 long fp_copy_guest_path(const char *user_path, FpScratch *s,
                         char *dst, size_t dst_sz) {
     return path_copy_user(user_path, s, dst, dst_sz);
 }
 
-/* readlink("/proc/self/fd/N") appends " (deleted)" for an unlinked
- * object; strip it so detranslation sees the guest identity again.
- * Returns 1 when the suffix was present. */
+/* Strip " (deleted)" suffix from readlink /proc/self/fd/N; 1 if present. */
 static int path_strip_deleted(char *p) {
     static const char suf[] = " (deleted)";
     size_t n = fp_strlen(p);
@@ -1740,19 +1612,13 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
         fp_strcpy(cur_guest, vroot);
         fp_strcpy(rem, user_path + 1);
     } else if (scope_used) {
-        /* Composed scoped path is already reduced to base + suffix; the walk
-         * starts in the dirfd's mount domain rather than at '/'. */
+        /* Composed scoped path: walk starts in the dirfd's mount domain, not '/'. */
     } else if (dirfd == FP_AT_FDCWD) {
         fp_cwd_get(cur_guest, FP_PATH_MAX);
         fp_strcpy(rem, user_path);
     } else {
-        /* A relative path whose first component is "." or ".." is folded by
-         * the lexical walk below, which never stats the descriptor.  The
-         * kernel still rejects a non-directory dirfd for any relative operand
-         * (ENOTDIR), so prove it here — only for these spellings, keeping the
-         * ordinary dirfd-relative syscall path free of extra stats.  The stat
-         * is no-follow on the descriptor itself, so an O_PATH fd to a symlink
-         * is not a directory even when its target is one, matching openat(2). */
+        /* "."/".." prefix is folded lexically (never stats dirfd), but kernel still
+         * rejects non-directory dirfd: prove it here (no-follow, O_PATH symlink is not a dir). */
         if (first_component_is_dot(user_path)) {
             struct fp_stat dstat;
             long dr = fp_sc4(FP_NR_newfstatat, dirfd, (long)"",
@@ -1762,10 +1628,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             if (!FP_S_ISDIR(dstat.st_mode))
                 return -FP_ENOTDIR;
         }
-        /* A tracked directory (virtual bind parent, external tmp dir) names a
-         * guest path directly, exactly as its /proc/self/fd spelling does; the
-         * readlink/detranslate path below would otherwise detranslate the
-         * scratch host dir it really points at. */
+        /* Tracked dir names a guest path directly (readlink would detranslate scratch host dir). */
         char *vg = s->guest1;
         if (fp_vdir_guest(dirfd, vg, FP_PATH_MAX)) {
             fp_strcpy(cur_guest, vg);
@@ -1777,17 +1640,11 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             if (n < 0)
                 return (int)n;
             s->scratch2[n] = '\0';
-            /* A deleted dirfd's name may already denote a new directory:
-             * walking by name would silently switch objects.  Fail
-             * closed instead of substituting the recreated directory. */
+            /* Deleted dirfd name may denote a new dir: fail closed, never switch objects. */
             if (path_strip_deleted(s->scratch2))
                 return -FP_ENOENT;
             if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-                /* Not under the rootfs and not a bind host: only compat
-                 * namespaces (guest spelling == host spelling, or /dev/shm)
-                 * may be mapped back into guest space.  The component walker
-                 * then re-applies ".." clamping and the /proc/<pid>/root
-                 * guard, so no host window opens. */
+                /* Not rootfs/bind host: only compat namespaces map back (walker re-applies guards). */
                 const char *mapped = fp_compat_guest_for_host(s->scratch2, s->scratch,
                                                              FP_PATH_MAX);
                 if (!mapped)
@@ -1817,8 +1674,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
 
     while (rem[0] != '\0') {
         if (rem[0] == '/') {
-            /* Skip all leading slashes with one shift: the per-byte
-             * loop is O(L^2) on paths with thousands of slashes. */
+            /* Skip leading slashes with one shift (avoids O(L^2) on many slashes). */
             const char *p = rem;
             while (*p == '/') p++;
             size_t nl = fp_strlen(p);
@@ -1836,7 +1692,6 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
         fp_memcpy(comp, rem, clen);
         comp[clen] = '\0';
 
-        /* Advance rem */
         if (sl) {
             const char *next = sl + 1;
             while (*next == '/') next++;
@@ -1868,7 +1723,6 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             continue;
         }
 
-        /* Append comp to cur_guest */
         size_t cgl = fp_strlen(cur_guest);
         if (cgl + 1 + clen >= FP_PATH_MAX)
             return -FP_ENAMETOOLONG;
@@ -1877,15 +1731,11 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
         }
         fp_memcpy(cur_guest + cgl, comp, clen + 1);
 
-        /* RESOLVE_NO_MAGICLINKS/NO_SYMLINKS apply to every component already
-         * walked, including /proc/self itself (a magic symlink) and relative
-         * paths that only become /proc/self/... after cwd or a symlink. */
+        /* NO_MAGICLINKS/NO_SYMLINKS cover every walked component, including /proc/self itself. */
         if ((flags & (FP_XLATE_NO_MAGICLINKS | FP_XLATE_NO_SYMLINKS)) &&
             fp_path_has_magiclink(cur_guest))
             return -FP_ELOOP;
-        /* Special /proc/<self|thread-self|pid>[/task/<tid>]/{exe,root,cwd,fd}
-         * handling.  Foreign pids in the same UID cannot expose host magic
-         * links; only our own process/threads are translated. */
+        /* /proc/<self|thread-self|pid> special handling; only our own process/threads translate. */
         if (fp_strncmp(cur_guest, "/proc/", 6) == 0) {
             if (my_pid < 0) my_pid = fp_sc0(FP_NR_getpid);
             const char *pid_tok, *what;
@@ -1906,7 +1756,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         if (special_out) *special_out = FP_SPECIAL_PROC_EXE;
                         break;
                     }
-                    /* Follow /proc/self/exe to g_state.guest_exe */
+                    /* Follow /proc/self/exe */
                     if (g_state.guest_exe[0]) {
                         int smrc = scope_magic_target(g_state.guest_exe,
                                                       scope_base_guest, flags);
@@ -1928,10 +1778,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         continue;
                     }
                 } else if (same && fp_strcmp(what, "root") == 0) {
-                    /* RESOLVE_BENEATH: /proc/self/root is the process
-                     * root, outside any dirfd scope -- EXDEV now, before
-                     * the vroot substitution below can escape it.  (IN_ROOT
-                     * scopes legitimately re-root at the dirfd.) */
+                    /* RESOLVE_BENEATH: /proc/self/root exits any dirfd scope -> EXDEV now
+                     * (IN_ROOT may re-root at dirfd). */
                     if (scope_base_guest && !(flags & FP_XLATE_IN_ROOT))
                         return -FP_EXDEV;
                     if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
@@ -1965,11 +1813,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         if (guest_out) fp_strcpy(guest_out, cur_guest);
                         return 0;
                     }
-                    /* Resolve all followed /proc/self/fd/<N> spellings
-                     * (including a final one) to the descriptor's guest
-                     * path.  Breaking out would let the compat fallback
-                     * open the host magic link and bypass ro_deny(path),
-                     * write checks and RESOLVE_* scoping. */
+                    /* Resolve all followed /proc/self/fd/<N> (including final) so compat
+                     * fallback cannot bypass ro_deny/write checks/RESOLVE_* scoping. */
                     const char *q = what + 3;
                     long fdnum = 0;
                     int ndig = 0;
@@ -1980,8 +1825,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                     }
                     if (*q != '\0') return -FP_ENOENT;
                     if (++symlinks > 40) return -FP_ELOOP;
-                    /* A tracked directory keeps its guest identity even
-                     * when its host target is a scratch dir. */
+                    /* Tracked dir keeps guest identity even over scratch host dir. */
                     if (fp_vdir_guest((int)fdnum, s->guest1, FP_PATH_MAX)) {
                         fp_strcpy(cur_guest, s->guest1);
                         int smrc = scope_magic_target(cur_guest,
@@ -2002,16 +1846,11 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                     s->scratch2[ln] = '\0';
                     int was_deleted = path_strip_deleted(s->scratch2);
                     if (fp_detranslate_path(s->scratch2, cur_guest) < 0) {
-                        /* Same compat mapping the dirfd argument uses,
-                         * so both spellings of one descriptor agree. */
+                        /* Same compat mapping as dirfd argument (both spellings agree). */
                         if (!fp_compat_guest_for_host(s->scratch2, cur_guest,
                                                       FP_PATH_MAX)) {
-                            /* Reopening an inherited host descriptor (stdin,
-                             * pipes, sockets, memfds) is not a path escape:
-                             * the guest already owns the fd.  Only allow the
-                             * final non-directory object; a directory fd must
-                             * stay unresolvable so it cannot anchor a host
-                             * path walk. */
+                            /* Inherited fd reopen is not an escape (guest owns fd): allow
+                             * only final non-directory; directory stays unresolvable. */
                             struct fp_stat fst;
                             if (is_final && !trailing_slash &&
                                 (flags & FP_XLATE_FD_REOPEN) &&
@@ -2032,12 +1871,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                         if (smrc < 0) return smrc;
                     }
                     if (was_deleted) {
-                        /* The descriptor names an unlinked inode: the
-                         * detranslated/compat guest spelling may already
-                         * denote a different, new object.  Only the magic
-                         * link still denotes this descriptor's own inode,
-                         * and only as the final component; a deleted
-                         * directory mid-path cannot be walked by name. */
+                        /* Unlinked inode: guest spelling may denote a new object; only the
+                         * magic link denotes this inode, only as final component. */
                         if (is_final && !trailing_slash) {
                             fp_snprintf(cur_host, FP_PATH_MAX,
                                         "/proc/self/fd/%ld", fdnum);
@@ -2106,11 +1941,8 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                 break; /* Missing final component (O_CREAT, ENOENT by kernel) */
             return (int)sr;
         }
-        /* A marker-hidden component (deleted or opaque-covered lower,
-         * no upper object) must not be walked through, including its
-         * lower symlinks.  Non-final (or trailing-slash) fails ENOENT;
-         * a final component breaks so the mode-specific mapping in
-         * fp_guest_to_host decides (ENOENT for reads, upper create). */
+        /* Marker-hidden component must not be walked (including lower symlinks):
+         * non-final -> ENOENT; final breaks so fp_guest_to_host decides. */
         if (g_cfg->overlay_lower[0] && fp_overlay_gone(cur_guest)) {
             if (!is_final || trailing_slash)
                 return -FP_ENOENT;
@@ -2166,9 +1998,7 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
             } else if (tlen > 0) {
                 fp_strcpy(rem, tgt);
             }
-            /* trailing_slash from the target applies only when the symlink
-             * was the final component; a mid-path symlink to "sub/" must
-             * not poison the remaining components with ENOTDIR. */
+            /* trailing_slash applies only to a final symlink; mid-path "sub/" must not poison rest. */
             continue;
         }
 
@@ -2239,13 +2069,9 @@ int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                                      special_out, NULL, NULL, NULL, 0U, s);
 }
 
-/* Kernel-mediated guest-memory copy used only after a guest installs its own
- * seccomp filter.  process_vm_* is a guest-visible helper syscall and may be
- * blocked; a private memfd lets write(2)/pread64(2) perform the same
- * copy_from_user/copy_to_user validation without dereferencing a guest pointer
- * in the runtime.  A filter that blocks memfd_create itself (or the copy
- * syscalls with ENOSYS/EPERM) reports "unavailable" so callers can preserve
- * the legacy direct-copy behavior. */
+/* Guest-seccomp copy path: process_vm_* may be blocked, so a private memfd lets
+ * write/pread64 validate guest memory without in-process dereference; blocked
+ * memfd/copy syscalls report unavailable for legacy direct-copy fallback. */
 static int safe_copy_memfd(void) {
     long fd = fp_sc2(FP_NR_memfd_create, (long)"fp-copy", 1 /* MFD_CLOEXEC */);
     if (fd < 0 && fd != -FP_ENOSYS && fd != -FP_EPERM && fd != -FP_EACCES)

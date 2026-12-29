@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- wave-4 runtime dir placement
 R5ROOT="$TD/rt5root"; R5UP="$TD/rt5upper"; R5OV="$TD/rt5overlay"
 mkdir -p "$R5ROOT/work" "$R5UP" "$R5OV"
 cp "$TD/w4_trap_probe" "$R5ROOT/rt5_probe"

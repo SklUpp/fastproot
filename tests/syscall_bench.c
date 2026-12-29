@@ -1,7 +1,5 @@
-/* Static raw-syscall microbenchmark: runs natively and under fastproot.
- * Build: clang -O2 -fno-builtin -nostdlib -static -fPIE -Wl,-pie \
- *              -Wl,--no-dynamic-linker -o syscall_bench syscall_bench.c
- */
+/* Static raw-syscall microbenchmark (runs natively and under fastproot).
+ * Build: clang -O2 -fno-builtin -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker. */
 #include "fp_probe_common.h"
 static long ts(void) {
     struct { long s, ns; } t;

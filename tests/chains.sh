@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Program chains / pipelines matrix inside a guest rootfs.
-# Usage: tests/chains.sh [roots...]
-#   default roots: every prepared dir under tests/envs/roots
-#   full set runs in admin mode (-0 -L); pipes/compile/fork/tar/SIGPIPE
-#   repeat in plain (no -0/-L) and --no-svc-patch modes for first glibc + first musl root.
+# Program chains / pipelines matrix inside guest rootfs.
+# Usage: tests/chains.sh [roots...] (full in -0 -L; heavy subset repeats in
+# plain and --no-svc-patch modes for first glibc + first musl root).
 STARTDIR=$PWD
 set -u
 cd "$(dirname "$0")" && . ./lib.sh

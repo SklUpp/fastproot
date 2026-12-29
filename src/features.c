@@ -1,24 +1,13 @@
-/* Runtime syscall availability probe.
- *
- * Android's app seccomp filter (and vendor LSM policy) makes the kernel
- * version a poor predictor of what a guest can call: a 6.8 kernel still
- * ENOSYSes fchmodat2 for an app uid, and a permissive host makes calls
- * available that the emulation layer would otherwise shadow.  Rather than
- * assume, attempt every FEATURE_PROBE nr from the syscall registry with
- * arguments that cannot have side effects, through the gate so the existing
- * SIGSYS handler converts a seccomp trap into -ENOSYS.  No cache: measured
- * once per exec, before guest code runs.
- *
- * A negative result other than -ENOSYS/-EPERM counts as available: the nr
- * reached the kernel and rejected the deliberately invalid arguments.
- */
+/* Runtime syscall availability probe: kernel version is a poor predictor on
+ * Android (seccomp/LSM), so attempt each FEATURE_PROBE nr with side-effect-free
+ * arguments through the gate; seccomp traps return -ENOSYS. Any result other
+ * than -ENOSYS/-EPERM counts as available. Measured once per exec. */
 #include "fp_runtime.h"
 #include "fp_nr_table.h"
 
 uint32_t g_features;
 
-/* Probe bait, indexed by FP_FEAT_*; the enum order is the registry's
- * FEATURE_PROBE order (pinned by tests/unit/test_registry.c). */
+/* Probe bait indexed by FP_FEAT_* (registry FEATURE_PROBE order, pinned by tests). */
 struct fp_feat_args {
     long a0, a1, a2, a3, a4, a5;
 };
@@ -72,9 +61,7 @@ void fp_features_probe(void) {
     g_features = have;
 }
 
-/* The measured table as one space-separated "name=0/1" line.  Single
- * formatter for both the verbose diagnostic and the --probe JSON so the two
- * can never disagree about order or spelling. */
+/* Space-separated "name=0/1" line shared by verbose diag and --probe JSON. */
 int fp_features_format(char *buf, size_t size) {
     if (size == 0) return 0;
     size_t off = 0;

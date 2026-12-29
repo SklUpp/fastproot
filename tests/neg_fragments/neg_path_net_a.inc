@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_dir
 cat > "$TD/neg_dir.c" <<EOF
 $PRELUDE
 struct de { unsigned long ino; long off; unsigned short reclen; u8 type; char name[]; };
@@ -77,11 +76,8 @@ cp "$TD/neg_dir" "$LOWER/neg_dir"
 expect_rc "getdents SEEK_CUR + openat2 scope" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_dir
 
-# ---------------------------------------------------------------- neg_scope
-# RESOLVE_BENEATH must resolve ".." against the symlink-resolved stack:
-# base/link -> /outside, so link/../secret leaves the base (EXDEV), while
-# the lexical reading base/secret stays inside.  RESOLVE_IN_ROOT clamps
-# ".." at the dirfd base instead.
+# RESOLVE_BENEATH resolves ".." against symlink-resolved stack (base/link->/outside
+# leaves base EXDEV); RESOLVE_IN_ROOT clamps ".." at the dirfd base.
 mkdir -p "$ROOT/base/sub" "$ROOT/outside"
 printf 'esc\n' > "$ROOT/outside/secret"
 printf 'inb\n' > "$ROOT/base/secret"
@@ -130,7 +126,6 @@ cp "$TD/neg_scope" "$ROOT/neg_scope"
 expect_rc "openat2 symlink dotdot scope" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_scope
 
-# ---------------------------------------------------------------- neg_detrans
 cat > "$TD/neg_detrans.c" <<EOF
 $PRELUDE
 __attribute__((naked)) void _start(void){

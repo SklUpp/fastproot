@@ -14,8 +14,7 @@ ENVROOT="${ENVROOT:-$ROOT_DIR/tests/envs/roots}"
 ALPINE_ROOTFS="$ENVROOT/alpine"
 DEB_ROOTFS="$ENVROOT/debian-trixie"
 
-# Host shared libraries must be reachable when guest binaries are dynamically
-# linked; on Termux they live at /system, on glibc hosts at /lib + PREFIX.
+# Dynamic guest binaries need host shared libs (/system on Termux, /lib+PREFIX on glibc).
 LIBBINDS=()
 for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
 [ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")
@@ -170,8 +169,7 @@ clang -O2 "$TD/relprog.c" -o "$TD/sroot/work/relprog"
 out=$(cd "$TD" && env -i PATH=. "$FP" -r "$TD/sroot" "${BINDS[@]}" -w /work relprog)
 [ "$out" = "REL_PATH_OK" ] || { echo "relative PATH exec got $out" >&2; exit 1; }
 
-# --clean-env strips host pollution while keeping allowlisted UI/locale vars
-# LD_PRELOAD must point at a real lib or the host loader aborts before fastproot runs.
+# --clean-env keeps allowlisted UI/locale vars; LD_PRELOAD must be a real lib or host loader aborts.
 printf 'int fp_noop_preload;\n' > "$TD/noop_preload.c"
 clang -shared -fPIC "$TD/noop_preload.c" -o "$TD/noop_preload.so"
 out=$(env -i \

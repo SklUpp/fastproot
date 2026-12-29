@@ -1,27 +1,11 @@
 /* Freestanding raw-syscall guest probe for the fastproot path fuzzer.
- *
- * Build (see tests/fuzz_path.sh):
- *   clang -O2 -fno-builtin -fno-stack-protector -nostdlib -static -fPIE \
- *         -Wl,-pie -Wl,--no-dynamic-linker -o probe probe.c
- *
- * Modes:
- *   probe <op> <path1> [path2]      argv mode, dirfd = AT_FDCWD, id 0
- *   probe batch <casefile>          length-prefixed frames, one result line each
- *
- * Ops: open stat mkdir rename symlink dirfdopen.
- * Result line: "R <id> <op> <rc> <errno> <token>"
- *   rc is normalised: 0 on success, -1 on error; errno is positive.
- *   token identifies the opened content or metadata:
- *     h<16 hex FNV-1a>:<bytes read>  whole file (capped at 64 KiB)
- *     m<8 hex st_mode>               stat
- *     -                              no data (read error / non-data op)
- *
- * Frame layout (all ints little-endian):
- *   u32 payload_len | u8 op | u8 flags | u16 dfd_len | u32 id |
- *   dfd bytes | u32 p1_len | p1 bytes | u32 p2_len | p2 bytes
- * payload_len counts everything after itself. Paths are max 4095 bytes,
- * no NUL (the frame is binary, so control bytes and newlines are fine).
- */
+ * Build: clang -O2 -fno-builtin -fno-stack-protector -nostdlib -static -fPIE
+ * -Wl,-pie -Wl,--no-dynamic-linker probe.c -o probe.
+ * argv: <op> <path1> [path2] (AT_FDCWD, id 0) | batch <casefile>.
+ * Ops: open stat mkdir rename symlink dirfdopen. Result: "R <id> <op> <rc>
+ * <errno> <token>"; token h<16hex>:<bytes> | m<8hex st_mode> | -.
+ * Frame (LE): u32 payload_len | u8 op | u8 flags | u16 dfd_len | u32 id |
+ * dfd | u32 p1_len | p1 | u32 p2_len | p2 (payload_len counts after itself). */
 #include "../fp_probe_common.h"
 
 #define READ_CAP 65536
@@ -88,9 +72,8 @@ static char *puthexn(char *o, unsigned long long v, int digits) {
 #define TOK_HASH 1
 #define TOK_MODE 2
 
-/* Hash the head, the tail and the real size of the file, so two large files
- * that only differ after READ_CAP cannot collide.  Also caps work on
- * non-seekable or endless sources (the head is capped at READ_CAP). */
+/* Hash head, tail and real size so large files differing after READ_CAP cannot
+ * collide; also caps work on endless/non-seekable sources. */
 static int hash_fd(long fd, unsigned long long *hv, long *lv, long long *size_out) {
     unsigned long long h = FNV_OFFSET;
     long total = 0;
@@ -138,7 +121,7 @@ static u32 rd32(const unsigned char *p) {
 }
 static u16 rd16(const unsigned char *p) { return (u16)(p[0] | ((u16)p[1] << 8)); }
 
-/* One probe execution. Returns normalised rc/errno and a metadata token. */
+/* One probe execution: normalised rc/errno plus metadata token. */
 static long run_one(int op, const char *dfdpath, const char *p1, const char *p2,
                     long *errno_out, int *tok, unsigned long long *hv, long *lv,
                     long long *sz) {

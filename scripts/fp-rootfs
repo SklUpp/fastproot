@@ -14,9 +14,7 @@ ARCH=aarch64
 
 die() { printf 'fp-rootfs: %s\n' "$*" >&2; exit 1; }
 
-# Temp paths live in globals because bash drops function locals before running
-# an EXIT trap; referencing local temp variables there would fail under `set -u`
-# and leak partial install/restore trees.
+# Temp paths are global: bash drops function locals before EXIT traps run.
 INSTALL_TMP=''
 INSTALL_DL=''
 RESTORE_TMP=''
@@ -52,9 +50,7 @@ ensure_runtime_dirs() { # <root>: add missing dev/proc/sys/tmp without disturbin
     fi
     for d in dev proc sys tmp; do
         if [ -d "$root/$d" ]; then
-            # Archive-provided /tmp must still end up sticky-world-writable
-            # (host tools assume it); only widen, never on symlinks (the
-            # -d test follows them: require a real directory).
+            # Archive /tmp must end up sticky 1777; widen only real dirs, never symlinks.
             if [ "$d" = tmp ] && [ ! -L "$root/$d" ]; then
                 chmod 1777 -- "$root/$d" || { rc=1; break; }
             fi
@@ -99,9 +95,7 @@ cleanup_backup() {
     BACKUP_TMP=''
 }
 MOVED_PATH=''
-# GNU mv (and compatible implementations) -T makes the destination exact,
-# never "move this directory inside that existing directory".  Fall back to a
-# checked rename on implementations without -T, still refusing to nest.
+# Prefer mv -T; checked-rename fallback still refuses to nest.
 MV_NO_TARGET=0
 case "$(mv --help 2>/dev/null || :)" in
     *--no-target-directory*) MV_NO_TARGET=1 ;;
@@ -125,8 +119,7 @@ move_aside() { # <dest> <base-prefix>: atomically move a rootfs aside without ne
             MOVED_PATH=$candidate
             return 0
         fi
-        # A concurrent lifecycle worker (or an earlier forced move) may have
-        # already taken the destination; that is equivalent to moving it aside.
+        # Already moved aside by another worker: same outcome.
         if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
             MOVED_PATH=''
             return 0
@@ -145,10 +138,7 @@ move_into_place() { # <staged-dir> <dest>: fail rather than nest inside existing
     fi
 }
 
-# Per-name lifecycle mutations (install/restore/reset/remove) hold an exclusive
-# mkdir lock so staging trees are never committed concurrently.  The lock owner
-# PID allows a lock left by a dead process to be reclaimed.  A live owner is
-# waited for; the bounded wait avoids hanging forever on an unrelated lock.
+# Per-name mutation locks (mkdir, owner PID, bounded wait) serialize commits.
 LOCK_NAMES=()
 LOCK_DIRS=()
 LOCK_HELD=0
@@ -181,9 +171,7 @@ acquire_mutation_lock() { # <name>: reentrant; rename holds two names
     deadline=$((start + LOCK_TIMEOUT))
     while ! mkdir -- "$lock" 2>/dev/null; do
         now=$(date +%s)
-        # Reclaim locks whose owner is gone, or a directory left behind by a
-        # process killed between mkdir and writing its PID.  Re-read the PID
-        # just before removal so a live owner's lock is not mistaken for stale.
+        # Reclaim dead/ownerless locks; re-read PID so a live owner is not stolen.
         if [ -d "$lock" ]; then
             if [ -f "$lock/pid" ]; then
                 owner=$(cat "$lock/pid" 2>/dev/null || :)
@@ -199,9 +187,7 @@ acquire_mutation_lock() { # <name>: reentrant; rename holds two names
                         ;;
                 esac
             else
-                # Age an ownerless lock by its own mtime, not by how long this
-                # waiter has been waiting: a short-lived waiter must not steal
-                # a lock whose owner is between mkdir and writing its PID.
+                # Age ownerless locks by mtime so mkdir->pid windows are not stolen.
                 lockmtime=$(stat -c '%Y' -- "$lock" 2>/dev/null || :)
                 case $lockmtime in
                     ''|*[!0-9]*) ;;
@@ -290,8 +276,7 @@ validate_archive_paths() { # <archive> <strip-components>: validate names and li
             return stack
         }
         function norm_member(p,   n, a, i, out) {
-            # Reject escaping/absolute names before strip-components can
-            # remove the leading ".." (tar extraction also rejects these).
+            # Reject absolute/.. names before strip-components can drop a leading "..".
             if (p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/) return "\001"
             n = split(p, a, "/")
             out = ""
@@ -320,9 +305,7 @@ validate_archive_paths() { # <archive> <strip-components>: validate names and li
             if (mode == "l" || mode == "h") {
                 sepneedle = (mode == "h" ? " link to " : " -> ")
                 sep = index(rest, sepneedle)
-                # GNU tar does not quote the delimiter in verbose listings;
-                # repeated separators make a link name/target ambiguous (for
-                # example a symlink named "x -> y" targeting "../outside").
+                # GNU tar leaves the delimiter unquoted; repeated separators make link fields ambiguous.
                 if (sep == 0 || count_sub(rest, sepneedle) != 1) {
                     bad = 1
                     next
@@ -414,9 +397,7 @@ EOF
 }
 valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 path_for() { valid_name "${1:-}" || die "invalid rootfs name"; printf '%s/%s' "$ROOTDIR" "$1"; }
-# Take mutation locks for every container ref (name:/path) among the
-# arguments, in sorted order so opposite-direction copy/sync pairs
-# cannot deadlock.  Host paths take no lock, like before.
+# Lock referenced containers in sorted order so opposite copy/sync pairs cannot deadlock.
 lock_refs() {
     local ref name
     local -a names=() sorted=()
@@ -547,8 +528,7 @@ cmd_install() {
     local strip=1
     [ "$archive" = alpine ] && strip=0
     validate_archive_paths "$file" "$strip"
-    # GNU tar masks stored modes by the caller's umask; extract under umask
-    # 000 so archive permissions are preserved exactly.
+    # Extract under umask 000 so tar does not mask stored archive modes.
     extract_archive "$file" "$tmp" "$strip" || die "extract failed"
     [ -f "$tmp/etc/os-release" ] || [ -f "$tmp/etc/alpine-release" ] ||
         die "archive is not a rootfs"
@@ -580,9 +560,7 @@ launch_args() {
             *) break ;;
         esac
     done
-    # Default mode binds Android system libraries when present.  Isolated mode
-    # omits those host paths; minimal mode additionally disables fastproot's
-    # Android/proc compatibility stubs (only /dev, /proc and /sys remain).
+    # default: bind Android system libs; isolated: omit host paths; minimal: also disable compat stubs.
     if [ "$profile" = default ]; then
         local p
         for p in /system /apex /vendor; do
@@ -592,8 +570,7 @@ launch_args() {
     if [ "$profile" = minimal ]; then
         LAUNCH+=(--no-android-compat --fake-proc-stat=off)
     fi
-    # Explicit sharing options take priority over isolated/minimal profiles,
-    # matching proot-distro's --shared-* precedence.
+    # Explicit sharing options override isolated/minimal profiles.
     if [ "$shared_tmp" = 1 ] && [ -d "${TMPDIR:-/tmp}" ]; then
         LAUNCH+=(-b "${TMPDIR:-/tmp}:/tmp")
     fi
@@ -608,9 +585,7 @@ exec_guest() {
     LAUNCH=(); launch_args "$@"
     local root; root=$(path_for "$name")
     if [ "$EPHEMERAL" = 1 ]; then
-        # Delegate to the runtime's native snapshot path (FICLONE /
-        # copy_file_range and signal-safe cleanup), instead of duplicating a
-        # slower cp -a + rm -rf lifecycle in this shell wrapper.
+        # Use the runtime's native snapshot path (FICLONE/copy_file_range + signal-safe cleanup).
         exec "$FP" "${LAUNCH[@]}" --ephemeral -r "$root" "${ARGS_REST[@]}"
     fi
     exec "$FP" "${LAUNCH[@]}" -r "$root" "${ARGS_REST[@]}"
@@ -654,9 +629,7 @@ cmd_restore() {
     RESTORE_TMP=''
     printf 'restored %s\n' "$name"
 }
-# Resolve a host path or NAME:/guest/path reference.  Container paths must be
-# absolute, cannot contain .. components, and their existing parent directory
-# must resolve inside the installed rootfs (symlink escape is rejected).
+# Resolve host path or NAME:/guest/path; container paths must be absolute, ..-free, and stay under rootfs.
 ref_to_host() {
     local arg=$1 name rest root root_real real_full
     case "$arg" in
@@ -705,17 +678,14 @@ sync_tree() {
         s=$entry
         d=$dst/$base
         if [ -L "$s" ]; then
-            # ln -sfn onto an existing directory would create the link
-            # INSIDE it instead of replacing it.
+            # ln -sfn onto a real dir would place the link inside it.
             if [ -d "$d" ] && [ ! -L "$d" ]; then
                 rm -rf -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             fi
             [ -L "$d" ] && [ "$(readlink -- "$s")" = "$(readlink -- "$d")" ] ||
                 ln -sfn -- "$(readlink -- "$s")" "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
         elif [ -d "$s" ]; then
-            # Remove ANY destination symlink, including one to a directory:
-            # [ -d ] follows links, so the old check left a symlink-to-dir
-            # in place and recursion wrote through it outside the tree.
+            # Remove destination symlinks to dirs too; recursion would otherwise escape the tree.
             if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
                 rm -f -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             fi
@@ -724,8 +694,7 @@ sync_tree() {
             touch -r "$s" "$d" 2>/dev/null || :
         elif [ -f "$s" ]; then
             need=1
-            # ! -L: -f follows symlinks, so a destination link to a
-            # same-size/same-mtime file would wrongly skip the copy.
+            # -f follows symlinks; skip only a real destination file.
             if [ -f "$d" ] && [ ! -L "$d" ]; then
                 if [ "$checksum" = 1 ]; then
                     cmp -s -- "$s" "$d" && need=0
@@ -735,9 +704,7 @@ sync_tree() {
                 fi
             fi
             if [ "$need" = 1 ]; then
-                # mv -f onto an existing directory or a symlink to a
-                # directory would move the staged file INSIDE it instead
-                # of replacing it.  -L removes the link itself only.
+                # Avoid moving the staged file inside an existing dir or symlink-to-dir.
                 if [ -L "$d" ] || [ -d "$d" ]; then
                     rm -rf -- "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
                 fi
@@ -745,7 +712,7 @@ sync_tree() {
                 mv -f -- "$d.fp-sync.$$" "$d" || { restore_glob_settings "$nullglob_was" "$dotglob_was"; return 1; }
             fi
         fi
-        # Explicitly skip block/char devices, FIFOs and sockets.
+        # Skip devices, FIFOs and sockets.
     done
     restore_glob_settings "$nullglob_was" "$dotglob_was"
     return 0
@@ -804,8 +771,7 @@ cmd_ps() {
     [ -n "$rootdir" ] || { printf 'no active sessions\n'; return 0; }
     for d in /proc/[0-9]*; do
         pid=${d##*/}
-        # NUL-split argv: the old tr-to-space form let $cmd word-split
-        # (and glob-expand) at every space inside a guest argument.
+        # NUL-split argv: tr-to-space would split guest arguments.
         argv=()
         mapfile -d '' -t argv < "$d/cmdline" 2>/dev/null || continue
         [ "${#argv[@]}" -gt 0 ] || continue
@@ -813,9 +779,7 @@ cmd_ps() {
             *fastproot*) ;;
             *) continue ;;
         esac
-        # Only the rootfs flag value identifies the session root (same
-        # parser as kill): -b values, guest argv, and an overridden -r
-        # never list a process, and -r must resolve under ROOTDIR.
+        # Identify session root from the rootfs flag only (-r must resolve under ROOTDIR).
         proc_cwd=$(readlink -- "/proc/$pid/cwd" 2>/dev/null || :)
         proc_prefix=$(read_process_prefix "$pid" 2>/dev/null || :)
         rootfs_val=$(rootfs_flag_value "$proc_cwd" "$proc_prefix" "${argv[@]}")
@@ -857,11 +821,7 @@ read_process_prefix() { # <pid>
     return 1
 }
 rootfs_flag_value() { # <process cwd> <process PREFIX> <argv...>
-    # Emit the rootfs path fastproot would use: the last -r/--rootfs=
-    # value (which wins over --distro), else the target PREFIX's
-    # var/lib/proot-distro/installed-rootfs/<distro>.  Mirrors fastproot's
-    # option grammar: stop at "--" or the first non-option word; unknown,
-    # incomplete, or prefix-less distro options emit nothing (fail closed).
+    # Rootfs path fastproot would select: last -r/--rootfs= wins over --distro; fail closed.
     local proc_cwd=${1:-} proc_prefix=${2:-}
     shift 2
     local -a argv=("$@")
@@ -919,8 +879,7 @@ rootfs_flag_value() { # <process cwd> <process PREFIX> <argv...>
                             fi ;;
                         '') ;;
                         *)
-                            # Resolve relative overlay dirs against the
-                            # target process cwd, as fastproot's stat does.
+                            # Resolve relative overlay dirs against the process cwd.
                             if [ -n "$proc_cwd" ] &&
                                [ -d "$proc_cwd/$next" ]; then
                                 i=$((i + 1))
@@ -988,8 +947,7 @@ cmd_kill() {
         *fastproot*) ;;
         *) die "refusing to signal non-fastproot process: $pid" ;;
     esac
-    # Only the rootfs flag value identifies the session root; guest argv
-    # and -b/option values may legitimately mention paths under $ROOTDIR.
+    # Only the rootfs flag identifies the session root; -b/guest argv may mention ROOTDIR.
     proc_cwd=$(readlink -- "/proc/$pid/cwd" 2>/dev/null || :)
     proc_prefix=$(read_process_prefix "$pid" 2>/dev/null || :)
     rootfs_val=$(rootfs_flag_value "$proc_cwd" "$proc_prefix" "${argv[@]}")

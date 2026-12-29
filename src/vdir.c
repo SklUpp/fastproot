@@ -1,6 +1,4 @@
-/* vdir -- split from trap.c (Wave 4, behavior-preserving).
- * Directory-fd identity table: (dev,ino) slots, probed flags, aliasing on dup.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* vdir -- directory-fd identity table: (dev,ino) slots, probed flags, dup aliases. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
@@ -91,8 +89,7 @@ void vdir_clear(int fd) {
     vdir_lock_release();
 }
 
-/* Range clear under one lock acquisition: close_range used to read
- * slot fds unlocked and re-enter the lock per fd through vdir_clear. */
+/* Range clear under one lock acquisition. */
 void vdir_clear_range(uint32_t first, uint32_t last) {
     if (fp_in_vfork_child()) return;
     if (!vdir_lock_acquire()) return;
@@ -105,11 +102,7 @@ void vdir_clear_range(uint32_t first, uint32_t last) {
     vdir_lock_release();
 }
 
-/* Fork child is single-threaded and inherits a by-value copy of the
- * table.  Rebuild mask/high-count from the slots that survived whole;
- * a slot caught mid-clear/mid-register at fork (used=1 with fd<0 or an
- * empty guest path) is dropped instead of leaking a phantom entry that
- * would underflow g_vdir_high_count on a later clear. */
+/* Fork child inherits table; rebuild mask/high-count, drop mid-clear/mid-register slots. */
 void vdir_after_fork(void) {
     __atomic_store_n(&g_vdir_mask, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vdir_high_count, 0U, __ATOMIC_RELEASE);
@@ -149,11 +142,7 @@ static int vdir_register_unlocked(int fd, const char *guest_dir, int synthetic,
     return 0;
 }
 
-/* close() is native, so a closed or reused fd leaves a stale slot behind.
- * When the table is full, evict one slot whose fd is gone (fcntl fails)
- * or no longer names the registered directory.  Identity checks run
- * WITHOUT the vdir lock; the slot is revalidated under the lock before
- * clearing, so a live re-registration is never evicted by mistake. */
+/* close() is native; when full evict one whose fd is gone or changed object. */
 static int vdir_evict_one_dead(void) {
     for (int i = 0; i < FP_MAX_VDIRS; i++) {
         int fd;
@@ -202,11 +191,8 @@ int vdir_register(int fd, const char *guest_dir, int synthetic) {
     }
     return 0;
 }
-/* Synthetic entries are handed out with d_off in [FP_SYNTH_BASE, +items); once
- * the kernel part reported EOF it is never consulted again (some Android
- * kernels restart a directory at f_pos 0 after EOF, which would loop forever),
- * the repertoire is resumed from the stored cursor instead.  rewinddir() is not
- * intercepted, so a second listing pass sees only the kernel part. */
+/* Synthetic entries use d_off in [FP_SYNTH_BASE, +items); after kernel EOF f_pos
+ * is never trusted again (some Android kernels restart it at 0). */
 
 void vdir_store(int fd, uint32_t emitted, int kernel_eof, int done,
                        uint64_t eof_pos, uint64_t ov_off) {
@@ -248,16 +234,12 @@ int vdir_snapshot(int fd, char *dir_guest, size_t dir_guest_sz,
     return found;
 }
 
-/* A duplicated descriptor shares the file description, so it must keep the
- * same guest identity: otherwise a synthetic dir would leak the host tmp_dir
- * listing and a tracked dir would lose every bind entry on the duplicate. */
-/* Guest name of a tracked directory fd, if the number still names the same
- * object; lets the path walker resolve /proc/self/fd/<N>/<rest> for synthetic
- * and bound-parent directories. */
+/* A dup shares the file description and guest identity: else a synthetic dir
+ * leaks the host tmp_dir listing and a tracked dir loses bind entries. */
+/* Guest name of tracked dir fd if it still names same object. */
 int fp_vdir_guest(int fd, char *out, size_t out_sz) {
     if (fd < 0) return 0;
-    /* Fast reject per class: a low fd with no mask bit, or any high fd
-     * while no high slot exists, cannot have a vdir entry. */
+    /* Fast reject: low fd without mask bit, or high fd with no high slot. */
     if (fd < 64) {
         if (!((__atomic_load_n(&g_vdir_mask, __ATOMIC_ACQUIRE) >> fd) & 1U))
             return 0;
@@ -316,10 +298,7 @@ void vdir_alias(int oldfd, int newfd) {
     if (found && new_ok && guest)
         reg_ok = vdir_register_unlocked(newfd, guest, syn, new_dev, new_ino);
     if (!reg_ok) {
-        /* Full table: evict one dead slot and retry once, mirroring
-         * vdir_register.  The evictor takes the lock itself, so release
-         * ours first; guest[] lives in the caller's scratch, untouched
-         * by the eviction probes. */
+        /* Full table: evict one dead slot and retry once (evictor takes the lock). */
         vdir_lock_release();
         if (vdir_evict_one_dead() && vdir_lock_acquire()) {
             vdir_clear_unlocked(newfd);
@@ -333,8 +312,7 @@ void vdir_alias(int oldfd, int newfd) {
     trap_scratch_put(ss, prev, owned);
 }
 
-/* Forget all guest bookkeeping for an fd number that now names a different
- * object (accepted, duplicated or SCM_RIGHTS-received descriptor). */
+/* Forget guest bookkeeping for an fd now naming a different object. */
 void guest_fd_forget(int fd) {
     if (fd < 0 || fp_in_vfork_child()) return;
     if (fd < FP_DIRFD_SAFE_SZ) {
@@ -345,5 +323,4 @@ void guest_fd_forget(int fd) {
     fp_fdcache_drop_dirfd(fd);
 }
 
-/* accept/accept4: rewrite the returned guest sockaddr; the accepted fd is a
- * brand-new number with no guest identity of its own. */
+/* accept/accept4: rewrite returned guest sockaddr; new fd has no identity. */

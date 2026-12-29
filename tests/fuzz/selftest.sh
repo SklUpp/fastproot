@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Self-tests for the path fuzzer: checkout-independent oracle/repro checks
-# plus a CI-like run with no PREFIX/TMPDIR where the default roots must come
-# from ENVROOT.  Usage: tests/fuzz/selftest.sh [rootfs-parent]
-# Exit 0 only when every check passes.
+# Self-tests for path fuzzer: oracle/repro checks plus CI-like run (no PREFIX/TMPDIR,
+# roots from ENVROOT). Usage: tests/fuzz/selftest.sh [rootfs-parent]; exit 0 only if all pass.
 set -u
 cd "$(dirname "$0")/.." && . ./lib.sh
 
@@ -80,14 +78,12 @@ if ! grep -q '\$PREFIX\|${PREFIX' "$FPROOT_REPO/tests/fuzz_path.sh"; then
 else
     bad "fuzz_path.sh still references PREFIX"
 fi
-# PROOT_TMP_DIR stands in for the CI runner's writable /tmp; PREFIX and
-# TMPDIR are both unset to reproduce the lib.sh default path.
+# PROOT_TMP_DIR stands in for CI /tmp; PREFIX/TMPDIR unset to reproduce lib.sh defaults.
 if env -u PREFIX -u TMPDIR PROOT_TMP_DIR="$WORK/tmp" ENVROOT="$ENVM" \
        PATH="$PATH" FP="$FP" FP_KREL="$FP_KREL" \
        bash "$FPROOT_REPO/tests/fuzz_path.sh" --cases 5 --runs 1 \
        >"$WORK/ci.log" 2>&1; then
-    # Mirror fuzz_path.sh selection: the two canonical roots when present,
-    # otherwise every rootfs under ENVROOT.
+    # Mirror fuzz_path.sh selection: two canonical roots, else every rootfs under ENVROOT.
     exp=""
     for cand in debian-trixie alpine; do
         [ -d "$ENVM/$cand" ] && exp="$exp $cand"

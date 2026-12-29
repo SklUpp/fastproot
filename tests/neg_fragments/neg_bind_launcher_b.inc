@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_env
 cat > "$TD/neg_env.c" <<EOF
 $PRELUDE
 static int contains(const char*hay,long hn,const char*needle){

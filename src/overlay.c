@@ -3,14 +3,10 @@
 #include "fp_overlay_enc.h"
 #include "fp_sys.h"
 
-/* Lazy --overlay: the upper tree starts empty.  Reads fall back to the lower
- * rootfs; the first write (or open, so fd-based metadata syscalls are safe)
- * copies the object into the upper tree.  Deletions create whiteout markers
- * under upper/.fp-wh so the lower entry stays hidden. */
-/* Write mode is dispatch state: multithreaded guests must not overwrite each
- * other's copy-up decision.  TLS is unavailable in the freestanding loader, so
- * keep a small open-addressed table keyed by TPIDR_EL0 (the same thread token
- * trap.c uses for its locks).  Callers save/restore around nested dispatch. */
+/* Lazy overlay: upper starts empty, reads fall back to lower, first write/open
+ * copies up; deletions leave whiteouts under upper/.fp-wh.
+ * Write mode is per-thread state in an open-addressed table keyed by
+ * TPIDR_EL0 (no TLS in freestanding loader); callers save/restore. */
 #define FP_OV_THREAD_SLOTS 512
 #define FP_OV_OWNER_INIT (1ULL << 63)
 #define FP_OV_OWNER_UNKNOWN (1ULL << 62)
@@ -18,16 +14,14 @@
 struct fp_ov_thread_slot {
     volatile uint64_t key;
     volatile uint64_t stamp;
-    /* Owner identity is published atomically before any field/key update:
-     * (tgid << 32) | tid (tgid < 2^30), bit 62 = getpid/gettid unavailable
-     * token, bit 63 = initializing (fields/key not published yet). */
+    /* Owner identity published atomically before field/key updates:
+     * (tgid<<32)|tid, bit 62 = unavailable token, bit 63 = initializing. */
     volatile uint64_t owner;
     volatile uint64_t tid;
     volatile uint64_t tgid;
     volatile int mode;
     FpScratch *scratch;   /* slot bound by fp_scratch_acquire (trap.c) */
-    /* Mode-12 fd identity supplied by fd_overlay_upper_path() and the
-     * detached temp descriptor used when the path was removed/replaced. */
+    /* Mode-12 fd identity from fd_overlay_upper_path() and detached temp fd. */
     volatile int fd_id_valid;
     volatile unsigned long fd_dev;
     volatile unsigned long fd_ino;
@@ -37,18 +31,12 @@ struct fp_ov_thread_slot {
 };
 static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
 static volatile int g_ov_mode_fallback;
-/* Slots are claimed/reclaimed by a single CAS on the owner word; the owner word
- * itself carries the claimant's live identity, so a thread that dies at any
- * point during initialization leaves a slot reclaimable by liveness rather
- * than an age-only lock.  After fork the child is single-threaded and memsets
- * the whole table, so inherited owners/keys never leak.  Live owners are never
- * evicted; when all slots are occupied only dead owners are reclaimed, else
- * the shared fallback mode is used. */
+/* Single-CAS slot claim on the owner word (carries live identity, so dead
+ * threads are reclaimable by liveness).  Fork child memsets the table; live
+ * owners are never evicted; fallback mode when all slots are occupied. */
 static volatile uint64_t g_ov_seq;
 
-/* A guest clone(CLONE_SETTLS) can install TPIDR_EL0 == 0 (or a thread
- * simply starts with an unset TLS pointer).  Folding that to key 1 made
- * every such thread share one mode word; fall back to the kernel tid. */
+/* TPIDR_EL0 == 0 (unset TLS) must use kernel tid, not a shared key. */
 static uint64_t ov_key_from_tp(uint64_t tp) {
     if (tp == 0) {
         long tid = fp_sc0(FP_NR_gettid);
@@ -88,9 +76,7 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
                                    uint64_t owner, uint64_t old_owner,
                                    uint64_t tid, uint64_t tgid) {
     (void)old_owner; /* the owner CAS already reserved this slot */
-    /* Unpublish any stale key first (release): a new thread reusing a
-     * dead thread's TPIDR must not fast-path into this initializing
-     * slot and race the field reset below. */
+    /* Unpublish stale key first so a reusing thread cannot fast-path into this initializing slot. */
     __atomic_store_n(&g_ov_threads[idx].key, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ov_threads[idx].tid, tid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tgid, tgid, __ATOMIC_RELAXED);
@@ -105,25 +91,18 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
     __atomic_store_n(&g_ov_threads[idx].stamp,
                      __atomic_add_fetch(&g_ov_seq, 1ULL, __ATOMIC_RELAXED),
                      __ATOMIC_RELAXED);
-    /* Publish the key with release after all fields; while owner still has
-     * INIT set no idle/LRU scanner can reclaim this slot.  Clear INIT after
-     * the key is visible. */
+    /* Publish key with release after fields; clear INIT after the key is visible. */
     __atomic_store_n(&g_ov_threads[idx].key, key, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ov_threads[idx].owner, owner, __ATOMIC_RELEASE);
     return &g_ov_threads[idx].mode;
 }
 
-/* A clone(CLONE_SETTLS) child starts with the supplied TPIDR_EL0.  When
- * that key still names a dead owner's slot, drop the stale mapping
- * before the child runs, so the child claims a fresh slot instead of
- * sharing the dead owner's mode word (which a later dead-owner reclaim
- * could then steal from under it). */
+/* CLONE_SETTLS child with a key still naming a dead owner's slot drops the
+ * mapping so it claims a fresh slot instead of sharing a reclaimable word. */
 void fp_overlay_invalidate_tls_key(uint64_t tp) {
     if (!g_cfg || !g_cfg->overlay_lower[0]) return;
     uint64_t key = ov_key_from_tp(tp);
-    /* Most clone(CLONE_SETTLS) children carry a fresh TPIDR_EL0 that has
-     * no slot yet: scan before any calibration syscall so the common
-     * no-hit case costs no getpid/gettid/tgkill calls. */
+    /* Scan before calibration syscalls so the common no-hit case stays syscall-free. */
     size_t first = FP_OV_THREAD_SLOTS;
     for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
         if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_ACQUIRE) == key) {
@@ -134,26 +113,18 @@ void fp_overlay_invalidate_tls_key(uint64_t tp) {
     if (first == FP_OV_THREAD_SLOTS) return;
     long my_tgid = fp_sc0(FP_NR_getpid);
     long my_tid = fp_sc0(FP_NR_gettid);
-    /* Calibrate tgkill first: under a guest seccomp filter that fakes
-     * ESRCH, ov_owner_dead would call live owners dead and stealing
-     * their slot here would corrupt a running thread's mode word. */
+    /* Calibrate tgkill first: a fake ESRCH filter would make live owners look dead. */
     if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0) return;
-    /* Start at the hit found above; continue through the table in case a
-     * stale duplicate key exists (the loop below unlinks only one). */
+    /* Start at hit; continue for a stale duplicate key (loop unlinks only one). */
     for (size_t i = first; i < FP_OV_THREAD_SLOTS; i++) {
         if (__atomic_load_n(&g_ov_threads[i].key, __ATOMIC_ACQUIRE) != key)
             continue;
         uint64_t own = __atomic_load_n(&g_ov_threads[i].owner, __ATOMIC_ACQUIRE);
         if (!own || !ov_owner_dead(own, my_tgid)) return;
-        /* Claim the slot with owner=INIT before touching any field:
-         * freeing owner first let a claimant publish its fields and
-         * then have this loop zero them.  While INIT is held no other
-         * path can claim or reclaim the slot (0/tombstone CASes do not
-         * match, ov_owner_dead sees a zero base).  Key is unpublished
-         * first, mirroring ov_claim_slot; owner stays nonzero
-         * throughout, so probe chains never see a hole.  The final
-         * INIT|UNKNOWN tombstone value is the only state slow-path
-         * reclaim may take over. */
+        /* Claim with owner=INIT before touching fields (prevents a claimant
+         * publishing then being zeroed).  Unpublish key first and keep owner
+         * nonzero so probe chains never see a hole; final INIT|UNKNOWN
+         * tombstone is the only state slow-path reclaim may take over. */
         uint64_t exp = own;
         if (__atomic_compare_exchange_n(&g_ov_threads[i].owner, &exp,
                                         FP_OV_OWNER_INIT, 0,
@@ -181,8 +152,7 @@ void fp_overlay_invalidate_tls_key(uint64_t tp) {
 static volatile int *ov_mode_slot(void) {
     uint64_t key = ov_thread_key();
     uint64_t h = key ^ (key >> 32) ^ (key >> 16);
-    /* Hot path: own slot was published with the key, so one probe-chain
-     * scan and no syscall. */
+    /* Hot path: own slot published with key, one probe-chain scan, no syscall. */
     for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
         size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
         uint64_t cur = __atomic_load_n(&g_ov_threads[idx].key, __ATOMIC_ACQUIRE);
@@ -226,7 +196,7 @@ static volatile int *ov_mode_slot(void) {
                 if (tomb_idx == (size_t)-1) tomb_idx = idx;
                 continue;
             }
-            /* Initializing live owners are never candidates for eviction. */
+            /* Initializing live owners are never evicted. */
         }
         if (own_claiming)
             return &g_ov_mode_fallback;
@@ -240,9 +210,7 @@ static volatile int *ov_mode_slot(void) {
             continue; /* another thread took it; retry */
         }
         if (tomb_idx != (size_t)-1) {
-            /* Invalidated dead-owner slot: fields are already cleared
-             * and the tombstone owner keeps probe chains intact until
-             * this CAS reclaims the slot. */
+            /* Invalidated dead-owner slot: tombstone keeps probe chains intact until CAS. */
             uint64_t exp = FP_OV_OWNER_TOMB;
             if (__atomic_compare_exchange_n(&g_ov_threads[tomb_idx].owner, &exp,
                                             my_init, 0, __ATOMIC_ACQ_REL,
@@ -251,12 +219,8 @@ static volatile int *ov_mode_slot(void) {
                                      (uint64_t)my_tid, (uint64_t)my_tgid);
             continue; /* another thread took it; retry */
         }
-        /* Every slot is occupied.  Reclaim only dead owners (including a
-         * dead thread whose claim was left initializing); never evict a live
-         * owner's slot, so its published key/mode pointer cannot be stolen.
-         * Calibrate tgkill first: a guest seccomp filter faking ESRCH must
-         * disable dead-owner reclaim instead of making live threads look
-         * dead. */
+        /* All slots occupied: reclaim only dead owners (never live), after
+         * calibrating tgkill (a fake ESRCH filter must disable reclaim). */
         if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0)
             return &g_ov_mode_fallback;
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
@@ -279,9 +243,7 @@ static volatile int *ov_mode_slot(void) {
     return &g_ov_mode_fallback;
 }
 
-/* Without --overlay the thread-slot table is pure overhead on every
- * dispatch (acquire/release bind+bound probes): short-circuit before any
- * table scan.  g_cfg is set before the loader ever dispatches. */
+/* Without --overlay, skip the slot table scan on every dispatch; g_cfg is set before first dispatch. */
 static int ov_active(void) {
     return g_cfg && g_cfg->overlay_lower[0];
 }
@@ -323,8 +285,7 @@ void fp_overlay_set_fd_identity(int valid, unsigned long dev,
     __atomic_store_n(&sl->fd_id_valid, valid ? 1 : 0, __ATOMIC_RELEASE);
 }
 
-/* The dispatch scratch slot already bound to this thread, so overlay path
- * mapping can borrow its ov_* buffers without a second pool acquire. */
+/* Thread's bound dispatch scratch slot: borrow ov_* buffers without a second acquire. */
 FpScratch *fp_overlay_bound_scratch(void) {
     if (!ov_active()) return NULL;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
@@ -364,16 +325,9 @@ static int ov_stat(const char *p, struct fp_stat *st, int follow) {
                   follow ? 0 : FP_AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-/* Visibility markers live in upper/.fp-wh/<encoded guest path>.wh; copy-up
- * provenance markers live in upper/.fp-cu/<encoded guest path>.cu (hidden
- * alongside .fp-wh, so they never leak into guest listings).  Guest path
- * components encode every non-alphanumeric ASCII byte (including '.'), while
- * UTF-8 bytes >= 0x80 stay raw so a normal long name still fits NAME_MAX, and
- * a guest name that looks like a marker is encoded differently.  Components
- * whose encoded form exceeds 240 bytes are replaced by H.<FNV1a64 of the raw
- * component> (16 lowercase hex digits) to keep the marker path within
- * NAME_MAX with room for the .wh/.opaque suffix.  The encoder is
- * fp_overlay_enc.h, shared with fastproot.c --diff. */
+/* Visibility markers: upper/.fp-wh/<enc>.wh; copy-up provenance:
+ * upper/.fp-cu/<enc>.cu (both hidden from guest listings).  Encoding is
+ * fp_overlay_enc.h (shared with --diff); >240-byte components use H.<FNV1a64>. */
 #define OV_WH_SUBDIR "/.fp-wh"
 #define OV_CU_SUBDIR "/.fp-cu"
 
@@ -429,17 +383,11 @@ static int ov_marker_path(const char *guest, char *out, size_t cap,
     return ov_marker_path_n(guest, fp_strlen(guest), out, cap, suffix);
 }
 
-/* Scratch guard for overlay entry points that historically used 4 KiB
- * stack path buffers (the loader builds with
- * -Wframe-larger-than=2048): reuse the dispatcher's bound slot when
- * present, else acquire a nested one for the call duration.  Field
- * discipline: ov_tmp1 = marker/join path, ov_tmp2 = second path
- * (fp_overlay_hidden's full), ov_data/ov_guest = cursors that must
- * survive helper calls.  The ancestor classifier references prefixes
- * as (guest,len) and never copies them, so an input buffer in ANY
- * field is safe from it.  Pool exhaustion (FP_SCRATCH_SLOTS slots,
- * dispatch depth a handful) falls back to the hiding side for
- * marker queries. */
+/* Scratch guard: reuse the dispatcher's bound slot, else acquire a nested one
+ * (-Wframe-larger-than=2048 forbids stack path buffers).  Field discipline:
+ * ov_tmp1 marker/join, ov_tmp2 second path, ov_data/ov_guest cursors that
+ * survive helpers; prefixes are (guest,len) slices so any input field is safe.
+ * On pool exhaustion, marker queries fall back to the hiding side. */
 typedef struct { FpScratch *prev; int owned; } OvScratchGuard;
 static FpScratch *ov_guard_acquire(OvScratchGuard *g) {
     g->prev = NULL;
@@ -470,14 +418,10 @@ static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch 
     return ov_marker_is_file_s_n(guest, fp_strlen(guest), suffix, s);
 }
 
-/* Mirror-tree invariant: markers live under upper/.fp-wh/<encoded prefix>/,
- * and every marker creation (fp_overlay_whiteout_s, fp_overlay_mark_opaque_s,
- * and any guest open inside the directory) can only add files below an
- * existing directory.  So a missing upper/.fp-wh/<prefix> directory proves
- * no deeper ancestor prefix can carry a .wh/.opaque marker.  The final
- * component is followed (flags=0): the marker namespace is guest-visible, so
- * .fp-wh/<prefix> can be a symlink to a real directory holding deeper
- * markers; a symlink to a file or dangling link still fails S_ISDIR. */
+/* Mirror-tree invariant: markers only live below upper/.fp-wh/<prefix>/, so a
+ * missing marker dir proves no deeper prefix has a .wh/.opaque marker.
+ * Follow the final component (marker namespace is guest-visible; symlinked
+ * dirs allowed, file/dangling links fail S_ISDIR). */
 static int ov_marker_dir_exists_s_n(const char *guest, size_t glen, FpScratch *s) {
     char *p = s->ov_tmp1;
     struct fp_stat st;
@@ -500,9 +444,7 @@ static int ov_marker_exists(const char *guest) {
     return ov_marker_is_file(guest, ".wh");
 }
 
-/* Opaque marker: guest dir was removed, then recreated.  Its lower
- * children must stay deleted (overlayfs opaque-dir semantics), unlike
- * a plain recreated dir where the whiteout was simply cleared. */
+/* Opaque marker: removed then recreated dir; lower children stay deleted. */
 static int ov_is_opaque(const char *guest) {
     return ov_marker_is_file(guest, ".opaque");
 }
@@ -514,18 +456,10 @@ static int ov_upper_exists_guest_n(const char *guest_prefix,
 
 enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
 /* Epoch-keyed 2-way set-associative negative cache for the ancestor
- * classifier (128 sets x 2 ways = 256 entries, 528 bytes each, ~132 KiB BSS
- * -- the same budget as the old 32 x 4 KiB array).  An entry records that
- * the ancestor prefix K (the parent directory of the queried guest) and
- * every prefix above it carried no .wh/.opaque marker at `epoch`.  Only
- * ANC_NONE results are stored, so marker removals or shadow-status changes
- * never stale-fill it.  Invalidation is the shared dir_epoch alone (no TTL):
- * every mutation that can create a visibility marker bumps the epoch after
- * the marker exists (trap.c), and the cache is disabled when the shared
- * cross-process word is unavailable (process-local fallback epoch cannot
- * observe sibling mutations).  Keys are stored verbatim up to
- * OV_ANC_KEY_MAX-1 bytes; longer ancestor prefixes bypass the cache instead
- * of aliasing a truncated key. */
+ * classifier (128x2 entries).  Entries record "no marker on ancestor prefix K
+ * and above at epoch"; only ANC_NONE is stored.  Invalidated solely by the
+ * shared dir_epoch (marker creation bumps it afterward); disabled when the
+ * cross-process word is unavailable.  Keys > OV_ANC_KEY_MAX-1 bypass. */
 #define OV_ANC_KEY_MAX 512
 #define OV_ANC_WAYS 2
 #define OV_ANC_SETS 128
@@ -541,9 +475,7 @@ static uint32_t g_ov_anc_rr[OV_ANC_SETS];
 
 void fp_overlay_after_fork(void) {
     fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
-    /* An ancestor-cache writer that was mid-copy dies with the parent and
-     * leaves seq odd; the child is single-threaded after fork, so reset the
-     * torn entry to empty (epoch 0) and publish an even sequence. */
+    /* Reset a torn (odd-seq) entry left by a dying parent; child is single-threaded. */
     for (int i = 0; i < OV_ANC_SETS * OV_ANC_WAYS; i++) {
         OvAncCacheEntry *e = &g_ov_anc_cache[i];
         uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
@@ -563,9 +495,7 @@ static uint32_t ov_anc_hash(const char *s, size_t n) {
     return h;
 }
 
-/* Length of the deepest ancestor prefix the classifier checks: the parent
- * directory of `guest` (trailing slashes ignored), or 0 when guest has no
- * non-final component. */
+/* Length of guest's parent prefix (trailing slashes ignored), or 0 if none. */
 static size_t ov_anc_prefix_len(const char *guest) {
     if (!guest || guest[0] != '/') return 0;
     const char *p = guest;
@@ -629,23 +559,13 @@ static void ov_anc_cache_store(const char *guest, size_t klen, uint32_t epoch) {
     __atomic_store_n(&e->seq, s0 + 2U, __ATOMIC_RELEASE);
 }
 
-/* Single-pass ancestor classifier: one walk over the non-final prefixes
- * returns the strongest marker state.  A .wh whose prefix exists in upper
- * is shadowed (ANC_SHADOWED): it hides lower children exactly like an
- * opaque ancestor, never the upper object itself.  Unshadowed .wh and
- * .opaque are mutually exclusive in practice (an opaque marker implies
- * the upper prefix exists), so the shallowest strong marker wins. */
+/* Single-pass ancestor classifier over non-final prefixes: a .wh with an
+ * existing upper prefix is shadowed (hides lower children like opaque);
+ * shallowest strong marker wins. */
 static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
-    /* Fast path: every visibility marker lives under upper/.fp-wh/, so
-     * when that directory is absent no ancestor can carry a marker -- one
-     * stat replaces the 2*depth marker stats of the walk below (and makes
-     * the per-component walker checks O(1) each).  Copy-up provenance
-     * markers live under upper/.fp-cu/ and never affect visibility, so
-     * pure copy-ups without deletions keep this ANC_NONE fast path.
-     * The result is cached per parent prefix + dir_epoch: marker creation
-     * publishes a new epoch after the marker exists, so an epoch match has
-     * the same visibility window as the dircache across processes (a
-     * creator racing the reader's snapshot still races as usual). */
+    /* Fast path: absent upper/.fp-wh means no ancestor marker exists (one stat
+     * replaces 2*depth); .fp-cu provenance never affects visibility.  Cached per
+     * parent prefix + dir_epoch, matching the dircache visibility window. */
     if (!g_cfg->overlay_lower[0]) return ANC_NONE;
     size_t klen = ov_anc_prefix_len(guest);
     if (klen == 0) return ANC_NONE;
@@ -663,10 +583,8 @@ static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
             return ANC_NONE;
         }
     }
-    /* Prefixes are referenced as (guest, pl) slices, never copied:
-     * the input buffer may live in any scratch field of a caller
-     * (ov_tmp2 in fp_overlay_hidden, ov_guest as getdents dir_guest,
-     * ov_data as merge dent buffer) and must survive the walk. */
+    /* Prefixes are (guest, pl) slices, never copied: the input may live in any
+     * caller scratch field and must survive the walk. */
     const char *p = guest;
     while (*p == '/') p++;
     int shadowed = 0;
@@ -706,9 +624,7 @@ static int ov_ancestor_state(const char *guest) {
     return r;
 }
 
-/* A .wh on prefix is shadowed when upper/<prefix> exists: the marker
- * hides only lower children of that prefix, never the upper object
- * itself or paths beneath it. */
+/* A .wh is shadowed when upper/<prefix> exists: it hides only lower children, never upper objects. */
 static int ov_upper_exists_guest_n(const char *guest_prefix, size_t len) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
@@ -736,8 +652,7 @@ static int ov_lower_hidden_ancestor(const char *guest) {
 }
 
 static int ov_is_whiteout(const char *guest) {
-    /* Upper existence wins over every marker, including a .wh on guest
-     * itself (shadowed marker hides lower children only). */
+    /* Upper existence wins over every marker (shadowed .wh hides only lower children). */
     if (ov_upper_exists_guest(guest)) return 0;
     return ov_marker_exists(guest) || ov_lower_hidden_ancestor(guest);
 }
@@ -748,10 +663,7 @@ int fp_overlay_hidden(const char *dir_guest, const char *name) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
     if (!s) return 1;
-    /* ov_tmp2 is safe here: the whiteout chain writes only ov_tmp1
-     * (ov_ancestor_state_s references (guest,len) slices without
-     * copying), while ov_guest holds the caller's dir_guest and
-     * ov_data the merge dent buffer of this same slot. */
+    /* ov_tmp2 safe: whiteout chain writes only ov_tmp1 (ancestor state uses slices). */
     char *full = s->ov_tmp2;
     size_t dl = fp_strlen(dir_guest), nl = fp_strlen(name);
     int r = 0;
@@ -776,13 +688,9 @@ int fp_overlay_is_opaque(const char *guest) {
     int anc = ov_ancestor_state(guest);
     return anc == ANC_OPAQUE || anc == ANC_SHADOWED;
 }
-/* One-shot precheck for overlay_merge_dirents(): checks dir_guest's
- * ancestors and its own .wh/.opaque markers once before the per-entry
- * listing loop, and reports whether the encoded marker directory
- * upper/.fp-wh/<dir_guest> exists (when absent no child marker can exist,
- * so per-entry fp_overlay_hidden() calls cannot hide anything).
- * Returns 1 when every lower child is hidden (upper entries still win
- * through the caller's own-tree stat), 0 otherwise. */
+/* Precheck for overlay_merge_dirents(): dir_guest ancestor/own markers once,
+ * plus whether upper/.fp-wh/<dir_guest> exists (absent -> no child marker).
+ * Returns 1 when every lower child is hidden. */
 int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
                               int *wh_dir_exists) {
     if (wh_dir_exists) *wh_dir_exists = 0;
@@ -812,9 +720,7 @@ int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
 }
 
 static int fp_overlay_whiteout_s(const char *guest, FpScratch *s) {
-    /* A marker is only needed when the lower tree actually has the object.
-     * Deleting an upper-only file (git lock files, temp files) must not leave
-     * stale whiteouts or parent directories behind. */
+    /* Only mark when the lower tree has the object (no stale whiteouts for upper-only deletes). */
     char *lo = s->ov_tmp2;
     struct fp_stat lst;
     if (!ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest))
@@ -928,9 +834,8 @@ int fp_overlay_clear_opaque(const char *guest) {
     return r;
 }
 
-/* Overlay invariant: an existing upper object always wins over markers and
- * lower; .wh/.opaque markers hide lower objects only.  Every consumer must
- * test upper existence before consulting markers. */
+/* Invariant: existing upper object wins; markers hide lower objects only.
+ * Test upper existence before consulting markers. */
 int fp_overlay_gone(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
     OvScratchGuard g;
@@ -959,12 +864,9 @@ int fp_overlay_gone(const char *guest) {
     return r;
 }
 
-/* Publish a fully written tmp file at dst without clobbering a concurrent
- * winner: renameat2(RENAME_NOREPLACE), linkat+unlinkat where that is
- * unsupported (old kernels, FUSE), and plain renameat only where neither
- * NOREPLACE nor hardlinks exist (Android storage).  Returns 0 when dst
- * now exists (ours or a competitor's; tmp consumed), or the real
- * negative errno (tmp left for the caller). */
+/* Publish tmp at dst without clobbering a winner: RENAME_NOREPLACE, else
+ * linkat+unlinkat, else plain rename where both are unavailable (Android).
+ * Returns 0 when dst exists (ours or competitor's), else negative errno. */
 static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
                                 const char *dst) {
     long r = fp_sc5(FP_NR_renameat2, dfd1, (long)tmp, dfd2, (long)dst, 1);
@@ -975,7 +877,7 @@ static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
     }
     if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP)
         return (int)r;
-    /* Filesystems without RENAME_NOREPLACE (Android FUSE): linkat. */
+    /* No RENAME_NOREPLACE (FUSE): linkat. */
     r = fp_sc5(FP_NR_linkat, dfd1, (long)tmp, dfd2, (long)dst, 0);
     if (r == 0 || r == -FP_EEXIST) {
         fp_sc3(FP_NR_unlinkat, dfd1, (long)tmp, 0);
@@ -984,17 +886,13 @@ static int ov_publish_noreplace(int dfd1, const char *tmp, int dfd2,
     if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV &&
         r != -FP_EINVAL && r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
         return (int)r;
-    /* No hardlinks either (Android storage): plain rename, accepting
-     * dst replacement where NOREPLACE cannot be honoured at all. */
+    /* No hardlinks either (Android storage): plain rename, accepting replacement. */
     r = fp_sc4(FP_NR_renameat, dfd1, (long)tmp, dfd2, (long)dst);
     if (r == 0) return 0;
     return (int)r;
 }
 
-/* Strict no-replace publish for linkat materialization: unlike
- * ov_publish_noreplace(), an existing destination must surface as -EEXIST
- * instead of being consumed as a lost race.  tmp is consumed on success and
- * left for the caller to unlink on error. */
+/* Strict no-replace publish: existing dst must surface -EEXIST.  tmp consumed on success. */
 static int ov_publish_link_strict(const char *tmp, const char *dst) {
     long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp, FP_AT_FDCWD, (long)dst, 1);
     if (r == 0) return 0;
@@ -1009,8 +907,7 @@ static int ov_publish_link_strict(const char *tmp, const char *dst) {
     if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV && r != -FP_EINVAL &&
         r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
         return (int)r;
-    /* No hardlinks and/or no RENAME_NOREPLACE (Android app storage): refuse
-     * an existing destination, then fall back to a plain rename. */
+    /* No hardlinks/RENAME_NOREPLACE (Android): refuse existing dst, else plain rename. */
     struct fp_stat st;
     if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)dst, (long)&st,
                FP_AT_SYMLINK_NOFOLLOW) == 0)
@@ -1025,16 +922,12 @@ static void ov_apply_times(int fd, const struct fp_stat *st) {
     ts[0].tv_nsec = (long)st->fp_st_atime_nsec;
     ts[1].tv_sec = st->fp_st_mtime;
     ts[1].tv_nsec = (long)st->fp_st_mtime_nsec;
-    /* NULL pathname + flags 0 (futimens form): the empty-string +
-     * AT_EMPTY_PATH form is rejected with EINVAL by the kernel. */
+    /* NULL pathname + flags 0 (futimens form): "" + AT_EMPTY_PATH is EINVAL. */
     (void)fp_sc4(FP_NR_utimensat, fd, 0, (long)ts, 0);
 }
 
-/* Copy a regular file's data between two fresh fds: reflink clone,
- * then copy_file_range, then the portable read/write loop.  Both fast
- * paths fall back on any unsupported error before the first byte is
- * copied (clone failure truncates the fresh dest back to empty), so
- * sparse/odd files still copy byte-identically (ov fuzz checks). */
+/* Copy regular file data: reflink clone, then copy_file_range, then read/write.
+ * Fallbacks before first byte keep dest empty; sparse/odd files copy identically. */
 static int ov_copy_fd_data(long in, long out, FpScratch *s) {
     long r = fp_sc3(FP_NR_ioctl, out, 0x40049409L /* FICLONE */, in);
     if (r == 0) return 0;
@@ -1061,9 +954,7 @@ static int ov_copy_fd_data(long in, long out, FpScratch *s) {
     if (fp_sc2(FP_NR_fstat, in, (long)&fst) == 0 &&
         (fst.st_mode & 0170000U) == 0100000U &&
         fst.st_size >= 65536) {
-        /* Large file on the 4.4-style read/write fallback: stage through a
-         * 64 KiB anonymous mmap instead of 4 KiB reads (never a stack
-         * buffer).  Any mmap failure falls back to ov_data. */
+        /* 4.4-style read/write fallback stages through 64 KiB mmap (no stack buffer). */
         for (;;) {
             map = fp_sc6(FP_NR_mmap, 0, 65536,
                          FP_PROT_READ | FP_PROT_WRITE,
@@ -1090,12 +981,9 @@ static int ov_copy_fd_data(long in, long out, FpScratch *s) {
     return err;
 }
 
-/* Best-effort xattr carry-over for copy-up.  Runs after ov_copy_fd_data,
- * when ov_data is free; never touches caller path buffers (ov_up, ov_lo,
- * ov_tmp1, ov_tmp2, ov_guest all carry live paths during copy-up).  Values
- * up to the full 4 KiB ov_data buffer are carried (the old 512 B stack
- * buffer silently dropped larger xattrs); the name list shares ov_data so
- * it is re-fetched before each name after an fgetxattr overwrote it. */
+/* Best-effort xattr carry-over after ov_copy_fd_data (ov_data free; never
+ * touches live path buffers).  Values up to 4 KiB fit; name list shares
+ * ov_data and is re-fetched before each name after fgetxattr overwrites it. */
 static void ov_copy_xattrs(long in_fd, long out_fd, FpScratch *s) {
     char *list = s->ov_data;
     long ln = fp_sc3(FP_NR_flistxattr, in_fd, (long)list, FP_PATH_MAX);
@@ -1128,9 +1016,7 @@ static uint32_t ov_temp_seq(void) {
     return __atomic_add_fetch(&seq, 1U, __ATOMIC_RELAXED);
 }
 
-/* Temp name in the target's parent directory, not target + suffix: a
- * 236..255-byte basename would overflow NAME_MAX when the ".fp-cu..." tail
- * is appended directly.  Returns 0 or -ENAMETOOLONG. */
+/* Temp name in target's parent (247-byte basename + suffix would overflow NAME_MAX). */
 static int ov_sibling_tmp(char *out, size_t cap, const char *target) {
     long pid = fp_sc0(FP_NR_getpid);
     uint32_t n = ov_temp_seq();
@@ -1147,13 +1033,9 @@ static int ov_sibling_tmp(char *out, size_t cap, const char *target) {
     return 0;
 }
 
-/* Copy-up provenance: hidden marker upper/.fp-cu/<enc>.cu records the
- * lower and upper (dev,ino) pair for a copied-up object.  Mode 12 uses it
- * to distinguish a genuine copy-up of the open fd's inode from a name that
- * was unlinked and recreated with a different inode (which must not be
- * mutated through the stale lower descriptor).  Reads fall back to the
- * legacy upper/.fp-wh/<enc>.cu location for existing overlay trees; new
- * writes only use .fp-cu. */
+/* Copy-up provenance: upper/.fp-cu/<enc>.cu records lower/upper (dev,ino);
+ * mode 12 distinguishes a genuine copy-up from unlinked+recreated names.
+ * Reads fall back to legacy .fp-wh/<enc>.cu; writes only use .fp-cu. */
 #define OV_CU_MAGIC 0x4f5643554f524947ULL
 struct ov_cu_origin {
     uint64_t magic;
@@ -1251,9 +1133,7 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
     long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
-    /* meta_only (B3, O_TRUNC write-open): publish an empty upper file
-     * with the lower metadata/xattrs; the body is deliberately not
-     * copied because the guest open truncates to 0 anyway. */
+    /* meta_only (O_TRUNC write-open): empty upper + lower metadata/xattrs (body truncated anyway). */
     int err = meta_only ? 0 : ov_copy_fd_data(in, out, s);
     if (!err) ov_copy_xattrs(in, out, s);
     fp_sc1(FP_NR_close, in);
@@ -1269,14 +1149,9 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
     return err;
 }
 
-/* Directory-chain materialization shared by copy-up and upper-parent
- * creation.  Walk path[0..total) (a full upper path with rootfs prefix of
- * length base) component by component: create missing directories 0700 and
- * temporarily widen existing directories that lack 0700 (0555/0500/0000/0111)
- * so deeper components and the final object can be created.  Every change is
- * recorded in rec[] (root -> deep).  The caller MUST call ov_chain_restore()
- * unconditionally afterwards, even on error: it restores the saved modes and
- * lower-derived modes deepest-first while ancestors are still widened. */
+/* Materialize directory chain path[0..total) (rootfs prefix len base): create
+ * missing dirs 0700, temporarily widen existing ones lacking 0700.  Record in
+ * rec[] (root->deep); caller MUST call ov_chain_restore() unconditionally. */
 #define OV_CHAIN_MAX 64
 #define OV_CHAIN_CREATED 0x80000000U
 struct ov_chain_rec {
@@ -1377,12 +1252,9 @@ static void ov_chain_restore(char *path, const struct ov_chain_rec *rec,
     }
 }
 
-/* B3 data-safety gate: metadata-only copy-up for an O_TRUNC write-open
- * is only allowed when the subsequent kernel open on the new upper
- * file can succeed.  Without write permission the open would fail
- * with EACCES after we already truncated -- destroying guest data.
- * fake_id0 root is widened by the DAC override at open time, which
- * applies to the fresh upper file exactly as to a full copy-up. */
+/* Data-safety gate: metadata-only O_TRUNC copy-up only when the open can
+ * succeed; otherwise EACCES after truncation would destroy guest data.
+ * fake_id0 root is widened by DAC override at open time. */
 static int ov_can_trunc(const char *lo) {
     if (g_cfg->fake_id0 && g_state.euid == 0 && g_state.fsuid == 0)
         return 1;
@@ -1411,9 +1283,7 @@ static int ov_copy_up(const char *lower, const char *upper,
         if ((st->st_mode & 0170000U) == 0040000U) {
             long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)upper, 0700);
             if (r == 0) {
-                /* Exact lower mode (overlayfs parity): OR-ing in 0700 made
-                 * a 0555 lower dir permanently 0755 in upper and added a
-                 * spurious M line to --diff. */
+                /* Exact lower mode (OR-ing 0700 would make 0555 permanently 0755). */
                 (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)upper,
                              (long)(st->st_mode & 07777), 0);
                 rc = 0;
@@ -1438,9 +1308,7 @@ static int ov_copy_up(const char *lower, const char *upper,
             rc = r == 0 || r == -FP_EEXIST ? 0 : (int)r;
         }
     }
-    /* Unconditional epilogue: restore widened/created ancestors whether the
-     * copy-up succeeded or failed (a 0555/0500 lower parent must never stay
-     * owner-writable or created ancestors stay 0700). */
+    /* Unconditional epilogue: restore widened/created ancestors on success or error. */
     if (nrec > 0)
         ov_chain_restore(up, rec, nrec, base, s->ov_data);
     if (rc == 0)
@@ -1489,15 +1357,12 @@ static __attribute__((noinline)) int ov_copy_file_at(int lfd, int ufd,
     return err;
 }
 
-/* guest/glen track the guest path of the directory being copied (one shared
- * cursor buffer, append/truncate per entry) so whiteouted children can be
- * skipped: copying every lower entry would resurrect guest-deleted files
- * in the upper tree.  glen==0 disables the check (guest path unknown). */
+/* guest/glen track the directory's guest path so whiteouted children are
+ * skipped (copying them would resurrect deleted files); glen==0 disables. */
 static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth,
                                                      char *guest, size_t glen, FpScratch *s) {
     if (depth > 64) return -FP_ELOOP;
-    /* 512 B: a 255-byte name needs a 280-byte dirent64 record, which a
-     * 256-byte buffer cannot hold (getdents64 would fail EINVAL). */
+    /* 512 B: a 255-byte name needs a 280-byte dirent64 record. */
     char buf[512];
     for (;;) {
         long dn = fp_sc3(FP_NR_getdents64, lfd, (long)buf, sizeof(buf));
@@ -1531,9 +1396,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                              FP_AT_SYMLINK_NOFOLLOW);
             if (sr < 0) return (int)sr;
             unsigned type = cst.st_mode & 0170000U;
-            /* Merge copy-up (mixed upper/lower directory): a child that
-             * already exists in the upper tree wins and is not overwritten
-             * with lower content; an upper directory recurses below. */
+            /* Mixed dir: existing upper child wins (not overwritten); upper dir recurses. */
             struct fp_stat ust;
             int uex = fp_sc4(FP_NR_newfstatat, ufd, (long)nm, (long)&ust,
                              FP_AT_SYMLINK_NOFOLLOW) == 0;
@@ -1546,13 +1409,9 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
             if (type == 0040000U) {
                 r = (int)fp_sc3(FP_NR_mkdirat, ufd, (long)nm, 0700);
                 if (r < 0 && r != -FP_EEXIST) return r;
-                /* A pre-existing upper dir keeps its guest-set mode.  Widen
-                 * it to 0700 by path *before* openat(cu) so a restrictive
-                 * 0555/0500/0000/0111 dir is readable and writable for the
-                 * recursion; the exact mode is restored below (or on any
-                 * error return).  A freshly created dir receives the lower
-                 * mode after the recursion.  An opaque pre-existing dir
-                 * keeps its lower children deleted: skip the recursion. */
+                /* Existing upper dir keeps guest mode: widen to 0700 before
+                 * openat(cu), restore after (or on error).  Fresh dir gets lower
+                 * mode after recursion; opaque dir skips recursion. */
                 uint32_t save_mode = 0;
                 int restore_mode = 0;
                 if (uex) {
@@ -1592,8 +1451,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                     if (restore_mode)
                         (void)fp_sc2(FP_NR_fchmod, cu, (long)save_mode);
                     else if (!uex) {
-                        /* Fresh nested dir: set the lower mode even when
-                         * the recursion failed (no stuck 0700 dirs). */
+                        /* Fresh nested dir: set lower mode even on failure. */
                         (void)fp_sc2(FP_NR_fchmod, cu,
                                      (long)(cst.st_mode & 07777));
                         if (r == 0)
@@ -1610,8 +1468,7 @@ static __attribute__((noinline)) int ov_copy_tree_at(int lfd, int ufd, int depth
                 r = ov_copy_symlink_at(lfd, ufd, nm, s);
                 if (r < 0) return r;
             } else if (type == 0010000U) {
-                /* FIFOs are recreatable; sockets and device nodes are
-                 * node-local/privileged and must not be copied up. */
+                /* FIFOs are recreatable; sockets/devices must not be copied up. */
                 r = (int)fp_sc4(FP_NR_mknodat, ufd, (long)nm,
                                 (long)cst.st_mode, (long)cst.st_rdev);
                 if (r < 0 && r != -FP_EEXIST) return r;
@@ -1635,11 +1492,8 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
                          (long)&pre, FP_AT_SYMLINK_NOFOLLOW) == 0;
     int r = ov_copy_up(lower, upper, st, s, 0);
     if (r < 0) return r;
-    /* Capture the mode the upper tree root must end up with: the guest-set
-     * mode for a pre-existing dir, the exact lower mode for a fresh one
-     * (ov_copy_up just applied it).  Widen to 0700 before openat(ufd) so a
-     * restrictive 0555/0500/0000/0111 dir can still be read and populated;
-     * restore unconditionally after the recursion (or on any error return). */
+    /* Capture root's target mode (guest-set if existing, lower if fresh); widen
+     * to 0700 before openat(ufd), restore unconditionally after recursion. */
     uint32_t final_mode = 0;
     int have_mode = 0;
     {
@@ -1671,9 +1525,7 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
                          (long)final_mode, 0);
         return (int)ufd;
     }
-    /* Guest path = lower path minus the overlay_lower prefix (scratch
-     * buffer: a 4 KiB stack array here sat on the 32 KiB altstack above
-     * up to 64 recursion levels of ov_copy_tree_at). */
+    /* Guest path = lower path minus overlay_lower prefix (scratch, no 4 KiB stack). */
     char *guest = s->ov_guest;
     size_t glen = 0;
     guest[0] = '\0';
@@ -1685,8 +1537,7 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
     if (guest[0]) {
         if (existed && (ov_is_opaque(guest) || ov_marker_shadowed(guest) ||
                         ov_lower_hidden_ancestor(guest))) {
-            /* Recreated opaque dir: lower children stay deleted in the
-             * merged view, so there is nothing to copy up. */
+            /* Opaque dir: lower children stay deleted, nothing to copy up. */
             if (have_mode)
                 (void)fp_sc2(FP_NR_fchmod, ufd, (long)final_mode);
             fp_sc1(FP_NR_close, ufd);
@@ -1708,8 +1559,7 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
     return r;
 }
 
-/* Returns 1 if the lower directory still has a guest-visible child (one not
- * hidden by a whiteout), 0 if empty/hidden, or negative errno. */
+/* 1 if lower dir has a whiteout-visible child, 0 if empty/hidden, else negative errno. */
 static int ov_lower_dir_visible_s(const char *dir_guest, const char *lower_dir,
                                   FpScratch *s) {
     /* An opaque dir hides every lower child: none are guest-visible. */
@@ -1760,15 +1610,14 @@ static int ov_lower_dir_has_visible_entries(const char *dir_guest,
                                             const char *lower_dir) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
-    if (!s) return 1;  /* assume visible: rmdir fails ENOTEMPTY, safe side */
+    if (!s) return 1;  /* assume visible: rmdir fails ENOTEMPTY */
     int r = ov_lower_dir_visible_s(dir_guest, lower_dir, s);
     ov_guard_release(&g, s);
     return r;
 }
 
-/* Merged-view emptiness for rename conflict pre-checks: any visible
- * child in upper (besides ./../.fp-wh and .fp-cu) or in lower (not hidden
- * by a whiteout).  Errors answer 0 so the host kernel decides. */
+/* Merged-view emptiness: visible child in upper (excluding .fp-wh/.fp-cu) or
+ * lower (not hidden); errors answer 0 so the host kernel decides. */
 int fp_overlay_dir_has_visible_children(const char *guest, FpScratch *s) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' || !s) return 0;
     char *up = s->ov_tmp1;
@@ -1801,18 +1650,13 @@ int fp_overlay_dir_has_visible_children(const char *guest, FpScratch *s) {
             if (found) return 1;
         }
     }
-    /* ov_lo, not ov_tmp1: the _s preamble's marker checks borrow ov_tmp1
-     * as their path buffer and would clobber the lower path before the
-     * openat (caller path buffers ov_up/ov_lo are documented untouched).
-     * The direct _s variant also avoids the guard wrapper's
-     * assume-visible answer when it cannot acquire a slot. */
+    /* ov_lo, not ov_tmp1: _s preamble marker checks borrow ov_tmp1.  Direct
+     * _s variant avoids the wrapper's assume-visible slot fallback. */
     char *lo = s->ov_lo;
     if (!ov_join(lo, FP_PATH_MAX, g_cfg->overlay_lower, guest)) return 0;
     return ov_lower_dir_visible_s(guest, lo, s) > 0 ? 1 : 0;
 }
-/* Delete a lower-only object without copying it up first: the whiteout is
- * the deletion.  Returns 1 when handled, 0 to let the host syscall on the
- * upper path proceed (upper exists or object is simply missing). */
+/* Delete lower-only object via whiteout (no copy-up); 0 lets host syscall proceed. */
 int fp_overlay_delete_lower(const char *guest, int flags) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/' ||
         fp_strcmp(guest, "/") == 0)
@@ -1868,10 +1712,8 @@ int fp_overlay_delete_lower(const char *guest, int flags) {
     return wr < 0 ? wr : 1;
 }
 
-/* Ensure the guest-visible parent directory exists and that the upper
- * parent chain exists so creations land in the upper tree.  A guest-visible
- * parent may live only in lower, in which case we materialize its directory
- * chain in upper; a missing parent stays ENOENT (never conjure directories). */
+/* Ensure guest-visible parent exists and its upper chain is materialized
+ * (lower-only parents copied up); missing parent stays ENOENT. */
 static int ov_ensure_upper_parents(const char *guest, const char *up) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
@@ -1911,8 +1753,7 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
     if (ov_stat(upar, &st, 0)) {
         if ((st.st_mode & 0170000U) != 0040000U) r = -FP_ENOTDIR;
     } else if (ov_is_whiteout(par)) {
-        /* Upper parent is missing: a marker-hidden lower parent must not be
-         * resurrected by materializing the chain from lower. */
+        /* Marker-hidden lower parent must not be resurrected. */
         r = -FP_ENOENT;
     } else if (!ov_stat(lpar, &st, 1)) {
         r = -FP_ENOENT;
@@ -1929,9 +1770,7 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
             struct ov_chain_rec rec[OV_CHAIN_MAX];
             int nrec = 0;
             r = ov_chain_make(tmp, total, base, rec, &nrec);
-            /* Restore widened existing parents and lower-derived modes of
-             * freshly created ancestors regardless of r (deepest first).
-             * upar (ov_tmp1) is free after the checks above. */
+            /* Restore widened/created ancestors regardless of r (deepest first). */
             if (nrec > 0)
                 ov_chain_restore(tmp, rec, nrec, base, upar);
         }
@@ -1940,10 +1779,7 @@ static int ov_ensure_upper_parents(const char *guest, const char *up) {
     return r;
 }
 
-/* Preferred duplication floor for the detached temp fd.  FP_FD_CACHE_MIN
- * keeps it clear of guest-allocated descriptors, but a small RLIMIT_NOFILE
- * (or a kernel rejecting that base with -EINVAL) needs a base below the
- * limit.  rlim_nofile == 0 means the launcher did not record a limit. */
+/* Preferred detached-temp fd floor: clear of guest fds unless RLIMIT_NOFILE is small. */
 static int ov_tmp_fd_min(void) {
     uint32_t lim = g_cfg ? g_cfg->rlim_nofile : 0;
     if (lim == 0 || lim > (uint32_t)FP_FD_CACHE_MIN)
@@ -1955,16 +1791,10 @@ static int ov_tmp_fd_min(void) {
     return 0;
 }
 
-/* Return a per-thread detached regular file used as the target of fd-based
- * metadata syscalls when the named path must not be resurrected/mutated.
- * The temp is created under upper/.fp-cu (hidden alongside .fp-wh in guest
- * listings), unlinked immediately, and kept open at a high fd (FD_CLOEXEC;
- * >= FP_FD_CACHE_MIN when RLIMIT_NOFILE allows, else below the limit) so
- * callers can perform fd-direct metadata operations
- * (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr) without passing a
- * "/proc/self/fd/N" magic path through translation.  A guest close_range()
- * can close it; the next call revalidates the descriptor target by its
- * unique deleted-name tag before reuse. */
+/* Per-thread detached regular file target for fd-based metadata ops when the
+ * named path must not be resurrected/mutated: created under upper/.fp-cu,
+ * unlinked immediately, kept CLOEXEC at a high fd.  Revalidated by unique
+ * deleted-name tag before reuse (guest close_range may close it). */
 static int ov_tmp_fd_get(FpScratch *s) {
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     if (!sl) {
@@ -1988,8 +1818,7 @@ static int ov_tmp_fd_get(FpScratch *s) {
             if (fp_strstr(s->ov_data, tag) != NULL)
                 return fd;
         }
-        /* stale (closed/reused by guest) or inherited across fork:
-         * drop the slot reference without closing a possibly reused fd. */
+        /* Stale (closed/reused) or inherited across fork: drop reference, do not close. */
         __atomic_store_n(&sl->tmp_fd, 0, __ATOMIC_RELEASE);
     }
     size_t ul = fp_strlen(g_cfg->rootfs);
@@ -2013,8 +1842,7 @@ static int ov_tmp_fd_get(FpScratch *s) {
     if (fd == -FP_EINVAL && min != 0)
         fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, 0);
     if (fd < 0) {
-        /* No spare descriptor under the limit: keep the CLOEXEC temp fd
-         * itself instead of failing the pending mutation. */
+        /* No spare fd under the limit: keep the CLOEXEC temp fd itself. */
         fd = raw;
         raw = -1;
     }
@@ -2024,29 +1852,21 @@ static int ov_tmp_fd_get(FpScratch *s) {
     return (int)fd;
 }
 
-/* Record whether the latest mode-12 mapping on this thread used the detached
- * temp (consumed by fp_overlay_tmp_fd()). */
+/* Record whether the latest mode-12 mapping used the detached temp. */
 static void ov_set_tmp_detached(int on) {
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     if (sl)
         __atomic_store_n(&sl->tmp_detached, on, __ATOMIC_RELEASE);
 }
 
-/* Invalidate the detached-temp result: fd-based mappings that resolve to
- * a normal upper path (ro_bind.c root shortcut) must not leave a stale
- * temp descriptor for ov>=1 consumers to operate on. */
+/* Invalidate detached-temp result when mapping resolves to a normal upper path. */
 void fp_overlay_tmp_detached_clear(void) {
     ov_set_tmp_detached(0);
 }
 
-/* Detached temp fd produced by the latest fp_overlay_map_guest() mode-12
- * call on this thread, or -1 when that mapping resolved to a normal upper
- * path (host_out holds that path).  For a detached temp host_out is left
- * empty and this accessor returns the fd (high when RLIMIT_NOFILE allows,
- * else below the limit), owned by
- * overlay.c per-thread cache: callers must not close it and must perform
- * fd-direct operations (fchmod/ftruncate/utimensat(fd,NULL,...)/fsetxattr/
- * fremovexattr) on it before the next fd mapping on this thread. */
+/* Latest mode-12 detached temp fd on this thread (host_out empty), or -1 for
+ * a normal upper path.  Owned by overlay.c: callers must not close it and
+ * must use it before the next fd mapping on this thread. */
 int fp_overlay_tmp_fd(void) {
     if (!ov_active()) return -1;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
@@ -2058,16 +1878,11 @@ int fp_overlay_tmp_fd(void) {
     return fd >= 0 ? fd : -1;
 }
 
-/* Mode 12 fallback: copy the lower object into the detached temp and mark it
- * as the result of this mapping (host_out stays empty; callers obtain the
- * descriptor through fp_overlay_tmp_fd()).  No directory entry appears in
- * upper, so a removed name stays ENOENT and a replacement object is never
- * modified. */
+/* Mode 12 fallback: copy lower object into detached temp (no upper entry; removed
+ * names stay ENOENT, replacements untouched). */
 static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
                           int have_lower, char *host_out, FpScratch *s) {
-    /* Detached temps only copy regular files; a non-regular lower object
-     * must not materialize as an empty regular temp (pre-P1-3 behaviour
-     * for whiteout-hidden paths was -ENOENT). */
+    /* Only regular files copy into detached temp; others stay ENOENT. */
     if (have_lower && st && (st->st_mode & 0170000U) != 0100000U)
         return -FP_ENOENT;
     int fd = ov_tmp_fd_get(s);
@@ -2076,8 +1891,7 @@ static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
         long in = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)lower,
                          FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (in < 0) return (int)in;
-        /* ftruncate(0) keeps the file offset: a reused cached temp would
-         * otherwise write the next copy at the previous copy's end. */
+        /* ftruncate(0) keeps offset; reset so reused temp copies from 0. */
         long tr = fp_sc2(FP_NR_ftruncate, fd, 0);
         long ls = tr == 0 ? fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_SET) : 0;
         if (tr != 0 || ls < 0) {
@@ -2097,15 +1911,9 @@ static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
     return 1;
 }
 
-/* Materialize a link to the anonymous regular file `fd` at host upper path
- * `dst` (already translated by the caller).  A detached temp or O_TMPFILE
- * descriptor has no name to hardlink, and linkat(fd, "", ...,
- * AT_EMPTY_PATH) is denied with ENOENT on kernels < 6.9 without
- * CAP_DAC_READ_SEARCH; copy the content into a sibling temp (s->ov_tmp1)
- * and publish it with strict no-replace semantics.  s->ov_data is the copy
- * buffer (s->ov_tmp2 is only used if a write-only fd must be reopened
- * read-only); s->host2/s->guest2 are left untouched.  Returns 0,
- * -FP_EEXIST, or another negative errno. */
+/* Link anonymous regular fd at upper dst: copy into sibling temp (s->ov_tmp1)
+ * and strict-no-replace publish (linkat AT_EMPTY_PATH ENOENT on <6.9 without
+ * CAP_DAC_READ_SEARCH).  s->ov_data is copy buffer; returns 0/-FP_EEXIST/-errno. */
 int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
     if (fd < 0 || !dst || !dst[0] || !s) return -FP_EINVAL;
     struct fp_stat st;
@@ -2191,10 +1999,8 @@ int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s) {
 int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     if (!g_cfg->overlay_lower[0] || guest[0] != '/') return 0;
     if (fp_strcmp(guest, "/") == 0) {
-        /* Keep "/" (reads, O_CREAT opens, chmod/chown/utimensat, getdents)
-         * on the same upper inode as every other merged path.  A fresh
-         * upper root's metadata is seeded from the lower root by the
-         * launcher, so stat("/") matches until a root mutation occurs. */
+    /* Keep "/" on the same upper inode as other merged paths; launcher seeds
+     * upper root metadata from lower so stat("/") matches until a root mutation. */
         fp_strcpy(host_out, g_cfg->rootfs);
         return 1;
     }
@@ -2205,33 +2011,27 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         return -FP_ENAMETOOLONG;
     struct fp_stat su, sl;
     int ue = ov_stat(up, &su, 0);
-    if (mode == FP_OV_MODE_LOOKUP) {  /* path-walk lookup: ignore whiteouts, read-only */
+    if (mode == FP_OV_MODE_LOOKUP) {  /* lookup: ignore whiteouts, read-only */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (ov_stat(lo, &sl, 0)) { fp_strcpy(host_out, lo); return 1; }
         fp_strcpy(host_out, up);
         return 1;
     }
-    /* An existing upper object wins over a stale whiteout marker (e.g.
-     * /a renamed over /b leaves .fp-wh/b/f.wh behind while upper/b/f
-     * is the moved file): markers only hide lower-only objects. */
+    /* Existing upper object wins over a stale whiteout marker (markers hide lower-only objects). */
     int anc = ov_ancestor_state(guest);
-    /* fd-based mutations (mode 12) act on the open descriptor's inode even
-     * when the pathname is hidden or replaced: the detached copy-up must
-     * still read the real lower object (le), never ENOENT or an empty temp. */
+    /* Mode 12 acts on the open inode even when the name is hidden/replaced:
+     * read the real lower object, never ENOENT or an empty temp. */
     if (mode != FP_OV_MODE_FD_MUTATE && !ue && anc == ANC_WHITEOUT)
         return -FP_ENOENT;
     int le = ov_stat(lo, &sl, 0);
-    /* An opaque or whiteout-shadowed ancestor hides the whole lower
-     * subtree, but the upper parent may exist (recreated/moved dir):
-     * creations proceed in upper. */
+    /* Opaque/shadowed ancestor hides lower subtree, but creations proceed in upper. */
     if (mode != FP_OV_MODE_FD_MUTATE &&
         (anc == ANC_OPAQUE || anc == ANC_SHADOWED))
         le = 0;
     int had_wh = 0;
     if (!ue && ov_marker_exists(guest)) {
-        /* Never drop a whiteout during translation: a later failing syscall
-         * would resurrect the lower object.  Creation modes keep the marker
-         * until the creating syscall succeeds (handlers clear it then). */
+        /* Never drop whiteout during translation (a failing syscall would resurrect);
+         * creation handlers clear it after success. */
         if (mode == FP_OV_MODE_READ || mode == FP_OV_MODE_OPEN_READ ||
             mode == FP_OV_MODE_OPEN_WRITE || mode == FP_OV_MODE_RMDIR ||
             mode == FP_OV_MODE_MUTATE || mode == FP_OV_MODE_UNLINK ||
@@ -2241,9 +2041,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     }
     int r;
     if (mode == FP_OV_MODE_FD_MUTATE) {
-        /* fd-based mutation (fchmod/utimensat/linkat on an open
-         * descriptor): the object exists through the fd even when
-         * whiteouted for pathname lookup. */
+        /* Fd-based mutation acts on the open inode even when pathname is whiteouted. */
         struct fp_ov_thread_slot *tsl = ov_find_my_slot();
         if (!tsl) {
             (void)ov_mode_slot();
@@ -2258,10 +2056,8 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         uint64_t fino = tsl ?
             __atomic_load_n(&tsl->fd_ino, __ATOMIC_RELAXED) : 0;
         if (ue) {
-            /* Existing upper/<guest> wins only when it is the copy-up of
-             * the open fd's inode.  After unlink+recreate it is a new
-             * object with a different (dev,ino): never mutate it through
-             * the stale lower descriptor; use a detached temp instead. */
+            /* Existing upper wins only if it is the copy-up of the open inode;
+             * unlinked+recreated (new dev/ino) uses a detached temp. */
             if (fvalid &&
                 ov_copyup_origin_matches(guest, &su, fdev, fino, s)) {
                 fp_strcpy(host_out, up);
@@ -2270,9 +2066,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
             return ov_mode12_temp(lo, &sl, le, host_out, s);
         }
         if (fp_overlay_gone(guest)) {
-            /* The name was deleted/whiteouted: copy into a detached temp
-             * that is unlinked immediately, so the operation succeeds on
-             * the live fd without resurrecting upper/<guest>. */
+            /* Deleted/whiteouted name: copy into an immediately-unlinked temp. */
             return ov_mode12_temp(lo, &sl, le, host_out, s);
         }
         if (le) {
@@ -2282,7 +2076,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == FP_OV_MODE_RMDIR) {  /* rmdir: lower children are part of the merged view */
+    if (mode == FP_OV_MODE_RMDIR) {  /* rmdir: lower children in merged view */
         if (le && !((sl.st_mode & 0170000U) == 0040000U)) {
             if (!ue) return -FP_ENOTDIR;
         } else if (le) {
@@ -2290,10 +2084,8 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
             if (vis < 0) return vis;
             if (vis) return -FP_ENOTEMPTY;
         }
-        /* No copy-up: fp_overlay_delete_lower whiteouts a lower-only
-         * directory directly.  Copying it up first left an empty upper
-         * directory behind on every successful lower rmdir. */
-        /* !ue && !le: let the kernel report ENOENT (or ENOTDIR). */
+        /* No copy-up: whiteout lower-only dir directly (avoids empty upper dir). */
+        /* !ue && !le: let kernel report ENOENT/ENOTDIR. */
         fp_strcpy(host_out, up);
         return 1;
     }
@@ -2303,19 +2095,15 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == FP_OV_MODE_OPEN_WRITE || mode == FP_OV_MODE_OPEN_WRITE_TRUNC) {  /* open for write without O_CREAT;
-                                      14 = O_TRUNC variant (B3) */
+    if (mode == FP_OV_MODE_OPEN_WRITE || mode == FP_OV_MODE_OPEN_WRITE_TRUNC) {  /* write open without O_CREAT; 14 = O_TRUNC */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le) {
             if (((sl.st_mode & 0170000U) == 0040000U)) {
-                /* Directory: hand the kernel the lower path and let it
-                 * answer EISDIR itself -- no copy-up mutation for a
-                 * failing (or read-only) open. */
+                /* Directory: hand kernel the lower path (EISDIR) without copy-up. */
                 fp_strcpy(host_out, lo);
                 return 1;
             }
-            /* B3: O_TRUNC discards the body anyway -- copy metadata
-             * only, but only when the open can actually write. */
+            /* O_TRUNC discards body: copy metadata only if open can write. */
             int meta = (mode == FP_OV_MODE_OPEN_WRITE_TRUNC) &&
                        ((sl.st_mode & 0170000U) == 0100000U) &&
                        ov_can_trunc(lo);
@@ -2339,14 +2127,11 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == FP_OV_MODE_OPEN_CREAT || mode == FP_OV_MODE_OPEN_CREAT_TRUNC) {  /* O_CREAT without O_EXCL;
-                                       13 = O_TRUNC variant (B3) */
+    if (mode == FP_OV_MODE_OPEN_CREAT || mode == FP_OV_MODE_OPEN_CREAT_TRUNC) {  /* O_CREAT without O_EXCL; 13 = O_TRUNC */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le && !had_wh) {
             if (((sl.st_mode & 0170000U) == 0040000U)) {
-                /* Existing directory: O_CREAT is a no-op for the kernel
-                 * on the lower path (EISDIR for write opens); avoid the
-                 * copy-up side effect. */
+                /* Existing dir: O_CREAT is a no-op (EISDIR for write); avoid copy-up. */
                 fp_strcpy(host_out, lo);
                 return 1;
             }
@@ -2372,18 +2157,18 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == FP_OV_MODE_UNLINK) {  /* unlink: lower-only deletion is emulated by caller */
+    if (mode == FP_OV_MODE_UNLINK) {  /* unlink: lower-only deletion emulated by caller */
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == FP_OV_MODE_RENAME_DST) {  /* rename destination: never copy the victim up */
+    if (mode == FP_OV_MODE_RENAME_DST) {  /* rename dest: never copy victim up */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         r = ov_ensure_upper_parents(guest, up);
         if (r < 0) return r;
         fp_strcpy(host_out, up);
         return 1;
     }
-    /* mode 1: other mutating syscalls; mode 8: rename source/dest */
+    /* mode 1: other mutations; mode 8: rename source/dest */
     if (!ue && le && !had_wh) {
         if (mode == FP_OV_MODE_RENAME && ((sl.st_mode & 0170000U) == 0040000U))
             r = ov_copy_up_dir_tree(lo, up, &sl, s);
@@ -2396,10 +2181,8 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     } else if (ue && le && !had_wh && mode == FP_OV_MODE_RENAME &&
                ((sl.st_mode & 0170000U) == 0040000U) &&
                ((su.st_mode & 0170000U) == 0040000U)) {
-        /* Mixed directory rename: the upper dir exists but lower-only
-         * children do not.  A host rename would move only the upper
-         * tree and silently lose them, so merge-copy first (existing
-         * upper children win inside ov_copy_tree_at). */
+        /* Mixed dir rename: host rename would move only upper and lose lower-only
+         * children; merge-copy first (existing upper children win). */
         r = ov_copy_up_dir_tree(lo, up, &sl, s);
         if (r < 0) return r;
     }

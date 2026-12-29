@@ -1,6 +1,4 @@
-/* ro_bind -- split from trap.c (Wave 4, behavior-preserving).
- * Read-only bind registry (dev,ino) plus ro_deny gating and fd->upper resolution.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* Read-only bind registry (dev,ino), ro_deny gating, and fd->upper resolution. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
@@ -20,13 +18,10 @@ long ro_deny_open(const char *guest, int flags) {
     return ro_deny(guest);
 }
 
-/* Descriptor-scoped metadata calls carry no path; resolve the fd back to its
- * guest name so fchmod/fchownat/utimensat cannot edit a read-only bind. */
+/* Descriptor-scoped metadata calls resolve the fd back to its guest name. */
 #define FP_RO_INO_MAX 1024
-/* Fixed-size open-addressing table keyed (dev, ino): linear probing over
- * twice FP_RO_INO_MAX slots (load factor <= 1/2, no tombstones since entries
- * live for the process), no resizing because FP_RO_INO_MAX is the existing
- * fail-closed cap (beyond it only the shared registry is written). */
+/* Open-addressing (dev,ino) table, load <= 1/2, no tombstones; entries live
+ * for the process (FP_RO_INO_MAX is the fail-closed cap). */
 #define FP_RO_INO_SLOTS (FP_RO_INO_MAX * 2)
 struct fp_ro_ino_slot {
     unsigned long dev, ino;
@@ -54,36 +49,20 @@ static int ro_ino_lookup_locked(unsigned long dev, unsigned long ino) {
     return 0;
 }
 
-/* Cross-process read-only inode registry.  A descriptor can cross process
- * boundaries (SCM_RIGHTS) or change its pathname after a read-only open; the
- * per-process table alone cannot see that identity.  A small append-only file
- * in tmp_dir keyed by the rootfs + bind configuration is shared by every
- * process of the same runtime instance.  Each record is {dev, ino}; the
- * all-ones record is an overflow sentinel that denies metadata writes
- * fail-closed. */
+/* Cross-process RO inode registry (SCM_RIGHTS / renamed fds): append-only
+ * {dev,ino} file in tmp_dir; all-ones sentinel denies writes fail-closed. */
 #define FP_RO_GLOBAL_REC 16UL
 #define FP_RO_GLOBAL_MAX 65536UL
-/* Open-addressing index (record index + 1) over g_ro_seen, also lazily
- * mmap'd so the no-RO configuration keeps no BSS.  If a second mmap
- * aliases the mirror (unit-test syscall model returns one small buffer for
- * every mmap) the index stays off and lookups/dedup fall back to a linear
- * scan of the mirror. */
+/* Open-addressing index (record index + 1) over g_ro_seen, lazily mmap'd;
+ * on an aliased second mmap fall back to a linear scan of the mirror. */
 #define FP_RO_GLOBAL_SLOTS (FP_RO_GLOBAL_MAX * 2)
 static char g_ro_file[FP_PATH_MAX + 80];
 static int g_ro_file_on;
 static int g_has_ro_binds;
-/* In-memory mirror of the registry file, synced incrementally: each
- * sync fstats the file and reads only the records past the consumed
- * offset, so repeat lookups for absent inodes cost one tail read at
- * most instead of a full linear file scan (was O(1 MiB) per call).
- * Records are appended by this and peer processes; the consumed
- * offset only ever advances over bytes actually parsed, and a size
- * shrink (truncation/recreation) resets the mirror.  Own writes are
- * not cached directly: the next sync parses them exactly once, which
- * keeps concurrent appends from being skipped. */
+/* In-memory mirror synced incrementally: fstat + read only bytes past the
+ * consumed offset; shrink resets; own writes parsed once on next sync. */
 volatile uint64_t g_ro_global_lock;
-/* Lazily mmap'd mirror of the registry file (only when any RO bind exists),
- * so the common no-RO configuration does not carry 1 MiB of BSS. */
+/* Lazily mmap'd mirror (only with RO bind) -- avoids 1 MiB of BSS otherwise. */
 static uint64_t *g_ro_seen;
 static uint32_t *g_ro_hidx;
 static uint32_t g_ro_seen_n;
@@ -92,12 +71,8 @@ static uint64_t g_ro_file_sz;
 static int g_ro_sentinel;
 static long g_ro_rd_fd = -1;
 
-/* Cached descriptor for incremental registry reads.  It is moved above
- * FP_FD_CACHE_MIN so guest low-fd operations cannot name it, and its
- * (dev, ino) is re-verified before every pread64 so an untracked reuse of
- * the number never feeds foreign bytes into the mirror.  When no high fd
- * can be obtained (RLIMIT too small, dup failed), sync uses an ephemeral
- * open/fstat/pread/close and never caches the low descriptor. */
+/* Cached read fd moved >= FP_FD_CACHE_MIN; (dev,ino) re-verified before each
+ * pread64; low-fd fallback is open/fstat/pread/close and is never cached. */
 static uint64_t g_ro_rd_dev;
 static uint64_t g_ro_rd_ino;
 #define FP_RO_FILE_MAX_SZ ((uint64_t)FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC * 4ULL)
@@ -117,17 +92,14 @@ static int ro_rd_fstat(long fd, struct ro_rd_stat *out) {
     return 1;
 }
 
-/* Close an ephemeral low descriptor only if it still names the registry
- * identity captured at open; a reused number belongs to the guest and must
- * never be closed. */
+/* Close ephemeral low fd only if it still names the captured registry identity. */
 static void ro_rd_ephemeral_close(long fd, const struct ro_rd_stat *id) {
     struct ro_rd_stat rst;
     if (ro_rd_fstat(fd, &rst) && rst.dev == id->dev && rst.ino == id->ino)
         fp_sc1(FP_NR_close, fd);
 }
 
-/* Open the canonical registry path and dup it to >= FP_FD_CACHE_MIN.  The
- * low raw descriptor is closed immediately and never cached. */
+/* Open registry path and dup to >= FP_FD_CACHE_MIN; close low fd immediately. */
 static long ro_rd_open(struct ro_rd_stat *id_out) {
     if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ ||
         fp_in_vfork_child())
@@ -156,8 +128,7 @@ static long ro_rd_acquire(int *ephemeral, struct ro_rd_stat *id_out) {
             *id_out = rst;
             return fd;
         }
-        /* Identity lost (untracked close or reuse): drop the cache entry
-         * without closing - the guest owns that fd number now. */
+        /* Identity lost: drop cache entry without closing (guest owns that fd). */
         __atomic_store_n(&g_ro_rd_fd, -1, __ATOMIC_RELEASE);
         g_ro_rd_dev = 0;
         g_ro_rd_ino = 0;
@@ -169,15 +140,13 @@ static long ro_rd_acquire(int *ephemeral, struct ro_rd_stat *id_out) {
         __atomic_store_n(&g_ro_rd_fd, fd, __ATOMIC_RELEASE);
         return fd;
     }
-    /* Ephemeral low fd: capture dev/ino/size at open, never cache the
-     * number, and close it only after re-verifying the captured identity. */
+    /* Ephemeral low fd: capture dev/ino/size, never cache, close only after re-verify. */
     *ephemeral = 1;
     fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
                 FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (fd < 0) return -1;
     if (!ro_rd_fstat(fd, id_out)) {
-        /* Cannot establish identity: leak the number rather than close a
-         * descriptor that may already belong to the guest. */
+        /* Cannot establish identity: leak number rather than close a guest fd. */
         return -1;
     }
     return fd;
@@ -238,8 +207,7 @@ static int ro_global_seen_has(uint64_t dev, uint64_t ino) {
 
 static void ro_global_seen_add(uint64_t dev, uint64_t ino) {
     if (g_ro_seen_n >= FP_RO_GLOBAL_MAX) {
-        /* Mirror capacity reached: fail closed instead of silently
-         * dropping the tail of the registry. */
+        /* Mirror full: fail closed instead of dropping registry tail. */
         g_ro_sentinel = 1;
         return;
     }
@@ -297,9 +265,7 @@ void fp_ro_registry_init(void) {
     const char *ro_rt = g_cfg->rt_dir[0] ? g_cfg->rt_dir : g_cfg->tmp_dir;
     fp_snprintf(g_ro_file, sizeof(g_ro_file), "%s/.fp-ro-%016lx",
                 ro_rt, (unsigned long)h);
-    /* Without any RO bind no inode can ever enter the registry, so the
-     * per-mutation file scan in fd_guest_ro is pure overhead: keep the
-     * registry completely off in that configuration. */
+    /* No RO bind: no inode can enter registry, keep it off entirely. */
     g_ro_file_on = any_ro;
     ro_global_seen_clear();
     g_ro_file_sz = 0;
@@ -321,10 +287,8 @@ void fp_ro_registry_init(void) {
     }
 }
 
-/* Called in the single-threaded fork child after g_ro_global_lock was
- * cleared: a fork that interrupted ro_global_sync() in the parent may have
- * copied a half-updated cursor/mirror, so restart the tail scan from the
- * file start instead of appending on top of possibly duplicated records. */
+/* Fork child: restart tail scan from file start -- copied mirror/cursor may
+ * be half-updated by an interrupted ro_global_sync() in the parent. */
 void ro_global_after_fork(void) {
     g_ro_seen_n = 0;
     g_ro_scan_off = 0;
@@ -354,17 +318,13 @@ static void ro_global_sync(void) {
     int reopens = 0;
     while (g_ro_scan_off < sz) {
         uint64_t remaining = sz - g_ro_scan_off;
-        /* Slow peer mid-append: wait for a whole record instead of
-         * re-reading a partial tail forever. */
+        /* Slow peer mid-append: wait for a whole record. */
         if (remaining < FP_RO_GLOBAL_REC) break;
-        /* Verify the descriptor before every pread64: a tracked guest
-         * close/dup3/close_range invalidates the cache and the identity
-         * check catches untracked fd-number reuse. */
+        /* Verify (dev,ino) before each pread64: catches untracked fd reuse. */
         if (!ro_rd_fstat(fd, &rst) || !rst.size_ok ||
             rst.dev != id.dev || rst.ino != id.ino) {
             if (ephemeral) {
-                /* Reused number may belong to the guest: close only if
-                 * re-verification still proves the captured identity. */
+                /* Reused number may be guest's: close only if identity still matches. */
                 ro_rd_ephemeral_close(fd, &id);
                 return;
             }
@@ -399,11 +359,9 @@ static void ro_global_sync(void) {
                 ro_global_seen_add(rec[0], rec[1]);
             }
         }
-        /* Advance over whole records only: a partial tail record (peer
-         * crashed mid-write) is re-read once completed. */
+        /* Advance over whole records only; partial tail re-read once completed. */
         g_ro_scan_off += (uint64_t)recs * FP_RO_GLOBAL_REC;
-        /* Short read with no whole record (or a sub-record tail) must not
-         * re-read the same offset forever. */
+        /* Short read with no whole record must not loop forever. */
         if (recs == 0 || n < (long)want) break;
     }
     if (ephemeral) ro_rd_ephemeral_close(fd, &id);
@@ -445,8 +403,7 @@ static void ro_global_add_stat(uint64_t dev, uint64_t ino) {
     if (!ro_global_has_stat_locked(dev, ino)) {
         if (g_ro_seen_n >= FP_RO_GLOBAL_MAX ||
             g_ro_file_sz >= FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC) {
-            /* Bound growth; once full, publish the all-ones sentinel
-             * once and fail closed for every later writer. */
+            /* Growth bound: once full, publish all-ones sentinel once, fail closed. */
             if (!g_ro_sentinel) {
                 g_ro_sentinel = 1;
                 ro_global_write_rec(~(uint64_t)0, ~(uint64_t)0);
@@ -512,28 +469,16 @@ void ro_ino_add(long fd) {
         ro_global_add_stat(st.st_dev, st.st_ino);
 }
 
-/* fd-based mutations must never touch overlay_lower through a plain
- * O_RDONLY descriptor: resolve the fd, and when it names a lower object
- * copy it up (mode 1) and hand the caller the upper host path in
- * s->host1.  Returns 1 on a copy-up hit, 2 when the copied-up object is
- * a symlink (host1 names the upper symlink; callers must not follow),
- * 0 when the fd is not a lower object (caller proceeds on the fd
- * itself), <0 errno (fail closed:
- * do not fall through to the raw fd).  Callers run fd_guest_ro first
- * with the same scratch, so a NULL scratch needs no extra guard here. */
+/* fd-based mutations resolve the fd; lower objects are copied up (1, or 2
+ * for an upper symlink; 0 = not lower; <0 errno fail-closed). Callers run
+ * fd_guest_ro first with the same scratch, so a NULL scratch needs no guard. */
 int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
     if (!g_cfg->overlay_lower[0] || fd < 0 || !s) return 0;
-    /* This mapping supersedes any earlier mode-12 result on the thread:
-     * ov>=1 consumers must not fall back to a stale detached temp. */
+    /* Supersedes earlier mode-12 result: consumers must not use a stale temp. */
     fp_overlay_tmp_detached_clear();
-    /* O_PATH descriptors: the native fd syscalls have their own kernel
-     * semantics (EBADF for fchmod/fsetxattr, EOPNOTSUPP for fchmodat2)
-     * that a path translation would silently bypass, so fd-only callers
-     * (allow_path=0) stay native.  Path-translating callers
-     * (fchownat/utimensat/linkat) still need copy-up protection; an
-     * O_PATH symlink must come back as 2 so the caller applies its
-     * operation to the upper symlink itself (AT_SYMLINK_NOFOLLOW),
-     * never to the readlink target. */
+    /* O_PATH: fd-only callers stay native (EBADF/EOPNOTSUPP semantics);
+     * path callers need copy-up; O_PATH symlink returns 2 so the caller
+     * acts on the upper symlink itself, never its target. */
     int is_link = 0;
     long fl = fp_sc3(FP_NR_fcntl, fd, FP_F_GETFL, 0);
     if (fl >= 0 && (fl & FP_O_PATH)) {
@@ -548,8 +493,7 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
                     (long)s->host1, FP_PATH_MAX - 1);
     if (n <= 0 || n >= FP_PATH_MAX) return 0;
     s->host1[n] = '\0';
-    /* "path (deleted)": mutating an unlinked inode cannot hurt the
-     * lower tree, and linkat may legitimately resurrect it. */
+    /* "path (deleted)": unlinked inode can't hurt lower; linkat may resurrect. */
     if (n > 10 && fp_strcmp(s->host1 + n - 10, " (deleted)") == 0) return 0;
     size_t llen = fp_strlen(g_cfg->overlay_lower);
     if (fp_strncmp(s->host1, g_cfg->overlay_lower, llen) != 0) return 0;
@@ -565,9 +509,8 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
     struct fp_stat idst;
     int idok = fp_sc2(FP_NR_fstat, fd, (long)&idst) == 0;
     int saved = fp_overlay_mode();
-    /* Mode 12: fd-based metadata mutation on a lower-backed descriptor.
-     * overlay.c copies up only a genuine copy-up of this fd's inode and
-     * uses a detached temp when the name was removed or replaced. */
+    /* Mode 12: fd metadata mutation on lower-backed fd; overlay.c copies
+     * up the inode or uses a detached temp when the name was removed/replaced. */
     fp_overlay_set_write(FP_OV_MODE_FD_MUTATE);
     fp_overlay_set_fd_identity(idok ? 1 : 0,
                                idok ? (unsigned long)idst.st_dev : 0,

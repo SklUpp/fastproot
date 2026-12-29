@@ -28,25 +28,10 @@ static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint3
     b->insns[b->len++] = (struct sock_filter){ code, jt, jf, k };
 }
 
-/* Emit a binary-search tree over sorted traced nrs into the BPF program.
- * Two insns per node: JGE selects the side (nr < key falls into the left
- * subtree), JEQ takes an exact match to check_gate (jt patched by the
- * caller once check_gate's index is known) and everything greater into
- * the right subtree.  Falling off the tree reaches ret_allow, exactly
- * like the linear chain.  Jump offsets are
- * validated against the 8-bit BPF field; -1 aborts installation instead
- * of emitting a truncated jump. */
-/* Binary-search emission over the sorted traced[] array.  A hit patches
- * the node's JEQ jt to check_gate (patch[]).  A miss that would enter
- * an empty subtree instead patches that branch straight to ret_allow:
- * for mid == lo the JGE jf (A < k, skips the JEQ) would land on the
- * right-sibling segment (patch_allow_jge), and for mid == hi the JEQ
- * jf (A > k, skips the left subtree) would land on whatever follows
- * the segment (patch_allow_jeq).  Falling through those positions
- * degrades every out-of-range miss (pipe2, nanosleep, kill, ...) to
- * O(n_traced); the patches keep misses at O(log n_traced) with zero
- * extra instructions.  Note JGE jt is the A >= k fallthrough into
- * the JEQ and must never be patched (it would break A == k hits). */
+/* Binary-search emission over sorted traced[]: JGE side, JEQ match. Hits patch
+ * JEQ jt to check_gate; empty-subtree misses patch straight to ret_allow (JGE
+ * jf for mid==lo, JEQ jf for mid==hi). JGE jt must never be patched. Offsets
+ * validated against 8-bit field; -1 aborts instead of a truncated jump. */
 static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
                          int *patch, int *npatch,
                          int *patch_allow_jeq, int *npatch_allow_jeq,
@@ -73,8 +58,7 @@ static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
                       patch_allow_jge, npatch_allow_jge) < 0) return -1;
     int left_size = (int)b->len - left_start;
     if (left_size > 255) return -1;
-    /* JEQ jf lands on the first right-subtree insn: jeq_idx + 1 + jf.
-     * (For mid == hi it is allow-patched instead, overriding this.) */
+    /* JEQ jf lands on first right-subtree insn: jeq_idx + 1 + jf. */
     b->insns[jeq_idx].jf = (uint8_t)left_size;
     return emit_bt_range(b, srt, mid + 1, hi, patch, npatch,
                          patch_allow_jeq, npatch_allow_jeq,
@@ -108,10 +92,8 @@ int install_seccomp(const FpConfig *cfg) {
                 traced[n_traced++] = d->nr;
                 continue;
             }
-            /* Conditional fast-allow rows (identity handlers when the
-             * condition is off) stay native only while it is off; with
-             * fake_id0/compat_uname on they must trap like before.  The
-             * swap keeps after_fast_to_allow + n_fast_allow invariant. */
+            /* Conditional fast-allow rows stay native only while condition is off;
+             * with it on they trap and swap into traced, preserving layout. */
             if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
                 ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
                 ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink)) {
@@ -140,10 +122,8 @@ int install_seccomp(const FpConfig *cfg) {
         traced[n_traced++] = d->nr;
     }
 
-    /* The traced dispatch below is a binary search, which needs
-     * nr-sorted keys; the registry itself stays hot-first (fast-allow
-     * emission below preserves table order).  Insertion sort: n <= 128,
-     * runs once per launch. */
+    /* Traced dispatch is a binary search, so sort keys here (insertion sort,
+     * n <= 128); the registry stays hot-first for fast-allow emission above. */
     for (int i = 1; i < n_traced; i++) {
         int v = traced[i], j = i - 1;
         while (j >= 0 && traced[j] > v) {
@@ -170,20 +150,16 @@ int install_seccomp(const FpConfig *cfg) {
     int early_fcntl_insns = 5;
     int early_ioctl_insns = 8;
     int tramp_insns = 2;
-    /* Traced binary tree size. */
     int dispatch_insns = 2 * n_traced;
-    /* Hot native Tier 0 allow list (early exit in <=15 insns).  Matches
-     * jump to a one-instruction JA trampoline right after the chain: a
-     * direct jump to ret_allow would exceed the 8-bit offset once the
-     * traced dispatch below is a binary tree.  The last JEQ skips the
-     * trampoline on fallthrough via jf=1. */
+    /* Hot Tier 0 allow list: matches jump to 1-insn JA trampoline after chain
+     * (direct ret_allow exceeds 8-bit offset); last JEQ skips it via jf=1. */
     for (int i = 0; i < n_fast_allow; i++) {
         int rem = n_fast_allow - 1 - i;
         uint8_t jf = (i == n_fast_allow - 1) ? 1 : 0;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)rem, jf, (uint32_t)fast_allow[i]);
     }
     if (n_fast_allow > 0) {
-        /* 32-bit BPF_JA offset: not limited to the 8-bit jt/jf field. */
+        /* 32-bit BPF_JA offset, not limited to jt/jf. */
         int to_allow = early_sendto_insns + early_recvfrom_insns +
                        early_clone_insns + early_prctl_insns +
                        early_fcntl_insns + early_ioctl_insns + tramp_insns +
@@ -191,9 +167,7 @@ int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
 
-    /* Early sendto check (6 insns): if dest_addr == NULL, allow natively.
-     * The JEQ jt targets the trampoline's ret_allow JA (8-bit safe); the
-     * JA targets check_gate directly with a 32-bit offset. */
+    /* Early sendto (6 insns): NULL dest_addr allows natively. */
     {
         int to_allow = 1 + early_recvfrom_insns + early_clone_insns +
                        early_prctl_insns + early_fcntl_insns +
@@ -212,10 +186,8 @@ int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
     }
-    /* Early recvfrom check (6 insns): tolerate the connected-socket form
-     * (src_addr == NULL, identical to the trap handler fast path
-     * regs[4]==0, which also skips guest fd bookkeeping) natively; a
-     * non-NULL addr must reach the gate for sockaddr export/rewrite. */
+    /* Early recvfrom (6 insns): NULL src_addr (connected socket) allows natively;
+     * non-NULL reaches the gate for sockaddr export/rewrite. */
     {
         int to_allow = 1 + early_clone_insns + early_prctl_insns + early_fcntl_insns +
                        early_ioctl_insns + 1; /* skip tramp_gate */
@@ -232,14 +204,9 @@ int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
     }
-    /* Early clone check (1 insn): every clone is gated.  Non-thread clones
-     * need post-clone state isolation; CLONE_THREAD clones are gated too so
-     * the loader can hand each new thread a private altstack (kernels >= 6.x
-     * inherit the parent's altstack across clone(CLONE_THREAD), so native
-     * threads would share g_runtime_altstack and corrupt each other's SIGSYS
-     * frames under concurrent trapped syscalls).  The equality jump lands
-     * on the trampoline's check_gate JA; non-clone nrs fall through to
-     * the prctl check below. */
+    /* Early clone (1 insn): every clone is gated, CLONE_THREAD too so threads
+     * get private altstacks (kernels >= 6.x inherit parent's altstack across
+     * clone, corrupting shared SIGSYS frames). */
     {
         int to_gate = early_prctl_insns + early_fcntl_insns + early_ioctl_insns;
         if (to_gate > 255) {
@@ -248,14 +215,9 @@ int install_seccomp(const FpConfig *cfg) {
         }
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_clone);
     }
-    /* Early prctl check (1 insn): every prctl (raw unpatched sites and JIT
-     * stubs included) goes straight to check_gate via the trampoline,
-     * exactly like clone.  nr==167 never descends the binary tree: on some
-     * 6.x kernel BPF JITs that descent dies with SIGILL before the SIGSYS
-     * handler runs (CI guests), while this short jump to the trampoline is
-     * reliable.  The dispatch handler virtualizes the dumpable/seccomp
-     * options for any prctl reaching the gate, so no post-tree prctl block
-     * is needed.  Non-prctl nrs fall through to fcntl. */
+    /* Early prctl (1 insn): all prctl go straight to check_gate. nr==167 skips
+     * the tree: some 6.x BPF JITs die with SIGILL before SIGSYS; handler
+     * virtualizes dumpable/seccomp for anything reaching the gate. */
     {
         int to_gate = early_fcntl_insns + early_ioctl_insns;
         if (to_gate > 255) {
@@ -280,9 +242,8 @@ int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate_dup_cloexec, 0, FP_F_DUPFD_CLOEXEC);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
-    /* Early ioctl check (8 insns): only the termios2/TIOCGSID requests Android
-     * refuses on app ptys reach the gate; GPU and other ioctls stay native.
-     * The non-ioctl jf skips the 2-insn trampoline and enters the tree. */
+    /* Early ioctl (8 insns): only termios2/TIOCGSID Android refuses on app ptys
+     * reach the gate; GPU/other stay native. */
     {
         int to_allow = tramp_insns + dispatch_insns;
         int skip_block = 7 + tramp_insns;
@@ -295,15 +256,11 @@ int install_seccomp(const FpConfig *cfg) {
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, FP_TIOCGSID);
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
     }
-    /* 2-insn trampoline immediately before the binary tree: 8-bit early jt
-     * fields target these JAs; their 32-bit k offsets are patched below. */
+    /* 2-insn trampoline; 8-bit early jt fields target these JAs. */
     int tramp_gate_idx = (int)b.len;
     bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, 0);
     bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, 0);
-    /* Traced dispatch: binary search over the sorted nr set (2 insns per
-     * node: JGE selects the side, JEQ takes matching nrs to check_gate).
-     * Equality jumps are patched once check_gate's index is known; every
-     * patched offset is validated against the 8-bit jump field. */
+    /* Traced dispatch: binary search over sorted nrs; JEQ jumps patched below. */
     int bt_patch[128];
     int n_bt_patch = 0;
     int bt_allow_jeq[128];
@@ -316,7 +273,6 @@ int install_seccomp(const FpConfig *cfg) {
         fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
         return -1;
     }
-    /* ret_allow: */
     {
         int gate_idx = (int)b.len + 1; /* first check_gate insn */
         int allow_idx = (int)b.len;    /* the RET_ALLOW emitted next */
@@ -333,10 +289,7 @@ int install_seccomp(const FpConfig *cfg) {
             }
             b.insns[bt_patch[i]].jt = (uint8_t)jt;
         }
-        /* Empty-subtree misses land straight on ret_allow: JGE jf for
-         * below-segment misses, JEQ jf for above-segment misses.  prctl
-         * .nr==167 was already handled by the early check above, so no
-         * post-tree prctl block is reachable or needed. */
+        /* Empty-subtree misses land straight on ret_allow. */
         int miss_idx = allow_idx;
         for (int i = 0; i < n_bt_allow_jeq; i++) {
             int jt = miss_idx - bt_allow_jeq[i] - 1;
@@ -373,14 +326,9 @@ int install_seccomp(const FpConfig *cfg) {
         .len = (unsigned short)b.len,
         .filter = b.insns,
     };
-    /* Phase 0.1: request SPEC_ALLOW so the kernel does not apply the
-     * Spectre-v2 SSBD mitigation to this process; the BPF gate is a
-     * fixed check_gate block and predictor attacks on it are outside
-     * the threat model.  On ANY seccomp(2) failure (kernels < 4.17
-     * reject the flag with EINVAL, ENOSYS if seccomp(2) itself is
-     * missing, other policies may vary) fall back to the classic
-     * prctl install, which is exactly flags=0 and fails closed on
-     * its own if the filter itself is the problem. */
+    /* Request SPEC_ALLOW (skip Spectre-v2 SSBD; predictor attacks outside threat
+     * model). On any seccomp(2) failure (kernels < 4.17, ENOSYS) fall back to
+     * classic prctl, which fails closed. */
     long sr = syscall(__NR_seccomp, 1L /* SECCOMP_SET_MODE_FILTER */,
                       (unsigned int)SECCOMP_FILTER_FLAG_SPEC_ALLOW, &prog);
     if (sr == 0)

@@ -1,26 +1,9 @@
 #!/usr/bin/env bash
-# W4.2 (nightly/release): run the cross-built bionic bin/fastproot --probe
-# against an extracted Android /system/bin/linker64 + libc.so.
-#
-# The bionic dynamic linker is invoked explicitly to run the launcher and
-# the launcher is told where its companion loader/preload live, so nothing
-# needs to be installed under /system on the runner.  Bionic's linker64 has
-# no --library-path option (usage: linker64 PROGRAM [ARGS...]); its library
-# search path comes from LD_LIBRARY_PATH, so that is how the extracted
-# libc.so directory is supplied:
-#
-#   LD_LIBRARY_PATH="$FP_GSI_LIBDIR" "$FP_GSI_LINKER64" "$FP_BIN" \
-#       --loader="$LOADER_BIN" --preload="$PRELOAD_BIN" --probe
-#
-# Environment:
-#   FP_GSI_LINKER64  path to the extracted linker64 (required)
-#   FP_GSI_LIBC      path to the extracted libc.so; its directory is passed
-#                    to --library-path (required)
-#   FP_BIN           bionic fastproot launcher (default bin/fastproot)
-#   LOADER_BIN       bionic fastproot-loader (default bin/fastproot-loader)
-#   PRELOAD_BIN      libfp_preload.so (default bin/libfp_preload.so)
-#
-# Prints FP_BIONIC_PASS on success.  Exit: 0 pass, 1 probe failed, 2 setup.
+# Run cross-built bionic bin/fastproot --probe against extracted Android
+# linker64 + libc.so. linker64 has no --library-path: pass the libc dir via
+# LD_LIBRARY_PATH, companion loader/preload via --loader/--preload.
+# Env: FP_GSI_LINKER64 (required), FP_GSI_LIBC (required), FP_BIN, LOADER_BIN, PRELOAD_BIN.
+# Prints FP_BIONIC_PASS. Exit: 0 pass, 1 probe failed, 2 setup.
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) || exit 2

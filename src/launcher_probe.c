@@ -21,15 +21,13 @@
 #define FP_GIT_HASH "unknown"
 #endif
 
-/* Map the seccomp gate page at FP_GATE_ADDR and make it RX.  Both the real
- * launch path and the --probe measurement child need the exact same page. */
+/* Map the seccomp gate page at FP_GATE_ADDR and make it RX (shared by launch and --probe). */
 void *map_gate_page(const FpConfig *cfg) {
     void *gp = mmap((void *)cfg->gate_addr, (size_t)cfg->page_size,
                     PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    /* The BPF gate check pins the trampoline to cfg->gate_addr; kernels
-     * without MAP_FIXED_NOREPLACE treat the address as a hint and may
-     * return another mapping, which the filter would never allow. */
+    /* The BPF gate check pins the trampoline to cfg->gate_addr; without
+     * MAP_FIXED_NOREPLACE a different mapping would never be allowed. */
     if (gp == MAP_FAILED || gp != (void *)cfg->gate_addr) {
         if (gp != MAP_FAILED) munmap(gp, (size_t)cfg->page_size);
         return NULL;
@@ -66,11 +64,6 @@ static void probe_agg_stats_file(const char *path, unsigned *h, unsigned *m,
     fclose(sf);
 }
 
-/* Measure the runtime feature table in a real loader child (the table is only
- * meaningful under the installed seccomp filter).  The child never resolves
- * or executes a guest; the launcher-side temp config is unlinked before the
- * fork, so --probe leaves no artifact and touches no rootfs.  Returns 0 with
- * `feat` filled on success. */
 static void probe_rt_cleanup(const char *dir) {
     char p[PATH_MAX];
     if (snprintf(p, sizeof(p), "%s/.fp-dir-epoch", dir) < (int)sizeof(p))
@@ -78,6 +71,8 @@ static void probe_rt_cleanup(const char *dir) {
     rmdir(dir);
 }
 
+/* Measure features in a real loader child (valid only under the installed
+ * filter); touches no rootfs and leaves no artifact. Returns 0 with `feat` filled. */
 static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
                                   char *stats, size_t stats_sz) {
     feat[0] = '\0';
@@ -90,10 +85,7 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
     int cfd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (cfd < 0) return -1;
 
-    /* Give the probe child a throwaway runtime dir shaped like the launch
-     * path's rt_dir so dir_epoch reports the mode a real launch would use
-     * (shm when the mapping works, local otherwise).  Removed on every exit
-     * path, leaving no artifact. */
+    /* Throwaway rt_dir shaped like real launch so dir_epoch reports actual mode. */
     char probe_rt[PATH_MAX];
     char saved_rt[PATH_MAX];
     int have_rt = 0;
@@ -177,8 +169,7 @@ out:
     return ret;
 }
 
-/* Feature mask from the loader-measured "name=0/1 ..." table.  Token order
- * is the FP_FEAT_* bit order pinned by test_registry.c. */
+/* Feature mask from "name=0/1" table; order pinned by test_registry.c. */
 static uint32_t doctor_feature_mask(const char *feats, unsigned *nbits) {
     uint32_t mask = 0;
     unsigned bit = 0;
@@ -198,9 +189,8 @@ static uint32_t doctor_feature_mask(const char *feats, unsigned *nbits) {
     return mask;
 }
 
-/* Mirror install_seccomp()'s traced-array count (launcher_bpf.c) from the
- * same registry rows so doctor reports the active config's BPF jump budget.
- * Deepest equality jt is the tree root: 2 * n_traced - 1. */
+/* Mirror install_seccomp()'s traced count (launcher_bpf.c) for doctor's BPF
+ * jump budget: deepest equality jt is root = 2 * n_traced - 1. */
 static int doctor_bpf_max_jt(const FpConfig *cfg, int *traced_out) {
     static const FpNrDesc rows[] = { FP_NR_TABLE_ROWS };
     int n_traced = 0;
@@ -229,8 +219,7 @@ static int doctor_bpf_max_jt(const FpConfig *cfg, int *traced_out) {
     return n_traced > 0 ? 2 * n_traced - 1 : 0;
 }
 
-/* Human-readable preflight.  Reuses the same gate/probe helpers as --probe so
- * doctor and the real launch cannot disagree about the kernel/runtime state. */
+/* Human-readable preflight reusing the same gate/probe helpers as --probe. */
 static int doctor_item(const char *name, int ok, const char *detail, int *fail) {
     printf("%-18s %-4s %s\n", name, ok ? "ok" : "FAIL", detail ? detail : "");
     if (!ok) (*fail)++;
@@ -275,7 +264,7 @@ static int doctor_shell_ok(const char *root, const char *guest_path) {
         snprintf(host, sizeof(host), "%s%s", root, resolved);
         if (lstat(host, &st) != 0) return 0;
         if (!S_ISLNK(st.st_mode)) {
-            if (!slash) break; /* final component */
+            if (!slash) break;
             memmove(pending, remain, strlen(remain) + 1);
             continue;
         }
@@ -382,8 +371,7 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     } else {
         printf("feature-mask: unavailable (loader probe failed)\n");
     }
-    /* dir_epoch mode comes from the loader probe's stats line; older
-     * loaders without the field keep the historical fallback text. */
+    /* dir_epoch mode from loader probe stats; older loaders use fallback text. */
     {
         const char *de = feat_ok ? strstr(stats, "dir_epoch=") : NULL;
         const char *mode = NULL;
@@ -418,9 +406,8 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
     int gate_ok = (gp != NULL);
     if (gp) munmap(gp, (size_t)cfg->page_size);
 
-    /* Runtime features are only meaningful under the installed filter, so
-     * run the loader itself; it exits right after measuring.  A mismatch
-     * exits 126 with a diagnostic on stderr. */
+    /* Features only meaningful under the installed filter: run the loader itself
+     * (exits after measuring); mismatch exits 126 with a diagnostic. */
     char feats[512], stats[96];
     int feat_ok = probe_measure_features(cfg, feats, sizeof(feats),
                                          stats, sizeof(stats)) == 0;
@@ -448,8 +435,7 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
         struct dirent *de;
         while ((de = readdir(cd)) != NULL) {
             if (strcmp(de->d_name, ".fp-svc-stats") == 0) {
-                /* Fixed bucket stats directory (legacy per-pid names are
-                 * numeric too; temp+rename files are skipped in the loop). */
+                /* Fixed bucket stats dir; temp+rename files are skipped. */
                 char subp[PATH_MAX + 32];
                 snprintf(subp, sizeof(subp), "%s/%s", cfg->tmp_dir, de->d_name);
                 DIR *sd = opendir(subp);

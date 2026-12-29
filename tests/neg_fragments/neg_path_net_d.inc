@@ -1,8 +1,5 @@
-# ---------------------------------------------------------- round 13 tests
-# P0: vfork child SA_ONSTACK handler runs on the parent's vfork snapshot
-# slot (vs->stack_pad) and calls Tier A (gate +64, uc == NULL).  With
-# data_busy defaulting to 1 in fp_scratch_acquire the snapshot slot cannot be
-# claimed; the parent's cwd/uid must survive vfork_restore.
+# vfork child SA_ONSTACK handler runs on parent's snapshot slot; data_busy
+# default 1 must not block Tier A, parent cwd/uid survive vfork_restore.
 mkdir -p "$LOWER/r13dir" "$LOWER/etc"
 printf 'p\n' > "$LOWER/etc/passwd"
 cat > "$TD/neg_r13_vfork.c" <<EOF
@@ -56,10 +53,8 @@ cp "$TD/neg_r13_vfork" "$LOWER/neg_r13_vfork"
 expect_rc "vfork SA_ONSTACK handler keeps parent snapshot" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r13_vfork
 
-# P1: nested Tier B (svc-patched openat) called from a signal handler (no
-# SA_ONSTACK) that interrupted an outer Tier B openat under --overlay.  The
-# handler must not strand the outer dispatcher's bound_scratch; 500 outer
-# iterations must all open the right file and no scratch slots leak.
+# Nested Tier B in signal handler over outer Tier B must not strand bound_scratch
+# or leak slots (500 iterations open right file).
 L13="$TD/lower13"; U13="$TD/upper13"
 mkdir -p "$L13/r13out" "$U13"
 printf 'T' > "$L13/r13t"
@@ -150,10 +145,8 @@ else
     ok "nested Tier B signal bound_scratch"
 fi
 
-# P1: 2 waves x 300 concurrent shared-VM threads under --overlay (>256
-# altstack/overlay slots): threads create/lower-write files; VmSize growth
-# between wave1 and wave2 must stay bounded (reused slots) and all files must
-# land in upper with correct content.
+# 2 waves x 300 shared-VM threads under overlay: VmSize bounded between waves
+# (reused slots), all files land in upper with correct content.
 cat > "$TD/neg_r13_thr300.c" <<EOF
 $PRELUDE
 #define NTHR 300
@@ -287,9 +280,8 @@ done
 [ "$(ls "$U13/r13out" | wc -l)" -ge 600 ] ||
     fail "2x300 threads: expected 600 upper files, got $(ls "$U13/r13out" | wc -l)"
 
-# ---------------------------------------------------------- round 14 tests
-# P0: vector state containing EXTRA_MAGIC-looking words must not be scanned as
-# an _aarch64_ctx record when a shared-VM clone child frame is copied.
+# Vector state with EXTRA_MAGIC-looking words must not scan as _aarch64_ctx
+# when copying a shared-VM clone child frame.
 cat > "$TD/neg_r14_v0.c" <<EOF
 $PRELUDE
 static unsigned char *vstk;
@@ -330,9 +322,8 @@ cp "$TD/neg_r14_v0" "$LOWER/neg_r14_v0"
 expect_rc "extra_context walker ignores vector-state magic" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$LOWER" /neg_r14_v0
 
-# P0: a signal handler calling Tier-A statx("/proc/self/status") and
-# getdents64() while an outer Tier-B --overlay copy-up is in flight must not
-# reuse the outer dispatcher's scratch (ov_tmp2 holds the copy-up temp path).
+# Tier-A statx/getdents64 handler during Tier-B copy-up must not reuse
+# dispatcher scratch (ov_tmp2 holds copy-up temp path).
 L14="$TD/lower14"; U14="$TD/upper14"
 mkdir -p "$L14" "$U14"
 head -c 16777216 /dev/zero | tr '\0' 'Z' > "$L14/big14"
@@ -444,10 +435,8 @@ expect_rc "overlay root chmod/utimensat" 0 \
 [ "$(stat -c %a "$L14R")" = 755 ] || fail "overlay root lower mode mutated: $(stat -c %a "$L14R")"
 [ "$(stat -c %Y "$L14R")" != 1700000000 ] || fail "overlay root lower mtime mutated"
 
-# P1: guest seccomp filtering tgkill to ENOSYS/EPERM must make the live
-# altstack slot look alive, never dead.  Thread A blocks in an SA_ONSTACK
-# handler on its altstack while thread B is created; reusing A's slot would
-# overwrite A's signal frame.
+# seccomp tgkill ENOSYS/EPERM must not make live altstack slot look dead
+# (would overwrite A's signal frame).
 for r14_mode in ENOSYS EPERM; do
     if [ "$r14_mode" = ENOSYS ]; then r14_ret=0x00050026; else r14_ret=0x00050001; fi
     cat > "$TD/neg_r14_tg_$r14_mode.c" <<EOF

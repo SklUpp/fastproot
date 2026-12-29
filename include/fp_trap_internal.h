@@ -1,7 +1,4 @@
-/* Cross-file declarations for the modules split out of trap.c (Wave 4):
- * scratch.c, vdir.c, sock_unix.c, fake_proc.c, ro_bind.c, cred.c,
- * guest_mem.c, l2s.c, dac.c, clone.c, dents.c.
- * Behavior-preserving split: only linkage changed, no semantics. */
+/* Cross-file declarations for modules split out of trap.c. */
 #ifndef FP_TRAP_INTERNAL_H
 #define FP_TRAP_INTERNAL_H
 
@@ -55,13 +52,11 @@ long ro_deny_open(const char *guest, int flags);
 int ro_ino_has(long fd);
 void ro_ino_add(long fd);
 int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path);
-/* Detached mode-12 temp fd from the latest fd_overlay_upper_path()==1 on
- * this thread, or -1 for a normal upper-path mapping.  When >= 0 the
- * mapping's host path is empty: operate on this fd directly. */
+/* Detached mode-12 temp fd from fd_overlay_upper_path()==1 on this thread,
+ * or -1; when >= 0 operate on this fd directly (host path is empty). */
 int fp_overlay_tmp_fd(void);
 void fp_overlay_tmp_detached_clear(void);
-/* Copy an anonymous/unlinked regular fd into upper `dst` without replacing
- * an existing destination (linkat AT_EMPTY_PATH fallback). */
+/* Copy anonymous/unlinked regular fd into upper `dst` without replacing (linkat AT_EMPTY_PATH). */
 int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s);
 int fd_guest_ro(long fd, FpScratch *s);
 

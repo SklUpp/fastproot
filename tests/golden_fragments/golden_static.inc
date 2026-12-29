@@ -202,8 +202,7 @@ void _start(void) {
     sc3(94, 13, 0, 0);
 }
 EOF
-# Keep this a plain static ET_EXEC: a bare -nostdlib ET_DYN has no startup
-# relocation code (real static PIE, e.g. glibc ldconfig, self-relocates).
+# Keep plain static ET_EXEC: bare -nostdlib ET_DYN has no startup relocation (unlike static PIE).
 clang -O2 -nostdlib -static -fno-pie -no-pie "$TD/chroot_exec.c" -o "$TD/root/work/chroot_exec"
 for mode in "" "--no-svc-patch"; do
   # Keep the status: `out=$(...)` under `set -e` would abort silently.

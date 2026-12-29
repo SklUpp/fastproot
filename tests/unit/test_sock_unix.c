@@ -1,11 +1,5 @@
-/* Logic-level unit tests for src/sock_unix.c (abstract AF_UNIX names).
- *
- * src/sock_unix.c is #included so the static abstract-name parser, prefix
- * builder and guest-side reverse rewrite are exercised directly.  The test
- * links tests/unit/stubs.c for the shared globals/scratch helper and
- * src/nr_policy.c for the pure sockaddr length decisions, and supplies
- * minimal path/overlay/RO doubles because abstract names never reach them.
- */
+/* Logic-level tests for src/sock_unix.c (abstract AF_UNIX names; #included
+ * for statics; links stubs.c + nr_policy.c, minimal path/overlay doubles). */
 #include "unit.h"
 #include "stubs.h"
 

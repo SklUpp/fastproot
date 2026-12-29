@@ -8,8 +8,7 @@ ENVROOT="${ENVROOT:-$ROOT_DIR/tests/envs/roots}"
 ALPINE_ROOTFS="$ENVROOT/alpine"
 DEB_ROOTFS="$ENVROOT/debian-trixie"
 
-# Host shared libraries must be reachable when guest binaries are dynamically
-# linked; on Termux they live at /system, on glibc hosts at /lib + PREFIX.
+# Dynamic guest binaries need host shared libs (/system on Termux, /lib+PREFIX on glibc).
 LIBBINDS=()
 for p in /lib /lib64 /system /apex; do [ -d "$p" ] && LIBBINDS+=(-b "$p"); done
 [ -d "$PREFIX" ] && LIBBINDS+=(-b "$PREFIX:$PREFIX")

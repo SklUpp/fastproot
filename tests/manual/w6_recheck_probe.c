@@ -1,21 +1,8 @@
-/* W6 re-review probes (musl guest, same build recipe as w6_shm_probe.c):
- *   f1: stale detached-temp regression — after a mode-12 fchmod on a
- *       lower-backed fd, fchmod on the overlay-root fd must apply to the
- *       upper root, not to the detached temp (ro_bind.c shortcut used to
- *       leave tmp_detached set).
- *   f2: SysV IPC_RMID cross-process leak — the last detach happens in a
- *       process that never issued RMID; the backing file must still be
- *       unlinked (persisted .del marker), checked host-side afterwards.
- *
- *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
- *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
- *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
- *     tests/manual/w6_recheck_probe.c -o probe
- *   bin/fastproot --clean-env -0 -k 6.6.0-fastproot -r <root> \
- *     --overlay=<upper> /work/w6_recheck_probe f1
- *   bin/fastproot --clean-env -0 -k 6.6.0-fastproot -r <root> \
- *     /work/w6_recheck_probe f2
- */
+/* Musl-guest recheck probes (same build as w6_shm_probe.c; run -0):
+ * f1: after mode-12 fchmod on lower-backed fd, fchmod on overlay-root fd must
+ *     apply to upper root, not the detached temp (needs --overlay and /work/f1file).
+ * f2: last detach in a process that never issued RMID must still unlink the
+ *     backing (persisted .del marker), checked host-side afterwards. */
 typedef unsigned long usize;
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -75,8 +62,7 @@ static int run_f1(void) {
     return 0;
 }
 
-/* f2: A attaches, B attaches, A RMIDs + detaches, B detaches last.
- * Host-side check afterwards: no backing/marker files remain. */
+/* f2: A attaches/RMIDs/detaches, B attaches and detaches last; no backing remains. */
 static int run_f2(void) {
     int id = shmget(0x51f7, 4096, IPC_CREAT | 0600);
     if (id < 0) { putx("FAIL f2 shmget\n"); return 1; }

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# fp-rootfs launch profile and lifecycle matrix:
-#   default, --isolated, --minimal, --shared-tmp/--shared-home precedence,
-#   mutual-exclusion error, native --ephemeral --diff delegation, and
-#   deterministic install/backup/restore/remove cleanup and collision checks.
+# fp-rootfs launch profile/lifecycle matrix: profiles, precedence, --ephemeral
+# --diff delegation, install/backup/restore/remove cleanup and collisions.
 set -u
 
 ROOT_DIR=$(cd -- "$(dirname -- "$0")/.." && pwd)
@@ -135,9 +133,7 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS ephemeral_diff\n'
 
-# Snapshot fidelity: regular copy path must preserve hardlink identity, mode,
-# symlink target, and FIFO type; --diff must not report preserved nodes as
-# deleted.
+# Snapshot fidelity: preserve hardlink identity, mode, symlink target, FIFO; --diff must not report deletions.
 mkdir -p "$TD/roots/demo/snapdir"
 printf 'hard\n' > "$TD/roots/demo/snapdir/hard_a"
 hardlink_fixture=1
@@ -176,7 +172,6 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS snapshot_fidelity\n'
 
-# --- lifecycle: deterministic local install, backup/restore, cleanup ---------
 
 run_lifecycle() {
     env FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/life-tmp" \
@@ -318,8 +313,7 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_restore\n'
 
-# A failed restore must remove its staging directory (the old trap referenced
-# function-local variables after bash had discarded them under set -u).
+# Failed restore must remove its staging dir; don't rely on trap-referenced locals.
 mkdir -p "$TD/bad-stage/etc"
 printf 'not-a-rootfs\n' > "$TD/bad-stage/etc/other"
 tar -czf "$TD/bad.tar.gz" -C "$TD/bad-stage" .
@@ -399,8 +393,7 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_remove\n'
 
-# Same-name mutations must serialize: concurrent commits must not nest one
-# staging tree inside another, and no lock/staging artifact may survive.
+# Same-name mutations serialize; concurrent commits must not nest staging trees or leave locks.
 race_roots="$TD/race-roots"
 run_race() {
     env FP="$FP" FP_ROOTFS_DIR="$race_roots" FP_TMP_DIR="$TD/fp-tmp" \
@@ -465,9 +458,8 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_concurrency\n'
 
-# Restrictive umask must not mask archive permissions; install and restore must
-# preserve read-only files/dirs and fail without leaking read-only staging.
-run_perm() { # <umask> <command...>
+# Restrictive umask must not mask archive permissions; preserve read-only files and fail cleanly.
+run_perm() {
     local mask=$1
     shift
     (
@@ -587,8 +579,6 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_umask_modes\n'
 
-# Compressed archives are detected from content, not just .tar.gz/.tar.xz;
-# backup also honours the requested bzip2/zstd suffix.
 fmt_stage="$TD/fmt-stage"
 mkdir -p "$fmt_stage/etc" "$fmt_stage/tmp" || exit 2
 printf 'ID=fmt\n' > "$fmt_stage/etc/os-release"
@@ -637,7 +627,6 @@ for fmt in bz2 zst; do
     printf 'PASS archive_format_%s\n' "$fmt"
 done
 
-# rename: atomically move an installed rootfs, refuse collisions, leave no locks.
 mkdir -p "$TD/rename-roots/alpha/etc" "$TD/rename-roots/occupied/etc" || exit 2
 printf 'ID=alpha\n' > "$TD/rename-roots/alpha/etc/os-release"
 printf 'ID=occupied\n' > "$TD/rename-roots/occupied/etc/os-release"
@@ -662,7 +651,6 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS rename\n'
 
-# copy/sync: host<->rootfs PATH:/file mapping, checksum sync and escape refusal.
 mkdir -p "$TD/copy-roots/box/work" "$TD/copy-src/sub" || exit 2
 printf 'hello\n' > "$TD/copy-src/a.txt"
 printf 'nested\n' > "$TD/copy-src/sub/b.txt"
@@ -682,8 +670,7 @@ if ! run_copy sync "$TD/copy-src" box:/work/tree >"$TD/sync-ok.out" 2>"$TD/sync-
 fi
 [ "$(cat "$TD/copy-roots/box/work/tree/sub/b.txt" 2>/dev/null)" = nested ] ||
     lifecycle_fail "sync into rootfs produced wrong data (target tree)"
-# dotfiles and hidden directories must survive a sync (nullglob alone
-# drops them; dotglob is required).
+# Dotfiles/hidden dirs survive sync (dotglob required; nullglob alone drops them).
 mkdir -p "$TD/copy-src/.hidden-dir" || exit 2
 printf 'secret\n' > "$TD/copy-src/.hidden-file"
 printf 'nested-hidden\n' > "$TD/copy-src/.hidden-dir/.cfg"
@@ -697,8 +684,7 @@ if run_copy copy box:/../etc/passwd "$TD/copy-pwn" \
     >"$TD/copy-escape.out" 2>"$TD/copy-escape.err"; then
     lifecycle_fail "copy accepted an escaping container path"
 fi
-# An escape through a symlink whose parent directory does not exist
-# yet must also be refused (realpath -m resolves the full path).
+# Symlink escape through nonexistent parent must be refused (realpath -m resolves it).
 ln -s "$TD" "$TD/copy-roots/box/work/esc" ||
     lifecycle_fail "cannot create escape symlink fixture"
 if run_copy copy box:/work/esc/pwn "$TD/copy-pwn2" \
@@ -709,8 +695,7 @@ if run_copy copy box:/work/esc/newdir/file "$TD/copy-pwn3" \
     >"$TD/copy-escape3.out" 2>"$TD/copy-escape3.err"; then
     lifecycle_fail "copy accepted a symlink escape creating new dirs"
 fi
-# Hostile destination symlinks (even to directories outside the tree) must
-# be removed and replaced, never followed recursively.
+# Hostile destination symlinks (even outside tree) are removed/replaced, never followed.
 mkdir -p "$TD/sync-outside" "$TD/copy-src/linkdir" || exit 2
 printf 'outside\n' > "$TD/sync-outside/sentinel"
 printf 'inside\n' > "$TD/copy-src/linkdir/new.txt"
@@ -735,7 +720,6 @@ fi
     [ ! -L "$TD/copy-roots/box/work/tree/linkfile" ] &&
     [ "$(cat "$TD/copy-roots/box/work/tree/linkfile" 2>/dev/null)" = file ] ||
     lifecycle_fail "sync did not replace file symlink with regular file"
-# Sync only rewrites changed content when --checksum is given.
 printf 'changed\n' > "$TD/copy-roots/box/work/tree/sub/b.txt"
 run_copy sync --checksum "$TD/copy-src" box:/work/tree >"$TD/sync2.out" 2>"$TD/sync2.err" ||
     lifecycle_fail "checksum sync failed"
@@ -746,8 +730,7 @@ if ! run_copy ps >"$TD/ps.out" 2>"$TD/ps.err"; then
 fi
 grep -q 'no active sessions' "$TD/ps.out" ||
     lifecycle_fail "ps output unexpected: $(cat "$TD/ps.out")"
-# ps must match the rootfs path as a whole argv word: a root named "de"
-# must not match a session whose root is ".../demo".
+# ps matches rootfs path as whole argv word ("de" must not match ".../demo").
 mkdir -p "$TD/copy-roots/de" || exit 2
 mkdir -p "$TD/copy-roots/demo" || exit 2
 cat > "$TD/sleeper.c" <<'EOF'
@@ -778,8 +761,7 @@ grep -q ' de ' "$TD/ps2.out" &&
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS copy_sync_ps\n'
 
-# fp-rootfs kill must read only the rootfs flag value (-r/--rootfs), never
-# match root paths appearing in bind values or guest argv.
+# kill reads only rootfs flag value (-r/--rootfs), never bind values or guest argv.
 mkdir -p "$TD/kill-outside" "$TD/roots2/demo" \
          "$TD/distro-prefix/var/lib/proot-distro" \
          "$TD/other-prefix/var/lib/proot-distro/installed-rootfs/demo" || exit 2
@@ -892,8 +874,7 @@ expect_killed() {
     FAKE_PID=''
 }
 
-# False positives: root path under $TD/roots appears in -b value, guest argv,
-# overridden -r value, or after the flag terminator / command word.
+# False positives: root path in -b value, guest argv, overridden -r, or after terminator.
 expect_kill_refused "kill bind value under rootdir" "$TD" \
     -b "$TD/roots/demo/bin" -r "$TD/kill-outside" /bin/true
 expect_kill_refused "kill guest arg under rootdir" "$TD" \
@@ -924,9 +905,7 @@ expect_kill_refused "kill explicit outside -r before --distro" "$TD" \
 expect_kill_refused "kill --distro invalid name" "$TD" \
     --distro demo/../demo /bin/true
 
-# Legitimate matches: -r with separate value, --rootfs=, --distro default,
-# trailing slash, wrapper-style flags before -r, relative -r resolved against
-# the process cwd, and every no-argument/inline flag accepted by the C parser.
+# Legitimate: -r separate/--rootfs=, --distro default, trailing slash, wrapper flags, relative -r, C-parser inline flags.
 expect_killed "kill -r separate value" "$TD" \
     -r "$TD/roots/demo" /bin/true
 expect_killed "kill --rootfs= value" "$TD" \
@@ -963,8 +942,7 @@ expect_killed "kill recognized C flags" "$TD" \
     --diag=json --fake-proc-stat=off -i 0:0 -w /tmp -k 6.6.0 -b /dev \
     -r "$TD/roots/demo" /bin/true
 
-# Bare --overlay resolves a relative directory against the target process
-# cwd, not fp-rootfs's cwd.
+# Bare --overlay resolves relative dir against target process cwd, not fp-rootfs's.
 mkdir -p "$TD/overlay-script-cwd/only-script" \
          "$TD/overlay-target-cwd/only-target" || exit 2
 KILL_SCRIPT_CWD="$TD/overlay-script-cwd"
@@ -976,11 +954,7 @@ KILL_SCRIPT_CWD=''
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS kill_flag_parsing\n'
 
-# fp-rootfs ps must identify sessions through the rootfs flag value
-# (rootfs_flag_value + rootfs_under_rootdir), not whole-word argv matching:
-# -b values, guest arguments, and overridden -r values must not produce
-# false positives, -r outside ROOTDIR must not be listed, and -r/--distro
-# values resolving under ROOTDIR must list the session root name.
+# ps identifies sessions via rootfs flag value, not whole-word argv: -b/guest/overridden -r must not match.
 PS_ROOTS="$TD/ps-roots"
 PS_PREFIX="$TD/ps-prefix"
 mkdir -p "$PS_ROOTS/demo/etc" "$PS_ROOTS/de" "$TD/ps-roots2/demo" \
@@ -993,7 +967,7 @@ run_ps() {
     env FP="$FP" FP_ROOTFS_DIR="$PS_ROOTS" FP_TMP_DIR="$TD/fp-tmp" \
         HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" ps "$@"
 }
-expect_ps_listed() { # <label> <want-root> <cwd> <args...>
+expect_ps_listed() {
     local label=$1 want=$2 cwd=$3 out='' rc=0
     shift 3
     spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
@@ -1006,7 +980,7 @@ expect_ps_listed() { # <label> <want-root> <cwd> <args...>
         { stop_fake; lifecycle_fail "$label: ps missing '$FAKE_PID $want': $out"; }
     stop_fake
 }
-expect_ps_absent() { # <label> <cwd> <args...>
+expect_ps_absent() {
     local label=$1 cwd=$2 out='' rc=0
     shift 2
     spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
@@ -1048,7 +1022,6 @@ FAKE_PREFIX="$TD/ps-prefix-missing"
 expect_ps_absent "ps --distro missing target prefix" "$TD" \
     --distro demo /bin/true
 FAKE_PREFIX="$PS_PREFIX"
-# ps filter arg matches the exact root name only.
 spawn_fake "$TD" -r "$PS_ROOTS/demo" /bin/true ||
     lifecycle_fail "ps filter: fake fastproot did not start"
 out=$(run_ps demo 2>"$TD/ps.err") || lifecycle_fail "ps filter demo failed"

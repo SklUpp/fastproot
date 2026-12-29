@@ -1,9 +1,5 @@
-/* Registry invariants for include/fp_nr_table.h.
- *
- * The expected sets are pinned to the pre-registry source lists, so a row
- * that is dropped, duplicated, or given the wrong tier fails here instead of
- * silently changing the BPF program, svc patching, or the ENOSYS policy.
- */
+/* Registry invariants for include/fp_nr_table.h: sets pinned to prior source
+ * lists so a dropped/duplicated/mis-tiered row fails here. */
 #include "unit.h"
 #include "stubs.h"
 #include "fp_config.h"
@@ -196,26 +192,19 @@ static void t_bpf_budget(void)
                    (6 + 6 + 1 + 1 + 5 + 8) + 2 + 2 * n_traced + 1 + 7;
     EXPECT(n_traced == 108);
     EXPECT(max_jt == 215);
-    /* Phase 4.5 plan invariant: max_jt guideline <= 225, hard ceiling 235
-     * (current 215 leaves room for 10 more traced rows: 2*118-1 = 235). */
+    /* max_jt guideline <= 225, hard ceiling 235 (2*118-1 = 235). */
     EXPECT(max_jt <= 235);
     EXPECT(max_jt <= 255);
     EXPECT(prog_len <= 512);
-    /* W6.1 decision (2026-12-29): equality jumps ride the 8-bit jt field
-     * (max 215/255, headroom for ~20 more traced nrs).  A 32-bit BPF_JA
-     * trampoline for equality is only needed past that; until then the
-     * overflow path in install_seccomp fails installation loudly instead
-     * of emitting a truncated jump.  Revisit when max_jt approaches 255. */
+    /* Equality jumps ride the 8-bit jt field (max 215/255); install_seccomp
+     * fails loudly rather than emit a truncated jump. Revisit near 255. */
     EXPECT(255 - max_jt >= 19 * 2);
     ENDCASE();
 }
 
-/* Literal copy of the pre-registry switch (git 19829c2:src/svc_patch.c):
- * fchown is the only entry gated on fake_id0, every other nr is always
- * supported.  Kept independent of FP_TIER_* on purpose.  clone3 was
- * removed from the plain-SVC set by the wave-A audit fix: an svc-patched
- * clone3 reaches dispatch with uc == NULL and cannot fix up a fork
- * child's stack, so it is BPF-traced only. */
+/* Pinned pre-registry switch list: fchown is the only fake_id0-gated entry,
+ * kept independent of FP_TIER_* on purpose. clone3 is BPF-traced only (svc-patched
+ * clone3 reaches dispatch with uc == NULL and cannot fix up a fork child's stack). */
 static const int svc_pre_refactor[] = {
     FP_NR_openat, FP_NR_socket, FP_NR_openat2, FP_NR_newfstatat,
     FP_NR_statx, FP_NR_faccessat, FP_NR_faccessat2, FP_NR_readlinkat,

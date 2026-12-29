@@ -18,12 +18,9 @@ struct sprog { u16 len; struct sf *filter; };
 static struct sf filt[4];
 static struct sf rfilt[4];
 static void run_loader_range(void){
- /* More than 16 KiB of /proc/self/maps below the loader's own VMAs:
-  * 512 alternating pages produce 512 VMAs before the executable.  The
-  * proxy prologue must still find and allow-list the loader image.  A
-  * filter that kills rt_sigreturn (nr 139) traps the loader's restorer
-  * at the loader image IP: with the range found the proxy allows it,
-  * without the range the handler return dies by SIGSYS. */
+ /* >16 KiB of /proc/self/maps below loader VMAs (512 alternating pages): the
+  * proxy prologue must still find and allow-list the loader image; killing
+  * rt_sigreturn (139) traps the restorer IP unless it is allow-listed. */
  /* Own fixture: the shared /work/w.txt is clobbered by earlier suites. */
  { long wf = sc6(56, -100, (long)"/work/range_w.txt", 1 | 64 | 512, 0644, 0, 0);
    if (wf < 0) ex(90);
@@ -60,10 +57,8 @@ static void install_trap_getpid(void){
 static struct sf mfilt[4];
 static struct sf afilt[1];
 static void run_mono(void){
- /* C1: filter1 TRAPs getpid, filter2 ALLOWs everything.  Kernel
-  * filters stack, so getpid must still TRAP; with SIG_DFL the
-  * process dies by SIGSYS.  A non-monotonic has_trap latch makes
-  * the loader answer -ENOSYS instead and getpid returns -> ex(70). */
+ /* C1: filters stack, so getpid must still TRAP (SIGSYS with SIG_DFL); a
+  * non-monotonic has_trap latch would answer -ENOSYS and getpid returns. */
  mfilt[0].code=0x20; mfilt[0].jt=0; mfilt[0].jf=0; mfilt[0].k=0;
  mfilt[1].code=0x15; mfilt[1].jt=0; mfilt[1].jf=1; mfilt[1].k=172; /* getpid */
  mfilt[2].code=0x06; mfilt[2].jt=0; mfilt[2].jf=0; mfilt[2].k=0x00030000; /* RET_TRAP */
@@ -80,14 +75,10 @@ struct k_sa { void *handler; unsigned long flags; void *restorer; unsigned long 
 __attribute__((naked)) static void sig_restorer(void){
  __asm__ volatile("mov x8, #139\n\tsvc #0\n\tret\n");
 }
-/* Fork during proxy install: two guest threads hammer seccomp() installs
- * while the main thread forks children.  Each child inherits the loader
- * state mid-install; if the process-global proxy build lock was held by a
- * hammer thread at fork time, the child inherits it locked and its own
- * seccomp install must not fail with EBUSY (or hang).  A 2048-insn ALLOW
- * filter makes every proxy build copy 16 KiB under the lock (the kernel
- * rejects later installs EINVAL once the path limit is full, but the build
- * still happens first), widening the window for the race. */
+/* Fork during proxy install: threads hammer seccomp() installs while main
+ * forks; a child inheriting the proxy build lock held must not fail EBUSY.
+ * A 2048-insn filter makes each build copy 16 KiB under the lock to widen
+ * the window (kernel later rejects EINVAL once the path limit is full). */
 #define FK_THREADS 2
 #define FK_BIG 2048
 static unsigned char fk_stacks[FK_THREADS][65536] __attribute__((aligned(16)));
@@ -127,9 +118,8 @@ static void run_fork_race(void){
  for(int it=0;it<150;it++){
    long pid=sc6(220,17,0,0,0,0,0);
    if(pid==0){
-     /* Inherited proxy lock must be free: EBUSY means a dead peer's lock
-      * survived fork.  EINVAL is expected once the parent's filter path
-      * limit is exhausted; the proxy build still ran under the lock. */
+     /* Inherited proxy lock must be free (EBUSY = survived fork); EINVAL =
+      * parent's filter path limit exhausted (proxy build still ran). */
      long r=sc6(277,1,0,(long)&small,0,0,0);
      if(r==-16) ex(40);
      if(r!=0 && r!=-22) ex(41);
@@ -153,12 +143,9 @@ static void on_sigsys(int sig, const void *info, void *uc){
  (void)sig; (void)uc;
  hit=1;
  hit_code = *(const int *)((const char *)info + 8);
- /* Replay resumes after the trapped svc (frame pc already past it):
-  * the handler only records si_code, it must not adjust pc. */
+ /* Replay resumes after the trapped svc; handler records si_code, not pc. */
 }
-/* Naked entry: sp must be read before any prologue lowers it (a plain
- * _start frame made the compiler read argc/argv from the wrong slot,
- * silently routing "strict" runs into the killallow path below). */
+/* Naked entry: sp must be read before any prologue lowers it. */
 __attribute__((naked)) void _start(void) {
     __asm__ volatile("mov x0, sp\n\tb _start_c\n");
 }

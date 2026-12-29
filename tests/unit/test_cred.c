@@ -1,10 +1,5 @@
-/* Logic-level unit tests for src/cred.c.
- *
- * The module is #included so every helper is exercised directly.  It links
- * against tests/unit/stubs.c for g_cfg/g_state and the syscall gate; a thin
- * wrapper around the stub gate adds fstat so fake_fchown's fd check can be
- * driven both ways.  No rootfs, no privileges, no Android dependencies.
- */
+/* Logic-level tests for src/cred.c (#included for statics; stubs.c gate plus a
+ * thin fstat wrapper to drive fake_fchown's fd check both ways). */
 #include "unit.h"
 #include "stubs.h"
 
@@ -136,8 +131,7 @@ static void t_setuid(void)
     EXPECT(g_state.fsuid == 777);
     EXPECT(g_state.gid == 0);
 
-    /* Unprivileged setuid may only switch to real or saved uid, and only
-     * effective/fs uid change. */
+    /* Unprivileged setuid: real or saved uid only; only euid/fsuid change. */
     set_uid_ids(500, 1000, 700, 500);
     EXPECT(fake_setuid(600) == -FP_EPERM);
     EXPECT(g_state.uid == 500 && g_state.euid == 1000 && g_state.suid == 700 &&
@@ -146,13 +140,13 @@ static void t_setuid(void)
     EXPECT(g_state.uid == 500);
     EXPECT(g_state.euid == 500);
     EXPECT(g_state.fsuid == 500);
-    EXPECT(g_state.suid == 700); /* unchanged */
+    EXPECT(g_state.suid == 700);
     set_uid_ids(500, 1000, 700, 500);
     EXPECT(fake_setuid(700) == 0); /* equals saved uid */
     EXPECT(g_state.uid == 500);
     EXPECT(g_state.euid == 700);
     EXPECT(g_state.fsuid == 700);
-    EXPECT(g_state.suid == 700); /* unchanged */
+    EXPECT(g_state.suid == 700);
     ENDCASE();
 }
 
@@ -225,7 +219,6 @@ static void t_setreuid(void)
     EXPECT(g_state.fsuid == 400);
     EXPECT(g_state.suid == 400);
 
-    /* Both -1 is a no-op. */
     set_uid_ids(11, 0, 22, 33);
     EXPECT(fake_setreuid(-1, -1) == 0);
     EXPECT(g_state.uid == 11 && g_state.euid == 0 && g_state.suid == 22 &&
@@ -270,7 +263,6 @@ static void t_setregid(void)
     EXPECT(g_state.fsgid == 300);
     EXPECT(g_state.sgid == 300); /* eu != old_gid (300 != 200) */
 
-    /* Same id as old_gid leaves saved gid alone. */
     set_gid_ids(200, 100, 333, 100);
     g_state.euid = 0;
     EXPECT(fake_setregid(-1, 200) == 0);
@@ -292,7 +284,6 @@ static void t_setresuid(void)
     EXPECT(g_state.fsuid == 200);
     EXPECT(g_state.suid == 300);
 
-    /* Unchanged fields via -1, including fsuid when euid is -1. */
     set_uid_ids(100, 200, 300, 250);
     EXPECT(fake_setresuid(-1, -1, 400) == -FP_EPERM);
     EXPECT(fake_setresuid(-1, -1, 100) == 0);
@@ -352,7 +343,7 @@ static void t_setfsuid_gid(void)
     EXPECT(fake_setfsuid(999) == 250);
     EXPECT(g_state.fsuid == 999); /* privileged */
     EXPECT(fake_setfsuid(-1) == 999);
-    EXPECT(g_state.fsuid == 999); /* sentinel no-op */
+    EXPECT(g_state.fsuid == 999);
     EXPECT(fake_setfsuid(999) == 999);
     EXPECT(g_state.fsuid == 999);
 

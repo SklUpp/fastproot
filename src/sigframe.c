@@ -3,12 +3,8 @@
 
 #define FP_EXTRA_MAGIC 0x45585401U
 
-/* Walk sigcontext.__reserved[] strictly by _aarch64_ctx records (magic,size)
- * and relocate an extra_context payload behind a copied rt_sigframe.  The
- * reserved area also contains vector register state, so scanning raw words
- * for EXTRA_MAGIC is unsafe.  Returns 1 when relocated, 0 when no
- * extra_context record is present, and -1 when one is present but
- * cannot be relocated (the caller must refuse the clone). */
+/* Walk __reserved[] strictly by _aarch64_ctx records (raw-word scanning is
+ * unsafe); relocate extra_context data. 1=relocated, 0=absent, -1=refuse. */
 int fp_relocate_extra_context(char *resv, size_t resv_len,
                               char *dst, size_t dst_avail)
 {
@@ -28,8 +24,7 @@ int fp_relocate_extra_context(char *resv, size_t resv_len,
             uint32_t xsz = 0;
             fp_memcpy(&datap, resv + off + 8, sizeof(datap));
             fp_memcpy(&xsz, resv + off + 16, sizeof(xsz));
-            /* parse_user_sigframe: both extra_datap and extra_size must
-             * be 16-byte aligned, and so must our relocation target. */
+            /* parse_user_sigframe: datap, size and target are 16-byte aligned. */
             if (!datap || (datap & 15U) || !xsz || (xsz & 15U) ||
                 ((uintptr_t)dst & 15U) || xsz > 65536U ||
                 (size_t)xsz > dst_avail)

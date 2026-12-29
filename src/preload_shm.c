@@ -2,29 +2,10 @@
 #include "fp_config.h"
 #include "fp_sys.h"
 
-/* ---------- SysV shared memory (ADR 0010) ----------
- * File-backed emulation for guests whose libc links shmget/shmat/shmdt/
- * shmctl (PostgreSQL, X11 MIT-SHM).  Everything lives under the guest's
- * /dev/shm view, which the loader translates to g_cfg->shm_dir/.fp-sysv-*
- * (or the user's explicit /dev/shm bind).  Each call goes through the gate
- * so path translation and the runtime temp directory are honoured; no host
- * SysV IPC syscall is ever issued (Android's seccomp kills those).
- *
- * Generations: every shmget() creation (named or IPC_PRIVATE) allocates a
- * fresh positive shmid by atomically creating /dev/shm/.fp-sysv-<id> with
- * O_CREAT|O_EXCL.  A named key is represented by a separate index file
- * /dev/shm/.fp-sysv-k-<key> pointing at the live generation, and metadata
- * (key/mode/uid/gid/cpid/lpid/size/ctime) lives in .fp-sysv-<id>.meta.
- * Backing files always stay 0600.  An exclusive flock (LOCK_EX) on
- * /dev/shm/.fp-sysv.lock serialises namespace mutations; it is always taken
- * after the process-local
- * segment-table lock and is released before returning to guest code.
- *
- * Limits: 64 live segments and 128 attachments per process; requested attach
- * addresses are ignored; mode bits are enforced in shmget/shmat for the
- * owner/group/other class but the 0600 backing file still requires the
- * caller to be able to open it (cross-uid attaches remain limited);
- * SHM_LOCK, SHM_INFO/IPC_INFO and SHM_STAT are unsupported. */
+/* SysV shared memory emulation (ADR 0010) through files under the guest's
+ * /dev/shm view (.fp-sysv-<id> backing + .meta, -k-<key> index, .lock flock;
+ * files 0600, no host SysV IPC). Limits: 64 segs, 128 maps; SHM_LOCK/
+ * SHM_INFO/SHM_STAT unsupported. */
 #define FP_SHM_IPC_CREAT   01000
 #define FP_SHM_IPC_EXCL    02000
 #define FP_SHM_IPC_RMID    0
@@ -35,8 +16,7 @@
 #define FP_SHM_SHM_REMAP   040000
 #define FP_SHM_EIDRM       43
 
-/* aarch64 syscall numbers and flock(2) operations not needed by the rest of
- * the translation layer; raw numbers match asm-generic/unistd.h. */
+/* aarch64 numbers/flock ops matching asm-generic/unistd.h. */
 #define FP_SHM_NR_FLOCK    32
 #define FP_SHM_NR_YIELD    124
 #define FP_SHM_LOCK_SH     1
@@ -47,9 +27,7 @@
 #define FP_SHM_FUTEX_WAKE_PRIVATE 129
 #define FP_SHM_ETIMEDOUT 110
 #define FP_SHM_LOCK_SLICES 12U /* 12 x 5s timeout slices = ~60s total */
-/* EINTR/EAGAIN and other negative futex returns share this bounded wait
- * budget (SLICES*1024), so the ~60s EBUSY failsafe still holds under a
- * periodic-signal EINTR storm instead of spinning forever. */
+/* Bounded wait budget (~60s EBUSY failsafe) holds even under EINTR storms. */
 #define FP_SHM_LOCK_WAIT_BUDGET (FP_SHM_LOCK_SLICES * 1024U)
 
 #define FP_SYSV_MAX_SEGS   64
@@ -128,17 +106,9 @@ static FpShmSeg g_shm_segs[FP_SYSV_MAX_SEGS];
 static FpShmMap g_shm_maps[FP_SYSV_MAX_MAPS];
 static unsigned int g_shm_priv_seq;
 static unsigned int g_shm_tmp_seq;
-/* One process-local lock protects the segment/map tables and the private
- * sequence counter.  Critical sections never call guest code, though they
- * do perform file I/O for namespace validation/publishing.  The owner word
- * encodes ((pid << 32) | tid) so a lock inherited across fork (owner pid
- * differs from ours) can be stolen instead of wedging the child, while a
- * same-thread reentry (owner == self, e.g. from a signal handler) fails
- * immediately with EBUSY.  Same-pid contention sleeps on a futex event
- * counter after a short spin (no yield-budget exhaustion while the holder
- * does trapped file I/O under single-CPU TCG); waits use 5s relative
- * timeout slices and a ~60s total budget, after which EBUSY is returned as
- * a failsafe for a holder that died mid-section. */
+/* Process-local lock (owner = (pid<<32)|tid): fork-inherited lock from
+ * another pid is stolen; same-thread reentry returns EBUSY; same-pid waits
+ * on futex event after spin with 5s slices, ~60s EBUSY failsafe. */
 static uint64_t g_shm_lock;
 /* Unlock event counter used as the futex word (32-bit aligned). */
 static uint32_t g_shm_wake_seq;
@@ -177,11 +147,8 @@ static int shm_lock(void) {
             continue;
         }
         if (spin < 64U) continue;
-        /* Same-pid contention: sample the unlock event counter, recheck the
-         * owner, then sleep until an unlock bumps the counter.  Unlock stores
-         * lock=0 before bumping the counter (release), so either the reload
-         * above observes a free lock or FUTEX_WAIT sees the changed counter
-         * and returns EAGAIN instead of losing the wakeup. */
+        /* Sample unlock event, recheck owner, then FUTEX_WAIT: unlock stores
+         * lock=0 before bumping seq, so no wakeup is lost. */
         uint32_t seq = __atomic_load_n(&g_shm_wake_seq, __ATOMIC_ACQUIRE);
         cur = __atomic_load_n(&g_shm_lock, __ATOMIC_RELAXED);
         if (cur == 0) continue;
@@ -344,8 +311,7 @@ static void sysv_ctl_cleanup(FpShmCtl *c) {
     }
 }
 
-/* Open and exclusively lock the cross-process control file.  EINTR is
- * retried; every error path closes the fd.  The fd is O_CLOEXEC. */
+/* Open and exclusively lock control file; retry EINTR; O_CLOEXEC. */
 static long sysv_ctl_acquire(FpShmCtl *c) {
     c->fd = -1;
     long fd = sysv_open(FP_SYSV_LOCK_PATH,
@@ -401,8 +367,7 @@ static int sysv_path_exists(const char *path) {
                    FP_AT_SYMLINK_NOFOLLOW, 0, 0) == 0;
 }
 
-/* 1 = regular backing exists, 0 = absent or not regular, -ELOOP = symlink,
- * otherwise negative errno from newfstatat. */
+/* 1 = regular backing, 0 = absent/non-regular, -ELOOP = symlink, else errno. */
 static long sysv_backing_state(const char *path) {
     struct fp_stat st;
     long r = fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)path, (long)&st,
@@ -455,14 +420,8 @@ static long sysv_write_full(long fd, const void *buf, size_t len) {
     return 0;
 }
 
-/* Write data to path via a same-directory temporary file so readers only
- * ever observe a complete file.  replace=1 (the existing meta update in
- * IPC_SET) publishes with a single atomic renameat().  replace=0 (meta and
- * key-index creation, always under the ctl EX flock) tries
- * renameat2(RENAME_NOREPLACE) first, falls back to linkat()+unlink() when
- * the kernel/filesystem lacks RENAME_NOREPLACE, and to renameat() when
- * linkat is denied (e.g. link2symlink/sdcard) and the target is absent.
- * Every failure path removes the temp file and never touches the target. */
+/* Atomic write via same-dir temp: replace=1 uses renameat(); replace=0 tries
+ * RENAME_NOREPLACE, falls back linkat/unlink then renameat. Temp always removed. */
 static long sysv_publish_file(const char *path, const void *data, size_t len,
                               unsigned int mode, int replace) {
     char tmp[FP_SYSV_PATH_MAX];
@@ -648,9 +607,7 @@ static void sysv_seg_retire_if_zero(int shmid) {
 
 static int sysv_reap_locked(int shmid, const char *path);
 
-/* Retire local records for segments that no longer have a backing file (a
- * foreign RMID may have destroyed them) or are deleted with no local
- * attachments.  Caller holds g_shm_mu and the control lock. */
+/* Retire records with no backing (foreign RMID) or deleted with no attachments (mu+ctl). */
 static void sysv_seg_reclaim_stale(void) {
     for (int i = 0; i < FP_SYSV_MAX_SEGS; i++) {
         FpShmSeg *s = &g_shm_segs[i];
@@ -668,8 +625,7 @@ static void sysv_seg_reclaim_stale(void) {
     }
 }
 
-/* Retry deferred reaps for this process's own deleted records (e.g. after a
- * forked child's inherited lock_fd closed).  Caller holds mu + ctl. */
+/* Retry deferred reaps of our deleted records (e.g. inherited lock_fd closed; mu+ctl). */
 static void sysv_reap_local_deleted_locked(void) {
     for (int i = 0; i < FP_SYSV_MAX_SEGS; i++) {
         FpShmSeg *s = &g_shm_segs[i];
@@ -689,8 +645,7 @@ static FpShmSeg *sysv_seg_take_slot(void) {
     return NULL;
 }
 
-/* Insert/update the local record from validated metadata.  Caller holds
- * g_shm_mu and the control lock. */
+/* Insert/update local record from validated metadata (caller holds mu + ctl). */
 static FpShmSeg *sysv_seg_register(int shmid, const FpShmMeta *m, int key_fallback) {
     int key = m ? m->key : key_fallback;
     unsigned long size = m ? (unsigned long)m->size : 0UL;
@@ -734,8 +689,7 @@ static int sysv_record_map(void *addr, unsigned long len, int shmid, long lock_f
 }
 
 /* ---------- permission checks from meta ---------- */
-/* want is a 3-bit requested permission level (R=4, W=2, X=1) for the
- * caller's class; no caller may pass a full 9-bit POSIX mode here. */
+/* want is a 3-bit requested level (R=4,W=2,X=1), not a full 9-bit mode. */
 static int sysv_perm_ok(const FpShmMeta *m, unsigned int want) {
     if (want == 0) return 1;
     unsigned int euid = sysv_cur_euid();
@@ -750,9 +704,7 @@ static int sysv_perm_ok(const FpShmMeta *m, unsigned int want) {
     return (want & ~have) == 0;
 }
 
-/* shmget() requests pass a full 9-bit POSIX mode on an existing segment:
- * all requested mode bits must exist in meta.mode and the caller's class
- * must grant every requested permission level. */
+/* shmget on existing seg: requested mode bits must be in meta.mode and class-granted. */
 static int sysv_mode_perm_ok(const FpShmMeta *m, unsigned int req_mode) {
     req_mode &= 0777U;
     if (req_mode == 0) return 1;
@@ -776,8 +728,7 @@ static long sysv_remove_all_for_path(const char *path) {
     return ur;
 }
 
-/* Caller holds g_shm_mu and the control lock.  Returns 1 when the backing
- * path and its marker/metadata are gone, 0 while live attachments hold it. */
+/* Remove backing/meta/marker if no live attachments (mu+ctl); 1=gone, 0=held. */
 static int sysv_reap_locked(int shmid, const char *path) {
     if (!sysv_is_deleted(path)) {
         if (!sysv_path_exists(path)) {
@@ -825,8 +776,7 @@ static void sysv_try_reap(int shmid) {
 }
 
 /* ---------- section helpers (caller holds mu + ctl) ---------- */
-/* Resolve a named key index.  Returns 0 live (out_id and out_meta valid),
- * 1 absent (stale index removed), or negative errno. */
+/* Resolve key index: 0 live, 1 absent (stale index removed), or -errno. */
 static long sysv_lookup_live_locked(int key, int *out_id, FpShmMeta *out_meta) {
     int id = 0;
     long ir = sysv_index_read(key, &id);
@@ -872,8 +822,7 @@ static long sysv_lookup_live_locked(int key, int *out_id, FpShmMeta *out_meta) {
     return 0;
 }
 
-/* Allocate a unique positive shmid by opening its backing path with
- * O_CREAT|O_EXCL, then publish meta (and key index for named keys). */
+/* Allocate fresh shmid via O_CREAT|O_EXCL backing, then publish meta/index. */
 static long sysv_create_segment(int key, unsigned int mode, unsigned long size,
                                 FpShmMeta *out_meta, int *out_id) {
     unsigned int pid_u = (unsigned int)raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -1010,8 +959,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         return (void *)(uintptr_t)-1;
     }
 
-    /* Open/fstat the backing file without holding the local table lock or
-     * the cross-process control lock. */
+    /* Open/fstat backing without holding table lock or control lock. */
     int oflags = ((shmflg & FP_SHM_SHM_RDONLY) ? FP_O_RDONLY : FP_O_RDWR) |
                  FP_O_NOFOLLOW | FP_O_CLOEXEC;
     FpShmFd backing FP_SHM_CLEANUP(sysv_fd_guard_cleanup);
@@ -1062,8 +1010,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     FpShmMeta meta;
     fp_memset(&meta, 0, sizeof(meta));
 
-    /* Validation under mu -> ctl: local table lookup, meta/permission,
-     * deleted state.  Both locks are released before lock-probe and mmap. */
+    /* Validate under mu->ctl (lookup/meta/permissions/deleted); release before probe/mmap. */
     {
         FpShmMu mu FP_SHM_CLEANUP(sysv_mu_cleanup);
         mu.held = 0;
@@ -1158,17 +1105,14 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         }
     }
 
-    /* Keep the attachment lock on a distinct open file description: the
-     * mapping fd itself is closed after mmap, and dup() would share one
-     * description rather than create a per-attachment flock owner. */
+    /* Distinct open fd for attachment flock: mapping fd closes after mmap, and
+     * dup() would share the description instead of a per-attachment owner. */
     FpShmFd lockf FP_SHM_CLEANUP(sysv_fd_guard_cleanup);
     lockf.fd = -1;
     lockf.fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
     if (lockf.fd >= 0) {
-        /* Blocking SH: every LOCK_EX on a backing file is non-blocking, so
-         * no cycle is possible; the earlier EX|NB probe under ctl already
-         * cleared the deleted-with-attachments case.  Filesystems without
-         * flock support simply skip the attachment marker. */
+        /* Blocking SH: LOCK_EX is always non-blocking, so no cycle; filesystems
+         * without flock skip the marker. */
         long lr = shm_flock(lockf.fd, FP_SHM_LOCK_SH);
         if (lr == -FP_ENOSYS || lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL ||
             lr == -FP_ENOLCK) {
@@ -1189,9 +1133,8 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     }
     void *addr = (void *)(uintptr_t)m;
 
-    /* Publish under re-acquired mu -> ctl after re-validating that the
-     * generation still exists and the deleted marker matches the decision
-     * made before lock-probe/mmap. */
+    /* Publish under re-acquired mu->ctl after re-validating generation/marker
+     * state from before lock-probe/mmap. */
     {
         FpShmMu mu2 FP_SHM_CLEANUP(sysv_mu_cleanup);
         mu2.held = 0;
@@ -1339,8 +1282,7 @@ int shmctl(int shmid, int cmd, void *buf) {
         if (bs < 0) return shm_fail((int)-bs);
         if (!have_meta && bs == 0) return shm_fail(FP_EINVAL);
         if (have_meta && !sysv_can_modify(&meta)) return shm_fail(FP_EPERM);
-        /* A repeated RMID on a segment already marked for deletion
-         * (deferred because attachments remain) is EINVAL. */
+        /* Repeated RMID on segment already marked deleted is EINVAL. */
         if (sysv_is_deleted(path)) return shm_fail(FP_EINVAL);
 
         FpShmSeg *seg = sysv_seg_find(shmid);
@@ -1506,8 +1448,7 @@ int shmctl(int shmid, int cmd, void *buf) {
 
         struct fp_shmid64_ds ds;
         fp_memset(&ds, 0, sizeof(ds));
-        /* local is only fully populated on the have_seg path; zero the
-         * fields read below on the other paths (compiler-visible). */
+        /* local fully populated only on have_seg path; zero fields read below. */
         if (!have_seg) {
             local.ctime = 0;
             local.key = 0;

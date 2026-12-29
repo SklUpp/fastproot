@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for the fastproot environment test suites.
-# Sourced, never executed: tests/{tools_matrix,chains,perf_matrix,run_all}.sh
+# Shared helpers for fastproot env test suites (sourced, never executed).
 # shellcheck shell=bash
 
 FPROOT_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,27 +23,25 @@ FP_FAILED_NAMES=()
 BINDS=(-b /dev -b /proc -b /sys)
 for p in /system /apex /vendor; do [ -d "$p" ] && BINDS+=(-b "$p"); done
 
-# Guest command runner. Usage: fp_guest <root> [fastproot args...] <guest cmd...>
 fp_guest() {
     local root=$1; shift
     "$FP" --clean-env -0 -L -k "$FP_KREL" -r "$root" "${BINDS[@]}" "$@"
 }
 
-# Run a shell snippet in the guest with a distro-like PATH.
-# Usage: fp_sh <root> <script> [positional args...]
+# Run shell snippet in guest with distro-like PATH: fp_sh <root> <script> [args...]
 fp_sh() {
     local root=$1 script=$2; shift 2
     fp_guest "$root" /bin/sh -c \
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; $script" "$@"
 }
 
-fp_os_field() { # <root> <key>
+fp_os_field() {
     local f="$1/etc/os-release"
     [ -f "$f" ] || return 1
     sed -n "s/^$2=//p" "$f" | head -n1 | tr -d '"'
 }
 
-fp_distro() { # <root>: package-independent OS identity
+fp_distro() {
     local id
     id=$(fp_os_field "$1" ID 2>/dev/null) || true
     if [ -n "$id" ]; then echo "$id"; return; fi
@@ -53,7 +50,7 @@ fp_distro() { # <root>: package-independent OS identity
     else echo unknown; fi
 }
 
-fp_pkg() { # <root>: first available package manager, or none
+fp_pkg() {
     local r=$1 p d
     for p in apt-get apk pacman dnf zypper xbps-install; do
         for d in usr/bin bin usr/sbin sbin; do
@@ -63,7 +60,7 @@ fp_pkg() { # <root>: first available package manager, or none
     echo none
 }
 
-fp_libc() { # <root>: glibc | musl | bionic | unknown
+fp_libc() {
     local r=$1 f
     for f in "$r"/lib/ld-musl-* "$r"/lib64/ld-musl-* "$r"/usr/lib/ld-musl-*; do
         [ -e "$f" ] && { echo musl; return; }
@@ -75,12 +72,12 @@ fp_libc() { # <root>: glibc | musl | bionic | unknown
     else echo unknown; fi
 }
 
-fp_roots_manifest() { # managed names, from prepare_envs.sh; empty if unavailable
+fp_roots_manifest() {
     local p="$FPROOT_REPO/tests/envs/prepare_envs.sh"
     [ -x "$p" ] && "$p" --list 2>/dev/null || true
 }
 
-fp_default_roots() { # all managed roots that currently exist; fallback: any valid root
+fp_default_roots() {
     local n d found=0
     while IFS= read -r n; do
         [ -n "$n" ] || continue
@@ -116,12 +113,12 @@ fp_load_bins() {
         done' 2>/dev/null)
 }
 
-have() { # has every listed binary
+have() {
     local b
     for b in "$@"; do [ -n "${HAVE[$b]:-}" ] || return 1; done
 }
 
-check() { # check <name> <cmd...>  (cmd runs on the host; must print nothing on success)
+check() {
     local name=$1; shift
     local out
     if out=$("$@" 2>&1); then
@@ -133,7 +130,7 @@ check() { # check <name> <cmd...>  (cmd runs on the host; must print nothing on 
     fi
 }
 
-check_eq() { # check_eq <name> <expected> <cmd...>
+check_eq() {
     local name=$1 want=$2; shift 2
     local out ok=1
     if out=$("$@" 2>&1); then
@@ -161,17 +158,15 @@ fp_summary() {
     return 0
 }
 
-# Network gate: NET=1 only if the host reaches a public host quickly.
-# Copy a prepared rootfs without device nodes (non-root hosts cannot mknod;
-# the guest binds /dev anyway). tar keeps ownership/modes for real files.
-fp_copy_root() { # <src> <dst>
+# NET=1 only if host quickly reaches a public host; copy rootfs without device nodes (tar keeps modes).
+fp_copy_root() {
     rm -rf "$2"
     mkdir -p "$2" || return 1
     ( cd "$1" && tar -cf - --exclude='./dev' . ) | ( cd "$2" && tar -xf - ) || return 1
     mkdir -p "$2/dev" || return 1
 }
 
-fp_move_aside() { # <dest> <base-prefix>: atomic collision-safe sibling path
+fp_move_aside() {
     local dest=$1 base=$2 i=0 cand
     while :; do
         cand="$base.$(date +%s).$$.$i"
@@ -197,14 +192,9 @@ fp_net_probe() {
 }
 
 
-# ---------------------------------------------------------------- PR-0 helpers
 
-# Create a private run directory and detect the C compiler.
-# Usage: fp_suite_init <td-prefix>
-# Sets TD and CC and installs a cleanup trap for EXIT/INT/TERM. Callers
-# with divergent traps or exit codes keep their own checks; returns 1 if
-# mktemp fails, 2 if no C compiler is available.
-fp_suite_init() { # <td-prefix>
+# Make private run dir + find C compiler; sets TD/CC and cleanup trap (returns 1/2 on failure).
+fp_suite_init() {
     local prefix=${1:?fp_suite_init: missing run-dir prefix}
     TD=$(mktemp -d "$PROOT_TMP_DIR/$prefix.XXXXXX") || return 1
     trap 'rm -rf "$TD"' EXIT INT TERM
@@ -212,8 +202,7 @@ fp_suite_init() { # <td-prefix>
     [ -n "$CC" ] || return 2
 }
 
-# Fail-fast helpers matching negative_runtime.sh's output format.
-# FP_FAIL_TAG/FP_OK_TAG may be overridden by a suite before calling them.
+# Fail-fast helpers matching negative_runtime.sh output; tags overridable.
 FP_FAIL_TAG="${FP_FAIL_TAG:-negative_runtime}"
 FP_OK_TAG="${FP_OK_TAG:-neg}"
 
@@ -223,9 +212,7 @@ fp_ok() { echo "$FP_OK_TAG: ok $*"; }
 # fp_expect_rc <label> <expected-rc> <command...>
 fp_expect_rc() {
     local label=$1 want=$2; shift 2
-    # Restore the caller's errexit state afterwards: a bare `set -e` here
-    # used to turn errexit on globally after the first case, aborting
-    # later cases silently.
+    # Restore caller's errexit state: bare `set -e` here would leak globally.
     local had_e=0
     case $- in *e*) had_e=1 ;; esac
     set +e
@@ -241,7 +228,7 @@ fp_expect_rc() {
 }
 
 # Build a freestanding aarch64 probe from source into $TD/<name>.
-build_probe() { # <name> <c-source-file>
+build_probe() {
     "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
         -fno-stack-protector -fno-builtin -mgeneral-regs-only \
         -mno-outline-atomics \
@@ -249,10 +236,8 @@ build_probe() { # <name> <c-source-file>
         fp_fail "cannot build probe $1"
 }
 
-# Build negative_runtime's shared fixture trees under <TD>.
-# Sets globals ROOT, LOWER, UPPER, LOWER_HASH_BEFORE, RO_HASH_BEFORE.
-# Requires hash_of (defined by negative_runtime.sh / fragments aggregator).
-make_neg_fixtures() { # <TD>
+# Build shared fixture trees under <TD>; sets ROOT/LOWER/UPPER and hash baselines.
+make_neg_fixtures() {
     local td=$1
     ROOT="$td/root"; LOWER="$td/lowerroot"; UPPER="$td/upper"
     mkdir -p "$ROOT/etc" "$ROOT/work" "$ROOT/dev" \
@@ -276,9 +261,7 @@ make_neg_fixtures() { # <TD>
     RO_HASH_BEFORE=$(hash_of "$td/rohost/f0000")
 }
 
-# Host shared libraries needed by dynamically linked guest binaries,
-# matching LIBBINDS in golden_suite.sh/run_tests.sh (golden's PREFIX
-# default is used when PREFIX is unset).
+# Host shared libs for dynamic guest binaries (same LIBBINDS as golden_suite.sh).
 FP_LIBBINDS=()
 for _p in /lib /lib64 /system /apex; do
     [ -d "$_p" ] && FP_LIBBINDS+=(-b "$_p")
@@ -288,7 +271,7 @@ _pfx="${PREFIX:-/data/data/com.termux/files/usr}"
 unset _p _pfx
 
 # Build the golden_suite.sh root skeleton under <TD>.
-make_golden_root_skeleton() { # <TD>
+make_golden_root_skeleton() {
     local td=$1
     mkdir -p "$td/root/work" "$td/root/tmp" "$td/root/proc" "$td/root/dev" \
              "$td/root/system" "$td/root/apex" "$td/root/data/data/com.termux/files/usr" \

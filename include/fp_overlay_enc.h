@@ -1,13 +1,9 @@
 #ifndef FP_OVERLAY_ENC_H
 #define FP_OVERLAY_ENC_H
 
-/* Shared guest-component encoder for --overlay markers (.wh/.cu) and
- * --diff output.  Encodes every non-alphanumeric ASCII byte (including
- * '.') as %XX; UTF-8 bytes >= 0x80 stay raw so a normal long name still
- * fits NAME_MAX.  Components whose encoded form exceeds 240 bytes are
- * replaced by H.<FNV-1a64 of the raw component> (16 lowercase hex).
- * This is an on-disk format: changing the mapping orphans existing
- * markers/diffs, so treat any change as a format break. */
+/* Encoder for --overlay markers (.wh/.cu) and --diff names: non-alphanumeric
+ * ASCII as %XX, UTF-8 >= 0x80 raw, >240-byte names as H.<FNV-1a64 hex>.
+ * On-disk format: changing the mapping orphans existing markers/diffs. */
 
 #include <stddef.h>
 #include <stdint.h>

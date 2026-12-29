@@ -1,8 +1,5 @@
-/* Tier parity probe (raw-svc, no libc): prints one deterministic
- * key=value line per scenario so tests/tier_parity.sh can diff the
- * default, --no-preload and --no-preload --no-svc-patch runs byte
- * for byte.  Errors are reported as err.<name>=<errno> lines and
- * execution continues -- error-path parity is part of the contract. */
+/* Tier parity probe (raw-svc, no libc): deterministic key=value lines so
+ * tier_parity.sh diffs tiers byte for byte; errors are err.<name>=<errno> lines. */
 typedef unsigned int u32;
 typedef unsigned short u16;
 typedef unsigned long u64;

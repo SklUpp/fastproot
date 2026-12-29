@@ -1,21 +1,7 @@
-/* Single syscall registry.
- *
- * One row per syscall number the translation layer knows about.  Consumers
- * derive their views from this list instead of keeping private copies:
- *
- *   fastproot.c  - seccomp fast-allow and BPF-traced arrays
- *   svc_patch.c  - fp_svc_is_supported_nr()
- *   trap.c       - fail-closed ENOSYS policy and its diagnostics
- *   features.c   - runtime availability probe list
- *
- * Row order is significant for part of the BPF program: Tier 0 rows are
- * emitted in table order (hot-first).  Traced rows are nr-sorted at
- * install time for the binary-search dispatch in fastproot.c, so their
- * table position matters only for readability.
- *
- * Each nr appears exactly once.  tests/unit/test_registry.c enforces that,
- * plus the tier/condition combinations.
- */
+/* Single syscall registry; fastproot.c, svc_patch.c, trap.c and features.c
+ * derive their views from it.  Tier 0 rows are emitted in table order
+ * (hot-first) for the BPF program; traced rows are nr-sorted at install.
+ * Each nr appears once (pinned by tests/unit/test_registry.c). */
 #ifndef FP_NR_TABLE_H
 #define FP_NR_TABLE_H
 
@@ -217,13 +203,9 @@ typedef struct {
     X(FP_NR_listmount, "listmount",                                          \
       FP_TIER_BPF_TRACED | FP_TIER_ENOSYS | FP_TIER_FEATURE_PROBE,        \
       "listmount")                                                           \
-    /* Seccomp filter installation: allowed, but observed so trap helpers can
-     * pick process_vm_* only when the guest has not installed its own filter. */ \
+    /* Observed so trap helpers use process_vm_* only without a guest filter. */ \
     X(FP_NR_seccomp, "seccomp", FP_TIER_BPF_TRACED, 0)                       \
-    /* Conditional rows: FAST_ALLOW (identity handler) while the
-     * condition is off -- the builder forwards such rows to BPF_TRACED
-     * when the matching feature is on; non-FAST rows are traced only
-     * when the feature is on. */                                          \
+    /* Conditional rows: FAST_ALLOW when off; builder forwards to BPF_TRACED when on. */ \
     X(FP_NR_uname, "uname",                                                  \
       FP_TIER_BPF_TRACED | FP_TIER_SVC | FP_TIER_COND_UNAME | FP_TIER_SVC_UNAME, 0) \
     X(FP_NR_fstat, "fstat",                                                  \
@@ -262,12 +244,8 @@ typedef struct {
       FP_TIER_BPF_TRACED | FP_TIER_COND_FAKE_ID0, 0)                      \
     X(FP_NR_setgroups, "setgroups",                                          \
       FP_TIER_BPF_TRACED | FP_TIER_COND_FAKE_ID0, 0)                      \
-    /* Patch/probe only, plus an early BPF intercept in install_seccomp
-     * (nr==prctl -> check_gate trampoline): raw prctl from unpatched
-     * code (JIT stubs) must not descend the binary tree -- on some 6.x
-     * kernel BPF JITs the 167 descent dies with SIGILL before the
-     * SIGSYS handler ever runs, while the early intercept (clone-block
-     * shape) reaches check_gate reliably. */                            \
+    /* Early BPF intercept (check_gate): on some 6.x BPF JITs the 167 descent
+     * dies with SIGILL before SIGSYS runs. */                            \
     X(FP_NR_prctl, "prctl", FP_TIER_SVC, 0)                               \
     X(FP_NR_sendto, "sendto", FP_TIER_SVC, 0)                             \
     X(FP_NR_memfd_create, "memfd_create", FP_TIER_FEATURE_PROBE, 0)       \
@@ -280,10 +258,8 @@ typedef struct {
  *     static const FpNrDesc g_nr_table[] = { FP_NR_TABLE_ROWS }; */
 #define FP_NR_TABLE_ROWS FP_NR_TABLE(FP_NR_ENTRY_ROW)
 
-/* 512-bit membership bitmap for the hot path (a tier check must not walk the
- * registry on every syscall).  Callers own the storage and fill it once from
- * FP_NR_TABLE_ROWS; fp_nr_bitmap_test() is a single bounds check plus a
- * load/shift for every nr the kernel can issue. */
+/* 512-bit membership bitmap for hot-path tier checks.  Callers own storage,
+ * fill once from FP_NR_TABLE_ROWS; test is bounds check + load/shift. */
 #define FP_NR_BITMAP_WORDS 16U /* 512 syscall numbers */
 
 static inline void fp_nr_bitmap_set(uint32_t *map, unsigned nr)
@@ -302,10 +278,8 @@ static inline int fp_nr_bitmap_test(const uint32_t *map, unsigned nr)
     return (int)((word >> (nr & 31U)) & 1U);
 }
 
-/* Idempotent concurrent fill: several threads may race to populate the same
- * map on first use.  Plain |= is a read-modify-write and can drop a bit set
- * by a sibling (or overwrite it after readiness); fetch_or only ever sets
- * bits, so a late builder cannot undo another's work. */
+/* Idempotent concurrent fill: fetch_or only sets bits, so racing builders
+ * cannot drop or undo each other's bits. */
 static inline void fp_nr_bitmap_fill(uint32_t *map, const FpNrDesc *rows,
                                      size_t count, uint16_t tier)
 {

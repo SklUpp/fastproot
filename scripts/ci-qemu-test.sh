@@ -1,38 +1,10 @@
 #!/usr/bin/env bash
-# W4.2: headless QEMU aarch64 smoke for fastproot on two kernel variants.
-#
-# Expected kernel artifacts (env-overridable paths):
-#   KERNEL_44   Linux 4.4 LTS arm64 Image, 4 KiB pages, built without
-#               CONFIG_CROSS_MEMORY_ATTACH (process_vm_readv/writev absent).
-#               Reference: linux-4.4.302.tar.xz from kernel.org, defconfig
-#               with CONFIG_CROSS_MEMORY_ATTACH=n (or absent symbol).
-#   KERNEL_612  Linux 6.12 LTS arm64 Image, 16 KiB pages
-#               (CONFIG_ARM64_16K_PAGES=y, CONFIG_ARM64_4K_PAGES unset).
-#
-# A minimal initramfs is assembled from an Alpine minirootfs plus
-# bin/fastproot, the loader/preload, and guest probes.  The QEMU console
-# log must contain FP_QEMU_PASS and must not contain FP_QEMU_FAIL.  Guest
-# checks cover --probe (ok + dir_epoch=shm), static guest/rootfs/pvm/
-# neg_clr probes, runtime ENOSYS fallbacks, dynamic Alpine /bin/sh
-# (combined, --no-svc-patch with LD_PRELOAD asserted, --no-preload with
-# svc-patch engagement asserted) plus dynamic /sbin/apk, a compact
-# --overlay smoke with host-side lower/upper/whiteout assertions, and the
-# W6 SysV SHM dynamic probes.
-# The Makefile has no static launcher target: bin/fastproot links the host C
-# library, so the script copies the host ld-linux/libc closure reported by
-# ldd into the initramfs (Alpine supplies the musl guest userland).
-#
-# Environment overrides:
-#   KERNEL_44, KERNEL_612     required kernel Image paths
-#   ALPINE_TARBALL            path to alpine-minirootfs-*-aarch64.tar.gz
-#                             (default: downloads the pinned 3.21.3 tarball)
-#   FP_BIN, LOADER_BIN, PRELOAD_BIN  fastproot artifacts (default bin/*)
-#   CC                        C compiler for guest/static/dynamic probes (default clang)
-#   QEMU_BIN                  qemu-system-aarch64
-#   QEMU_TIMEOUT              seconds per boot (default 300)
-#   QEMU_MT_REPS              w6_shm_probe mt repetitions (default 3)
-#   WORK_DIR                  scratch dir (default mktemp -d)
-#
+# Headless QEMU aarch64 smoke on two kernel variants; console must show
+# FP_QEMU_PASS and no FP_QEMU_FAIL.
+#   KERNEL_44   Linux 4.4 arm64 Image, 4 KiB, CONFIG_CROSS_MEMORY_ATTACH=n (no pvm)
+#   KERNEL_612  Linux 6.12 arm64 Image, 16 KiB (CONFIG_ARM64_16K_PAGES=y)
+# Env: ALPINE_TARBALL, FP_BIN, LOADER_BIN, PRELOAD_BIN, CC, QEMU_BIN,
+#      QEMU_TIMEOUT (per boot, 300), QEMU_MT_REPS (3), WORK_DIR.
 # Usage: KERNEL_44=... KERNEL_612=... scripts/ci-qemu-test.sh
 # Exit: 0 both boots passed, 1 a run failed, 2 setup problem.
 set -u
@@ -43,13 +15,7 @@ LOADER_BIN=${LOADER_BIN:-$ROOT/bin/fastproot-loader}
 PRELOAD_BIN=${PRELOAD_BIN:-$ROOT/bin/libfp_preload.so}
 CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
 QEMU_BIN=${QEMU_BIN:-qemu-system-aarch64}
-# QEMU_TIMEOUT is per kernel boot, not total.  The added dynamic Alpine
-# launches (sh x3, apk), fallback probes x2, overlay smoke and W6 SHM
-# probes (w6_shm_probe mt = 8 threads x 120 iterations, repeated
-# QEMU_MT_REPS times, plus pg and w6_shm_recheck2 rmid/fork/set/uid)
-# add an estimated 60-120 s under TCG; 300 s keeps margin over the
-# +1-2 min/kernel budget (release.yml job timeout-minutes: 180 is far
-# above two boots).
+# QEMU_TIMEOUT is per boot; 300s covers TCG headroom for ~60-120s of guest checks.
 QEMU_TIMEOUT=${QEMU_TIMEOUT:-300}
 QEMU_MT_REPS=${QEMU_MT_REPS:-3}
 ALPINE_TARBALL=${ALPINE_TARBALL:-}
@@ -113,7 +79,7 @@ check_kernel() { # <label> <path> <expected-pages>
     fi
 }
 
-# --- build the initramfs ---------------------------------------------------
+# Build the initramfs.
 
 INITROOT="$WORK/root"
 mkdir -p "$INITROOT/bin" "$INITROOT/libexec/fastproot" "$INITROOT/opt" \
@@ -128,9 +94,7 @@ cp "$PRELOAD_BIN" "$INITROOT/libexec/fastproot/libfp_preload.so" ||
     fail "cannot install preload"
 chmod 755 "$INITROOT/libexec/fastproot/fastproot-loader"
 
-# bin/fastproot is a host-cc binary (no static target in the Makefile): copy
-# the host dynamic loader and its ldd-closed dependencies into the initramfs
-# so it starts on the Alpine musl tree.
+# bin/fastproot is a host-cc binary: copy its host ld-linux/libc closure into the initramfs.
 copy_host_runtime() { # <binary>
     local bin=$1 ldd_out libfile dest
     if command -v ldd >/dev/null 2>&1; then
@@ -193,8 +157,7 @@ EOF
     -Wl,-z,max-page-size=16384 -o "$INITROOT/opt/fp-qemu-guest" \
     "$WORK/guest.c" || fail "cannot build guest probe"
 
-# Additional static guest probes from tests/: w2_trap_probe (process_vm_*
-# fallback via wrap-pvm) and neg_clr (shared-page PT_LOADs + flush hole).
+# Additional static probes: w2_trap_probe (pvm wrap fallback), neg_clr (flush hole).
 probe_target=()
 case $(basename "$CC") in
 *clang*) probe_target=(--target=aarch64-linux-gnu) ;;
@@ -225,11 +188,8 @@ SECTIONS {
 LDEOF
 build_probe neg_clr "$ROOT/tests/neg_clr.c" -Wl,-T,"$WORK/neg_clr.ld"
 
-# Selective runtime-fallback probe (freestanding): installs a guest seccomp
-# filter returning ENOSYS for openat2/renameat2/statx/faccessat2/fchmodat2/
-# close_range plus process_vm_readv/writev (the CROSS_MEMORY_ATTACH=n world)
-# and verifies the documented runtime fallbacks, including EFAULT on a bad
-# openat2 how pointer handled via kernel-mediated guest-memory copies.
+# Freestanding guest-seccomp ENOSYS probe for openat2/renameat2/statx/faccessat2/
+# fchmodat2/close_range/pvm fallbacks, including bad-pointer EFAULT handling.
 cat > "$WORK/fallback_probe.c" <<'EOF'
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -349,8 +309,7 @@ void _start(void) {
 EOF
 build_probe fallback_probe "$WORK/fallback_probe.c" -Wl,-z,max-page-size=16384
 
-# Dynamic musl probes link against the Alpine minirootfs libc (SONAME
-# libc.musl-aarch64.so.1) so libfp_preload / svc-patch paths run on real kernels.
+# Dynamic musl probes link Alpine libc so preload/svc-patch run on a real kernel.
 [ -e "$INITROOT/lib/libc.musl-aarch64.so.1" ] ||
     fail "Alpine minirootfs lacks lib/libc.musl-aarch64.so.1"
 build_dyn_probe() { # <name> <src> [extra link args...]
@@ -631,8 +590,7 @@ else
 fi
 poweroff -f
 EOF
-# QEMU_MT_REPS is a host-side knob; substitute the placeholder into the
-# quoted init script before packing the initramfs.
+# Substitute host-side QEMU_MT_REPS into the init script.
 sed "s/__QEMU_MT_REPS__/$QEMU_MT_REPS/" "$INITROOT/init" > "$INITROOT/init.new" &&
     mv "$INITROOT/init.new" "$INITROOT/init" ||
     fail "cannot substitute QEMU_MT_REPS into init"
@@ -643,14 +601,12 @@ INITRAMFS="$WORK/initramfs.cpio.gz"
     > "$INITRAMFS" || fail "cannot build initramfs"
 [ -s "$INITRAMFS" ] || fail "empty initramfs"
 
-# --- boot each kernel ------------------------------------------------------
+# Boot each kernel.
 
 run_kernel() { # <label> <kernel>
     local label=$1 kernel=$2 log rc cpu
     log="$WORK/qemu-$label.log"
-    # 6.12 arm64 defconfig will not bring up a bare cortex-a53 (missing
-    # optional extensions it now probes for); the maximal feature set
-    # boots.  4.4 is kept on cortex-a53, its contemporary core.
+    # 6.12 defconfig needs max CPU features; 4.4 keeps cortex-a53.
     cpu=cortex-a53
     case "$label" in 6.12*) cpu=max ;; esac
     note "booting Linux $label"

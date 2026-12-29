@@ -12,18 +12,15 @@ uint64_t g_page_size = 4096;
 
 /* Virtualized SIGSYS action for guest */
 static struct fp_k_sigaction g_guest_sigsys_act;
-/* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
- * 32-bit owner tid.  The owner is published atomically with the held bit. */
+/* Owner-tagged lock: low bit held, low 32-bit sequence, high 32-bit owner tid;
+ * owner published atomically with the held bit. */
 volatile uint64_t g_sigact_word = 0;
-/* Guest seccomp filter state.  `pending` counts in-flight
- * seccomp(SECCOMP_SET_MODE_FILTER) calls so a concurrent handler treats the
- * filter as installed until the call returns; `installed` latches only on
- * success and is restored across guest exec from the loader's __FP_SECCOMP
- * marker.  Trap helpers use process_vm_* only while both are clear, since a
- * guest filter may block process_vm_* (or any other syscall we consume). */
+/* Guest seccomp state: `pending` counts in-flight filter installs (handler
+ * treats the filter as installed until return); `installed` latches only on
+ * success and is restored across exec from __FP_SECCOMP.  Trap helpers use
+ * process_vm_* only while both are clear (a guest filter may block it). */
 static volatile uint32_t g_guest_seccomp_installed = 0;
-/* In-flight install count; clone.c resets it to 0 in a fork child (only
- * the forking thread survives, so a peer's pending install is gone). */
+/* In-flight install count; clone.c resets it in fork child (only forking thread survives). */
 volatile uint32_t g_guest_seccomp_pending = 0;
 
 int fp_guest_seccomp_active(void) {
@@ -43,13 +40,10 @@ int fp_guest_seccomp_has_trap(void) {
     return __atomic_load_n(&g_guest_seccomp_has_trap, __ATOMIC_ACQUIRE) != 0;
 }
 
-/* Does the guest filter at fprog (guest VA) contain a SECCOMP_RET_TRAP
- * return?  A foreign (e.g. Android Zygote) TRAP of a syscall must be
- * answered ENOSYS when the guest filter itself never traps, but must
- * kill like the kernel default when it does -- the handler cannot
- * tell the two apart from the trap alone.  Read failures fail safe
- * toward "has trap" (historical default-kill).  Chunked 64-insn
- * copies through the guest-seccomp-aware copy path. */
+/* Does the guest filter at fprog (guest VA) contain SECCOMP_RET_TRAP?  A
+ * foreign TRAP is answered ENOSYS when the guest never traps itself, else
+ * killed like the kernel default.  Read failure fails toward "has trap".
+ * 64-insn chunks via the guest-seccomp-aware copy path. */
 static int guest_fprog_has_trap_s(FpScratch *s, uintptr_t fprog) {
     unsigned char hdr[16];
     if (copy_from_guest(hdr, (void *)fprog, sizeof(hdr)) != 0) return 1;
@@ -87,26 +81,17 @@ static int guest_fprog_has_trap(uintptr_t fprog) {
     fp_scratch_release_restore(s, prev);
     return r;
 }
-/* --- Guest seccomp proxy filter (Phase 0.3 audit) -----------------------
- * The guest filter is installed PROXIED: a prologue ALLOWs syscalls
- * issued from the gate page / loader image (the trap handler's own
- * calls trampoline through the gate and must not be killed/errno'd
- * by a guest allowlist), then the guest's original filter runs
- * unchanged.  One carve-out keeps the W2.5 contract: a large mmap
- * (len >= 16 MiB, e.g. the brk reservation of >= FP_BRK_MIN) falls
- * through to the guest filter, so a deny-large-mmap filter still
- * degrades brk; handler temp mmaps are page-scale and stay allowed.
- * SPEC_ALLOW is added to the install flags so the guest filter cannot
- * silently re-enable SSBD.  NEW_LISTENER installs forward unproxied
- * (a listener fd must name the exact filter the guest expects). */
+/* Guest filter is installed PROXIED: a prologue ALLOWs syscalls from the
+ * gate page / loader image (handler trampolines must not be killed by a
+ * guest allowlist), then the guest filter runs unchanged.  mmap len >= 16 MiB
+ * falls through to the guest filter so deny-large-mmap still degrades brk.
+ * SPEC_ALLOW stops the filter re-enabling SSBD; NEW_LISTENER forwards unproxied. */
 struct fp_bpf_insn { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };
 #define FP_PROXY_MAX_INSNS 4096
 #define FP_PROXY_PROLOGUE 32
 #define FP_PROXY_MMAP_LEN_MAX 0x01000000U /* 16 MiB, below FP_BRK_MIN */
 static struct fp_bpf_insn g_proxy_filter[FP_PROXY_MAX_INSNS];
-/* Owner-tagged lock word (same encoding as g_brk_word/g_vdir_word).  Reset
- * in the fork child by clone.c: a fork during another thread's proxy build
- * must not leave the child with a lock whose owner does not exist. */
+/* Owner-tagged lock (same encoding as g_brk_word); clone.c resets in fork child. */
 volatile uint64_t g_proxy_lock = 0;
 static uint64_t g_loader_lo, g_loader_hi; /* cached image range, 0 = unset */
 
@@ -120,10 +105,8 @@ static void proxy_emit_range(struct fp_bpf_insn *p, int *pos, uint64_t lo, uint6
                                     (uint32_t)(lo >> 32)};        /* JEQ hi, else out */
     p[i + 2] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 8}; /* LD ip_lo */
     p[i + 3] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 0, 2, lo32}; /* JGE lo */
-    /* JGE hi_end -> out.  At a 4GiB boundary hi32==0xffffffff and
-     * hi32+1 wraps to 0 (always >=, would skip ALLOW): use jt=0 there
-     * (fall through to ALLOW; the JGE lo above already bounds below
-     * and every 32-bit ip_lo is < 2^32). */
+    /* At 4GiB boundary hi32+1 wraps to 0: use jt=0 to fall through to ALLOW
+     * (JGE lo already bounds below). */
     p[i + 4] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00,
                                      hi32 == 0xffffffffU ? 0 : 1, 0,
                                      hi32 + 1};
@@ -131,11 +114,9 @@ static void proxy_emit_range(struct fp_bpf_insn *p, int *pos, uint64_t lo, uint6
     *pos = i + 6;
 }
 
-/* Range of the loader image from /proc/self/maps (VMA pathname == exe).
- * Streamed line by line (a guest can push the loader VMAs past any fixed
- * maps-text window); only a successful scan is cached, so a transient
- * failure can be retried by the next install.  Failures yield [0,0) (the
- * prologue then allows nothing and the guest filter applies as-is). */
+/* Loader image range from /proc/self/maps (VMA pathname == exe), streamed
+ * line by line.  Only success is cached; failure yields [0,0) (no prologue
+ * exemptions, guest filter applies as-is). */
 static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) {
     uint64_t cached = __atomic_load_n(&g_loader_lo, __ATOMIC_ACQUIRE);
     if (cached) {
@@ -143,8 +124,7 @@ static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) 
         *hi_out = __atomic_load_n(&g_loader_hi, __ATOMIC_ACQUIRE);
         return 1;
     }
-    /* No >=512B stack buffer in freestanding code: the exe path goes
-     * into host1, the read chunk into scratch, the line into scratch2. */
+    /* No >=512B stack buffer: exe in host1, chunk in scratch, line in scratch2. */
     char *exepath = s->host1;
     long en;
     while ((en = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/exe",
@@ -201,8 +181,7 @@ static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) 
                     if (j < llen && line[j] == '-') j++;
                 }
                 if (ok) {
-                    /* pathname is the field after ino: find it and
-                     * compare with exepath */
+                    /* pathname is the field after ino */
                     size_t k = 0;
                     int field = 0;
                     while (k < llen && field < 5) {
@@ -241,8 +220,7 @@ static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) 
     return 0;
 }
 
-/* Install guest fprog at gfprog with proxies flags.  Returns kernel r,
- * or -FP_EINVAL when the guest filter + prologue exceeds BPF_MAXINSNS. */
+/* Install guest fprog with proxy flags; -FP_EINVAL if filter + prologue > BPF_MAXINSNS. */
 static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gflags) {
     unsigned char hdr[16];
     if (copy_from_guest(hdr, (void *)gfprog, sizeof(hdr)) != 0) return -FP_EFAULT;
@@ -252,20 +230,14 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     if (!filter || len == 0 || len > FP_PROXY_MAX_INSNS) return -FP_EINVAL;
     int prologue = 0;
     uint64_t llo = 0, lhi = 0;
-    /* Serialize build + first range scan: installs are rare; a bounded
-     * owner-tagged spin is fine.  The scan runs under the lock so racing
-     * first installs cannot observe a half-published loader range; self
-     * re-entry and an exhausted bound fail closed with EBUSY. */
+    /* Serialize build + first range scan under owner-tagged lock so racing
+     * installs cannot see a half-published range; exhausted bound -> EBUSY. */
     if (!tid_lock_acquire(&g_proxy_lock, fp_thread_token())) return -FP_EBUSY;
     int have_loader = proxy_loader_range(s, &llo, &lhi);
     struct fp_bpf_insn *p = g_proxy_filter;
     int pos = 0;
-    /* nr/len pre-check (indices 0..5; IPCHECKS starts at 6):
-     *   non-mmap            -> IPCHECKS
-     *   mmap, len >= 16MiB  -> GUEST (original filter)
-     *   mmap, len <  16MiB  -> IPCHECKS
-     * The two GUEST jumps are patched once the prologue length (pos)
-     * is known: insn3 jf and insn5 jt both target index pos. */
+    /* nr/len pre-check: non-mmap or mmap <16MiB -> IPCHECKS; mmap >=16MiB
+     * -> GUEST.  Both GUEST jumps are patched to pos once prologue length is known. */
     p[pos++] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 0};  /* LD nr */
     p[pos++] = (struct fp_bpf_insn){0x05 | 0x10 | 0x00, 0, 4, FP_NR_mmap}; /* JEQ mmap */
     p[pos++] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 28}; /* LD len_hi */
@@ -273,14 +245,9 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     p[pos++] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 24}; /* LD len_lo */
     p[pos++] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 0, 0,
                                      FP_PROXY_MMAP_LEN_MAX}; /* JGE max (patched) */
-    /* IPCHECKS: gate page + loader image.  The gate page is required:
-     * every internal loader syscall trampolines through g_fp_gate
-     * (fp_sys.h), so its svc executes at gate ip.  Accepted leak,
-     * consistent with the non-sandbox threat model: guest fast-allow
-     * syscalls also execute at gate ip and are thereby exempt from
-     * the guest filter; handler re-issues of traced syscalls are
-     * exempt for the same reason.  The nr/len pre-check above keeps
-     * large-mmap semantics (brk degradation) guest-filtered. */
+    /* IPCHECKS: gate page + loader image.  Internal, fast-allow and handler
+     * syscalls execute at gate ip, so they are exempt from the guest filter
+     * (accepted leak, consistent with the non-sandbox threat model). */
     proxy_emit_range(p, &pos, g_gate_addr, g_gate_addr + g_page_size);
     if (have_loader) {
         /* split at 4GiB boundary if the image straddles it */
@@ -313,9 +280,8 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     pf.len = (uint16_t)(prologue + len);
     pf.pad = 0;
     pf.filter = p;
-    /* SPEC_ALLOW (4) so the guest filter cannot re-enable SSBD; TSYNC and
-     * other guest flags pass through.  Retry without SPEC_ALLOW if the
-     * kernel refuses it (pre-4.17 or seccomp restrictions). */
+    /* SPEC_ALLOW stops guest filter re-enabling SSBD; retry without it if
+     * refused (pre-4.17 or seccomp restrictions). */
     long r = fp_sc3(FP_NR_seccomp, 1, gflags | 4L, (long)&pf);
     if (r == -FP_EINVAL && (gflags & 4L) == 0)
         r = fp_sc3(FP_NR_seccomp, 1, gflags, (long)&pf);
@@ -323,15 +289,11 @@ static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gfl
     return r;
 }
 
-/* The handler runs asynchronously and only needs the guest function pointer.
- * Publish it separately with an atomic store so a concurrent guest
- * rt_sigaction() cannot tear or race the unlocked handler read. */
+/* Published atomically so concurrent guest rt_sigaction() cannot race the handler read. */
 static void *volatile g_guest_sigsys_fn = NULL;
 
-/* Virtualized brk heap (2 GiB anonymous reservation, committed/released
- * on demand; the reservation itself costs only VA).  On hosts where a
- * 2 GiB reservation is refused (low overcommit/VA limits), degrade to
- * 256 MiB and then 32 MiB instead of failing brk outright. */
+/* Virtualized brk heap: 2 GiB anonymous reservation (costs only VA), degraded
+ * to 256 MiB then 32 MiB when a host refuses the reservation. */
 #define FP_BRK_MAX (2ULL * 1024ULL * 1024ULL * 1024ULL)
 #define FP_BRK_MID (256ULL * 1024ULL * 1024ULL)
 #define FP_BRK_MIN (32ULL * 1024ULL * 1024ULL)
@@ -341,9 +303,7 @@ static uintptr_t g_brk_committed = 0;
 static uintptr_t g_brk_limit = 0;
 volatile uint64_t g_brk_word = 0;
 
-/* Loader records the guest initial argv/envp/auxv before jumping, so the
- * synthesized /proc/self/{cmdline,environ,auxv} describe the guest rather
- * than the launcher the kernel actually exec'd. */
+/* Loader records guest initial argv/envp/auxv so synthesized /proc/self files describe the guest. */
 uintptr_t fp_guest_argv_addr = 0;
 uintptr_t fp_guest_envp_addr = 0;
 uintptr_t fp_guest_auxv_addr = 0;
@@ -416,10 +376,8 @@ static long write_readlink_str(const char *str, char *buf, size_t bufsiz) {
     return (long)n;
 }
 
-/* Guest spelling of a host readlink() target: a tracked virtual dir, the
- * rootfs/bind mapping, or a compat namespace.  NULL when the target is a
- * non-path string (pipe:[...], socket:[...]) or maps to nothing; the caller
- * then passes the raw target through unchanged. */
+/* Guest spelling of a host readlink() target, or NULL for non-path strings
+ * (pipe:[...], socket:[...]) and unmapped paths; caller passes raw target through. */
 static const char *host_link_to_guest(const char *host_target, int fd, FpScratch *s) {
     if (host_target[0] != '/') return NULL;
     if (fd >= 0 && fp_vdir_guest(fd, s->guest1, FP_PATH_MAX)) return s->guest1;
@@ -439,16 +397,9 @@ static int trailing_fd_number(const char *path) {
     return (int)v;
 }
 
-/* Short, shared rendezvous for host AF_UNIX pathnames longer than sun_path.
- * The kernel stores the string passed to bind/connect and resolves symlinks in
- * directory components, so a stable symlink in the launcher's private
- * runtime unix_dir to the long host parent directory lets every process in
- * this runtime use the same short "<unix_dir>/.fp-ux-<hash>/<basename>"
- * spelling.  unix_dir is created outside the rootfs and every bind source
- * (or remains empty when no private directory is available), so guest path
- * translation cannot reach the mutable symlinks.  Unlike the /proc/self/fd
- * fallback below, this survives across processes and after the syscall fd is
- * closed. */
+/* Short rendezvous for AF_UNIX host paths longer than sun_path: a stable
+ * symlink in private unix_dir (outside rootfs/binds) to the long host parent
+ * gives every process the same short spelling; survives fd close. */
 
 static int is_clean_single_component(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '/') return 0;
@@ -461,16 +412,13 @@ static int is_clean_single_component(const char *s) {
 
 static int dirfd_is_safe_guest(const char *guest_dir) {
     if (!g_cfg) return 0;
-    /* Under --overlay a pinned guest dirfd would bypass the merged view
-     * in fstatat/statx fast paths (lower-only files invisible through an
-     * upper dirfd, whiteouts visible through a lower dirfd). */
+    /* Under --overlay a pinned dirfd bypasses the merged view in stat fast paths. */
     if (g_cfg->overlay_lower[0]) return 0;
     if (!guest_dir || guest_dir[0] != '/') return 0;
     if (fp_strcmp(guest_dir, "/") == 0) return 0;
     if (fp_strncmp(guest_dir, "/proc", 5) == 0 && (guest_dir[5] == '\0' || guest_dir[5] == '/'))
         return 0;
-    /* /dev/fd/N and /dev/std* are kernel symlink families: a dirfd under /dev
-     * would let the pinned walk reach a host target behind the guest's back. */
+    /* /dev/fd/N and /dev/std* symlinks would let a pinned /dev dirfd escape. */
     if (fp_strcmp(guest_dir, "/dev") == 0 || fp_strncmp(guest_dir, "/dev/", 5) == 0)
         return 0;
     if (g_cfg->android_compat &&
@@ -481,10 +429,8 @@ static int dirfd_is_safe_guest(const char *guest_dir) {
     return 1;
 }
 
-/* Guest-visible owner of a host file: our real id is presented as the
- * configured target id under fake_id0; every other owner passes through. */
-/* A no-follow walk of /proc/self/{root,cwd,exe} breaks before stat and hands
- * back a special marker; the kernel would report a symlink there. */
+/* Guest-visible owner: real id presented as configured target id under fake_id0. */
+/* No-follow walk of /proc/self/{root,cwd,exe} returns a special marker, not a symlink. */
 static int fill_special_link_stat(int special, struct fp_stat *st, char *tmp, size_t tmp_sz) {
     const char *tgt;
     if (special == FP_SPECIAL_PROC_ROOT) {
@@ -518,11 +464,8 @@ static void fill_virtual_dir_stat(struct fp_stat *st) {
     st->st_gid = guest_owner_gid(g_cfg->real_gid);
 }
 
-/* B2: overlay directories report st_nlink=1 (Linux OverlayFS contract).
- * A merged dir whose upper side has no subdirectories carries the
- * upper nlink=2, and GNU find's leaf optimization then skips every
- * lower subdirectory.  Explicit binds and the virtual /proc, /dev,
- * /sys trees keep their native nlink. */
+/* Overlay dirs report st_nlink=1 (OverlayFS contract) so GNU find's leaf
+ * optimization does not skip lower subdirs; binds and /proc,/dev,/sys keep native nlink. */
 static int overlay_dir_nlink_fix(const char *guest) {
     if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
     if (fp_guest_has_covering_bind(guest)) return 0;
@@ -536,11 +479,9 @@ static int overlay_dir_nlink_fix(const char *guest) {
     return 1;
 }
 
-/* Resolve the guest spelling of an open directory fd and report whether
- * the overlay dir st_nlink=1 contract applies.  The vdir table answers
- * registered dirs without a syscall; otherwise /proc/self/fd/N is
- * detranslated with fp_detranslate_path(), which covers rootfs,
- * overlay_lower and explicit binds alike. */
+/* Guest spelling of an open dir fd plus whether overlay nlink=1 applies:
+ * vdir table first, else /proc/self/fd/N detranslated (covers rootfs,
+ * overlay_lower and binds). */
 static int overlay_fd_nlink_fix(int fd, FpScratch *s) {
     if (!g_cfg->overlay_lower[0] || fd < 0) return 0;
     if (fp_vdir_guest(fd, s->guest2, FP_PATH_MAX))
@@ -554,11 +495,9 @@ static int overlay_fd_nlink_fix(int fd, FpScratch *s) {
     return overlay_dir_nlink_fix(s->guest2);
 }
 
-/* --- MAP_SHARED tracking -------------------------------------------------
- * svc-patching writes through the mapping; on a shared file mapping that
- * reaches the page cache and corrupts the file.  Ranges created by a trapped
- * mmap are remembered here; mprotect() adds the /proc/self/maps check because
- * an RW shared mapping never reaches the mmap handler. */
+/* MAP_SHARED tracking: svc-patching writes through shared file mappings reach
+ * the page cache and corrupt the file.  Remember trapped mmap ranges;
+ * mprotect checks /proc/self/maps (RW shared mappings bypass the mmap handler). */
 static int android_compat_host_override(const char *guest_path, char *out_host) {
     if (!g_cfg->android_compat) return 0;
     if (fp_proc_escape_subpath(guest_path)) return 0;
@@ -634,9 +573,8 @@ static int android_compat_host_override(const char *guest_path, char *out_host) 
     return 0;
 }
 
-/* Host path to retry with after a recoverable error, or NULL.  Only the compat
- * namespace and the virtual-bind-parent tmp_dir fallback translate; mutating
- * directory ops must never take the tmp_dir path. */
+/* Host path to retry after a recoverable error: compat namespace or virtual
+ * bind parent (mutating dir ops must never take the tmp_dir path). */
 static const char *compat_fallback_host(long err, const char *guest_path, int need_dir, FpScratch *s) {
     if (fp_errno_compat_retry(err)) {
         if (android_compat_host_override(guest_path, s->host2)) return s->host2;
@@ -647,14 +585,11 @@ static const char *compat_fallback_host(long err, const char *guest_path, int ne
     return NULL;
 }
 
-/* Shared tail of every open path: recoverable host errors may be a compat
- * namespace or a virtual bind parent; success needs dirfd_safe bookkeeping and
- * vdir registration.  Kept in one place so openat's fast/slow paths and
- * openat2 cannot drift. */
+/* Shared tail for all open paths: retry compat/bind-parent errors; on success
+ * do dirfd_safe bookkeeping + vdir registration (keeps openat/openat2 in sync). */
 
-/* A kernel /proc/self/fd/N magic link bypasses guest path policy.  Reopening
- * an inherited host descriptor must not gain access the original fd lacked:
- * compare requested data access with the descriptor's own F_GETFL mode. */
+/* Reopening an inherited /proc/self/fd/N must not gain access beyond the
+ * descriptor's F_GETFL mode. */
 static int magic_fd_open_denied(const char *host, int fl) {
     if (fp_strncmp(host, "/proc/self/fd/", 14) != 0) return 0;
     const char *p = host + 14;
@@ -711,17 +646,12 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
         {
             int want = has_bind_children(s->guest1) || g_cfg->overlay_lower[0] ||
                        (g_cfg->android_compat && fp_strcmp(s->guest1, "/dev") == 0);
-            /* Write-mode opens cannot name a directory (kernel -EISDIR);
-             * skip the registration fstat for plain files.  Registration
-             * itself also refuses non-directories. */
+            /* Write-mode opens cannot name a dir (-EISDIR); skip fstat. */
             int may_reg = want && ((fl & FP_O_ACCMODE) == FP_O_RDONLY) &&
                           !(fl & FP_O_CREAT) && !(fl & FP_O_TRUNC);
             int reg = 0;
-            /* Lazy registration: a plain O_RDONLY file open under
-             * --overlay would otherwise pay an fstat per open just to
-             * learn it is not a directory.  Dir-capable opens stay
-             * unprobed (below) and the first getdents64 probes and
-             * registers; only synthetic fallback dirs register here. */
+            /* Lazy registration: plain O_RDONLY opens skip fstat under
+             * --overlay; dir-capable opens stay unprobed until getdents64. */
             if (may_reg && syn)
                 reg = vdir_register((int)res, s->guest1, syn);
             else
@@ -730,10 +660,7 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
                 __atomic_store_n(&g_dirfd_safe[res],
                                  (!syn && dirfd_is_safe_guest(s->guest1)) ? 1 : 0,
                                  __ATOMIC_RELAXED);
-                /* A dir-capable open whose registration failed (full
-                 * table, oversized guest path) must stay unprobed so the
-                 * first getdents64 re-probes and registers instead of
-                 * silently losing the merged view. */
+                /* Failed dir registration stays unprobed so getdents64 retries. */
                 __atomic_store_n(&g_vdir_probed[res], (may_reg && !reg) ? 0 : 1,
                                  __ATOMIC_RELAXED);
             }
@@ -742,8 +669,7 @@ static long open_tail(long res, int fl, long mode, int cached_only, FpScratch *s
     return res;
 }
 
-/* openat/openat2 epilogue: resolv.conf override, link2symlink ELOOP retry, then
- * the shared open_tail bookkeeping. */
+/* openat/openat2 epilogue: resolv override, l2s ELOOP retry, open_tail. */
 static long open_epilogue(int fl, long mode, int special, FpScratch *s,
                           const struct fp_open_how *open2) {
     long res;
@@ -790,18 +716,14 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
     if (out >= 0 && (fl & FP_O_CREAT) && !used_override &&
         special == FP_SPECIAL_NONE && g_cfg->overlay_lower[0]) {
         (void)fp_overlay_clear_whiteout(s->guest1);
-        /* A successful create can add a regular file under upper/.fp-wh/
-         * through the guest-visible marker namespace; publish the epoch
-         * only after the mutation so sibling ancestor caches miss. */
+        /* Publish epoch only after mutation so sibling ancestor caches miss. */
         fp_dircache_invalidate();
     }
     return out;
 }
 
-/* statx availability routing.  Linux 4.4 (the supported floor) lacks statx,
- * and an app seccomp filter or a permissive host may still deny it on newer
- * kernels; when the probe says so, or statx returns ENOSYS after the probe,
- * synthesize the basic fields from newfstatat. */
+/* statx availability: 4.4 lacks it and filters may deny it on newer kernels;
+ * when unavailable (probe or ENOSYS), synthesize basic fields from newfstatat. */
 static uint32_t dev_major(unsigned long dev) {
     return (uint32_t)(((dev >> 8) & 0xfffUL) | ((dev >> 32) & 0xfffff000UL));
 }
@@ -834,10 +756,8 @@ static void stat_to_statx(const struct fp_stat *st, struct fp_statx *stx) {
     /* ponytail: no btime/mnt_id/dio alignment; add when a guest needs them. */
 }
 
-/* faccessat2 carries AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH that the
- * legacy faccessat syscall cannot; only downgrade when the probe says the host
- * refuses faccessat2.  Validate flags/mode up front so the fallback rejects
- * the same malformed requests as the kernel. */
+/* faccessat2 carries flags legacy faccessat cannot; downgrade only when the
+ * probe says unavailable, validating flags/mode first like the kernel. */
 static long access_host(int use2, const char *path, long mode, long flags) {
     if (mode & ~7L) return -FP_EINVAL;
     if (flags & ~(FP_AT_EACCESS | FP_AT_SYMLINK_NOFOLLOW | FP_AT_EMPTY_PATH))
@@ -875,8 +795,7 @@ static long fchmod_fd_fallback(int fd, long mode, int flags) {
         return -FP_EOPNOTSUPP;
     r = fp_sc2(FP_NR_fchmod, fd, mode);
     if (r != -FP_EBADF) return r;
-    /* O_PATH descriptors (and some procfs descriptors) cannot fchmod(2);
-     * the proc fd link resolves to the same inode and works for chmod. */
+    /* O_PATH/procfs fds cannot fchmod(2); the proc fd link reaches the same inode. */
     char fdlink[48];
     fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
     return fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)fdlink, mode, 0);
@@ -887,12 +806,10 @@ static long host_statx(int dirfd, const char *path, int flags, uint32_t mask,
     if (fp_have(FP_FEAT_STATX)) {
         long r = fp_sc5(FP_NR_statx, dirfd, (long)path, flags, mask, (long)stx);
         if (r != -FP_ENOSYS) return r;
-        /* A host seccomp/LSM policy may start denying the syscall after the
-         * one-shot probe; fall through to the newfstatat synthesis. */
+        /* Post-probe denial falls through to newfstatat synthesis. */
     }
     if (!stx) return -FP_EFAULT;
-    /* Same rejection the kernel applies before looking at the path, including
-     * both AT_STATX_SYNC_TYPE bits set (0x6000 is not a valid sync type). */
+    /* Kernel-style rejection before path lookup, incl. both SYNC_TYPE bits set. */
     if ((flags & ~(FP_AT_SYMLINK_NOFOLLOW | FP_AT_NO_AUTOMOUNT |
                    FP_AT_EMPTY_PATH | FP_AT_STATX_SYNC_TYPE)) ||
         (flags & FP_AT_STATX_SYNC_TYPE) == FP_AT_STATX_SYNC_TYPE ||
@@ -904,20 +821,14 @@ static long host_statx(int dirfd, const char *path, int flags, uint32_t mask,
     if (r < 0) return r;
     struct fp_statx tmp;
     stat_to_statx(&st, &tmp);
-    /* Contract: `stx` MUST be a handler-local buffer.  The native
-     * branch may write it from the kernel and the fallback memcpy
-     * writes it directly; a raw guest pointer here would fault the
-     * loader on the fallback path instead of returning -EFAULT.
-     * Guest-buffer callers go through host_statx_guest(). */
+    /* `stx` MUST be handler-local: fallback memcpy would fault on a raw guest
+     * pointer instead of returning -EFAULT.  Guest-buffer callers use host_statx_guest(). */
     fp_memcpy(stx, &tmp, sizeof(tmp));
     return 0;
 }
 
-/* Statx into a raw guest buffer: native kernel write only (it returns
- * -EFAULT itself for a bad pointer, and only called when the feature
- * probe passed); any fallback synthesizes into a local and publishes
- * via copy_to_guest, so a bad guest pointer yields -EFAULT, never a
- * loader fault from the fallback memcpy. */
+/* Statx into raw guest buffer: native kernel write only (handles -EFAULT);
+ * fallback synthesizes locally and copies via copy_to_guest. */
 static long host_statx_guest(int dirfd, const char *path, int flags, uint32_t mask,
                              struct fp_statx *gstx) {
     if (fp_have(FP_FEAT_STATX)) {
@@ -932,15 +843,10 @@ static long host_statx_guest(int dirfd, const char *path, int flags, uint32_t ma
     return copy_to_guest(gstx, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
 }
 
-/* --- fake_id0 credentials -----------------------------------------------
- * Android's app seccomp blocks set*id and the host kernel would refuse them
- * anyway; emulate Linux's permission rules on the virtual credentials. */
-/* Documented fail-closed set (KERNELS.md §3, §9.5-9.6): newer introspection and
- * sandboxing calls whose results expose host state or grant capabilities the
- * translator does not mediate.  Scoped to the FP_TIER_ENOSYS rows on purpose:
- * failing arbitrary unknown nrs closed would break ordinary pass-through.
- * nr_policy.c owns the lookup; trap.c only emits the diagnostic, at most once
- * per nr per run and only under --verbose. */
+/* fake_id0: emulates Linux credential permission rules (set*id blocked by seccomp/host). */
+/* Documented fail-closed set (KERNELS.md §3, §9.5-9.6): introspection/sandboxing
+ * calls exposing host state, scoped to FP_TIER_ENOSYS rows.  nr_policy.c owns
+ * lookup; trap.c emits the diagnostic at most once per nr under --verbose. */
 static uint32_t g_enosys_warned[FP_NR_BITMAP_WORDS];
 
 static void enosys_warn(long nr, const char *label) {
@@ -958,16 +864,11 @@ static void enosys_warn(long nr, const char *label) {
     if (n > 0) fp_sc3(FP_NR_write, 2, (long)msg, (long)n);
 }
 
-/* Synthesized /proc/{stat,loadavg,uptime}.  Android SELinux denies these to
- * app uids and the path map keeps them at the host /proc, so every guest tier
- * (static, bionic, glibc/musl) would see EACCES.  Serving a memfd here covers
- * all of them; --fake-proc-stat=off restores the kernel behavior. */
-/* True when the guest path resolves to the same host /proc path, i.e. no
- * bind or non-"/" rootfs redirects it.  A bind of /custom-proc over /proc must
- * win over synthesis, as must an exact file bind. */
-/* Android SELinux refuses termios2 on an app pty (glibc 2.42 builds isatty on
- * TCGETS2). Fall back to the termios requests the policy allows; the shared
- * 36-byte header carries every flag a caller checks. */
+/* Synthesized /proc/{stat,loadavg,uptime}: SELinux denies the host files to
+ * app uids; served from memfd; --fake-proc-stat=off restores kernel behavior. */
+/* True when guest path resolves to the host /proc path (no bind/rootfs redirect). */
+/* SELinux refuses termios2 on app ptys (glibc isatty uses TCGETS2); fall back to
+ * allowed termios requests; the 36-byte shared header carries every flag checked. */
 static long ioctl_termios2(long fd, unsigned long req, void *arg) {
     req = (uint32_t)req;
     long r = fp_sc3(FP_NR_ioctl, fd, (long)req, (long)arg);
@@ -1027,12 +928,8 @@ static int guest_path_within(const char *base, const char *path) {
     return path[bl] == '\0' || path[bl] == '/';
 }
 
-/* Compose base+"/"+path without resolving ".." lexically: a ".." after a
- * symlink component must climb from the symlink TARGET's directory, not
- * from the component's lexical parent.  The path walker that consumes this
- * string pops ".." against its resolved stack and enforces BENEATH
- * (EXDEV above base) / IN_ROOT (clamp at base) there.  BENEATH still
- * rejects absolute names here. */
+/* Compose base+"/"+path without lexically resolving ".." (a ".." after a
+ * symlink climbs from the target's dir); walker enforces BENEATH/IN_ROOT. */
 static int open2_compose(const char *base, const char *path, int in_root,
                          char *out, size_t outsz) {
     if (!path || !path[0]) return -FP_ENOENT;
@@ -1061,8 +958,7 @@ static int open2_compose(const char *base, const char *path, int in_root,
         out[len] = '\0';
         p = next;
     }
-    /* Preserve a trailing slash: the walker derives ENOTDIR for a regular
-     * final component from it ("regfile/" must not open). */
+    /* Trailing slash makes the walker derive ENOTDIR for a regular final component. */
     {
         size_t plen = fp_strlen(path);
         if (plen > 0 && path[plen - 1] == '/' && len > bl &&
@@ -1082,22 +978,13 @@ static int open2_compose(const char *base, const char *path, int in_root,
 
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask);
 
-/* FpScratch field map for dispatch (see include/fp_runtime.h):
- *   host1/guest1   translated src path (primary)    host2/guest2  dst path
- *   xhost1/xguest1 saved src path across dst translation (two-path calls)
- *   scratch/scratch2 generic staging (fdlink text, copies, probes)
- *   ov_up/ov_lo    overlay upper/lower paths        ov_tmp1/2_tmp2  temps
- *   ov_data        file content staging (materialize/copy paths)
- *   ov_guest       guest path seen by overlay layer (must survive nested
- *                  validate translates — hence dedicated upath below)
- *   upath          validated copy of the incoming user path
- *   dent_stage     synthetic dirent emission (copy_to_guest only)
- *   l2s_hit        walker resolved a link2symlink backing file
- * Discipline: a helper that borrows scratch/scratch2 must not assume the
- * caller still needs them afterwards unless saved via trap_scratch_get;
- * ov_* fields are owned by the overlay layer for the call duration. */
-/* Dispatch case helpers extracted from the slow switch (behavior-preserving;
- * bodies kept verbatim).  Defined before dispatch_syscall_inner. */
+/* FpScratch field map: host1/guest1 src, host2/guest2 dst, xhost1/xguest1
+ * saved src across dst translate, scratch/scratch2 generic staging, ov_up/ov_lo
+ * overlay paths, ov_tmp1/2_tmp2 temps, ov_data content, ov_guest overlay guest
+ * path, upath validated user path, dent_stage dirents, l2s_hit l2s backing.
+ * Helpers borrowing scratch/scratch2 must save via trap_scratch_get first;
+ * ov_* fields belong to the overlay layer for the call. */
+/* Dispatch case helpers, defined before dispatch_syscall_inner. */
 static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
                                                     FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -1106,8 +993,7 @@ static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, l
         const char *upath = (const char *)a1;
         int fl = (int)a2;
         if (!upath) { res = -FP_EFAULT; break; }
-        /* build_open_flags(): O_TMPFILE with O_RDONLY is EINVAL before
-         * any lookup (even against a non-directory dirfd). */
+        /* O_TMPFILE with O_RDONLY is EINVAL before any lookup. */
         if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE &&
             (fl & FP_O_ACCMODE) == FP_O_RDONLY) {
             res = -FP_EINVAL;
@@ -1186,8 +1072,7 @@ static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, 
             break;
         }
         if (!upath) { res = -FP_EFAULT; break; }
-        /* openat2 rejects values openat(2) would truncate or ignore: keep the
-         * same validation on the openat fallback path. */
+        /* openat2 rejects flags openat ignores: keep validation on fallback. */
         if ((how->flags >> 32) != 0) { res = -FP_EINVAL; break; }
         if (how->mode && !(how->flags & FP_O_CREAT) &&
             (how->flags & FP_O_TMPFILE) != FP_O_TMPFILE) {
@@ -1230,17 +1115,12 @@ static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, 
         }
         int fl = (int)how->flags;
         int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        /* The lookup pass exists to pin overlay reads before any copy-up
-         * and to let EXDEV precede fake-proc synthesis.  Outside overlay
-         * and outside /proc the main walker enforces NO_XDEV itself via
-         * xflags, so a second full translation is skipped there. */
+        /* Lookup pass pins overlay reads before copy-up and lets EXDEV precede
+         * fake-proc synthesis; skipped outside overlay/proc where walker enforces NO_XDEV. */
         if ((resf & FP_RESOLVE_NO_XDEV) &&
             (g_cfg->overlay_lower[0] || fp_strcmp(path, "/proc") == 0 ||
              fp_strncmp(path, "/proc/", 6) == 0)) {
-            /* Lookup-only EXDEV verdict pass: pin the overlay to read
-             * mode so it cannot create or copy-up before the RO check
-             * below has run, and run before fake_proc_open (a synthetic
-             * /proc file still crosses a bind and has to fail EXDEV). */
+            /* Read-mode EXDEV pass before the RO check and fake_proc_open. */
             int ov_saved = fp_overlay_mode();
             if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_READ);
             int special_chk = FP_SPECIAL_NONE;
@@ -1274,10 +1154,8 @@ static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, 
         long ro = ro_deny_open(s->guest1, (int)how->flags);
         if (ro) { res = ro; break; }
         struct fp_open_how host_how = *how;
-        /* Paths are already scoped/translated.  CACHED is still forwarded to
-         * the final host openat2 when available, so a cached-only caller keeps
-         * its non-blocking semantics; other resolve bits are implemented by
-         * the walker above and must not be re-applied to the translated path. */
+        /* Already scoped/translated; forward CACHED only (other resolve bits
+         * are implemented by the walker). */
         host_how.resolve = how->resolve & FP_RESOLVE_CACHED;
         res = open_epilogue((int)how->flags, (long)how->mode, special, s,
                             fp_have(FP_FEAT_OPENAT2) ? &host_how : NULL);
@@ -1302,11 +1180,9 @@ static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a
             res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
             break;
         }
-        /* Native branches stat straight into the guest buffer (the kernel
-         * answers EFAULT itself) and patch uid/gid/nlink in place;
-         * branches needing a whole-struct swap (link2symlink NOFOLLOW
-         * target, cached stat, synthetic fills) keep the local buffer
-         * and the single copy_to_guest publish. */
+        /* Native branches stat straight into the guest buffer (kernel handles
+         * EFAULT) and patch uid/gid/nlink; swap/synthetic branches use a local
+         * buffer and single copy_to_guest publish. */
         int l2s_empty_fd = 0;
         struct fp_stat lst;
         struct fp_stat *sp = &lst;
@@ -1323,8 +1199,7 @@ static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a
             if (direct && res == 0) sp = (struct fp_stat *)a2;
         } else {
             int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
-            /* The cleaner stats with lstat; only a NOFOLLOW request may
-             * publish those bytes directly into the guest buffer. */
+            /* Cleaner uses lstat; only NOFOLLOW may publish straight to guest. */
             int stat_direct = direct && (a3 & FP_AT_SYMLINK_NOFOLLOW);
             struct fp_stat cached_st;
             int cached_ok = 0;
@@ -1357,9 +1232,7 @@ static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a
                 res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
             } else if (cached_ok) {
                 if (stat_direct && special == FP_SPECIAL_NONE) {
-                    /* try_fast_clean already statted straight into the
-                     * guest buffer (kernel copy-out, -EFAULT safe);
-                     * resolv_hit is excluded by the else-if chain. */
+                    /* try_fast_clean already statted into guest buffer (-EFAULT safe). */
                     sp = (struct fp_stat *)a2;
                 } else {
                     fp_memcpy(&lst, &cached_st, sizeof(lst));
@@ -1387,9 +1260,8 @@ static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a
             if (g_cfg->link2symlink &&
                 ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
                 FP_S_ISLNK(sp->st_mode) && special == FP_SPECIAL_NONE) {
-                /* AT_EMPTY_PATH: /proc/self/fd/N readlink yields the
-                 * symlink's own pathname, never its .fp.l2s.* target text;
-                 * readlinkat(fd, "") yields the target text itself. */
+                /* AT_EMPTY_PATH: /proc/self/fd/N readlink gives the symlink name,
+                 * readlinkat(fd, "") gives the .fp.l2s.* target text. */
                 long n = l2s_empty_fd
                     ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
                              (long)s->scratch, FP_PATH_MAX - 1)
@@ -1425,11 +1297,8 @@ static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a
             } else if (g_cfg->link2symlink && s->l2s_hit &&
                        sp->st_nlink == 1 && FP_S_ISREG(sp->st_mode) &&
                        special == FP_SPECIAL_NONE) {
-                /* A followed stat through a link2symlink backing file must look
-                 * like a real hardlink: shadow's useradd checks
-                 * stat(lock).st_nlink == 2 and aborts("lock file already used")
-                 * otherwise, which breaks every dpkg maintainer script that
-                 * creates a system user. */
+                /* Followed stat through l2s backing must look like a hardlink:
+                 * shadow useradd requires st_nlink == 2. */
                 sp->st_nlink = 2;
             }
             if (FP_S_ISDIR(sp->st_mode) && special == FP_SPECIAL_NONE) {
@@ -1461,9 +1330,7 @@ static __attribute__((noinline)) long handle_statx(long a0, long a1, long a2, lo
             long sgr = stage_guest_path(upath, s, &supath);
             if (sgr) { res = sgr; break; }
         }
-        /* Native branches statx straight into the guest buffer and patch
-         * uid/gid/nlink in place; swap/synthetic branches keep the local
-         * buffer + single copy_to_guest (see newfstatat). */
+        /* Native branches statx into guest buffer; swap/synthetic use local + copy_to_guest. */
         int l2s_empty_fd = 0;
         struct fp_statx lstx;
         struct fp_statx *spx = &lstx;
@@ -1606,10 +1473,7 @@ static __attribute__((noinline)) long handle_statx(long a0, long a1, long a2, lo
     } while (0);
     return res;
 }
-/* Merged-view rename conflict check shared by the read-mode fail-before-
- * copy-up pass and the post-translation pass: source/destination type
- * conflict, then non-empty destination directory (upper entries plus
- * lower entries not hidden by whiteouts/opaque markers). */
+/* Merged-view rename conflict check (type conflict, non-empty destination). */
 static int ren_merged_conflict(int src_dir, int dst_dir, const char *dst_guest,
                                FpScratch *s) {
     if (!src_dir && dst_dir) return -FP_EISDIR;
@@ -1625,21 +1489,15 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
     long res = -FP_ENOSYS;
     do {
         uint32_t rflags = (nr == FP_NR_renameat2) ? (uint32_t)a4 : 0;
-        /* Kernel do_renameat2 validates flags before any lookup:
-         * unknown bits, and EXCHANGE combined with NOREPLACE or
-         * WHITEOUT, are EINVAL. */
+        /* Kernel validates flags first: unknown bits, or EXCHANGE with NOREPLACE/WHITEOUT -> EINVAL. */
         if (nr == FP_NR_renameat2 &&
             ((rflags & ~7U) != 0 || ((rflags & 2U) != 0 && (rflags & 5U) != 0))) {
             res = -FP_EINVAL;
             break;
         }
         if ((rflags & 4U) != 0) {
-            /* Pre-6.0 kernels EPERM whiteout creation without
-             * CAP_MKNOD before parent resolution; 6.0+ exempt the
-             * internal whiteout mknod from the capability check and
-             * the host kernel decides.  capget is not in the syscall
-             * registry and traps under guest seccomp, so read CapEff
-             * from /proc/self/status. */
+            /* Pre-6.0 kernels EPERM whiteout mknod without CAP_MKNOD; 6.0+
+             * exempt it.  Read CapEff from /proc/self/status (capget traps). */
             long urc = fp_sc6(FP_NR_uname, (long)s->scratch, 0, 0, 0, 0, 0);
             int major = 99;
             if (urc == 0) {
@@ -1685,22 +1543,16 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
             }
         }
         {
-            /* Kernel order: getname(oldname) then getname(newname), both
-             * copy the user string before any parent (dirfd) lookup.  Check
-             * the old pointer first so renameat(AT_FDCWD, NULL, -1, "b")
-             * answers EFAULT like Linux, not ENOTDIR from newdirfd. */
+            /* Kernel order: getname(old) then getname(new) before parent lookup;
+             * check old pointer first for EFAULT like Linux. */
             char oc0 = 0;
             if (copy_from_guest(&oc0, (void *)a1, 1) != 0) {
                 res = -FP_EFAULT;
                 break;
             }
-            /* Kernel resolves both parents (filename_parent) before
-             * looking up the source: a non-directory newdirfd answers
-             * ENOTDIR even when the source is missing.  An absolute
-             * newpath ignores newdirfd entirely (renameat(AT_FDCWD,
-             * "/a", -1, "/b") must succeed), so validate it only for a
-             * relative newpath; an O_PATH symlink fd is not a directory
-             * parent and must not be followed. */
+            /* Kernel resolves both parents before the source: non-directory
+             * newdirfd -> ENOTDIR even if source missing; absolute newpath
+             * ignores newdirfd.  Validate relative newpath only (no follow). */
             char nc0 = 0;
             if (copy_from_guest(&nc0, (void *)a3, 1) != 0) {
                 res = -FP_EFAULT;
@@ -1718,12 +1570,8 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
             }
         }
         if (g_cfg->overlay_lower[0] && (rflags & 4U) == 0) {
-            /* Fail-before-copy-up verdicts in read mode: the mode-8
-             * source translation below copies the lower tree up, so
-             * mountpoint/missing/RO/conflict answers the kernel would
-             * give anyway are taken here first, against the merged
-             * view, without mutating upper.  The post-translation
-             * checks below re-run identically on the mode-8/11 paths. */
+            /* Read-mode fail-before-copy-up verdicts (mountpoint/missing/RO/
+             * conflict) against merged view before mode-8 copies lower up. */
             int ov_saved_pre = fp_overlay_mode();
             fp_overlay_set_write(FP_OV_MODE_READ);
             int pre_err = 0;
@@ -1734,9 +1582,7 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
             if (prc_pre == 0 && fp_is_mountpoint(s->guest1))
                 pre_err = -FP_EBUSY;
             if (!pre_err && prc_pre == 0) {
-                /* Park the source paths: the destination translate below
-                 * borrows host1/guest1 as walker cursors and would
-                 * clobber them before the source stat. */
+                /* Park source paths: destination translate borrows host1/guest1. */
                 fp_strcpy(s->xhost1, s->host1);
                 fp_strcpy(s->xguest1, s->guest1);
                 int prc_pre2 = fp_translate_path((int)a2, (const char *)a3, 0,
@@ -1787,9 +1633,7 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
             fp_overlay_set_write(ov_saved_pre);
             if (pre_err) { res = pre_err; break; }
         }
-        /* Overlay rename source must be copied up first (mode 8): a
-         * read-mode translation would hand the kernel the lower path and
-         * rename (or fail on) the lower object instead of the upper copy. */
+        /* Overlay rename source copies up first (mode 8) so the lower object is not renamed. */
         int ov_saved_src = fp_overlay_mode();
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_RENAME);
         int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
@@ -1798,20 +1642,15 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
         if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
         fp_strcpy(s->xhost1, s->host1);
         fp_strcpy(s->xguest1, s->guest1);
-        /* EXCHANGE needs the destination copied up too (mode 8); plain
-         * replacement uses mode 11 so the victim is never copied up. */
+        /* EXCHANGE copies destination up too (mode 8); plain replace uses mode 11. */
         { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write((rflags & 2U) ? FP_OV_MODE_RENAME : FP_OV_MODE_RENAME_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
         fp_strcpy(s->host1, s->xhost1);
         fp_strcpy(s->guest1, s->xguest1);
         if ((rflags & 4U) == 0) {
-            /* Kernel order (do_renameat2): both parents are resolved by
-             * the translates above, then the source is looked up
-             * (ENOENT if missing) before NOREPLACE destination
-             * existence is tested below.  WHITEOUT renames skip these
-             * pre-checks so the host kernel decides (its whiteout
-             * creation can answer EPERM after the lookups). */
+            /* Kernel looks up source (ENOENT) before NOREPLACE existence;
+             * WHITEOUT skips these pre-checks so the host kernel decides. */
             if (g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1)) { res = -FP_ENOENT; break; }
             {
                 struct fp_stat sst;
@@ -1839,9 +1678,7 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
         if (!ro) ro = ro_deny(s->guest2);
         if (ro) { res = ro; break; }
         if (g_cfg->overlay_lower[0] && (rflags & 3U)) {
-            /* NOREPLACE/EXCHANGE act on the merged view: a whiteout-only or
-             * lower-only destination is not the host upper path the kernel
-             * renameat2 would see, so decide visibility here. */
+            /* NOREPLACE/EXCHANGE decide visibility on the merged view. */
             int dst_visible = 0;
             if (!fp_overlay_gone(s->guest2)) {
                 struct fp_stat dst_st;
@@ -1861,12 +1698,8 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
         if (g_cfg->overlay_lower[0] && (rflags & 3U) == 0 &&
             fp_strcmp(s->guest1, s->guest2) != 0 &&
             !fp_overlay_gone(s->guest2)) {
-            /* (Self-rename excluded: rename(dir, dir) is a no-op success
-             * natively, even for a non-empty directory.) */
-            /* Plain rename onto a lower-only (or mixed) destination: mode
-             * 11 hands the kernel the upper path, which is missing there,
-             * so type/emptiness conflicts against the lower object would
-             * never be reported.  Check them against the merged view. */
+            /* (Self-rename is a no-op success.) */
+            /* Lower-only/mixed destination: check type/emptiness on merged view. */
             struct fp_stat src_st, up_st, lo_st;
             int have_up = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
                                  (long)&up_st, FP_AT_SYMLINK_NOFOLLOW) == 0;
@@ -1886,10 +1719,8 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
                 if (cc) { res = cc; break; }
             }
         }
-        /* A plain rename over a -L symlink removes the only name keeping a
-         * local l2s backing alive; read the victim's target before the host
-         * rename replaces it so the backing can be GC'd on success (EXCHANGE
-         * leaves the old destination symlink in place, so it is exempt). */
+        /* Save victim l2s target before rename replaces it for GC on success
+         * (EXCHANGE leaves the symlink in place, so exempt). */
         int l2s_dst_rel = 0;
         if (g_cfg->link2symlink && (rflags & 2U) == 0) {
             long tn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host2,
@@ -1906,8 +1737,7 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
         if (nr == FP_NR_renameat2) {
             res = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1,
                          FP_AT_FDCWD, (long)s->host2, a4);
-            /* Plain renameat2(flags=0) is exactly renameat(2); never emulate
-             * NOREPLACE/EXCHANGE/WHITEOUT with a non-atomic or overwriting call. */
+            /* flags=0 is renameat(2); never emulate flags with non-atomic/overwriting calls. */
             if (res == -FP_ENOSYS && a4 == 0)
                 res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
                              FP_AT_FDCWD, (long)s->host2);
@@ -1916,16 +1746,11 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
         }
         res = dac_rename_override(nr, a4, s, res);
         if (res == 0) {
-            /* Overlay marker updates must land before the epoch bump so a
-             * sibling that observes the new epoch cannot cache the pre-marker
-             * ancestor state. */
+            /* Marker updates land before the epoch bump (sibling cannot cache pre-marker state). */
             if (g_cfg->overlay_lower[0]) {
                 (void)fp_overlay_clear_whiteout(s->guest2);
-                /* Destination dir: children of the old lower destination
-                 * must stay hidden under the moved-in tree.  When
-                 * lower/<dst> is a directory, mark dst opaque instead of
-                 * clearing; otherwise drop stale markers.  EXCHANGE
-                 * applies the same rule to the source side. */
+                /* Destination dir: old lower children must stay hidden; mark
+                 * opaque if lower/<dst> is a dir, else clear markers (same for EXCHANGE source). */
                 {
                     struct fp_stat rst;
                     char *lop = s->ov_tmp1;
@@ -1966,9 +1791,7 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
                             (void)fp_overlay_clear_opaque(s->guest1);
                     }
                 }
-                /* EXCHANGE leaves a real object at the source path (the
-                 * destination's old one); whiteouting it would hide the
-                 * swapped-in file.  Plain rename must whiteout the source. */
+                /* EXCHANGE leaves a real object at source: do not whiteout it; plain rename must. */
                 if ((rflags & 2U) == 0 && fp_strcmp(s->guest1, s->guest2) != 0)
                     (void)fp_overlay_whiteout(s->guest1);
             }
@@ -1984,8 +1807,7 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                                     long a4, FpScratch *s) {
     long res = -FP_ENOSYS;
     do {
-        /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
-         * fd: the old path is a bare fd, so translate only the new path. */
+        /* linkat(fd, "", ..., AT_EMPTY_PATH): bare fd source, translate new path only. */
         int linkat_empty = 0;
         if ((a4 & FP_AT_EMPTY_PATH) && a1) {
             long ee = guest_path_empty((const char *)a1);
@@ -1998,11 +1820,8 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                 int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1 && fp_overlay_tmp_fd() >= 0) {
-                    /* Detached temp: the source has no host name to hardlink
-                     * (and linkat AT_EMPTY_PATH on an unlinked inode needs
-                     * CAP_DAC_READ_SEARCH on kernels < 6.9).  Materialize its
-                     * content at the translated upper destination, then run
-                     * the same cache/whiteout epilogue as a path link. */
+                    /* Detached temp: materialize content at upper destination,
+                     * then run the same cache/whiteout epilogue as a path link. */
                     int tfd = fp_overlay_tmp_fd();
                     int ov_saved_e2 = fp_overlay_mode();
                     if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
@@ -2020,10 +1839,7 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                     break;
                 }
                 if (ov >= 1) {
-                    /* Link the upper copy, never the lower inode.  The
-                     * destination translate clobbers host1, so park the
-                     * source path in xhost1 across it (same pattern as
-                     * the path-form branch below). */
+                    /* Link upper copy, never lower inode; park source in xhost1 across dst translate. */
                     fp_strcpy(s->xhost1, s->host1);
                     fp_strcpy(s->xguest1, s->guest1);
                     int ov_saved_e2 = fp_overlay_mode();
@@ -2042,10 +1858,7 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                             a4 & FP_AT_SYMLINK_FOLLOW);
                     if ((res == -FP_EACCES || res == -FP_EPERM) &&
                         g_cfg->link2symlink && !fp_guest_is_ro_bind(s->guest1)) {
-                        /* Same .fp.l2s.* conversion as the path-form
-                         * branch: a plain symlink to the source guest
-                         * path would stat as a symlink, not as the shared
-                         * regular file hardlink semantics require. */
+                        /* .fp.l2s.* conversion so link stats as a shared regular file as hardlinks require. */
                         struct fp_stat st_old, st_dst;
                         if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
                                    (long)&st_dst, FP_AT_SYMLINK_NOFOLLOW) == 0) {
@@ -2074,9 +1887,7 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
             res = dac_link_override(s, res, a0, a1, a4);
             if ((res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EPERM) &&
                 g_cfg->overlay_lower[0]) {
-                /* Unlinked/O_TMPFILE regular descriptors cannot be linked
-                 * with AT_EMPTY_PATH without CAP_DAC_READ_SEARCH on kernels
-                 * < 6.9; materialize the content into upper instead. */
+                /* Unlinked/O_TMPFILE fds lack CAP_DAC_READ_SEARCH on <6.9; materialize into upper. */
                 struct fp_stat st_src;
                 if (fp_sc2(FP_NR_fstat, a0, (long)&st_src) == 0 &&
                     FP_S_ISREG(st_src.st_mode) && st_src.st_nlink == 0)
@@ -2089,10 +1900,8 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
             break;
         }
         int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
-        /* Source: copy it up first (mode 1) so a lower-only object links
-         * from its upper copy, never from the lower tree.  Destination:
-         * mode 10 (creation destination: upper parents materialised,
-         * whiteout-only names allowed, lower-only names -EEXIST). */
+        /* Source copies up first (mode 1); destination mode 10 (upper parents,
+         * whiteouts allowed, lower-only -> -EEXIST). */
         int ov_saved_src = fp_overlay_mode();
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_MUTATE);
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
@@ -2108,12 +1917,9 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
         fp_strcpy(s->guest1, s->xguest1);
         long ro = ro_deny(s->guest2);
         if (ro) { res = ro; break; }
-        /* Native linkat resolves the source first: a missing source is
-         * -ENOENT even when the host fs (or a foreign filter above the
-         * loader) would deny the link itself with EPERM/EACCES.  Plain
-         * translate maps a missing leaf without error (overlay mode-1
-         * translate already ENOENTs on whiteouts), so check the source
-         * explicitly before the host call. */
+        /* Native linkat checks source first: missing source -> -ENOENT even
+         * if link would be EPERM/EACCES.  Plain translate maps missing leaf
+         * without error, so check source explicitly before the host call. */
         {
             struct fp_stat st_src;
             long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
@@ -2123,8 +1929,7 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
         res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
         res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1, a4);
         if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
-            /* Android app storage refuses hardlinks across its FUSE/SELinux
-             * boundary; package managers then report a cryptic EACCES. */
+            /* Android app storage refuses hardlinks across FUSE/SELinux (cryptic EACCES). */
             static int hinted = 0;
             if (!__atomic_exchange_n(&hinted, 1, __ATOMIC_RELAXED)) {
                 static const char hint[] =
@@ -2158,9 +1963,7 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                 fp_memcmp(s->guest1, s->guest2,
                                           (size_t)(gsl - s->guest1)) == 0;
                             if (same_dir) {
-                                /* Repeated links land on an already-
-                                 * converted .fp.l2s.* symlink; under -0
-                                 * the destination parent may be 0555. */
+                                /* Repeated links hit an existing .fp.l2s.* symlink; parent may be 0555. */
                                 uint32_t orig = 0;
                                 uint64_t dev = 0, ino = 0;
                                 int w = 0;
@@ -2181,18 +1984,14 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                     size_t gdlen = (size_t)(gsl - s->guest1);
                                     if (hdlen + 1 + blen + 2 < FP_PATH_MAX &&
                                         gdlen + 1 + blen < FP_PATH_MAX) {
-                                        /* Marker pins the local backing while
-                                         * this cross-dir link references it. */
+                                        /* Marker pins local backing while linked. */
                                         fp_memcpy(s->xhost1, s->host1, hdlen);
                                         s->xhost1[hdlen] = '/';
                                         fp_memcpy(s->xhost1 + hdlen + 1, base, blen);
                                         s->xhost1[hdlen + 1 + blen] = '.';
                                         s->xhost1[hdlen + 1 + blen + 1] = 'x';
                                         s->xhost1[hdlen + 1 + blen + 2] = '\0';
-                                        /* Marker lives in the source parent,
-                                         * the symlink in the destination
-                                         * parent; both may be 0555 under -0.
-                                         * Restore both on every exit. */
+                                        /* Marker in source parent, symlink in dest; both may be 0555; restore on exit. */
                                         uint32_t o1 = 0, o2 = 0;
                                         uint64_t d1 = 0, i1 = 0, d2 = 0, i2 = 0;
                                         int w1 = 0, w2 = 0;
@@ -2259,8 +2058,7 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
     do {
         struct fp_mmsghdr *arr = (struct fp_mmsghdr *)a1;
         uint32_t vlen = (uint32_t)a2;
-        /* The timeout is copied and validated up front: the kernel faults
-         * a bad timespec pointer with -EFAULT before any receive. */
+        /* Validate timeout up front: bad timespec -> -EFAULT before any receive. */
         int have_deadline = 0;
         uint64_t deadline_ns = 0;
         if (a4) {
@@ -2286,8 +2084,7 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
                                                          : now_ns + rel_ns;
             have_deadline = 1;
         }
-        /* O_NONBLOCK sockets never wait: a ppoll here would block a
-         * nonblocking caller (and hang forever with a NULL timeout). */
+        /* O_NONBLOCK sockets never wait (NULL timeout would hang). */
         int sock_nonblock = 0;
         {
             long fl2 = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
@@ -2300,20 +2097,14 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
                 res = i ? (long)i : -FP_EFAULT;
                 break;
             }
-            /* MSG_WAITFORONE: only the first receive blocks, later ones are
-             * nonblocking.  Without it every element blocks (bounded by the
-             * deadline when a timeout was given). */
+            /* MSG_WAITFORONE: only first receive blocks; later ones are nonblocking. */
             long fl = a3 & ~(long)FP_MSG_WAITFORONE;
             if (i > 0 && (a3 & FP_MSG_WAITFORONE)) fl |= FP_MSG_DONTWAIT;
             int dontwait_eff = (fl & FP_MSG_DONTWAIT) || sock_nonblock;
             long r;
             if (!dontwait_eff && have_deadline) {
-                /* Try a ready datagram first (a {0,0} timeout must still
-                 * drain what is already queued), then wait out the
-                 * remaining budget; expiry returns the count so far.
-                 * A ppoll wakeup that finds no datagram (spurious, or a
-                 * racing consumer took it) loops back into ppoll with
-                 * the recomputed budget instead of failing EAGAIN. */
+                /* Drain queued datagrams first ({0,0} timeout included), then
+                 * wait remaining budget; spurious/raced wakeups loop back. */
                 int done = 0;
                 r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
                 while (r == -FP_EAGAIN && !done) {
@@ -2331,8 +2122,7 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
                         done = 1;
                         break;
                     }
-                    /* arm64 has no poll(2); ppoll(73) with the remaining
-                     * budget as a relative timespec is the deadline wait. */
+                    /* arm64 has no poll(2); ppoll with remaining budget as relative timespec. */
                     struct fp_timespec rem;
                     uint64_t rem_ns = deadline_ns - now_ns;
                     rem.tv_sec = (long)(rem_ns / 1000000000ULL);
@@ -2343,7 +2133,7 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
                     long pr = fp_sc5(FP_NR_ppoll, (long)&pfd, 1, (long)&rem, 0, 0);
                     if (pr == 0) { res = (long)i; done = 1; break; }
                     if (pr < 0) {
-                        /* recvmmsg with a timeout is not restarted by signals (signal(7)): report -EINTR (or partial count) instead of swallowing it and sleeping to the deadline. */
+                        /* Timed recvmmsg is not restarted by signals: report -EINTR/partial. */
                         res = i ? (long)i : pr;
                         done = 1;
                         break;
@@ -2366,8 +2156,7 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
             }
             res = (long)i + 1;
         }
-        /* Kernel writes the remaining timeout back to the user timespec
-         * (0 on expiry) when the call returns a non-negative count. */
+        /* Kernel writes remaining timeout back on non-negative count. */
         if (have_deadline && res >= 0) {
             struct fp_timespec now2, rem2;
             if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now2, 0) == 0) {
@@ -2389,10 +2178,8 @@ static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2,
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
-        /* Never returns: exit without taking a scratch slot.  A dying
-         * thread used to leak its dispatcher slot; FP_SCRATCH_SLOTS
-         * threaded exits then made every sibling's trapped syscall
-         * fail with ENOMEM. */
+        /* Never returns: exit without taking a scratch slot (leaked slots
+         * would make siblings' trapped syscalls fail with ENOMEM). */
         (void)fp_sc1(nr, a0);
         for (;;) __asm__ __volatile__("" ::: "memory");
     }
@@ -2403,23 +2190,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
     switch (nr) {
     case FP_NR_open_tree:
-        /* open_tree(..., 0) mints an O_PATH fd to a host namespace entry that
-         * no later syscall would translate; refuse it like the other
-         * unsupported new mount API calls. */
+        /* open_tree(..., 0) mints an untranslatable host namespace fd; refuse it. */
         return -FP_ENOSYS;
-    /* Fail-closed even on a permissive host: these expose mount topology or
-     * allocate memory the guest cannot see through the path engine. */
-    /* rseq/robust-list registration carries only userspace pointers in
-     * this same process: once the host probe says the kernel answers,
-     * forwarding natively is exact (the guest libc registers its own
-     * areas).  Without the feature they stay fail-closed ENOSYS. */
+    /* Fail-closed even on a permissive host: exposes mount topology / hidden memory. */
+    /* rseq/robust-list: same-process userspace pointers, native forwarding is exact once probed. */
     case FP_NR_rseq:
         return fp_have(FP_FEAT_RSEQ) ? fp_sc4(nr, a0, a1, a2, a3) : -FP_ENOSYS;
     case FP_NR_futex_waitv:
-        /* Same-process guest: the waiters array pointer is directly
-         * usable by the kernel once the host probe says futex_waitv
-         * answers; forwarding is exact.  Without the feature it stays
-         * fail-closed ENOSYS. */
+        /* Same-process waiters pointer: exact native forward once probed; else ENOSYS. */
         return fp_have(FP_FEAT_FUTEX_WAITV)
                    ? fp_sc5(nr, a0, a1, a2, a3, a4)
                    : -FP_ENOSYS;
@@ -2432,9 +2210,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_clone3: {
         return handle_clone3(a0, a1, a2, a3, a4, uc);
     }
-    /* Namespace/mount, handle and uring mediation is not implemented: fail
-     * closed instead of forwarding them to the host.  fanotify_mark is also
-     * fail-closed, but through the ENOSYS tier above. */
+    /* Namespace/mount, handle and uring mediation unimplemented: fail closed. */
     case FP_NR_io_uring_setup:
     case FP_NR_io_uring_enter:
     case FP_NR_io_uring_register:
@@ -2483,16 +2259,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         uint32_t c_first = (uint32_t)a0;
         uint32_t c_last = (uint32_t)a1;
         int in_vfork = fp_in_vfork_child();
-        /* Kernel validates flags and range before closing anything:
-         * unknown flag bits and first > last are EINVAL and must not
-         * disturb fd tracking -- a rejected close_range leaves every
-         * descriptor open, so range-keyed caches stay valid. */
-        /* Kernel-supported flags are CLOSE_RANGE_UNSHARE (2) and
-         * CLOSE_RANGE_CLOEXEC (4); bit 0 is undefined and must be EINVAL. */
+        /* Validate range/flags before closing (EINVAL leaves fds and caches intact);
+         * supported flags are UNSHARE (2) and CLOEXEC (4). */
         if ((a2 & ~6L) != 0 || c_first > c_last) return -FP_EINVAL;
         if (!(a2 & 4)) l2s_fd_clear_range(c_first, c_last);
-        /* CLOSE_RANGE_CLOEXEC (4) only sets FD_CLOEXEC: fds stay open,
-         * so vdir/dircache/dircache-safe tracking must survive. */
+        /* CLOSE_RANGE_CLOEXEC only sets FD_CLOEXEC: tracking must survive. */
         if (!in_vfork && !(a2 & 4)) {
             if (c_last >= FP_FD_CACHE_MIN)
                 fp_dircache_drop_all_fds();
@@ -2647,11 +2418,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (a0 == FP_PR_GET_SECCOMP)
             return 0;
         if (a0 == FP_PR_SET_SECCOMP) {
-            /* prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER=2, &prog) is the
-             * classic filter-install path (no listener flag exists
-             * there); run it through seccomp(SET_MODE_FILTER) with the
-             * same pending/installed latch as the seccomp() case so
-             * the trap copy paths keep their safe fallback meanwhile. */
+            /* Classic filter install: route through seccomp(SET_MODE_FILTER)
+             * with the same pending/installed latch. */
             if (a1 != 2) return -FP_EINVAL;
             if (!a2) return -FP_EFAULT;
             int has_trap = guest_fprog_has_trap((uintptr_t)a2);
@@ -2664,8 +2432,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             }
             if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
-                /* Monotonic (C1): kernel filters stack cumulatively, so a
-                 * later non-TRAP filter must not erase an earlier TRAP. */
+                /* Monotonic: a later non-TRAP filter must not erase an earlier TRAP. */
                 if (has_trap)
                     __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
                                      __ATOMIC_SEQ_CST);
@@ -2676,9 +2443,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return fp_sc5(nr, a0, a1, a2, a3, a4);
 
     case FP_NR_seccomp: {
-        /* SECCOMP_SET_MODE_FILTER = 1.  Publish "pending" for the duration of
-         * the call so concurrent trap handlers use the safe fallback, but only
-         * latch `installed` when the kernel accepts the filter. */
+        /* Publish pending during install so handlers use the safe fallback;
+         * latch installed only on success. */
         if (a0 == 0) return -FP_EINVAL; /* SET_MODE_STRICT: never forward */
         int installing = (a0 == 1);
         /* SECCOMP_FILTER_FLAG_NEW_LISTENER (8): forward unproxied. */
@@ -2697,12 +2463,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             r = fp_sc3(nr, a0, a1, a2);
         }
         if (installing) {
-            /* A successful filter install returns 0, or a listener fd with
-             * SECCOMP_FILTER_FLAG_NEW_LISTENER; only negative is failure. */
+            /* Success returns 0 or a listener fd; only negative is failure. */
             if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
-                /* Monotonic (C1): kernel filters stack cumulatively, so a
-                 * later non-TRAP filter must not erase an earlier TRAP. */
+                /* Monotonic: a later non-TRAP filter must not erase an earlier TRAP. */
                 if (has_trap)
                     __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
                                      __ATOMIC_SEQ_CST);
@@ -2715,8 +2479,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_uname: {
         if (!a0) return fp_sc1(FP_NR_uname, a0);
         if (!g_cfg->compat_uname) return fp_sc1(FP_NR_uname, a0);
-        /* Local buffer + copy_to_guest: a bad guest pointer gives
-         * -EFAULT, never a loader fault (W6.3). */
+        /* Local buffer + copy_to_guest: bad guest pointer -> -EFAULT, never loader fault. */
         struct fp_utsname buf;
         long r = fp_sc1(FP_NR_uname, (long)&buf);
         if (r != 0) return r;
@@ -2735,8 +2498,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
         struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
         if (sig == FP_SIGSYS) {
-            /* Guest pointers: validate through copy helpers so a bad act
-             * or oldact yields -EFAULT instead of a loader SIGSEGV. */
+            /* Validate act/oldact via copy helpers so bad pointers yield -EFAULT. */
             struct fp_k_sigaction newact;
             if (act && copy_from_guest(&newact, act, sizeof(newact)) < 0)
                 return -FP_EFAULT;
@@ -2773,9 +2535,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
     case FP_NR_getresuid:
         if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        /* Kernel put_user() semantics: a NULL argument faults, so any
-         * NULL is -EFAULT (golden contract), and a bad non-NULL pointer
-         * must be -EFAULT via copy_to_guest, never a loader SIGSEGV. */
+        /* put_user() semantics: NULL or bad pointer -> -EFAULT via copy_to_guest. */
         if (!a0 || !a1 || !a2) return -FP_EFAULT;
         if (copy_to_guest((void *)a0, &g_state.uid, 4) < 0) return -FP_EFAULT;
         if (copy_to_guest((void *)a1, &g_state.euid, 4) < 0) return -FP_EFAULT;
@@ -2821,9 +2581,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         FpScratch *fprev = NULL;
         FpScratch *fs = fp_scratch_acquire_save(&fprev);
         int ro = fd_guest_ro(a0, fs);
-        /* fd-only callers: an O_PATH descriptor keeps native semantics
-         * (EBADF from fchmod/fchown itself); path-form fchownat handles
-         * O_PATH via its own empty-path branch. */
+        /* fd-only O_PATH keeps native EBADF; path-form fchownat has its own empty-path branch. */
         int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, 0) : 0;
         if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
         if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
@@ -2849,8 +2607,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                    : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
     }
     case FP_NR_fstat: {
-        /* Local buffer + copy_to_guest (W6.3): direct guest dereferences
-         * below would fault the loader on a bad stat pointer. */
+        /* Local buffer + copy_to_guest: bad stat pointer must not fault the loader. */
         struct fp_stat stbuf;
         long r = fp_sc2(FP_NR_fstat, a0, (long)&stbuf);
         if (r == 0 && !a1) return -FP_EFAULT; /* kernel NULL-buf semantics */
@@ -2868,9 +2625,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                     bit = 1ULL << ((uint32_t)a0 & 63U);
                     if (__atomic_load_n(&g_l2s_fd_known[w], __ATOMIC_ACQUIRE) &
                         bit) {
-                        /* dev/ino RELAXED loads pair with the RELEASE
-                         * store of the known bit after the plain stores
-                         * became atomic stores below (C4). */
+                        /* RELAXED dev/ino loads pair with RELEASE known-bit store below. */
                         if (__atomic_load_n(&g_l2s_fd_dev[(uint32_t)a0],
                                             __ATOMIC_RELAXED) ==
                                 (uint64_t)st->st_dev &&
@@ -2903,10 +2658,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         fp_scratch_release_restore(fs, fprev);
                     }
                     if (cacheable && probed) {
-                        /* C4-5: on fd reuse the known bit is already set,
-                         * so clear it before the dev/ino stores -- a
-                         * concurrent reader must never pair a torn
-                         * (new dev, old ino) with the old is-bit. */
+                        /* On fd reuse clear known before dev/ino stores so a reader
+                         * never pairs torn (new dev, old ino) with old is-bit. */
                         __atomic_fetch_and(&g_l2s_fd_known[w], ~bit,
                                            __ATOMIC_RELAXED);
                         __atomic_store_n(&g_l2s_fd_dev[(uint32_t)a0],
@@ -2941,13 +2694,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return r;
     }
 
-    /* C3: zero-scratch fast paths in the pre-scratch switch.  accept
-     * with a NULL address and recvfrom with a NULL source address
-     * need no sockaddr translation, so they must not hold an
-     * FpScratch slot while blocking.  Mirrors the NULL branches of
-     * handle_accept/handle_recvfrom in sock_unix.c (including
-     * guest_fd_forget on the accepted fd); non-NULL falls through
-     * via break to the slow switch below. */
+    /* Zero-scratch fast paths: NULL-address accept/recvfrom need no sockaddr
+     * translation and must not hold a slot while blocking; non-NULL breaks
+     * through to the slow switch (mirrors sock_unix.c NULL branches). */
     case FP_NR_accept:
         if (!a1) {
             long r = fp_sc3(nr, a0, 0, 0);
@@ -2972,19 +2721,15 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (a2 && dfd >= 0 && dfd < FP_DIRFD_SAFE_SZ &&
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1) {
-            /* Predicates run on a staged copy: a bad guest pointer falls
-             * through to the slow path's -EFAULT, never faults here. */
+            /* Predicates run on staged copy: bad pointer breaks to slow -EFAULT. */
             FpScratch *fprev = NULL;
             int fowned = 0;
             FpScratch *fs = trap_scratch_get(&fprev, &fowned);
             const char *supath = NULL;
             if (fs && stage_guest_path(upath, fs, &supath) == 0 &&
                 is_clean_single_component(supath) && !is_proc_leaf(supath)) {
-            /* Native branch.  NOFOLLOW writes straight into the guest
-             * buffer (kernel EFAULT semantics).  A following stat uses a
-             * local buffer first: the probe is lstat, so a dangling
-             * symlink must not leave lstat data in the guest buffer
-             * before the slow path returns -ENOENT. */
+            /* NOFOLLOW writes straight to guest buffer; following stat probes
+             * lstat into a local buffer so a dangling symlink leaves no data. */
             int follow_req = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
             struct fp_stat lst;
             struct fp_stat *gp = follow_req ? &lst : (struct fp_stat *)a2;
@@ -3023,8 +2768,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         const char *supath = NULL;
         int staged = 0;
         if (a4) {
-            /* fake-proc and clean-component predicates run on a staged
-             * copy; a bad pointer breaks to the slow path's -EFAULT. */
+            /* Predicates on staged copy; bad pointer breaks to slow -EFAULT. */
             fs = trap_scratch_get(&fprev, &fowned);
             staged = fs && stage_guest_path(upath, fs, &supath) == 0;
             if (staged && fake_proc_meta(supath)) {
@@ -3038,9 +2782,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             !fp_in_vfork_child() &&
             __atomic_load_n(&g_dirfd_safe[dfd], __ATOMIC_RELAXED) == 1 &&
             staged && is_clean_single_component(supath) && !is_proc_leaf(supath)) {
-            /* Local buffer: a fallthrough to the slow path must not
-             * leave lstat data in the guest buffer when the slow path
-             * then fails (the kernel writes nothing on error). */
+            /* Local buffer: fallthrough must not leave lstat data in guest buffer. */
             struct fp_statx gstx;
             struct fp_statx *gp = &gstx;
             long r = host_statx(dfd, (const char *)a1,
@@ -3071,17 +2813,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return handle_clone(a0, a1, a2, a3, a4, uc);
 
     case FP_NR_execve: {
-        /* A tight-altstack dispatch blocked maskable signals; a successful
-         * exec never returns through rt_sigreturn, so carry the interrupted
-         * guest mask through the loader instead of unblocking here (which
-         * would let a nested SA_ONSTACK signal overwrite this frame). */
+        /* Tight-altstack dispatch blocked maskable signals; carry the guest
+         * mask through the loader (unblocking here risks nested SA_ONSTACK overwrite). */
         uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
         l2s_fd_clear_all();
         long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
                                      (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
         if (er == -FP_EFAULT) {
-            /* Registers only: the guest argv array is exactly what the kernel
-             * refused, so dereferencing it here could turn EFAULT into SIGSEGV. */
+            /* Registers only: dereferencing the refused guest argv would turn EFAULT into SIGSEGV. */
             char d[96];
             fp_snprintf(d, sizeof(d), "a0=%lx a1=%lx",
                         (unsigned long)a0, (unsigned long)a1);
@@ -3097,17 +2836,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                   (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
     }
     }
-    /* Reuse the scratch slot whose stack_pad is our current dispatch stack
-     * (fp_svc_dispatch's altstack slot): one slot per in-flight syscall
-     * instead of two, so preempted threads cannot exhaust the
-     * FP_SCRATCH_SLOTS-slot pool at ~FP_SCRATCH_SLOTS/2 concurrent
-     * trapped syscalls.  Other paths (SIGSYS on the guest or runtime
-     * altstack) acquire their own slot as before. */
-    /* Only the svc dispatcher (uc == NULL) owns the slot whose stack_pad is
-     * our stack.  A SIGSYS handler runs on an altstack: in a vfork child
-     * that altstack is the parent's snapshot slot's stack_pad, whose string
-     * fields hold the frozen parent's cwd/vroot/dirfd snapshot — reusing it
-     * as scratch would overwrite the snapshot before vfork_restore(). */
+    /* Reuse the altstack slot backing this dispatch stack (one slot per
+     * in-flight syscall instead of two, avoiding pool exhaustion). */
+    /* Only the svc dispatcher (uc == NULL) owns that slot: in a vfork child
+     * a SIGSYS altstack is the parent snapshot slot's stack_pad, and reusing
+     * it would overwrite the frozen snapshot before vfork_restore(). */
     FpScratch *s = uc ? NULL : fp_scratch_from_sp();
     int s_owned = 0;
     int s_busy = 0;
@@ -3117,8 +2850,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         s_prev = fp_overlay_bound_scratch();
         fp_overlay_bind_scratch(s);
     } else {
-        /* Save the outer dispatcher's binding so a nested signal handler's
-         * dispatch does not strand it (release restores prev first). */
+        /* Save outer binding so a nested handler's dispatch does not strand it. */
         s = fp_scratch_acquire_save(&s_prev);
         s_owned = 1;
     }
@@ -3291,10 +3023,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (rc < 0) { res = rc; break; }
         long ro = ro_deny(s->guest1);
         if (ro) { res = ro; break; }
-        /* Capture the pre-mkdir whiteout state: after a successful mkdir
-         * the new upper dir exists, so gone() (upper wins) can no longer
-         * report it.  A recreated dir over a whiteout is opaque: its
-         * former lower children must stay deleted. */
+        /* Capture pre-mkdir whiteout state: gone() cannot see it after mkdir.
+         * Recreated dir over whiteout is opaque (old lower children stay deleted). */
         int had_wh = g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1);
         res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
         res = dac_mkdir_override(s, res, a2);
@@ -3455,9 +3185,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                                      a2, flags & FP_AT_SYMLINK_NOFOLLOW);
                         if (res != -FP_ENOSYS) break;
                     }
-                    /* ov == 2 (symlink target) was rejected above; a regular
-                     * lower-backed file must honour AT_EMPTY_PATH |
-                     * AT_SYMLINK_NOFOLLOW even without native fchmodat2. */
+                    /* Regular lower-backed file honours AT_EMPTY_PATH|NOFOLLOW without fchmodat2. */
                     res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
                     break;
                 }
@@ -3546,9 +3274,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (!upath || utim_empty) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
             {
-                /* futimens(fd) passes a NULL pathname: an O_PATH fd must
-                 * stay native and fail with -EBADF, so only the explicit
-                 * empty-path form enables path translation. */
+                /* futimens(fd) passes NULL: O_PATH stays native -EBADF; only explicit "" translates. */
                 int ov = fd_overlay_upper_path(a0, s, upath != NULL);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1) {
@@ -3579,18 +3305,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
     case FP_NR_ftruncate: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-        /* A read-only descriptor (including O_PATH, whose access mode
-         * bits read as O_RDONLY) can never truncate: answer natively
-         * (-EINVAL/-EBADF) before any copy-up side effect, so a mere
-         * ftruncate(rdonly_lower_fd) leaves upper untouched. */
+        /* Read-only descriptor (incl. O_PATH) can never truncate: answer
+         * natively before any copy-up side effect. */
         long fl = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
         if (fl >= 0 && (fl & FP_O_ACCMODE) == FP_O_RDONLY) {
             res = fp_sc2(FP_NR_ftruncate, a0, a1);
             break;
         }
-        /* A lower-layer write fd (inherited or SCM_RIGHTS-passed) must
-         * copy up first, like every other fd mutation.  Reopen the upper
-         * file with the fd's own access mode. */
+        /* Lower-layer write fd (inherited/SCM_RIGHTS) copies up first; reopen upper with same mode. */
         int ov = fd_overlay_upper_path(a0, s, 0);
         if (ov < 0) { res = ov; break; }
         if (ov >= 1) {
@@ -3627,9 +3349,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
         if (rc < 0) { res = rc; break; }
         if (fp_guest_is_ro_bind(s->guest1)) {
-            /* C4: expose ST_RDONLY on :ro binds via a local buffer
-             * (the kernel writes nothing on error; NULL a1 -> EFAULT
-             * via copy_to_guest, matching native branches). */
+            /* Expose ST_RDONLY on :ro binds via local buffer (NULL a1 -> EFAULT). */
             struct fp_statfs sf;
             res = fp_sc2(FP_NR_statfs, (long)s->host1, (long)&sf);
             if (res == 0) {
@@ -3670,9 +3390,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
             if (fb) res = fp_sc5(nr, (long)fb, a1, a2, a3, a4);
         }
-        /* C4: under -0 without host CAP_SETFCAP the kernel EPERMs
-         * security.capability; report EOPNOTSUPP (capability xattrs
-         * unsupported) instead of a misleading permission error. */
+        /* Under -0 without CAP_SETFCAP, report EOPNOTSUPP instead of EPERM. */
         if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
             guest_xattr_is_security_capability(a1))
             res = -FP_EOPNOTSUPP;
@@ -3779,8 +3497,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_fchdir: {
-        /* A tracked directory names a guest path even when its host target is
-         * scratch; detranslating the host path would lose it (and EACCES). */
+        /* Tracked dir names a guest path even over scratch; detranslating would lose it. */
         if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX)) {
             long cr = fp_sc1(FP_NR_fchdir, a0);
             if (cr < 0) { res = cr; break; }
@@ -3793,8 +3510,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)fdlink,
                         (long)s->host1, FP_PATH_MAX - 1);
         if (n < 0) {
-            /* A closed fd has no /proc entry: report EBADF like fchdir(2),
-             * but only pay for the extra check on this rare path. */
+            /* Closed fd has no /proc entry: report EBADF like fchdir(2). */
             if (n == -FP_ENOENT && fp_sc2(FP_NR_fcntl, a0, FP_F_GETFD) < 0)
                 res = -FP_EBADF;
             else
@@ -3802,8 +3518,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             break;
         }
         s->host1[n] = '\0';
-        /* Only a guest-visible directory may become the cwd: a raw host path
-         * leaking through a dirfd would escape the rootfs view. */
+        /* Only guest-visible directory may become cwd (host dirfd would escape rootfs). */
         const char *g = NULL;
         if (fp_detranslate_path(s->host1, s->guest2) == 0)
             g = s->guest2;
@@ -3946,9 +3661,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_socket:
-        /* Android denies NETLINK_AUDIT to app uids. Report the errno a kernel
-         * without audit support returns, which shadow-utils and libaudit treat
-         * as "no audit" and carry on (EACCES aborts every useradd). */
+        /* Android denies NETLINK_AUDIT to app uids; return no-audit errno so
+         * shadow-utils continues instead of aborting useradd on EACCES. */
         if (a0 == FP_AF_NETLINK && (a1 & FP_SOCK_TYPE_MASK) == FP_SOCK_RAW &&
             a2 == FP_NETLINK_AUDIT) {
             res = -FP_EPROTONOSUPPORT;
@@ -3983,15 +3697,11 @@ static int overlay_write_syscall(long nr, long a2)
         }
         int wr = (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_TRUNC | FP_O_APPEND)) != 0;
         int cr = (fl & FP_O_CREAT) != 0;
-        /* O_TMPFILE creates an anonymous inode inside the named directory:
-         * treat it as creation so a lower-only directory is materialized
-         * (empty) in upper and the inode lives on the upper filesystem,
-         * leaving the lower tree and its directory untouched. */
+        /* O_TMPFILE: treat as creation so lower-only dir materializes in upper. */
         if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE) return FP_OV_MODE_MUTATE;
         if (cr && (fl & FP_O_EXCL)) return FP_OV_MODE_OPEN_CREAT_EXCL;
-        /* B3: O_TRUNC write-opens take the metadata-only copy-up modes
-         * (13 = with O_CREAT, 14 = without); overlay.c re-checks write
-         * permission before truncating anything (ov_can_trunc). */
+        /* O_TRUNC write-opens take metadata-only copy-up modes 13 (with CREAT) /
+         * 14 (without); overlay.c re-checks write permission (ov_can_trunc). */
         if ((fl & FP_O_TRUNC) &&
             ((fl & FP_O_ACCMODE) != FP_O_RDONLY))
             return cr ? FP_OV_MODE_OPEN_CREAT_TRUNC
@@ -4065,14 +3775,11 @@ extern long fp_dispatch_on_stack_uc(long nr, long a0, long a1, long a2,
 long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
     (void)resume_pc;
     if (regs[8] == (uint64_t)FP_NR_exit || regs[8] == (uint64_t)FP_NR_exit_group) {
-        /* Never returns; do not hold the altstack slot across exit or a
-         * dying thread leaks one slot per thread. */
+        /* Never returns: exit without holding the altstack slot. */
         (void)fp_sc1((long)regs[8], (long)regs[0]);
         for (;;) __asm__ __volatile__("" ::: "memory");
     }
-    /* C3-1: NULL-address accept/recvfrom must not hold the altstack
-     * scratch slot across a blocking wait (mirrors the pre-scratch
-     * fast paths in dispatch_syscall_inner). */
+    /* NULL-address accept/recvfrom must not hold a slot across a blocking wait. */
     if (regs[8] == (uint64_t)FP_NR_accept && regs[1] == 0) {
         long r = fp_sc3(FP_NR_accept, (long)regs[0], 0, 0);
         if (r >= 0) guest_fd_forget((int)r);
@@ -4091,9 +3798,7 @@ long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
     FpScratch *stk = fp_scratch_acquire_save(&prev);
     if (stk) {
         uintptr_t new_sp = ((uintptr_t)(stk->stack_pad + sizeof(stk->stack_pad))) & ~15ULL;
-        /* Allow dispatch_syscall_inner on this stack to reuse the slot's
-         * buffers (it claims them with the data_busy CAS); ownership stays
-         * with stk here and is released below. */
+        /* Let dispatch_syscall_inner reuse the slot's buffers (data_busy CAS); release below. */
         fp_scratch_unbusy(stk);
         r = fp_dispatch_on_stack((long)regs[8],
                                  (long)regs[0], (long)regs[1], (long)regs[2],
@@ -4111,9 +3816,7 @@ long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
 long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     return dispatch_syscall(nr, a0, a1, a2, a3, a4, a5, NULL);
 }
-/* Absolute size of the dispatch frame (classic SIGSTKSZ ~8 KiB + slack).
- * Deliberately not scaled by page size: an active altstack below this cannot
- * hold the frame on any kernel. */
+/* Absolute dispatch frame size (~8 KiB + slack); not page-scaled. */
 
 static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
     void *fn = __atomic_load_n(&g_guest_sigsys_fn, __ATOMIC_ACQUIRE);
@@ -4121,29 +3824,20 @@ static void replay_guest_sigsys(const struct fp_siginfo *info, void *uctx) {
         ((void (*)(int, const struct fp_siginfo *, void *))fn)(FP_SIGSYS, info, uctx);
 }
 
-/* Set while guest_sigsys_default_kill issues its raw syscalls: a host
- * (Android) seccomp trap of those handler-local calls lands back here with
- * call_ip outside the gate and no trap tag.  Without the guard this handler
- * recursed into the kill path forever.  The trapped internal call is
- * answered as a no-op success; the exit_group fallback still terminates. */
+/* Set while guest_sigsys_default_kill issues raw syscalls: a host seccomp trap
+ * of those handler-local calls lands back here (outside gate, no tag) and
+ * would recurse forever.  Answer the trapped internal call as no-op success. */
 
 static void guest_sigsys_default_kill(void) {
     struct fp_k_sigaction dfl;
     fp_memset(&dfl, 0, sizeof(dfl));
-    /* Gate-mediated calls execute with svc ip inside the gate page, which
-     * the seccomp filter ALLOWs even from handler context: resetting
-     * SIGSYS to SIG_DFL and signalling ourselves makes the kernel
-     * terminate the process BY SIGSYS (WIFSIGNALED), like a native
-     * disposition.  Cached pid: getpid may be the very syscall the guest
-     * filter trapped.  A host filter that traps even gate calls answers
-     * ENOSYS (handler gate branch); fall back to SIGKILL, then raw
-     * exit_group (guarded by g_sigsys_kill_active against re-entry). */
+    /* Reset SIGSYS to SIG_DFL and self-signal so the kernel terminates BY
+     * SIGSYS (WIFSIGNALED).  Cached pid: getpid may be the trapped syscall.
+     * If gate calls trap too, fall back to SIGKILL then raw exit_group. */
     __atomic_store_n(&g_sigsys_kill_active, 1U, __ATOMIC_RELEASE);
     (void)fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&dfl, 0, 8);
-    /* In a vfork child g_proc_pid is the PARENT's pid (shared memory,
-     * refreshed only on the private-mm fork path): signalling it would
-     * kill the parent.  Ask the kernel for our own pid there; the cached
-     * value is kept elsewhere because getpid may be the trapped nr. */
+    /* In a vfork child g_proc_pid is the parent's pid; ask the kernel for our
+     * own pid there (cached value elsewhere because getpid may be trapped). */
     long self = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : g_proc_pid;
     if (self > 0) {
         (void)fp_sc2(FP_NR_kill, self, FP_SIGSYS);
@@ -4153,12 +3847,9 @@ static void guest_sigsys_default_kill(void) {
         (void)fp_raw_sc6(FP_NR_exit_group, 128 + FP_SIGSYS, 0, 0, 0, 0, 0);
 }
 
-/* Guest rt_sigprocmask without process_vm_* (guest seccomp may block it):
- * let the host kernel copy/validate the guest pointers and apply the request
- * atomically, then clear the runtime-owned SIGSYS bit from the real mask.
- * This preserves native error ordering (EFAULT before EINVAL, invalid how
- * ignored for a pure query) and leaves exactly the guest-requested mask in
- * place, minus SIGSYS, without an old-mask restore window. */
+/* Guest rt_sigprocmask without process_vm_*: kernel copies/validates the
+ * pointers and applies atomically, then clear the runtime-owned SIGSYS bit.
+ * Preserves native error ordering; no old-mask restore window. */
 static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
                                            uint64_t *newmask);
 
@@ -4173,9 +3864,7 @@ static long guest_rt_sigprocmask_safe(int how, long setp, long oldp,
     if (how != FP_SIG_BLOCK && how != FP_SIG_UNBLOCK && how != FP_SIG_SETMASK)
         return -FP_EINVAL;
     uint64_t clean = nv & ~sigsys_bit;
-    /* Let the kernel copy oldp directly after applying `clean`: it remains
-     * fault-safe, preserves the native mask-applied-then-EFAULT behavior, and
-     * avoids a second process_vm call that a guest filter could block. */
+    /* Kernel copies oldp directly: fault-safe and matches mask-applied-then-EFAULT. */
     long r = fp_sc4(FP_NR_rt_sigprocmask, how, (long)&clean, oldp, 8);
     uint64_t cur = 0;
     long q = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK, 0L, (long)&cur, 8);
@@ -4200,11 +3889,8 @@ static long guest_rt_sigprocmask_fallback(int how, long setp, long oldp,
 
 static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmask) {
     if (!setp) return fp_sc4(FP_NR_rt_sigprocmask, how, 0L, oldp, 8);
-    /* Always the safe path: its copy_from_guest is guest-seccomp aware.
-     * The fallback applies the raw guest mask first (SIGSYS included),
-     * leaving a window with SIGSYS blocked before the corrective
-     * UNBLOCK; safe() still degrades internally when a checked copy is
-     * unavailable for reasons other than EFAULT. */
+    /* Safe path is guest-seccomp aware; fallback applies raw mask first
+     * (brief SIGSYS-blocked window), and safe() still degrades on copy errors. */
     return guest_rt_sigprocmask_safe(how, setp, oldp, newmask);
 }
 
@@ -4220,11 +3906,8 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
     long nr = (long)uc->regs[8];
     uintptr_t call_ip = (uintptr_t)info->fp_si_call_addr;
 
-    /* Gate membership is tested BEFORE the trap tag: an Android host
-     * seccomp trap of an already-gated syscall carries no FP_TRAP_TAG, so
-     * the tag test would misclassify it as foreign (and, with a guest
-     * filter active, take the default-kill path for a runtime-internal
-     * syscall, losing the setuid/setgid fake-id handling below). */
+    /* Test gate membership BEFORE the trap tag: a host seccomp trap of a
+     * gated syscall carries no FP_TRAP_TAG and would be misclassified. */
     if (call_ip >= g_gate_addr && call_ip < g_gate_addr + g_page_size) {
         /* Host Android app seccomp trapped an already-gated syscall: never recurse */
         switch (nr) {
@@ -4248,18 +3931,14 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         }
     }
     if (__atomic_load_n(&g_sigsys_kill_active, __ATOMIC_ACQUIRE)) {
-        /* Internal raw syscall of guest_sigsys_default_kill trapped by a
-         * host filter: answer no-op success instead of recursing. */
+        /* Trapped internal kill syscall: no-op success instead of recursing. */
         uc->regs[0] = 0;
         return;
     }
     if (tag != FP_TRAP_TAG) {
-        /* Not our gate trap.  With a guest handler, replay it.  A guest
-         * filter that itself traps (RET_TRAP present) gets the kernel
-         * default action (kill) for SIG_DFL/SIG_IGN dispositions.  A
-         * foreign host-policy trap (e.g. Android Zygote) under a guest
-         * filter WITHOUT RET_TRAP must not kill: answer ENOSYS -- the
-         * guest never asked to trap this syscall itself. */
+        /* Not our gate trap.  Guest handler replays it; guest RET_TRAP with
+         * SIG_DFL/SIG_IGN dies like kernel default.  Foreign host-policy trap
+         * under a guest filter without RET_TRAP -> ENOSYS (guest never asked). */
         void *fn = __atomic_load_n(&g_guest_sigsys_fn, __ATOMIC_ACQUIRE);
         if (fn && (uintptr_t)fn > 1) {
             replay_guest_sigsys(info, uctx);
@@ -4280,17 +3959,10 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         uc->regs[0] = (uint64_t)r;
         return;
     }
-    /* Normally dispatch stays on the guest alternate stack: while sp is inside
-     * it the kernel refuses to reuse it for a nested signal, so our SIGSYS
-     * frame survives. An active altstack smaller than our absolute dispatch
-     * requirement (classic SIGSTKSZ ~8 KiB + frame) cannot hold it, so run on
-     * the interrupted guest stack instead. The threshold is fixed, not
-     * page-derived: a page-sized lower bound would misclassify a small
-     * altstack on a 16 KiB kernel. Disabling the altstack first is not an
-     * option: sigaltstack() returns EPERM while sp is on it. Instead block
-     * maskable signals for the duration, so a nested one cannot land on the
-     * altstack and overwrite the frame we are about to leave there; the
-     * handler's mask is restored by rt_sigreturn. */
+    /* Stay on the guest altstack when it can hold the absolute dispatch frame
+     * (kernel refuses reuse while sp is on it, preserving our frame).  A smaller
+     * altstack runs on the interrupted guest stack with maskable signals blocked
+     * (sigaltstack returns EPERM while sp is on it); rt_sigreturn restores mask. */
     long r;
     int altstack_active = uc->uc_stack.ss_size != 0 &&
                           !(uc->uc_stack.ss_flags & FP_SS_DISABLE);
@@ -4308,8 +3980,7 @@ void fp_sigsys_handler(int sig, struct fp_siginfo *info, void *uctx) {
         fp_sc4(FP_NR_rt_sigprocmask, 0 /* SIG_BLOCK */,
                (long)&maskable_signals, 0, 8);
         if (stk) {
-            /* 128 KiB guard-paged stack_pad instead of the guest's 2 KiB
-             * goroutine stack: deep path translation overflowed uc->sp. */
+            /* 128 KiB guard-paged stack_pad instead of a small guest goroutine stack. */
             uintptr_t nsp =
                 ((uintptr_t)(stk->stack_pad + sizeof(stk->stack_pad))) &
                 ~(uintptr_t)15;
@@ -4345,10 +4016,8 @@ void fp_trap_init(void) {
     sa.sa_restorer = (void *)fp_rt_sigreturn_trampoline;
     sa.sa_mask = 0;
     fp_sc4(FP_NR_rt_sigaction, FP_SIGSYS, (long)&sa, 0, 8);
-    /* A parent may spawn with SIGSYS blocked (Rust blocks it around a small
-     * alternate stack); exec preserves the mask, so the handler would never
-     * run and the first trapped syscall would kill the child.  The runtime
-     * owns this signal: clear it once in every image. */
+    /* Exec preserves a blocked SIGSYS mask (e.g. Rust); clear the runtime-owned
+     * signal once per image so the first trapped syscall does not kill. */
     uint64_t unblock = 1ULL << (FP_SIGSYS - 1);
     fp_sc4(FP_NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long)&unblock, 0, 8);
 }

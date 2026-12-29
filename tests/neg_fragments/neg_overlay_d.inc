@@ -1,7 +1,5 @@
-# --------------------------------------------------------------- B2 nlink
-# Overlay directories must report st_nlink=1 (OverlayFS contract): an
-# upper dir without subdirs carries nlink=2, and GNU find's leaf
-# optimization would then skip lower subdirectories entirely.
+# Overlay dirs report st_nlink=1 (OverlayFS contract); upper dir without subdirs
+# has nlink=2 and GNU find's leaf optimization would skip lower subdirs.
 mkdir -p "$LOWER/finddir/sub" "$UPPER/finddir"
 printf 'leaf\n' > "$LOWER/finddir/sub/leaf"
 printf 'up\n' > "$UPPER/finddir/upfile"
@@ -51,10 +49,8 @@ cp "$TD/neg_nlinkfd" "$LOWER/neg_nlinkfd"
 expect_rc "B2 overlay dir fstat nlink=1 (-L)" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -L -k 6.6.0-fastproot -r "$LOWER" /neg_nlinkfd
 
-# --------------------------------------------------------------- B3 O_TRUNC
-# Metadata-only copy-up for O_TRUNC write-opens (0644 positive), with the
-# can_trunc data-safety gate: a 0444 lower file without -0 must fail
-# EACCES and keep its contents (never truncated by a doomed copy-up).
+# Metadata-only copy-up for O_TRUNC write-opens; can_trunc safety: 0444 lower
+# without -0 fails EACCES, contents intact.
 python3 -c "
 import os
 p='$LOWER/etc/truncok'
@@ -103,11 +99,8 @@ cp "$TD/neg_ovkeep" "$LOWER/neg_ovkeep"
 expect_rc "B3 O_TRUNC 0444 without -0 keeps data" 0 \
     "$FP" --clean-env --overlay="$UPPER" -k 6.6.0-fastproot -r "$LOWER" /neg_ovkeep
 
-# Tight stack rlimit: launcher and loader must either run the guest or
-# exit cleanly (126) through their stack-floor guards -- never segfault
-# or misplace the guest stack.  96 KiB sits below both 128 KiB floors
-# but above the launcher main frame itself (64 KiB faults in libc-era
-# launcher setup before main can guard).
+# Tight stack rlimit: launcher/loader run guest or exit 126 cleanly, never
+# segfault; 96 KiB below 128 KiB floors but above launcher main frame.
 trc=0
 ( ulimit -s 96; exec "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_clone3 ) >/dev/null 2>&1 || trc=$?
 if [ "$trc" -ne 0 ] && [ "$trc" -ne 126 ]; then
@@ -116,11 +109,8 @@ if [ "$trc" -ne 0 ] && [ "$trc" -ne 126 ]; then
 fi
 echo "neg: ok waveA tight-stack loader exit rc=$trc"
 
-# P4d review: a guest open(O_CREAT) that forges a regular .wh marker under
-# /.fp-wh/ must publish a new dir_epoch so sibling processes drop stale
-# ANC_NONE ancestor-cache entries.  Parent warms the cache for a lower path,
-# forked child creates /.fp-wh/p4d-anc/target.wh (marker for /p4d-anc/target),
-# then parent must immediately see the lower subtree shadowed (-ENOENT).
+# Guest open(O_CREAT) forging .wh marker under /.fp-wh/ must bump dir_epoch so
+# siblings drop ancestor cache (lower subtree shadowed -ENOENT immediately).
 mkdir -p "$LOWER/p4d-anc/target/sub"
 printf 'lower\n' > "$LOWER/p4d-anc/target/sub/file"
 printf 'del\n' > "$LOWER/p4d-anc/delete"

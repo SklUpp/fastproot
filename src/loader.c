@@ -4,10 +4,8 @@
 #include "fp_limits.h"
 #include "fp_diag.h"
 
-/* Gate layout anchors from loader_entry.S: the dispatch slot pointer
- * lives at FP_GATE_DISPATCH_OFF and the clone trampoline entry at
- * FP_GATE_CLONE_OFF inside fp_gate_code.  Verified at gate mapping
- * time in fp_loader_main (addresses are not ICEs for _Static_assert). */
+/* Gate layout anchors from loader_entry.S (FP_GATE_DISPATCH_OFF slot,
+ * FP_GATE_CLONE_OFF clone entry); verified at gate mapping time. */
 extern char fp_gate_dispatch_slot[];
 extern char fp_gate_clone_entry[];
 
@@ -28,9 +26,8 @@ static long bootstrap_gate(long a0, long a1, long a2, long a3, long a4, long a5,
 fp_gate_t g_fp_gate = bootstrap_gate;
 static int g_cfg_fd = -1;
 static char g_cfg_file[FP_PATH_MAX];
-/* --wx-so-fallback arrives as __FP_WXSO=1 (no FpConfig/ABI change):
- * shared objects loaded through map_elf_fd use anonymous copy mappings so
- * SELinux execmod never sees a file-backed executable mapping. */
+/* --wx-so-fallback (__FP_WXSO=1): shared objects map as anonymous copies
+ * so SELinux execmod never sees file-backed executable mappings. */
 static int g_wx_so_fallback;
 static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     if (size == 0) return 0;
@@ -122,9 +119,7 @@ int fp_snprintf(char *buf, size_t size, const char *fmt, ...) {
     return r;
 }
 
-/* Always-on exec diagnostics. Resolving/mapping the guest command can fail
- * long before the guest runs, and the bare exit(127) made a missing rootfs
- * path or interpreter look like a fastproot crash. */
+/* Always-on exec diagnostics: bare exit(127) looked like a crash. */
 static const char *fp_err_str(long e) {
     switch (e) {
     case FP_EPERM:   return "Operation not permitted";
@@ -201,8 +196,7 @@ static const char *find_env_val(char *const envp[], const char *key) {
     }
     return NULL;
 }
-/* Parse a __FP_FEATS hex mask: 1..8 hex digits and nothing else, with no
- * bits beyond FP_FEAT_COUNT. Returns 1 on success. */
+/* Parse __FP_FEATS hex mask: 1..8 hex digits, no bits beyond FP_FEAT_COUNT. */
 static int parse_feats_hex(const char *s, uint32_t *out) {
     if (!s || !*s) return 0;
     uint64_t v = 0;
@@ -307,9 +301,8 @@ void fp_diag_debug(const char *key, const char *detail) {
     if (fp_diag_enabled()) diag_write(key, detail);
 }
 
-/* Unified fallback (fp_copy_guest_safe): process_vm_readv while allowed,
- * maps-validated direct copy under a guest filter, memfd last resort.
- * Same 0/-errno contract callers here already expect. */
+/* Unified guest copy: process_vm_readv, maps-validated direct copy under
+ * guest filter, memfd last resort. Same 0/-errno contract. */
 static int guest_read_mem(void *dst, uintptr_t src, size_t len) {
     return (int)fp_copy_guest_safe(dst, (const void *)src, len, 0);
 }
@@ -319,9 +312,7 @@ static int guest_string_check(uintptr_t ptr, size_t *len_out,
     size_t total = 0;
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
     while (total < (1U << 20)) {
-        /* Caller-supplied scratch buffer (FpScratch field): a static
-         * would race between concurrent execve calls on two threads
-         * (and signal re-entry), corrupting the length scan. */
+        /* Caller scratch buffer: a static would race concurrent/re-entrant execve. */
         size_t off = (ptr + total) & (pagesz - 1);
         size_t page_rem = pagesz - off;
         size_t want = page_rem < chunk_sz ? page_rem : chunk_sz;
@@ -349,8 +340,7 @@ static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
         size_t page_rem = pagesz - off;
         size_t batch = 64;
         if (page_rem < sizeof(uintptr_t)) {
-            /* One unaligned slot straddling the page end: read it alone;
-             * the kernel copy validates both pages. */
+            /* Unaligned slot straddling page end: read alone; kernel validates both pages. */
             batch = 1;
         } else {
             size_t fit = page_rem / sizeof(uintptr_t);
@@ -363,9 +353,7 @@ static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
             uintptr_t sp = ptrs[j];
             if (!sp) return 0;
             if (prefix_only) {
-                /* find_env_val/exec_build_and_run inspect only internal
-                 * markers and LD_PRELOAD= prefixes (<= 16 bytes); avoid
-                 * scanning megabyte-sized environment values fully. */
+                /* Inspect only internal markers/LD_PRELOAD prefix (<=16 B), not huge env values. */
                 size_t total = 0;
                 int done = 0;
                 while (total < 16 && !done) {
@@ -391,9 +379,8 @@ static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
     return -FP_E2BIG;
 }
 
-/* Path execute check shared by exec resolution.  Under Android targetSdk >= 29
- * SELinux can deny faccessat(X_OK) with EACCES even when the execute bits are
- * set; --wx-so-fallback trusts those mode bits for loader-mapped images. */
+/* Path execute check: Android targetSdk>=29 SELinux can deny faccessat(X_OK)
+ * despite mode bits; --wx-so-fallback trusts mode bits for loader-mapped images. */
 static int elf_path_exec_ok(const char *host, const struct fp_stat *st) {
     long r = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)host, 1 /* X_OK */);
     if (r == 0) return 1;
@@ -402,21 +389,15 @@ static int elf_path_exec_ok(const char *host, const struct fp_stat *st) {
     return 0;
 }
 
-/* Validate the ELF header, program headers and a present PT_INTERP before we
- * exec the loader.  A malformed executable or a missing interpreter must make
- * execve() return ENOEXEC/ENOENT rather than killing a loader child with 127. */
+/* Validate ELF header/phdrs/PT_INTERP so malformed exec returns ENOEXEC, not 127. */
 static int validate_elf_fd(long fd, FpScratch *s) {
     struct fp_stat fst;
     if (fp_sc2(FP_NR_fstat, fd, (long)&fst) != 0)
         return -FP_ENOEXEC;
-    /* execveat(AT_EMPTY_PATH)/fexecve on a directory or a descriptor
-     * without execute permission fails EACCES in the kernel; check
-     * before parsing any ELF bytes. */
+    /* execveat/fexecve on dir or non-executable fd fails EACCES before ELF parse. */
     if (!FP_S_ISREG(fst.st_mode))
         return -FP_EACCES;
-    /* No execute bit anywhere: EACCES for every caller, root included
-     * (kernel MAY_EXEC semantics), decided from fstat alone so exec
-     * does not depend on /proc being mounted. */
+    /* No execute bit: EACCES for every caller, even root (from fstat alone). */
     if ((fst.st_mode & 0111) == 0)
         return -FP_EACCES;
     {
@@ -424,11 +405,8 @@ static int validate_elf_fd(long fd, FpScratch *s) {
         fp_snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%ld", fd);
         long fr = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)fdlink, 1 /* X_OK */);
         if (fr != 0) {
-            /* /proc/self/fd missing or SELinux-denied (ENOENT/ENOTDIR/
-             * EACCES): fall back to the mode-bit ownership check
-             * against our real ids instead of failing every exec.
-             * A genuine denial lands here too, where the mode check
-             * reproduces its verdict per owner/group/other class. */
+            /* /proc/self/fd missing/SELinux-denied: fall back to mode-bit ownership
+             * check against our real ids (per owner/group/other class). */
             uint32_t mode = (uint32_t)fst.st_mode;
             int ok;
             if (fr != -FP_ENOENT && fr != -FP_ENOTDIR && fr != -FP_EACCES)
@@ -460,8 +438,7 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     if (phoff > (uint64_t)fst.st_size || phbytes > (uint64_t)fst.st_size - phoff)
         return -FP_ENOEXEC;
     if (phbytes > FP_PATH_MAX) return -FP_ENOEXEC;
-    /* Whole table in one pread into s->scratch (at most 64*56 = 3584 B);
-     * a short read falls back to a bounded per-entry pread loop. */
+    /* Whole phdr table in one pread into scratch (<=64*56 B), bounded fallback. */
     Elf64_Phdr *phdrs = (Elf64_Phdr *)s->scratch;
     if (fp_sc4(FP_NR_pread64, fd, (long)phdrs, (long)phbytes, (long)phoff) != (long)phbytes) {
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
@@ -477,9 +454,7 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr ph = phdrs[i];
         if (ph.p_type == PT_LOAD) {
-            /* BSS-only segments (p_filesz==0) may carry a page-aligned
-             * p_offset past EOF; the kernel accepts them, so only
-             * bounds-check the offset when file bytes are mapped. */
+            /* BSS-only segment may have p_offset past EOF; bounds-check only file-mapped. */
             if (ph.p_filesz > ph.p_memsz ||
                 ph.p_memsz > UINT64_MAX - ph.p_vaddr ||
                 ph.p_vaddr + ph.p_memsz > UINT64_MAX - (uint64_t)(g_page_size - 1))
@@ -501,10 +476,8 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     }
     if (!have_load) return -FP_ENOEXEC;
     if (have_interp) {
-        /* Interpreter checks run after the phdr scan: fp_translate_path
-         * borrows s->scratch, which holds the table above.  These buffers
-         * live in FpScratch, not the loader stack: posix_spawn children may
-         * run the loader on a deliberately small stack. */
+        /* Interpreter checks run after phdr scan (fp_translate_path borrows scratch);
+         * buffers live in FpScratch for small posix_spawn stacks. */
         char *interp = s->xhost1;
         char *ih = s->xguest1;
         if (fp_sc4(FP_NR_pread64, fd, (long)interp, (long)interp_sz,
@@ -523,7 +496,7 @@ static int validate_elf_fd(long fd, FpScratch *s) {
     return 0;
 }
 
-/* Resolve an executable guest path (searching PATH only when search_path!=0) and expanding #! up to 4 times */
+/* Resolve executable guest path (search PATH if search_path); expand #! up to 4 times. */
 __attribute__((noinline))
 static int search_path_exec(const char *user_path, char *const envp[], int follow,
                             char *cur_host, char *cur_guest, char *cand_out,
@@ -563,17 +536,8 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
                                char **prefix_out, int *prefix_cnt, int *consume_argv0,
                                char **arg_pool_io, size_t pool_sz,
                                FpScratch *s) {
-    /* Scratch-field discipline for cursors that must survive the loop:
-     * `s` here is a slot acquired privately by resolve_exec_target, so
-     * caller-held buffers (exec_in_process path_copy/outputs) cannot
-     * alias.  Within the slot: walker owns guest1/guest2/host1/host2/
-     * scratch/scratch2 (full_guest), validate_elf_fd owns xhost1/xguest1
-     * plus a nested translate, and fp_overlay_map_guest joins into
-     * ov_up/ov_lo with guard helpers in ov_tmp1/ov_tmp2.  So cur_guest/
-     * cur_host live in ov_guest/ov_data (untouched by walker/map/validate
-     * in this window) and the PATH candidate spelling in scratch2
-     * (written after the last walker call that needs it, consumed before
-     * the next translate). */
+    /* Scratch-field discipline: s is a private slot, so caller buffers can't
+     * alias; cursors live in ov_guest/ov_data, PATH candidate in scratch2. */
     char *cur_guest = s->ov_guest;
     char *cur_host = s->ov_data;
     size_t pool_off = 0;
@@ -590,10 +554,8 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
         if (rc < 0) return rc;
     }
 
-    /* The interpreter's argv[1] is the path the kernel would have seen:
-     * the execve path spelling for direct calls, the candidate built from
-     * PATH for execvp-style lookups (native passes that candidate), and
-     * the resolved guest path when no filename string was supplied. */
+    /* argv[1] is what the kernel would see: execve path spelling, PATH candidate,
+     * or resolved guest path when no filename was supplied. */
     const char *script_spelling =
         (dirfd != FP_AT_FDCWD) ? cur_guest :
         (search_path && user_path[0] != '/' && fp_strchr(user_path, '/') == NULL)
@@ -628,8 +590,7 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
                 fp_sc1(FP_NR_close, fd);
                 return -FP_ENOEXEC;
             }
-            /* Validate the already-open descriptor instead of reopening the
-             * host path a second time. */
+            /* Validate already-open descriptor instead of reopening host path. */
             int vr = validate_elf_fd(fd, s);
             fp_sc1(FP_NR_close, fd);
             if (vr < 0) return vr;
@@ -670,8 +631,7 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
             size_t olen = opt ? (fp_strlen(opt) + 1) : 0;
             if (pool_off + ilen + slen + olen >= pool_sz) return -FP_E2BIG;
 
-            /* Allocate the shebang string pool lazily on the first "#!"
-             * file: the common direct-exec path never touches it. */
+            /* Allocate shebang string pool lazily: direct-exec path never touches it. */
             if (!*arg_pool_io) {
                 long pp = fp_sc6(FP_NR_mmap, 0, (long)pool_sz,
                                  FP_PROT_READ | FP_PROT_WRITE,
@@ -715,12 +675,8 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
     return -FP_ELOOP;
 }
 
-/* resolve_exec_target acquires a private scratch slot for its loop
- * cursors: nested translates (validate_elf_fd PT_INTERP check, shebang
- * re-translate) and fp_overlay_map_guest join into fixed fields of the
- * passed slot, so sharing the caller's slot lets those joins clobber
- * live cursors (exec_in_process holds path_copy in ov_data across the
- * call; loader_main holds guest1/host1 outputs). */
+/* resolve_exec_target takes a private slot because nested translates and
+ * overlay joins would otherwise clobber the caller's live cursors. */
 static int __attribute__((noinline)) resolve_exec_target(const char *user_path, int dirfd, int search_path,
                                char *const orig_argv[], char *const envp[],
                                char *guest_out, char *host_out, int follow,
@@ -760,9 +716,8 @@ static int preload_has_entry(const char *val, const char *entry) {
     }
 }
 
-/* Filter LD_PRELOAD tokens: with drop_self drops our own guest preload path;
- * with drop_termux also drops libtermux-exec*.so entries (host Android
- * exec trampolines that must not leak into non-Termux rootfs guests). */
+/* Filter LD_PRELOAD tokens: drop_self drops ours; drop_termux drops
+ * libtermux-exec*.so host exec trampolines. */
 static int strip_preload_entries(const char *val, char *out, size_t out_sz,
                                  int drop_termux, int drop_self) {
     const char *pg = FP_PRELOAD_GUEST_PATH;
@@ -797,9 +752,7 @@ static int strip_preload_entries(const char *val, char *out, size_t out_sz,
     return removed;
 }
 
-/* Format one required internal env entry into the string pool and append it to
- * new_envp. Returns -FP_E2BIG instead of silently dropping it when the pool or
- * the slot array is exhausted. */
+/* Append required internal env entry; -E2BIG on pool/slot exhaustion. */
 static int add_internal_env(char **new_envp, int ne_cap, int *ne,
                             char *str_pool, size_t *pool_off, size_t pool_cap,
                             const char *fmt, ...) {
@@ -829,18 +782,13 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     size_t cwd_len = fp_strlen(cwd_buf);
     size_t vroot_len = (cur_vroot[1] != '\0') ? fp_strlen(cur_vroot) : 0;
     size_t str_need = exec_guest_len + shebang_bytes + cwd_len + vroot_len
-                      /* second exec path copy for __FP_EXE=, plus the
-                       * FP_CFG_FD/FP_CFG_FILE/__FP_IDS/__FP_MASK entries and prefixes */
+                      /* second exec path copy for __FP_EXE, plus FP_CFG/IDs/MASK entries and prefixes */
                       + exec_guest_len + fp_strlen(g_cfg_file) + 480;
     size_t blk_sz = (ptrs_bytes + str_need + 15) & ~(size_t)15;
-    /* +16 slack: align_adj below can reach 15 when blk is not 16-aligned,
-     * which otherwise turned an exact-fit block into a false -E2BIG. */
+    /* +16 slack: align_adj can reach 15 on unaligned blocks (false -E2BIG). */
     blk_sz += 16;
-    /* The block must live on the stack for the common case: execve() reads
-     * argv/envp after the scratch slot is released (a slot could be reused by
-     * another thread mid-exec).  The stack cap fits the runtime's 128 KiB
-     * altstack; larger environments use a private mapping, which the kernel
-     * still copies before replacing the address space. */
+    /* Common case on stack: execve reads after slot release (slot may be
+     * reused); larger environments use a private mapping. Cap fits altstack. */
     if (blk_sz > FP_EXEC_BLOCK_HARD_MAX) {
         fp_scratch_release_restore(s, prev);
         return -FP_E2BIG;
@@ -901,8 +849,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
 
     int ne = 0;
     if (envp) {
-        /* Bound by the counted length, matching argv: a concurrent
-         * mutation of the guest envp array must not overrun new_envp. */
+        /* Counted bound, matching argv: guard against concurrent envp mutation. */
         for (int i = 0; i < envc_orig && envp[i]; i++) {
             if (fp_strncmp(envp[i], "__FP_EXE=", 9) == 0 ||
                 fp_strncmp(envp[i], "__FP_EXE_FD=", 12) == 0 ||
@@ -969,8 +916,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     }
     new_envp[ne] = NULL;
 
-    /* The slot is not referenced by argv/envp: release it before execve so a
-     * successful exec (which never returns) cannot leak it in a shared mm. */
+    /* Release slot before execve so successful exec can't leak it in shared mm. */
     fp_scratch_release_restore(s, prev);
     long er = fp_sc3(FP_NR_execve, (long)g_cfg->loader_path, (long)new_argv, (long)new_envp);
     if (heap_blk)
@@ -978,9 +924,7 @@ static long exec_build_and_run(char *const argv[], char *const envp[],
     return er;
 }
 
-/* Prefer a high executable fd so it cannot collide with guest fds; when
- * RLIMIT_NOFILE is too small for F_DUPFD(200), fall back to the first free
- * descriptor at 3. */
+/* Prefer high executable fd (>=200) to avoid guest fds; fall back to first free >=3. */
 static long dup_exec_fd(int fd) {
     long d = fp_sc3(FP_NR_fcntl, fd, FP_F_DUPFD, 200);
     if (d >= 0) return d;
@@ -1051,10 +995,8 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
                 dirfd = FP_AT_FDCWD;
             }
         } else if (is_elf) {
-            /* Some kernels/storages refuse /proc/self/fd readlink even for a
-             * valid anonymous memfd.  Executing the ELF straight from the fd
-             * keeps fexecve()/execveat(AT_EMPTY_PATH) working; the guest path
-             * spelling is only diagnostic here. */
+            /* Some kernels refuse readlink on a valid memfd: execute ELF from
+             * fd; the guest path spelling is diagnostic only. */
             long dup = dup_exec_fd((int)dirfd);
             if (dup < 0) {
                 fp_scratch_release_restore(s, prev);
@@ -1121,11 +1063,8 @@ typedef struct {
     uint16_t  phnum;
     char      interp[FP_PATH_MAX];
     int       has_interp;
-    /* 1 when the image was mapped from the file (MAP_PRIVATE file-backed),
-     * 0 when map_elf_fd took the anonymous copy path or the file mapping was
-     * denied and retried as a copy.  Under --wx-so-fallback a file-backed
-     * executable mapping must not be made writable by svc patching
-     * (SELinux execmod). */
+    /* 1 if image mapped file-backed, 0 if anonymous copy; --wx-so-fallback
+     * must not make file-backed exec pages writable (SELinux execmod). */
     int       is_file_backed;
     Elf64_Ehdr ehdr_copy;
     Elf64_Phdr phdrs[64];  /* whole table, one pread in map_elf_fd */
@@ -1139,9 +1078,8 @@ static uint64_t page_ceil(uint64_t v, size_t page) {
     return (v + page - 1) & ~(uint64_t)(page - 1);
 }
 
-/* Protection a page must end up with after a copy-based map.  A 4 KiB-aligned
- * guest on a 16 KiB kernel can put .text and .data in one kernel page; the
- * only correct protection is the union, because mprotect() cannot split it. */
+/* Protection after copy-map: 16 KiB kernel page can mix .text/.data of a
+ * 4 KiB-aligned guest; union is the only valid protection (mprotect can't split). */
 static uint32_t load_prot_for_page(const Elf64_Phdr *phdrs, uint16_t phnum,
                                    uint64_t pg, size_t page) {
     uint32_t prot = 0;
@@ -1195,16 +1133,13 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
-    /* Whole table in one pread into the mmap'd LoadedElf: the per-entry
-     * pread64 version was O(phnum^2) syscalls in the needs_copy check
-     * and O(pages*phnum) in load_prot_for_page. */
+    /* Whole phdr table in one pread into mmap'd LoadedElf (avoids O(n^2) syscalls). */
     if (pread_exact(fd, out->phdrs, ph_sz, eh.e_phoff) != 0) {
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
 
-    /* A segment claiming more file bytes than the file has maps a hole past
-     * EOF that faults on the first read (SIGBUS); reject such images. */
+    /* Segment claiming more file bytes than exist faults SIGBUS past EOF: reject. */
     unsigned char stbuf[256];
     if (fp_sc2(FP_NR_fstat, fd, (long)stbuf) != 0) {
         fp_sc1(FP_NR_close, fd);
@@ -1250,10 +1185,8 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         return -FP_ENOEXEC;
     }
 
-    /* p_align smaller than the kernel page can make two PT_LOADs share one
-     * page, and a vaddr/offset pair congruent modulo p_align is not necessarily
-     * congruent modulo the page.  The mmap path is only valid when every
-     * segment keeps its own page window; otherwise copy the exact bytes. */
+    /* p_align smaller than kernel page can share pages, and vaddr/offset may be
+     * congruent mod p_align but not mod page; only mmap when windows stay separate. */
     int is_pie = (eh.e_type == ET_DYN);
     int needs_copy = 0;
     for (uint16_t i = 0; i < eh.e_phnum && !needs_copy; i++) {
@@ -1276,9 +1209,8 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
             }
         }
     }
-    /* --wx-so-fallback: shared objects (ET_DYN without PT_INTERP: ld.so or a
-     * dlopen'ed image mapped by the loader) bypass file-backed executable
-     * mappings entirely, so SELinux execmod never applies. */
+    /* --wx-so-fallback: shared objects (ET_DYN without PT_INTERP) bypass
+     * file-backed executable mappings, so SELinux execmod never applies. */
     if (g_wx_so_fallback && is_pie && !out->has_interp)
         needs_copy = 1;
 
@@ -1291,8 +1223,7 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         fp_sc1(FP_NR_close, fd);
         return (int)base_res;
     }
-    /* On kernels before 4.17 MAP_FIXED_NOREPLACE is ignored; an occupied low
-     * range would silently place ET_EXEC somewhere else. */
+    /* Kernels before 4.17 ignore MAP_FIXED_NOREPLACE; don't rely on placement. */
     if (!is_pie && (uintptr_t)base_res != (uintptr_t)min_va) {
         fp_sc2(FP_NR_munmap, base_res, (long)span);
         fp_sc1(FP_NR_close, fd);
@@ -1307,10 +1238,8 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
 
 copy_path:;
     if (needs_copy) {
-        /* Reset the reservation to anonymous PROT_NONE before copying.  A
-         * file-mmap attempt that failed halfway left file-backed executable
-         * pages behind; re-mapping with MAP_FIXED drops them, which also
-         * keeps SELinux execmod from seeing any file-backed exec mapping. */
+        /* Reset reservation to anonymous PROT_NONE before copying: drops any
+         * half-mapped file-backed exec pages (also avoids SELinux execmod). */
         long rp = fp_sc6(FP_NR_mmap, (long)base_res, (long)span, FP_PROT_NONE,
                          FP_MAP_PRIVATE | FP_MAP_ANONYMOUS | FP_MAP_FIXED, -1, 0);
         if (rp != base_res) {
@@ -1319,9 +1248,8 @@ copy_path:;
             fp_sc1(FP_NR_close, fd);
             return rp < 0 ? (int)rp : -FP_ENOMEM;
         }
-        /* A page shared by two segments cannot be mapped from two file
-         * offsets.  Copy the exact bytes into the anonymous reservation,
-         * zero BSS, then restore the union protection per page. */
+        /* Shared page between segments: copy exact bytes into the anonymous
+         * reservation, zero BSS, then restore union protection per page. */
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
             Elf64_Phdr ph = out->phdrs[i];
             if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
@@ -1345,12 +1273,9 @@ copy_path:;
                           (size_t)(ph.p_memsz - ph.p_filesz));
             }
         }
-        /* Flush per executable segment only, before protections are
-         * restored: the span between PT_LOADs contains PROT_NONE holes of
-         * the anonymous reservation, and DC CVAC into a hole faults; an
-         * execute-only segment (PF_X without PF_R) would likewise fault
-         * under its final PROT_EXEC-only protection.  Pages are still
-         * PROT_READ|PROT_WRITE from the copy loop here. */
+        /* Flush per executable segment before final protections: PROT_NONE holes
+         * and execute-only segments would fault under DC CVAC; pages are still RW
+         * from the copy loop here. */
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
             Elf64_Phdr ph = out->phdrs[i];
             if (ph.p_type != PT_LOAD || ph.p_filesz == 0 ||
@@ -1392,8 +1317,7 @@ copy_path:;
             uint64_t file_end  = ph.p_vaddr + ph.p_filesz;
             uint64_t file_page_end = page_ceil(file_end, g_page_size);
             uint64_t mem_end   = page_ceil(ph.p_vaddr + ph.p_memsz, g_page_size);
-            /* BSS-only segment whose p_offset lies past EOF has no file
-             * pages to map; the anonymous branch below covers it. */
+            /* BSS-only segment with p_offset past EOF has no file pages; use anon branch. */
             if (ph.p_filesz == 0 &&
                 page_floor(ph.p_offset, g_page_size) >= st_size)
                 file_page_end = seg_start;
@@ -1404,9 +1328,7 @@ copy_path:;
                                  (long)(file_page_end - seg_start),
                                  map_prot, FP_MAP_PRIVATE | FP_MAP_FIXED, fd, (long)seg_off);
                 if (mp < 0) {
-                    /* A PROT_EXEC file mapping denied by host policy
-                     * (noexec mount, W^X): retry the whole image through
-                     * the anonymous copy path on the same reservation. */
+                    /* PROT_EXEC file mapping denied (noexec/W^X): retry whole image via anon copy. */
                     if (mp == -FP_EACCES || mp == -FP_EPERM) {
                         needs_copy = 1;
                         goto copy_path;
@@ -1449,8 +1371,7 @@ copy_path:;
     out->end_va = bias + (uintptr_t)max_va;
     out->min_va = bias + (uintptr_t)min_va;
     out->ehdr_copy = eh;
-    /* Locate the mapped program headers through the LOAD that contains the
-     * whole table (base + phdr_vaddr - e_phoff must stay inside that mapping). */
+    /* Find LOAD containing the whole phdr table (base + phdr_vaddr - e_phoff inside it). */
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr ph = out->phdrs[i];
         if (ph.p_type != PT_LOAD) continue;
@@ -1493,8 +1414,7 @@ static int map_elf_file(const char *host_path, LoadedElf *out) {
 #define DT_ANDROID_RELRENT 0x6fffe003
 #endif
 
-/* RELR packs relative relocations: an even word is one address (addend stored
- * in the slot), an odd word is a bitmap advancing over 63 consecutive slots. */
+/* RELR: even word is one address (addend in slot), odd word a bitmap over 63 slots. */
 static void apply_relr(uintptr_t load_bias, const uint64_t *relr, size_t relrsz,
                        uint64_t relent) {
     if (!relr || relrsz == 0 || (relent != 0 && relent != 8)) return;
@@ -1557,8 +1477,7 @@ static void self_relocate(uintptr_t load_bias, const Elf64_Dyn *dyn) {
     apply_relr(load_bias, relr, relrsz, relent);
 }
 
-/* A launch-config problem must never degrade into a silent 126 or a
- * partially-trusted struct: name the exact invariant that failed. */
+/* Launch-config problem must not degrade to silent 126: name the failed invariant. */
 static int cfg_reject(const char *msg) {
     char buf[320];
     int n = fp_snprintf(buf, sizeof(buf), "fastproot: launch config rejected: %s\n", msg);
@@ -1569,8 +1488,7 @@ static int cfg_reject(const char *msg) {
     return -FP_EINVAL;
 }
 
-/* Strict decimal; junk or overflow is not a valid ABI value even when its
- * numeric prefix would happen to match. */
+/* Strict decimal: junk or overflow is invalid even if the prefix matches. */
 static int parse_abi_value(const char *s, uint32_t *out) {
     if (!s || s[0] < '0' || s[0] > '9') return -1;
     uint64_t v = 0;
@@ -1583,9 +1501,8 @@ static int parse_abi_value(const char *s, uint32_t *out) {
     return 0;
 }
 
-/* Distinct cfg_read_fd results: only a short/unreadable payload may fall
- * back to FP_CFG_FILE; a malformed one must never be replaced by a valid
- * file (cfg_reject's -EINVAL is unrelated to this classification). */
+/* Only a short/unreadable payload may fall back to FP_CFG_FILE; a malformed
+ * payload (-EINVAL) must never be replaced by a valid file. */
 enum { CFG_READ_OK = 0, CFG_READ_SHORT = -1, CFG_READ_REJECT = -2 };
 
 static int cfg_reject_fd(const char *msg) {
@@ -1593,11 +1510,8 @@ static int cfg_reject_fd(const char *msg) {
     return CFG_READ_REJECT;
 }
 
-/* Read header + config from an open fd.  Returns CFG_READ_SHORT when either
- * read is short/unreadable so the caller may still try the FP_CFG_FILE
- * fallback (unchanged historical semantics), CFG_READ_REJECT only after a
- * loud rejection for a full-size but malformed or mismatched payload (never
- * falls back). */
+/* Read header+config from fd: SHORT allows FP_CFG_FILE fallback; REJECT is
+ * a loud failure on a full-size malformed/mismatched payload (no fallback). */
 static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg, int *bad_magic) {
     char msg[176];
     FpCfgHeader h;
@@ -1637,9 +1551,7 @@ static int cfg_read_fd(int fd, uint32_t env_abi, FpConfig *cfg, int *bad_magic) 
                         h.size);
             return cfg_reject_fd(msg);
         }
-        /* Zero only the payload actually read (fixed part + binds), not the
-         * whole ~1.1 MiB FpConfig: the binds tail beyond nbinds is never
-         * consulted (cfg->nbinds is validated against the header count). */
+        /* Zero only fixed part + binds actually read, not whole ~1.1 MiB FpConfig. */
         fp_memset(cfg, 0, FP_CFG_FIXED_SIZE + nbinds * sizeof(FpBind));
         rd = fp_sc4(FP_NR_pread64, fd, (long)cfg, FP_CFG_FIXED_SIZE,
                     (long)sizeof(h));
@@ -1710,8 +1622,7 @@ static int load_config(char *const envp[]) {
             if (rc == -2) return -FP_EINVAL;
         }
     }
-    /* FP_CFG_FILE stays the fallback when the fd payload is absent or short;
-     * it carries the same header+config bytes and gets the same checks. */
+    /* FP_CFG_FILE fallback gets the same header+config checks. */
     if (rc != 0 && file_str) {
         long ffd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)file_str,
                           FP_O_RDONLY | FP_O_CLOEXEC, 0);
@@ -1735,9 +1646,7 @@ static int load_config(char *const envp[]) {
     return 0;
 }
 
-/* Explicit runtime-measurement mode used by `fastproot --probe`: validate the
- * config, measure the syscall table under the installed seccomp filter, print
- * it, and exit before any guest path resolution. */
+/* --probe: validate config, measure syscall table under seccomp, print, exit. */
 static int probe_mode_requested(char *const envp[]) {
     const char *p = find_env_val(envp, FP_PROBE_ENV);
     return p && p[0] == '1' && p[1] == '\0';
@@ -1749,8 +1658,7 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     const char *wxso_env = find_env_val(envp, "__FP_WXSO");
     g_wx_so_fallback = wxso_env && wxso_env[0] == '1' && wxso_env[1] == '\0';
 
-    /* Guest seccomp filters survive execve; carry the marker the previous
-     * loader emitted so trap helpers stay on the guest-filter-safe path. */
+    /* Carry guest seccomp marker across execve so helpers use the safe path. */
     const char *seccomp_env = find_env_val(envp, "__FP_SECCOMP");
     fp_guest_seccomp_restore(seccomp_env && seccomp_env[0] >= '1' &&
                              seccomp_env[0] <= '2' && seccomp_env[1] == '\0',
@@ -1762,10 +1670,7 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
         fp_virtual_root_set(root_env);
 
     const char *exe_env = find_env_val(envp, "__FP_EXE");
-    /* Bounded: __FP_EXE comes from the launcher env, which a guest exec
-     * chain can in principle stuff with an over-long (but < ARG_MAX)
-     * value; truncation fails later execs cleanly instead of smashing
-     * the adjacent FpProcState fields. */
+    /* __FP_EXE from env can be over-long; truncation fails later execs cleanly. */
     fp_snprintf(g_state.guest_exe, sizeof(g_state.guest_exe), "%s",
                 (exe_env && exe_env[0]) ? exe_env : guest_target);
 
@@ -1774,7 +1679,6 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     if (cwd_env && cwd_env[0] == '/') {
         fp_snprintf(g_state.guest_cwd[0], sizeof(g_state.guest_cwd[0]), "%s", cwd_env);
     } else {
-        /* Detranslate kernel cwd */
         char *host_cwd = s->xhost1;
         long n = fp_sc2(FP_NR_getcwd, (long)host_cwd, FP_PATH_MAX);
         if (n > 0 && fp_detranslate_path(host_cwd, g_state.guest_cwd[0]) == 0) {
@@ -1814,13 +1718,8 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     }
 }
 
-/* 16-byte aligned bump allocation inside the loader scratch slot's
- * stack_pad (128 KiB).  The loader holds its slot for the whole of
- * fp_loader_main, so stack_pad is neither the installed SIGSYS altstack
- * (g_runtime_altstack in scratch.c) nor the active dispatch stack (the
- * handler switches sp into a slot acquired separately; this slot is
- * in_use and cannot be re-acquired).  Returns NULL unless the whole
- * request fits; callers fall back to mmap. */
+/* 16-byte aligned bump allocation in scratch stack_pad (128 KiB) held for
+ * fp_loader_main; NULL unless whole request fits (callers fall back to mmap). */
 static void *loader_arena_alloc(char *base, size_t *off, size_t cap, size_t n) {
     size_t a = (*off + 15U) & ~(size_t)15U;
     if (a > cap || n > cap - a) return NULL;
@@ -1828,10 +1727,7 @@ static void *loader_arena_alloc(char *base, size_t *off, size_t cap, size_t n) {
     return base + a;
 }
 
-/* Bottom of the kernel [stack] VMA containing sp, from /proc/self/maps,
- * or 0 when unavailable.  Only the address arithmetic is used; the
- * buffer is BSS so the loader frame limit (-Wframe-larger-than=2048)
- * is unaffected. */
+/* Bottom of kernel [stack] VMA containing sp from /proc/self/maps, or 0; BSS buffer. */
 static uintptr_t map_line_lo(const char *p) {
     uintptr_t v = 0;
     while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
@@ -1852,11 +1748,8 @@ static uintptr_t map_line_hi(const char *p) {
     }
     return (p > s) ? v : 0;
 }
-/* Locate the [stack] VMA containing sp, streamed line by line: the
- * scratch pool alone contributes ~256 VMA lines, so a whole-file
- * buffer truncates before [stack] (high addresses sort last) and the
- * old bounds check silently never ran.  Also reports prev_hi, the top
- * of the VMA below [stack] -- the stack may grow down to it. */
+/* Stream /proc/self/maps: scratch pool ~256 VMAs truncates whole-file buffers
+ * before [stack]; also reports prev_hi (top of VMA below stack, growth limit). */
 static int stack_vma_limits(uintptr_t sp, uintptr_t *vlo_out,
                             uintptr_t *vhi_out, uintptr_t *prev_hi_out) {
     static char buf[4096];
@@ -1900,16 +1793,11 @@ static int stack_vma_limits(uintptr_t sp, uintptr_t *vlo_out,
     return 0;
 }
 void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *self_dyn) {
-    /* orig_sp points at argc; envp starts after argv[argc]+1 later, but the
-     * probe path and exec already pass an envp; init lazily below instead. */
+    /* orig_sp points at argc; envp init lazily below. */
     self_relocate(self_bias, self_dyn);
 
-    /* Fail cleanly on a stack rlimit too small for the loader's own
-     * frames: with < 128 KiB the exec-setup call chain faults inside
-     * its own stack VMA before any guest-stack clamp can help.  Must
-     * stay after self_relocate: no GOT-relative code may run before
-     * the loader relocates itself.  RLIMIT_STACK == 3; ~0UL is
-     * RLIM_INFINITY. */
+    /* Fail cleanly if RLIMIT_STACK < 128 KiB (loader frames fault before any
+     * clamp); must stay after self_relocate for GOT-relative code. */
     unsigned long stack_rlim[2] = {0, 0};
     int stack_rlim_ok =
         (fp_sc2(FP_NR_getrlimit, 3, (long)stack_rlim) == 0);
@@ -1961,11 +1849,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         fp_sc1(FP_NR_exit_group, 126);
     }
 
-    /* Measure the host's syscall surface before any guest code runs; the
-     * translation layer routes emulation/fallback from this table. Reuse
-     * the parent loader's cached mask across guest exec when the marker
-     * is well-formed and neither probe mode nor a guest seccomp filter is
-     * marked; otherwise measure fresh. */
+    /* Measure host syscall surface before guest runs; reuse parent mask via
+     * marker unless probe mode or guest seccomp filter is marked. */
     {
         const char *feats_env = find_env_val(orig_envp, "__FP_FEATS");
         const char *probe_env = find_env_val(orig_envp, FP_PROBE_ENV);
@@ -2009,8 +1894,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     init_proc_state(orig_envp, raw_target, s);
 
-    /* Allocated lazily inside resolve_exec_target only once a "#!" header
-     * is actually seen. */
+    /* Shebang pool allocated lazily in resolve_exec_target on first "#!". */
     char *shebang_pool = NULL;
 
     char *host_target = s->host1;
@@ -2035,8 +1919,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
             fp_exec_fail("cannot execute", raw_target, -rc);
         }
     }
-    /* The shebang pool is only referenced when an interpreter chain was
-     * expanded; release it for the common direct-exec path. */
+    /* Release shebang pool for common direct-exec path. */
     if (shebang_cnt == 0 && shebang_pool) {
         fp_sc2(FP_NR_munmap, (long)shebang_pool, FP_SHEBANG_POOL_MAX);
         shebang_pool = NULL;
@@ -2072,10 +1955,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     guest_argv[guest_argc] = NULL;
     fp_snprintf(g_state.guest_exe, sizeof(g_state.guest_exe), "%s", canon_guest);
 
-    /* LoadedElf pair (~16 KiB): bump-allocated in the stack_pad arena
-     * instead of a per-exec mmap; two stack copies alone blew the loader
-     * frame limit.  The macros keep every main_elf./interp_elf. use site
-     * unchanged. */
+    /* LoadedElf pair (~16 KiB) bump-allocated in stack_pad to avoid frame limit. */
     LoadedElf *main_elf_p = (LoadedElf *)loader_arena_alloc(
         arena_base, &arena_off, arena_cap, 2 * sizeof(LoadedElf));
     int elf_heap = 0;
@@ -2101,12 +1981,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     uintptr_t entry_pc = main_elf.entry;
     uintptr_t interp_base = 0;
 
-    /* svc patching is batched over interpreter + main ELF so relays are
-     * emitted into shared RW pages, sealed RX once, and only then published
-     * into .text (3-step pipeline in svc_patch.c).  Under --wx-so-fallback
-     * skip file-backed ELFs: mprotecting their executable file mapping
-     * writable would require SELinux execmod; copy-mapped (anonymous) ELFs
-     * remain patchable. */
+    /* Batch svc patching seals RX before publishing; --wx-so-fallback skips
+     * file-backed ELFs (SELinux execmod), copy-mapped ELFs stay patchable. */
     FpSvcPatchReq svc_reqs[2];
     size_t svc_nreqs = 0;
 
@@ -2149,15 +2025,9 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     if (svc_nreqs > 0)
         fp_svc_patch_batch(svc_reqs, svc_nreqs, 1 /* execve leaves one thread */);
 
-    /* Place guest stack on the real kernel [stack] VMA safely below
-     * loader frames.  The reserve covers the pointer arrays built below
-     * (argc + envc + auxv + slack) with a 16 KiB floor -- a fixed 64 KiB
-     * step crosses the VMA bottom on hosts with a small stack rlimit
-     * (ulimit -s 64 leaves no 64 KiB of headroom under orig_sp).  The
-     * hard floor for writes below sp_top is NOT the current VMA
-     * bottom: VM_GROWSDOWN may extend down to just above the previous
-     * VMA, bounded by RLIMIT_STACK from vhi.  No clamp-up of sp_top:
-     * raising it could push the guest stack into live loader frames. */
+    /* Place guest stack below loader frames; reserve covers pointer arrays with
+     * a 16 KiB floor. Hard floor is previous VMA top (VM_GROWSDOWN), and sp_top
+     * is never raised into live loader frames. */
     int env_count = 0;
     while (orig_envp[env_count]) env_count++;
     size_t stack_reserve = ((size_t)(orig_argc + env_count + 96) * sizeof(char *)) + 8192;
@@ -2180,12 +2050,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     char *execfn_guest = s->ov_tmp1;
     fp_vroot_strip(canon_guest, execfn_guest, FP_PATH_MAX);
     size_t fn_len = fp_strlen(execfn_guest) + 1;
-    /* Budget only what is actually written below sp_top, BEFORE the
-     * first write: the execfn string, rewritten/injected LD_PRELOAD
-     * entries (kept env strings stay in place; only their pointers
-     * move), and the pointer block.  Summing every original argv/envp
-     * string here (the previous check) rejects runnable large-env
-     * guests -- most of those bytes are never rewritten. */
+    /* Budget only bytes actually written below sp_top before first write:
+     * AT_EXECFN, rewritten/injected LD_PRELOAD, pointer block. */
     if (stack_floor) {
         size_t pglen = fp_strlen(FP_PRELOAD_GUEST_PATH);
         size_t lp_need = 11 + pglen + 1; /* injected-entry form */
@@ -2244,10 +2110,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(ev, "__FP_FEATS=", 11) == 0 ||
                 fp_strncmp(ev, "__FP_SECCOMP=", 13) == 0 ||
-                /* __FP_WXSO deliberately NOT stripped here: the preload
-                 * tier reads it from environ to enable its mmap(PROT_EXEC)
-                 * fallback (W6.5); the guest sees one service variable,
-                 * like LD_PRELOAD itself. */
+                /* __FP_WXSO is deliberately not stripped: preload tier reads it
+                 * from environ for mmap(PROT_EXEC) fallback. */
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FILE=", 12) == 0)
                 continue;
@@ -2328,8 +2192,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         guest_envc = envc;
     }
 
-    /* Room for a full modern auxv (56 preserved + 6 rewritten + AT_NULL);
-     * the old 32 cap silently dropped tail AT_* entries on new kernels. */
+    /* Full modern auxv (56 preserved + 6 rewritten + AT_NULL). */
     Elf64_auxv_t new_auxv[64];
     int naux = 0;
     int seen_phdr = 0, seen_phent = 0, seen_phnum = 0, seen_entry = 0, seen_base = 0, seen_execfn = 0;
@@ -2342,9 +2205,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         case AT_ENTRY:  item.a_un.a_val = main_elf.entry; seen_entry = 1; break;
         case AT_BASE:   item.a_un.a_val = interp_base; seen_base = 1; break;
         case AT_EXECFN: item.a_un.a_val = (uint64_t)(uintptr_t)execfn_ptr; seen_execfn = 1; break;
-        /* C2: publish the live per-slot ids restored from __FP_IDS
-         * (init_proc_state), not the static launch targets -- after
-         * setresuid/setgid + execve the auxv must match getresuid. */
+        /* Publish live per-slot ids from __FP_IDS, not static launch targets;
+         * after setresuid/execve auxv must match getresuid. */
         case AT_UID:
             if (g_cfg->fake_id0) item.a_un.a_val = g_state.uid;
             break;
@@ -2373,9 +2235,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     size_t total_words = 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1 + (size_t)naux * 2;
     uintptr_t guest_sp = (sp_top - total_words * 8) & ~15ULL;
-    /* Final bounds: the pointer block below sp_top must stay at or
-     * above the stack floor, and sp_top itself below live loader
-     * frames at/above this frame's SP. */
+    /* Final bounds: pointer block at/above stack floor, sp_top below loader frames. */
     if (stack_floor &&
         (guest_sp < stack_floor || sp_top >= (uintptr_t)&stack_floor))
         fp_sc1(FP_NR_exit_group, 126);
@@ -2396,9 +2256,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_guest_envp_addr = (uintptr_t)(stk + 1 + (size_t)guest_argc + 1);
     fp_guest_auxv_addr = (uintptr_t)(stk + 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1);
     fp_guest_auxv_words = (uint32_t)(naux * 2);
-    /* The startup block now points straight into the guest stack; drop the
-     * temporary argv/envp pointer arrays (arena allocations vanish with the
-     * slot release below). */
+    /* Startup block points into guest stack; drop temporary pointer arrays. */
     if (argv_heap)
         fp_sc2(FP_NR_munmap, argv_blk, (long)argv_blk_sz);
     if (env_heap)

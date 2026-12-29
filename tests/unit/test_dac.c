@@ -1,14 +1,5 @@
-/* Logic-level unit tests for src/dac.c.
- *
- * src/dac.c is #included so the static refcount helpers are driven directly
- * against a small in-memory node/inode table and a fake syscall gate.
- * Covered: capability-override eligibility boundaries, refcounted widen
- * allocate/reuse/exhaustion/restore semantics, the legacy widen/restore
- * pairing, transient chmod failure retry, and the open/unlink wrapper
- * pairing.  The remaining override wrappers (rename/symlink/mknod/link/l2s)
- * share dac_parent_widen + dac_parent_restore_w and are exercised by the
- * integration suites.
- */
+/* Logic-level tests for src/dac.c (#included for statics; fake gate + in-memory
+ * node table). Other override wrappers are covered by integration suites. */
 #include "unit.h"
 #include "stubs.h"
 

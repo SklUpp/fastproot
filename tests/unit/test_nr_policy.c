@@ -1,6 +1,4 @@
-/* Unit tests for nr_policy.c: pure fail-closed, errno-class and sockaddr
- * rewrite decisions.  Modules are compiled in, not linked, matching the other
- * native unit tests. */
+/* Unit tests for nr_policy.c pure fail-closed, errno-class and sockaddr decisions. */
 #include "unit.h"
 
 #include <stddef.h>

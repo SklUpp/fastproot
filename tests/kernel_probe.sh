@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Kernel / page-size / syscall-surface probe for fastproot.
-# Runs the freestanding tests/envs/kernel_probe.c natively and inside each
-# available guest root, one process per probe so a seccomp SIGSYS kills only
-# that probe. Expected runtime: < 60 s.
-#
+# Kernel/page-size/syscall-surface probe: runs tests/envs/kernel_probe.c
+# natively and inside each guest root, one process per probe (SIGSYS kills only
+# that probe). Output plain text for KERNELS.md. Expected runtime: < 60 s.
 # Usage: bash tests/kernel_probe.sh [--no-build] [--help]
-#   --no-build  never compile; use FPK_BUILD/kernel_probe (required).
 #   FP=/path/to/fastproot  FPK_REPO=...  FPK_BUILD=...  FPK_ENVS="debian-trixie alpine"
-# Output is plain text suitable for pasting into KERNELS.md.
 set -u
 
 REPO=${FPK_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
@@ -46,8 +42,7 @@ if [ "$NOBUILD" = 1 ] && [ -z "${FPK_BUILD:-}" ]; then
     exit 1
 fi
 
-# Build in a private temp dir so a read-only checkout works and concurrent
-# runs cannot race on the probe binary. FPK_BUILD keeps an explicit override.
+# Build in private temp dir (read-only checkout OK, no race); FPK_BUILD overrides.
 BUILD=
 BUILD_AUTO=
 trap 'if [ -n "${BUILD_AUTO:-}" ]; then rm -rf "$BUILD"; fi' EXIT

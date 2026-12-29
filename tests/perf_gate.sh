@@ -1,22 +1,11 @@
 #!/usr/bin/env bash
-# Performance budget gate: loader startup and trapped-syscall cost.
-#
-# Budgets are ~4-5x the baseline measured on the reference device (aarch64,
-# Android 5.4 kernel, Termux clang) so ordinary jitter does not trip the gate;
-# a regression large enough to matter still does.  Override with
-#   FP_PERF_VERSION_MS=<ms>    FP_PERF_TRUE_MS=<ms>
-#   FP_PERF_SYSCALL_NS=<ns/call>
-#   FP_PERF_RUNS=<n>          FP_PERF_ROOT=<rootfs>
-#
-# Baseline (min of 10, 2026-12-09):
-#   fastproot --version ~79 ms    -> 400 ms budget
-#   fastproot /bin/true ~103 ms   -> 600 ms budget
-#   openat+close in guest ~4.8 us/call -> 40 us/call budget
-# A missing compiler or rootfs is SKIP (exit 0) with a notice: this gate only
-# fails when a measurable run is clearly above budget.
-#
-# Usage: tests/perf_gate.sh
-# Exit: 0 pass or skip, 1 budget exceeded / guest startup failed, 2 no binary.
+# Performance budget gate: loader startup and trapped-syscall cost. Budgets are
+# ~4-5x reference baseline (aarch64, Android 5.4, Termux clang) so jitter does
+# not trip the gate. Override FP_PERF_VERSION_MS, FP_PERF_TRUE_MS,
+# FP_PERF_SYSCALL_NS, FP_PERF_RUNS, FP_PERF_ROOT.
+# Baseline (min of 10): --version ~79 ms (400 ms), /bin/true ~103 ms (600 ms),
+# openat+close ~4.8 us/call (40 us/call). Missing compiler/rootfs is SKIP.
+# Usage: tests/perf_gate.sh; exit 0 pass/skip, 1 budget exceeded/startup fail, 2 no binary.
 set -u
 export LC_ALL=C # EPOCHREALTIME must use '.' as the decimal separator
 

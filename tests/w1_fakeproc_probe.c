@@ -1,15 +1,10 @@
-/* W1.7 regression probe (freestanding, raw svc like negative_runtime probes).
- *
- *   bit0 (exit 1): /proc/stat cpuN line count != sched_getaffinity(123) popcount
- *   bit1 (exit 2): /proc/self/environ unreadable/empty under guest seccomp
- *                  (page-boundary-adjacent guest string in the stack VMA)
- * Exit 0 = pass, else OR of failing bits (diagnostic code in stderr-free form).
- *
- * Build:
- *   clang --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
- *     -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *     -mno-outline-atomics -Wl,-e,_start tests/w1_fakeproc_probe.c -o w1_probe
- */
+/* Fake-/proc regression probe (freestanding, raw svc).
+ * exit bits: bit0 /proc/stat cpuN count != sched_getaffinity popcount;
+ * bit1 /proc/self/environ unreadable/empty under guest seccomp;
+ * bit2 adj precondition false (vacuous-test guard).
+ * Build: clang --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding
+ * -fno-stack-protector -fno-builtin -mgeneral-regs-only -mno-outline-atomics
+ * -Wl,-e,_start w1_fakeproc_probe.c -o w1_probe. */
 typedef unsigned short u16;
 typedef unsigned char u8;
 typedef unsigned int u32;
@@ -64,7 +59,6 @@ void probe_main(long *stack) {
 
     long err = 0;
 
-    /* ---- check 1: /proc/stat cpuN lines vs sched_getaffinity ---- */
     unsigned long mask[16];
     for (int i = 0; i < 16; i++) mask[i] = 0;
     long ar = sc6(123 /* sched_getaffinity */, 0, (long)sizeof(mask),
@@ -102,10 +96,8 @@ void probe_main(long *stack) {
         if (ncpu <= 0 || cpu_lines != ncpu) err |= 1;
     }
 
-    /* ---- check 2: /proc/self/environ under guest seccomp ---- */
-    /* Is there a user env string whose NUL lies inside the top stack page
-     * while a 256-byte read from its start crosses the page boundary?
-     * (That is the boundary-adjacent read the 256-byte copy must clamp.) */
+    /* Is there a user env string whose NUL is in the top stack page while a
+     * 256-byte read from its start crosses the page boundary (clamp case)? */
     int adj = 0;
     for (char **e = envp; *e; e++) {
         unsigned long a = (unsigned long)(*e);
@@ -120,8 +112,7 @@ void probe_main(long *stack) {
             if (nul_in_page) { adj = 1; break; }
         }
     }
-    /* Install an always-ALLOW guest seccomp filter: loader copy_in() then
-     * uses the /proc/self/maps range check (all-or-nothing VMA coverage). */
+    /* Always-ALLOW guest filter: copy_in() uses the /proc/self/maps range check. */
     if (sc6(167 /* prctl */, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0) != 0) {
         err |= 2;
     } else {
@@ -154,9 +145,8 @@ void probe_main(long *stack) {
                     contains(envbuf, total, "__FP_") ||
                     contains(envbuf, total, "FP_CFG_"))
                     err |= 2;
-                /* adj is the trigger precondition; if it somehow was false
-                 * the check above still ran, but flag via bit2 (exit >=4) so
-                 * a vacuous RED/GREEN is visible. */
+                /* adj is the trigger precondition; flag bit2 if false so a
+                 * vacuous RED/GREEN is visible. */
                 if (!adj) err |= 4;
             }
         }

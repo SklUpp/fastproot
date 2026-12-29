@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Compatibility matrix for newer runtimes:
-#   - ftruncate() on an fd opened through a read-only bind must return EROFS
-#   - getcwd() after rmdir(cwd) must return ENOENT
-#   - openat2 RESOLVE_BENEATH / RESOLVE_IN_ROOT scoped resolution
-#   - memfd_create() + execveat(AT_EMPTY_PATH) executes a sealed-in-RAM ELF
-#
+# Compatibility matrix: ftruncate on RO bind -> EROFS; getcwd after rmdir(cwd)
+# -> ENOENT; openat2 RESOLVE_BENEATH/IN_ROOT scoping; memfd_create +
+# execveat(AT_EMPTY_PATH) executes sealed-in-RAM ELF.
 # Usage: tests/compat_matrix.sh [fastproot-binary]
 # Exit: 0 pass, 1 assertion failed, 2 setup missing
 set -u

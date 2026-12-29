@@ -25,10 +25,8 @@ if [ -n "${PREFIX:-}" ]; then TMPBASE="${TMPDIR:-$PREFIX/tmp}"; else TMPBASE="${
 mkdir -p "$TMPBASE" 2>/dev/null || { echo "cannot create TMPBASE: $TMPBASE" >&2; exit 2; }
 PD_TAR="${PREFIX:-/nonexistent}/var/lib/proot-distro/dlcache/debian-trixie-aarch64-pd-v4.37.0.tar.xz"
 
-# apt_reinstall is last: it exercises the full apt/dpkg configure path
-# (including shebang scripts, whose $0 spelling the loader preserves via
-# script_spelling in resolve_inner), and a failed configure must not
-# poison the other apt-based scenarios.
+# apt_reinstall runs last: exercises full apt/dpkg configure (incl. shebang $0
+# spelling via script_spelling); a failed configure must not poison other apt scenarios.
 SCENARIOS=(apt_upgrade nss_dns pty locale_i18n io_sparse_syscalls \
            nginx_daemon locks_concurrent security_root dpkg_configure apt_reinstall)
 declare -A TMO=(
@@ -56,8 +54,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-# Independent root: reject empty/relative/"/" and the read-only reference root
-# before anything can write through a user-supplied path.
+# Reject empty/relative/"/" and read-only reference root before writing via --root.
 if [ "$ROOT_SET" = 1 ]; then ROOT=$ROOT_OPT
 elif [ -n "${APPS_ROOT:-}" ]; then ROOT=$APPS_ROOT
 else ROOT="$ENVROOT/debian-upgrade"; fi

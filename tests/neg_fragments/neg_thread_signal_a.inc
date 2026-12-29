@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_thr
 cat > "$TD/neg_thr.c" <<EOF
 $PRELUDE
 static unsigned char stacks[4][65536] __attribute__((aligned(16)));
@@ -74,10 +73,8 @@ set +e
 rc=$?
 set +e
 if [ "$rc" -eq 77 ]; then
-    # Reason: clone(CLONE_THREAD) failed (77) — guest/kernel forbids threads
-    # or clone is trapped. Variants: local skip with this message is honest,
-    # but in CI a silent skip would hide the overlay race case entirely,
-    # so CI (any $CI set, e.g. GitHub Actions) treats 77 as failure.
+    # clone(CLONE_THREAD) failed (77): local skip ok, but CI treats 77 as failure
+    # so silent skips don't hide the overlay race.
     if [ -n "${CI:-}" ]; then
         fail "overlay multithread race: CLONE_THREAD unavailable (probe rc77) in CI"
     fi
@@ -94,11 +91,8 @@ else
     done
 fi
 
-# ---------------------------------------------------------------- neg_thr2
-# Sequential thread churn: 200 spawn/join cycles must not exhaust the
-# 128-entry per-thread overlay write-mode table (dead threads' slots are
-# evicted LRU), and a fork after the churn must still write through the
-# overlay in the child (slots are generation-reset on fork).
+# 200 spawn/join cycles must not exhaust 128-entry overlay write-mode table;
+# fork after churn still writes via overlay (slots reset on fork).
 cat > "$TD/neg_thr2.c" <<EOF
 $PRELUDE
 static unsigned char stk[65536] __attribute__((aligned(16)));

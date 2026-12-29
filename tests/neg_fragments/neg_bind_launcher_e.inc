@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- ELF negatives
 for name in bad32 badphnum badphent; do
     case "$name" in
         bad32)  head -c 32 "$TD/neg_tc" > "$ROOT/$name" ;;
@@ -18,15 +17,9 @@ for name in bad32 badphnum badphent; do
     ok "ELF $name rejected cleanly"
 done
 
-# Craft ELF fixtures with an exact binary layout:
-#  * hole_elf: two PT_LOADs at 0x200000/0x400000 with the program-header
-#    table physically inside the second LOAD at file offset 0x2000, so the
-#    loader's legacy ehdr address (phdr_vaddr - e_phoff) is 0x3fe000, a
-#    PROT_NONE hole between the segments.  The loader must patch/execute it
-#    from its own safe ehdr/phdr copies instead of dereferencing that hole.
-#  * badinterp_main: ET_EXEC with PT_INTERP=/badinterp.
-#  * badinterp: otherwise valid aarch64 ELF whose e_type is ET_REL; the
-#    loader must reject it with ENOEXEC when loading the interpreter.
+# ELF fixtures: hole_elf has phdr table inside second LOAD so legacy ehdr addr
+# (phdr_vaddr - e_phoff) is a PROT_NONE hole - loader must use safe copies.
+# badinterp is ET_REL with PT_INTERP=/badinterp; loader rejects with ENOEXEC.
 cat > "$TD/mkelf.c" <<'MKEOF'
 #include <stdint.h>
 #include <stdio.h>

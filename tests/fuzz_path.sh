@@ -91,8 +91,7 @@ BASE=$(mktemp -d "$TMPBASE/fp-fuzz.${SEED}.XXXXXX") || {
     echo "cannot create run directory under $TMPBASE" >&2; exit 2; }
 REPRODIR="$BASE/repro"
 mkdir -p "$REPRODIR" || { echo "cannot create repro dir under $BASE" >&2; exit 2; }
-# Unique per run: concurrent runs with the same seed never share or delete
-# each other's probes/fixtures; failure artifacts stay in this run's dir.
+# Per-run dir: concurrent same-seed runs never share probes/fixtures; artifacts stay.
 HOSTOUT="$BASE/hostout"
 CWD="$BASE/cwd"
 PROBE="$BASE/probe"

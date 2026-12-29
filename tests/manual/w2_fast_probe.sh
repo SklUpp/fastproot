@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Manual probes for the launcher slice of W2.3/W3.2/W3.3/W3.5/W5.3.
-# Set FP_ROOT (and optionally FP_SH) to include guest-visible probes.
+# Manual probes for launcher slice W2.3/W3.2/W3.3/W3.5/W5.3; set FP_ROOT (and optionally FP_SH).
 set -u
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)

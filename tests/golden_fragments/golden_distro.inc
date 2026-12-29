@@ -12,9 +12,8 @@ else
   [ "$out" = "6.6.0-fp:0:/bin/busybox" ] || fail "alpine got: $out"
   pass "Alpine musl/busybox"
 
-  # Tier A preload injection must be exact-token based: a loadable path that
-  # merely contains FP_PRELOAD_GUEST_PATH as a substring must not suppress the
-  # real entry, and --no-preload must remove only the exact token.
+   # Preload injection is exact-token: substring path must not suppress entry;
+   # --no-preload removes only the exact token.
   APATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   mkdir -p "$TD/alptmp/fp-preload/.fp"
   ln -sf /lib/libz.so.1 "$TD/alptmp/fp-preload/.fp/libfp_preload.so.bak"
@@ -45,8 +44,7 @@ elif ! debian_ready; then
   echo "FAIL: Debian rootfs at $DEB_ROOTFS is incomplete (need etc/debian_version and bin/sh); rerun tests/envs/prepare_envs.sh --force" >&2
   exit 1
 else
-  # Per-run host scratch bound at a private guest path: the shared root's /tmp
-  # is never touched, and the EXIT trap removes only $TD.
+   # Per-run scratch bound at private guest path; shared /tmp untouched, trap removes only $TD.
   GSCRATCH="$TD/gscratch"
   mkdir -p "$GSCRATCH" "$TD/fptmp"
   chmod 755 "$GSCRATCH"
@@ -73,8 +71,7 @@ else
   [ "$out" = "DEB_ENV_OK" ] || fail "debian env checks got: $out"
   pass "Debian trixie glibc + env/umask/vdir/shm/resolv/linkerconfig"
 
-  # Package install/remove mutates the dpkg database: run it on a disposable
-  # copy of the prepared root, never on the shared root.
+   # Package install/remove mutates dpkg DB: run on disposable copy, never shared root.
   DEB_COPY="$TD/deb"
   fp_copy_root "$DEB_ROOTFS" "$DEB_COPY" || fail "cannot copy $DEB_ROOTFS to $DEB_COPY"
   mkdir -p "$DEB_COPY/tmp" "$DEB_COPY/dev" "$DEB_COPY/proc"
@@ -118,8 +115,7 @@ EOF
   [ "$out" = "APT_GOLDEN_OK" ] || fail "apt got: $out"
   pass "Debian trixie dpkg/apt install+remove (disposable copy)"
 
-  # Shared root: apt update/lists only. Arm restoration only after a readable
-  # backup exists; a failed/short backup leaves the original untouched.
+   # Shared root: apt update/lists only; arm restore only after readable backup exists.
   DEB_SOURCES_BAK=""
   DEB_APT_TOUCHED=0
   if [ -f "$DEB_ROOTFS/etc/apt/sources.list" ]; then
@@ -194,12 +190,10 @@ if debian_ready; then
   echo "$st" | grep -q '^btime [0-9][0-9]*$' || fail "host-info: /proc/stat btime"
   pass "host-info bridge: synthesized uptime/loadavg/stat (glibc)"
 
-  # Off must fall back to the native kernel behavior: readable on a Linux host,
-  # EACCES on Android (SELinux) where this bridge exists.
+   # With off, fall back to native kernel behavior (EACCES on Android SELinux bridge).
   if cat /proc/stat >/dev/null 2>&1; then
     off=$("${HB[@]}" --fake-proc-stat=off /bin/cat /proc/uptime)
-    # Native idle time is cumulative across CPUs and never exactly 0.00 on a
-    # running host; synthesized output always has the 0.00 idle field.
+     # Native idle is cumulative across CPUs; synthesized output always has 0.00 idle.
     awk -v a="$off" 'BEGIN {
         n = split(a, x, " ");
         exit !(n >= 2 && x[2] + 0 > 0);
@@ -268,10 +262,7 @@ fi
 
 echo "=== [4d] Guest /proc identity ==="
 if debian_ready; then
-  # Direct /bin/cat, not /bin/sh -c: sh scrubs LD_PRELOAD from its own
-  # environment before exec, which would hide the loader-injected entry
-  # from its own /proc/self/environ synthesis.  cmdline must show the
-  # cat invocation itself (guest argv), not the launcher's.
+   # Direct /bin/cat: sh scrubs LD_PRELOAD before exec; cmdline must show cat guest argv.
   cmd=$(LC_ALL=C "${HB[@]}" /bin/cat /proc/self/cmdline | tr '\0' ' ' |
         sed 's/ *$//')
   [ "$cmd" = "/bin/cat /proc/self/cmdline" ] ||
@@ -282,8 +273,7 @@ if debian_ready; then
   mnt=$(LC_ALL=C "${HB[@]}" /bin/cat /proc/self/mounts)
   echo "$mnt" | grep -qF "$DEB_ROOTFS / " || fail "proc mounts missing rootfs: $mnt"
   pass "proc identity: cmdline/environ/mounts describe the guest"
-  # W6-A1: a chained exec must keep exactly one preload entry with no
-  # dangling ':' separator, including after libtermux-exec is stripped.
+   # Chained exec keeps one preload entry, no dangling ':' after libtermux-exec stripped.
   out=$(LC_ALL=C "${HB[@]}" /bin/sh -c \
     'exec /bin/sh -c "echo \$LD_PRELOAD"')
   [ "$out" = "/.fp/libfp_preload.so" ] ||
@@ -293,22 +283,17 @@ if debian_ready; then
   [ "$out" = "/.fp/libfp_preload.so" ] ||
     fail "double exec after libtermux-exec LD_PRELOAD got: '$out'"
   pass "chained exec keeps a single libfp_preload entry (no dangling ':')"
-  # W6-A4: SysV SHM preload semantics (mt stress, X11 RMID-while-attached,
-  # PostgreSQL cross-process nattch).
+   # SysV SHM preload: mt stress, X11 RMID-while-attached, PostgreSQL nattch.
   if [ -x "$DEB_ROOTFS/usr/bin/gcc" ]; then
     SHMD="$TD/shmprobe"
     mkdir -p "$SHMD/shm"
     cp "$ROOT_DIR/tests/w6_shm_probe.c" "$SHMD/w6_shm_probe.c"
-    # The probe carries its own _start (musl scaffold), so link -nostdlib
-    # against libc only; -lc must follow the source file. -lgcc resolves
-    # the __aarch64_cas* outline-atomics helpers the mt CAS expands to.
+     # Probe has own _start: -nostdlib, -lc after source, -lgcc for outline atomics.
     "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall -nostdlib \
       -o /opt/shmprobe/w6_shm_probe /opt/shmprobe/w6_shm_probe.c -lc -lgcc ||
       fail "w6_shm_probe guest build failed"
-    # mt (8-thread stress) is gated again after the SHM lock/table race
-    # fixes; it was 20x stable locally.  An explicit /dev/shm bind keeps
-    # the SysV backing files in the probe dir regardless of the host /dev
-    # layout.
+     # mt (8-thread stress) stable after SHM lock fixes; explicit /dev/shm bind
+     # keeps backing files in probe dir regardless of host /dev layout.
     for sc in mt x11 pg; do
       out=$("${HB[@]}" -b "$SHMD:/opt/shmprobe" \
             -b "$SHMD/shm:/dev/shm" \
@@ -316,12 +301,8 @@ if debian_ready; then
         fail "w6_shm_probe $sc failed: $out"
     done
     pass "SysV SHM preload scenarios (mt/x11/pg)"
-    # Wave 3 races: shmdt vs IPC_RMID (rmid), maker/observer st_size
-    # window (get), dangling symlink on the backing path (symlink),
-    # positive shmget errnos (errno), child post-fork lock inheritance
-    # (fork), removed-segment key reuse (deleted), IPC_SET invalid id (set),
-    # cross-process deleted recreate (xdeleted), cross-exec IPC_SET (setx),
-    # same-address shmdt contention (mt).
+     # SHM races: rmid vs shmdt, st_size window, dangling symlink, errnos,
+     # fork lock, key reuse, IPC_SET, cross-exec, same-address shmdt.
     cp "$ROOT_DIR/tests/w6_shm_recheck2.c" "$SHMD/w6_shm_recheck2.c"
     "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall -nostdlib \
       -o /opt/shmprobe/w6_shm_recheck2 /opt/shmprobe/w6_shm_recheck2.c -lc -lgcc ||
@@ -333,18 +314,14 @@ if debian_ready; then
         fail "w6_shm_recheck2 $sc failed: $out"
     done
     pass "SysV SHM race scenarios (mt/rmid/get/symlink/errno/fork/deleted/set/xdeleted/setx)"
-    # Wave 3: virtual uid/egid under -0 (meta-based, no host credential
-    # change): created uid 0 is visible in IPC_STAT; after setresuid(1000)
-    # a 0600 segment owned by 0 denies shmat (EACCES) and IPC_RMID (EPERM),
-    # while a 0666 segment owned by 0 attaches and round-trips data.
+     # Virtual uid/egid under -0: uid 0 visible in IPC_STAT; setresuid(1000) denies
+     # 0600 shmat (EACCES) and IPC_RMID (EPERM), 0666 still attaches.
     out=$(env -u LD_PRELOAD "$FP" -0 -r "$DEB_ROOTFS" -b /dev -b /proc \
           -b "$SHMD:/opt/shmprobe" -b "$SHMD/shm:/dev/shm" \
           /opt/shmprobe/w6_shm_recheck2 uid 2>&1) ||
       fail "w6_shm_recheck2 uid (-0) failed: $out"
     pass "SysV SHM virtual-uid scenario under -0 (uid)"
-    # Wave 3: sysv_publish_file without link2symlink conversion: IPC_SET
-    # (rename/renameat2 publish) and deleted-segment shmget recreation must
-    # succeed with --no-link2symlink.
+     # sysv_publish_file under --no-link2symlink: IPC_SET and deleted-segment shmget succeed.
     for sc in set deleted; do
       out=$("${HB[@]}" --no-link2symlink -b "$SHMD:/opt/shmprobe" \
             -b "$SHMD/shm:/dev/shm" \

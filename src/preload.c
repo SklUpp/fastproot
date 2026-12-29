@@ -3,8 +3,6 @@
 #include "fp_icache.h"
 #include "fp_preload_internal.h"
 
-/* ---------- shared dispatch helpers ---------- */
-
 static inline int open_host(int dirfd, const char *path, int flags, unsigned int mode) {
     return ret_int(fp_call(FP_NR_openat, dirfd, (long)path, flags, (long)mode, 0, 0));
 }
@@ -47,17 +45,10 @@ static int fortify_ok(size_t len, size_t buflen) {
     return 0;
 }
 
-/* ---------- mmap with --wx-so-fallback (W6.5, ADR 0011) ---------- */
-
-/* Preload exports its own mmap so an ld.so file-backed PROT_EXEC mapping
- * that the host refuses (W^X / execmod) can degrade to the anonymous-copy
- * path: map an anonymous read/write reservation at the requested address,
- * pread the file window directly into it, flush the I-cache, then mprotect
- * to the requested protections.  Only active under __FP_WXSO=1 (loader
- * adds it to the guest env only when --wx-so-fallback is set); otherwise
- * every call forwards untouched.  ld.so's own internal syscalls bypass the
- * PLT, so mmap interception covers guest code paths that call mmap/mmap64
- * through the dynamic symbol table. */
+/* Own mmap so an ld.so file-backed PROT_EXEC mapping refused by the host
+ * (W^X/execmod) can degrade to anonymous-copy: reserve RW at the requested
+ * address, pread the file window, flush I-cache, mprotect. Only under
+ * __FP_WXSO=1; otherwise forwards untouched. */
 extern char **environ;
 
 static int g_wxso_state; /* 0 unknown, 1 on, 2 off */
@@ -91,9 +82,8 @@ static void *ret_ptr(long r) {
 }
 
 static void wxso_discard(long base, size_t len, int flags) {
-    /* Under MAP_FIXED the caller owned the range (often a PROT_NONE
-     * reservation): restore PROT_NONE instead of unmapping a foreign
-     * range.  Other flags created a fresh mapping we own and can unmap. */
+    /* Under MAP_FIXED the caller owned the range (often PROT_NONE): restore
+     * PROT_NONE. Other flags created a fresh mapping we own and can unmap. */
     if (flags & FP_MAP_FIXED)
         (void)raw_sc(FP_NR_mprotect, base, (long)len, FP_PROT_NONE, 0, 0, 0);
     else
@@ -107,9 +97,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset) {
           fd >= 0 && len > 0 && (prot & FP_PROT_EXEC) &&
           !(flags & (FP_MAP_ANONYMOUS | FP_MAP_SHARED))))
         return ret_ptr(r);
-    /* Fallback (ADR 0011 copy path): anonymous read/write reservation
-     * preserving FIXED/FIXED_NOREPLACE, direct pread into the mapping (EOF
-     * tail stays zero), I-cache maintenance, then requested prot. */
+    /* Copy path: anonymous RW reservation preserving FIXED/FIXED_NOREPLACE,
+     * pread into it (EOF tail stays zero), I-cache flush, then requested prot. */
     long aflags = FP_MAP_PRIVATE | FP_MAP_ANONYMOUS |
                   ((long)flags & (FP_MAP_FIXED | FP_MAP_FIXED_NOREPLACE));
     long base = raw_sc(FP_NR_mmap, (long)addr, (long)len,
@@ -141,8 +130,6 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset) {
 
 void *mmap64(void *addr, size_t len, int prot, int flags, int fd, long offset)
     __attribute__((weak, alias("mmap")));
-
-/* ---------- open family ---------- */
 
 int openat(int dirfd, const char *path, int flags, ...) {
     __builtin_va_list ap;
@@ -204,8 +191,6 @@ int __openat_2(int dirfd, const char *path, int flags) {
 int __openat64_2(int dirfd, const char *path, int flags) {
     return open_host(dirfd, path, flags, 0);
 }
-
-/* ---------- stat family ---------- */
 
 int fstatat(int dirfd, const char *path, void *buf, int flags) {
     return statat_host(dirfd, path, buf, flags);
@@ -276,8 +261,6 @@ int __lxstat64(int ver, const char *path, void *buf) {
 int statx(int dirfd, const char *path, int flags, unsigned int mask, void *buf) {
     return ret_int(fp_call(FP_NR_statx, dirfd, (long)path, flags, (long)mask, (long)buf, 0));
 }
-
-/* ---------- access / links / cwd ---------- */
 
 int access(const char *path, int mode) {
     return ret_int(fp_call(FP_NR_faccessat, FP_AT_FDCWD, (long)path, mode, 0, 0, 0));
@@ -358,8 +341,6 @@ int chroot(const char *path) {
     return ret_int(fp_call(FP_NR_chroot, (long)path, 0, 0, 0, 0, 0));
 }
 
-/* ---------- directory and namespace mutation ---------- */
-
 int mkdir(const char *path, unsigned int mode) {
     return ret_int(fp_call(FP_NR_mkdirat, FP_AT_FDCWD, (long)path, (long)mode, 0, 0, 0));
 }
@@ -420,8 +401,6 @@ int mknod(const char *path, unsigned int mode, unsigned long dev) {
 int mknodat(int dirfd, const char *path, unsigned int mode, unsigned long dev) {
     return ret_int(fp_call(FP_NR_mknodat, dirfd, (long)path, (long)mode, (long)dev, 0, 0));
 }
-
-/* ---------- metadata ---------- */
 
 int chmod(const char *path, unsigned int mode) {
     return ret_int(fp_call(FP_NR_fchmodat, FP_AT_FDCWD, (long)path, (long)mode, 0, 0, 0));
@@ -485,8 +464,6 @@ int statfs64(const char *path, void *buf) {
     return statfs_host(path, buf);
 }
 
-/* ---------- descriptors ---------- */
-
 int dup(int fd) {
     return ret_int(fp_call(FP_NR_dup, fd, 0, 0, 0, 0, 0));
 }
@@ -499,12 +476,9 @@ int fchmod(int fd, unsigned int mode) {
     return ret_int(fp_call(FP_NR_fchmod, fd, (long)mode, 0, 0, 0, 0));
 }
 
-/* Cancellation note: the blocking wrappers in this file (open family,
- * accept family, connect, send and recv families) dispatch straight
- * through the gate and hence do
- * not observe pthread cancellation points like the libc originals -- a
- * cancelled thread remains in the trapped syscall until it returns.
- * (See LIMITATIONS.md.) */
+/* Blocking wrappers (open, accept, connect, send/recv families) dispatch
+ * through the gate and do not observe pthread cancellation points; a cancelled
+ * thread remains in the trapped syscall until it returns (see LIMITATIONS.md). */
 int dup2(int oldfd, int newfd) {
     if (oldfd == newfd) {
         long r = fp_call(FP_NR_fcntl, oldfd, FP_F_GETFD, 0, 0, 0, 0);
@@ -513,8 +487,6 @@ int dup2(int oldfd, int newfd) {
     }
     return dup3_host(oldfd, newfd, 0);
 }
-
-/* ---------- sockets ---------- */
 
 int bind(int fd, const void *addr, unsigned int len) {
     return ret_int(fp_call(FP_NR_bind, fd, (long)addr, (long)len, 0, 0, 0));
@@ -535,9 +507,8 @@ int getpeername(int fd, void *addr, unsigned int *len) {
 long sendto(int fd, const void *buf, size_t len, int flags,
             const void *addr, unsigned int addrlen) {
     if (!addr) {
-        /* Connected-socket sendto carries no sockaddr to rewrite: use the
-         * raw gate stub (mov x8,x6; svc #0) instead of the full trap
-         * dispatcher that every fp_call goes through. */
+        /* Connected-socket sendto carries no sockaddr: use the raw gate stub
+         * (mov x8,x6; svc #0) instead of fp_call's full dispatcher. */
         fp_dispatch_fn raw = (fp_dispatch_fn)(uintptr_t)FP_GATE_ADDR;
         return ret_long(raw(fd, (long)buf, (long)len, flags, 0, (long)addrlen,
                             FP_NR_sendto));
@@ -555,8 +526,8 @@ long recvmsg(int fd, void *msg, int flags) {
 
 long recvfrom(int fd, void *buf, size_t len, int flags, void *addr, unsigned int *addrlen) {
     if (!addr) {
-        /* No sockaddr to export: BPF early-allows this exact shape
-         * (args[4] == 0), so use the raw gate stub like sendto(). */
+        /* No sockaddr to export; BPF early-allows this shape (args[4] == 0),
+         * so use the raw gate stub like sendto(). */
         fp_dispatch_fn raw = (fp_dispatch_fn)(uintptr_t)FP_GATE_ADDR;
         return ret_long(raw(fd, (long)buf, (long)len, flags, 0, 0,
                             FP_NR_recvfrom));
@@ -578,8 +549,6 @@ int accept(int fd, void *addr, unsigned int *len) {
 int accept4(int fd, void *addr, unsigned int *len, int flags) {
     return ret_int(fp_call(FP_NR_accept4, fd, (long)addr, (long)len, flags, 0, 0));
 }
-
-/* ---------- xattrs ---------- */
 
 long getxattr(const char *path, const char *name, void *value, size_t size) {
     return ret_long(fp_call(FP_NR_getxattr, (long)path, (long)name, (long)value, (long)size, 0, 0));
@@ -619,8 +588,6 @@ int fsetxattr(int fd, const char *name, const void *value, size_t size, int flag
 int fremovexattr(int fd, const char *name) {
     return ret_int(fp_call(FP_NR_fremovexattr, fd, (long)name, 0, 0, 0, 0));
 }
-
-/* ---------- misc ---------- */
 
 int inotify_add_watch(int fd, const char *path, unsigned int mask) {
     return ret_int(fp_call(FP_NR_inotify_add_watch, fd, (long)path, (long)mask, 0, 0, 0));

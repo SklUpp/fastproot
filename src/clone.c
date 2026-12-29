@@ -1,18 +1,12 @@
-/* clone -- split from trap.c (Wave 4 R3b, behavior-preserving).
- * clone3 translation, CLONE_VFORK snapshot/restore, and per-thread
- * shared-VM altstack pool for clone(CLONE_THREAD/CLONE_VM) children.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* clone3 translation, CLONE_VFORK snapshot/restore, per-thread shared-VM altstack pool. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
-/* CLONE_VFORK suspends only the calling task; sibling threads keep running and
- * can race the vfork snapshot/restore.  Demote vfork to a fork-like clone
- * whenever the thread group has more than one task.  /proc/self/task is the
- * authoritative view; if it is unavailable, a non-leader caller is still
- * detected with gettid != getpid. */
+/* vfork suspends only the caller; sibling threads race the snapshot/restore.
+ * Demote to fork-like clone when /proc/self/task shows other tasks (or tid!=pid). */
 static int process_has_other_threads(void) {
     char buf[512];
     long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/task",
@@ -50,8 +44,7 @@ static int process_has_other_threads(void) {
         long sfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/status",
                           FP_O_RDONLY | FP_O_CLOEXEC, 0);
         if (sfd >= 0) {
-            /* Chunked scan for "Threads:" with a 15-byte carry so the
-             * marker cannot hide across a 512-byte read boundary. */
+            /* Chunked "Threads:" scan with 15-byte carry across read boundaries. */
             char buf[512];
             char scan[512 + 16];
             size_t carry = 0;
@@ -88,13 +81,9 @@ static int process_has_other_threads(void) {
     return tid != pid;
 }
 
-/* A vfork child runs translated syscalls in the parent's mm (CLONE_VM), so
- * chroot/setuid/prctl(dumpable) inside it would silently rewrite the frozen
- * parent's state. Snapshot before clone, restore once the parent resumes (it
- * is suspended for the child's whole life; single-threaded restore is
- * race-free; multithreaded callers are demoted to a fork-like clone above).
- * The snapshot lives in the vfork scratch slot's string fields; the child's
- * alternate stack is the separate stack_pad span above them. */
+/* vfork child shares parent's mm (CLONE_VM): chroot/setuid/prctl inside it
+ * would rewrite the frozen parent, so snapshot pre-clone and restore once the
+ * parent resumes; snapshot lives in scratch string fields, altstack in stack_pad. */
 volatile uint32_t g_sigsys_kill_active;
 struct fp_vfork_hdr {
     uint32_t id[8];
@@ -120,10 +109,8 @@ static void vfork_snapshot(FpScratch *vs) {
     h->id[4] = g_state.gid;   h->id[5] = g_state.egid;
     h->id[6] = g_state.sgid;  h->id[7] = g_state.fsgid;
     h->dumpable = g_state.dumpable;
-    /* The vfork child shares this mm: if it dies via the guest-seccomp
-     * SIGSYS kill path it sets g_sigsys_kill_active=1 in shared memory.
-     * Without restore, the parent would keep answering later foreign
-     * SIGSYS traps with silent success. */
+    /* Vfork child shares this mm: SIGSYS kill sets g_sigsys_kill_active=1;
+     * restore it so parent later traps aren't silently answered. */
     h->sigsys_kill_active =
         __atomic_load_n(&g_sigsys_kill_active, __ATOMIC_RELAXED);
     fp_virtual_root_get(vs->host1, FP_PATH_MAX);
@@ -145,12 +132,9 @@ static void vfork_restore(const FpScratch *vs) {
     fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
 }
 
-/* Per-thread altstacks for shared-VM clone children (CLONE_THREAD and raw
- * CLONE_VM).  Each pool slot records the child tid returned by clone; a
- * later allocation reuses the mapping once kill(tid, 0) answers -ESRCH, so
- * a long-lived process creating threads sequentially (pthread_create, Go,
- * Rust) does not leak 128 KiB of VA/RSS per thread.  States: 0 = free,
- * -1 = claim in progress, >0 = owner tid. */
+/* Per-thread altstacks for shared-VM clone children: a pool slot records the
+ * child tid and is reused once kill(tid,0) answers ESRCH, avoiding a 128 KiB
+ * VA/RSS leak per sequential thread. States: 0 free, -1 claiming, >0 owner tid. */
 #define FP_THR_ALT_SLOTS 256
 static struct {
     unsigned char *asp;
@@ -170,17 +154,14 @@ static int thr_alt_owner_dead(long tg, long t, long my_tgid) {
     return r == -FP_ESRCH || (r == -FP_EPERM && tg != my_tgid);
 }
 
-/* Calibrate tgkill against ourselves before trusting ESRCH/EPERM
- * verdicts from it: a guest seccomp filter that fakes tgkill errors
- * must never make live altstack owners look dead. */
+/* Calibrate tgkill against ourselves before trusting ESRCH/EPERM verdicts:
+ * a guest seccomp filter could otherwise fake owners as dead. */
 static int thr_alt_kill_ok(long my_tgid) {
     long my_tid = fp_sc0(FP_NR_gettid);
     return fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) == 0;
 }
 
-/* Release one unpooled slot: claim it (tid -> -1), unmap its altstack
- * and publish it empty.  Aborted/forked slots used to keep asp != NULL
- * with tid == 0, which neither claim nor track would ever reuse. */
+/* Release unpooled slot: claim, unmap, publish empty so claim/track can reuse it. */
 static void unpooled_slot_release(int i) {
     long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
     if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
@@ -258,11 +239,9 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
         *slot_out = i;
         return a;
     }
-    /* Pool full of live owners: reclaim a dead tracked unpooled mapping
-     * (slot encodes FP_THR_ALT_SLOTS + index) instead of leaking a fresh
-     * 128 KiB mapping per extra thread.  Ownerless burned slots
-     * (tid == 0 with a mapping left by an abort/fork) are reused
-     * directly -- the frame copy overwrites the stale contents. */
+    /* Pool full of live owners: reclaim a dead unpooled mapping (slot =
+     * FP_THR_ALT_SLOTS + index) instead of leaking 128 KiB per thread;
+     * ownerless burned slots (tid==0) are reused directly. */
     for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
         long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
         if (t < 0) continue;
@@ -271,11 +250,8 @@ static unsigned char *thr_altstack_claim(int *slot_out) {
             long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
             if (!kill_ok || !thr_alt_owner_dead(tg, t, my_tgid)) continue;
         }
-        /* Claim first, read asp only while holding tid == -1:
-         * unpooled_slot_release() munmaps and NULLs asp under the
-         * same claim (tid -> -1 ... -> 0), so a pre-CAS asp read
-         * could return a mapping already unmapped by a concurrent
-         * release.  A NULL under our claim means the slot was just
+        /* Claim first, read asp only under tid == -1: release munmaps under
+         * the same claim. NULL under our claim means the slot was just
          * released: hand it back and move on. */
         if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -310,8 +286,7 @@ static void thr_altstack_abort(int slot) {
         __atomic_store_n(&g_thr_alts[slot].tid, 0L, __ATOMIC_RELEASE);
     } else if (slot >= FP_THR_ALT_SLOTS &&
                slot < FP_THR_ALT_SLOTS + FP_UNPOOLED_ALT_SLOTS) {
-        /* Unmap and clear: leaving asp set with tid == 0 burned the
-         * slot for both claim and track forever. */
+        /* Unmap and clear: leaving asp set with tid == 0 burned the slot. */
         unpooled_slot_release(slot - FP_THR_ALT_SLOTS);
     }
 }
@@ -327,10 +302,8 @@ static void thr_altstack_after_fork(void) {
         if (a) {
             uintptr_t lo = (uintptr_t)a;
             uintptr_t hi = lo + FP_RUNTIME_ALTSTACK_SIZE;
-            /* A forking thread >256 uses an unpooled altstack as its live
-             * handler stack; the child resumes on it, so unmapping it would
-             * fault.  Leave it mapped and ownerless (tid=0) so claim/track
-             * can reuse the slot. */
+            /* A forking thread >256 uses an unpooled altstack as live handler
+             * stack; leave it mapped and ownerless (tid=0) for reuse. */
             if (sp < lo || sp >= hi) {
                 fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
                 g_unpooled_alts[i].asp = NULL;
@@ -342,12 +315,9 @@ static void thr_altstack_after_fork(void) {
 }
 
 
-/* Sizes above sizeof(clone_args) are accepted only when every trailing
- * byte is zero (kernel copy_struct_from_user returns E2BIG on a nonzero
- * extra byte).  Scan in FP_PATH_MAX chunks through a scratch slot that is
- * released before handle_clone runs, stopping at the first nonzero byte;
- * no arbitrary cap preserves kernel semantics for large all-zero tails.
- * A bad tail pointer reports EFAULT. */
+/* Tail beyond clone_args must be all zero (kernel copy_struct_from_user
+ * returns E2BIG on a nonzero byte); scan in FP_PATH_MAX chunks, stop at first
+ * nonzero. A bad tail pointer reports EFAULT. */
 static long clone3_tail_ok(long uargs, long size) {
     FpScratch *prev = NULL;
     int owned = 0;
@@ -384,14 +354,9 @@ static long clone3_tail_ok(long uargs, long size) {
 
 long handle_clone3(long a0, long a1, long a2, long a3, long a4,
                    struct fp_ucontext *uc) {
-        /* Basic clone3 -> clone translation for the plain shapes glibc
-         * and Go actually use: no pidfd, no set_tid array, no cgroup.
-         * Anything richer stays fail-closed ENOSYS.  The translated
-         * arguments fall through into the clone case below, whose
-         * ucontext/thread-frame handling a native forward cannot do.
-         * clone_args layout (kernel UAPI): flags, pidfd, child_tid,
-         * parent_tid, exit_signal, stack, stack_size, tls, set_tid,
-         * set_tid_size, cgroup -- 64 bytes through tls (VER0 minimum). */
+        /* Basic clone3 -> clone translation for plain glibc/Go shapes (no
+         * pidfd/set_tid/cgroup); anything richer stays ENOSYS. clone_args is
+         * 64 bytes through tls (kernel UAPI order). */
         unsigned long ca[11];
         for (int i = 0; i < 11; i++) ca[i] = 0;
         long cpy = a1 < 88 ? a1 : 88;
@@ -402,17 +367,13 @@ long handle_clone3(long a0, long a1, long a2, long a3, long a4,
             long tr = clone3_tail_ok(a0, a1);
             if (tr < 0) return tr;
         }
-        /* flags low byte carries exit_signal only in legacy clone;
-         * clone3 keeps it separate (ca[4]).  CLONE_PIDFD (0x1000) with
-         * ca[1] == 0 must not leak into the legacy parent_tid slot,
-         * and bits >= 32 (CLEAR_SIGHAND, INTO_CGROUP) are not
-         * translatable.  exit_signal must fit the legacy signal byte
-         * and the kernel's <= 64 bound. */
+        /* Legacy clone keeps exit_signal in the flags low byte; clone3 has it
+         * in ca[4]. CLONE_PIDFD with pidfd=0 must not reach parent_tid, and
+         * bits >= 32 (CLEAR_SIGHAND, INTO_CGROUP) are untranslatable. */
         if (ca[0] & (0xffULL | 0x1000ULL | (~0ULL << 32)))
             return -FP_EINVAL;
         if ((ca[4] & ~0xffULL) || ca[4] > 64) return -FP_EINVAL;
-        /* clone3 requires stack and stack_size to be both set or both
-         * zero; a half-specified stack is EINVAL before stack setup. */
+        /* stack and stack_size must be both set or both zero (EINVAL). */
         if ((ca[5] == 0) != (ca[6] == 0)) return -FP_EINVAL;
         if (ca[1] || ca[8] || ca[9] || ca[10])
             return -FP_ENOSYS; /* pidfd / set_tid / cgroup: unsupported */
@@ -447,15 +408,10 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
                      !(uc->uc_stack.ss_flags & FP_SS_DISABLE) &&
                      uc->uc_stack.ss_sp != NULL &&
                      uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
-        /* A vfork child resumes on the caller's stack, below the frozen
-         * parent's frame. That is only safe when the parent's kernel frame
-         * sits on an alternate stack big enough for our handler; without one
-         * (SS_DISABLE, < 16 KiB, or no scratch slot) the child would clobber
-         * the parent's resume state. Explicit-stack vfork (glibc posix_spawn)
-         * keeps its shared-mm semantics by cloning with a NULL stack and
-         * restoring the requested child SP in the child ucontext before
-         * rt_sigreturn; other explicit-stack clones are demoted to a private-mm
-         * fork-like clone with the same child-SP restoration. */
+        /* vfork child resumes on caller's stack below the frozen parent frame:
+         * needs an altstack >= 16 KiB and a scratch slot (else demote).
+         * Explicit-stack vfork (posix_spawn) keeps CLONE_VM with NULL stack and
+         * child SP restored; other explicit-stack clones demote to fork-like. */
         int share_vfork = alt_ok && a1 != 0 && !(cflags & FP_CLONE_THREAD);
         if ((is_vfork && (!alt_ok || mt)) ||
             (a1 != 0 && !(cflags & FP_CLONE_THREAD) && !share_vfork)) {
@@ -475,12 +431,9 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
             vfork_snapshot(vs);
             saved_uc_sp = uc ? uc->sp : 0;
             if (share_vfork) a1 = 0;
-            /* aarch64 rt_sigreturn re-installs uc_stack, so point it at a
-             * child-private altstack before the vfork child returns.
-             * Otherwise the child's later SIGSYS frames overwrite the
-             * blocked parent's sigframe on the shared gsignal stack and
-             * the parent resumes at the child's pc. The parent restores
-             * uc_stack once clone returns (after the child execs). */
+            /* aarch64 rt_sigreturn reinstalls uc_stack: point it at a
+             * child-private altstack so the child's later SIGSYS frames don't
+             * overwrite the blocked parent's frame on the shared stack. */
             saved_sp = uc->uc_stack.ss_sp;
             saved_flags = uc->uc_stack.ss_flags;
             saved_size = uc->uc_stack.ss_size;
@@ -488,15 +441,10 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
             uc->uc_stack.ss_flags = 0;
             uc->uc_stack.ss_size = sizeof(vs->stack_pad);
         }
-        /* Shared-VM child (CLONE_THREAD or raw CLONE_VM): the child must not
-         * resume on the parent's handler stack (shared mm, concurrent use).
-         * Prebuild a copy of the signal frame on a private mapping and call
-         * clone through the gate's child-start entry: the child loads the
-         * continuation from that private stack, switches SP, and rt_sigreturns
-         * straight into the guest with x0=0, SP=orig_child_stack and its own
-         * altstack (asp).  This also keeps every thread's SIGSYS frame off the
-         * parent's altstack on kernels that inherit the altstack across
-         * clone(CLONE_THREAD). */
+        /* Shared-VM child (CLONE_THREAD or raw CLONE_VM) cannot resume on the
+         * parent's handler stack: prebuild the frame on a private mapping and
+         * clone through the gate child-start entry, which loads the
+         * continuation, switches SP and rt_sigreturns with x0=0/SP/altstack. */
         if ((cflags & FP_CLONE_SETTLS) && g_cfg->overlay_lower[0])
             fp_overlay_invalidate_tls_key((uint64_t)a3);
         if (is_clone_vm && !is_vfork) {
@@ -504,8 +452,7 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
             int alt_slot = -1;
             unsigned char *asp = thr_altstack_claim(&alt_slot);
             if (!asp) {
-                /* Every pooled slot is owned by a live thread (or its mmap
-                 * failed): fall back to an unpooled mapping. */
+                /* Pool all owned by live threads: fall back to an unpooled mapping. */
                 long m = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
                                 FP_PROT_READ | FP_PROT_WRITE,
                                 FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
@@ -513,21 +460,14 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
                 asp = (unsigned char *)m;
                 alt_slot = -1;
             }
-            /* Keep the copied frame 8 KiB above the mapping base: the child
-             * runs with SP=fbuf, so even an unexpected signal frame (4688
-             * bytes) still lands inside the mapping instead of below it. */
+            /* Keep copied frame 8 KiB above mapping base so signal frames stay inside. */
             char *fbuf = (char *)asp + 8192;
-            /* Copy the whole arm64 rt_sigframe: siginfo (128) + ucontext
-             * including its 16-byte aligned 4096-byte __reserved area
-             * (464 + 4096).  The kernel packs the fpsimd/sve/esr contexts
-             * into __reserved; a truncated copy loses sve_context (VL=16
-             * needs 1112 bytes after fpsimd_context) and rt_sigreturn kills
-             * the child on SVE hardware. */
+            /* Copy the whole arm64 rt_sigframe (siginfo 128 + ucontext + 4096
+             * reserved): truncation loses fpsimd/sve/esr contexts and
+             * rt_sigreturn kills the child on SVE hardware. */
             fp_memcpy(fbuf, (const char *)uc - 128, 128 + 464 + 4096);
-            /* SVE VL > 512 / SME extension state lives in extra_context
-             * records inside __reserved whose datap points past the frame
-             * (on the parent's stack).  Relocate that data behind the copy
-             * so the child's rt_sigreturn never reads the parent's stack. */
+            /* SVE VL > 512 / SME extra_context datap points at the parent's
+             * stack: relocate behind the copy so rt_sigreturn never reads it. */
             {
                 char *resv = fbuf + 128 + 464;
                 char *xend = resv + 4096;
@@ -552,10 +492,8 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
             top[1] = (uintptr_t)fbuf;
             long (*cg)(long, long, long, long, long, long, long) =
                 (void *)(FP_GATE_ADDR + FP_GATE_CLONE_OFF);
-            /* Block maskable signals (except SIGSYS) across clone: the child
-             * reaches rt_sigreturn on its private stack before any handler
-             * can run, and rt_sigreturn atomically restores cuc->uc_sigmask,
-             * uc_stack and orig_child_stack. */
+            /* Block maskable signals (except SIGSYS) across clone; rt_sigreturn
+             * atomically restores uc_sigmask, uc_stack and orig_child_stack. */
             uint64_t bset = ~(1ULL << (FP_SIGSYS - 1));
             uint64_t oset = 0;
             long smr = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK,
@@ -565,9 +503,7 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
                 (void)fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK,
                              (long)&oset, 0, 8);
             if (r > 0) {
-                /* CLONE_THREAD: the child joins our thread group (tgid ==
-                 * g_proc_pid); raw CLONE_VM without CLONE_THREAD starts its
-                 * own group whose tgid is the child's pid r. */
+                /* CLONE_THREAD joins our group (tgid g_proc_pid); raw CLONE_VM starts own group. */
                 long child_tgid = (cflags & FP_CLONE_THREAD) ? (long)fp_sc0(FP_NR_getpid) : r;
                 if (alt_slot < 0)
                     thr_altstack_track_unpooled(asp, r, child_tgid);
@@ -586,27 +522,17 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
                                 ? orig_child_stack : 0;
         long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
         if (r == 0) {
-            /* The kernel normally switches an explicit-stack clone child to
-             * child_stack before returning from the syscall.  In the demoted
-             * and shared-vfork-with-NULL-stack paths, restore the requested
-             * child SP in the child's ucontext before rt_sigreturn.  This
-             * keeps libc clone/posix_spawn wrappers (which read fn/arg from
-             * the child stack) working while preserving CLONE_VM error-field
-             * sharing for explicit-stack vfork. */
+            /* Explicit-stack clone normally switches child stack in kernel;
+             * demoted and shared-vfork paths restore child SP in ucontext. */
             if (uc && child_sp != 0)
                 uc->sp = child_sp;
             if (is_vfork) {
-                /* vfork shares the parent's mm, so this call chain runs on
-                 * the parent's frozen handler/dispatch frames.  Unwinding
-                 * through them or calling any helper that spills to the
-                 * stack would clobber the parent's saved registers and return
-                 * address.  Resume the guest straight from the saved
-                 * sigframe (uc_stack already points at vs->stack_pad). */
+                /* vfork shares parent's mm: this chain runs on the parent's
+                 * frozen frames, so don't unwind/call helpers that spill here.
+                 * Resume guest straight from the saved sigframe (stack_pad). */
                 uc->regs[0] = 0;
-                /* rt_sigreturn reads the frame from the current SP: arm64
-                 * rt_sigframe is { struct siginfo info; struct ucontext uc; }
-                 * with a 128-byte siginfo, so the frame starts 128 bytes
-                 * before uc. */
+                /* rt_sigreturn reads at current SP: arm64 rt_sigframe is
+                 * 128-byte siginfo then ucontext. */
                 uintptr_t fsp = (uintptr_t)uc - 128;
                 __asm__ __volatile__("mov sp, %0\n\tbr %1" ::
                                      "r"(fsp),

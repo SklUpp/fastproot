@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_sig*
 cat > "$TD/neg_sig_common.h" <<EOF
 $PRELUDE
 struct sf { u16 code; u8 jt; u8 jf; unsigned int k; };
@@ -79,8 +78,7 @@ ok "guest SIGSYS default kills"
 expect_rc "host trap answers ENOSYS, process lives" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_sig_host
 
-# The SIG_DFL death must be BY SIGSYS (WIFSIGNALED), not exit_group(159):
-# a fork+wait4 parent probe execs the SIG_DFL child and checks the status.
+# SIG_DFL death must be by SIGSYS (WIFSIGNALED), not exit_group(159).
 cat > "$TD/neg_sigparent.c" <<EOF
 $PRELUDE
 static char *child_path = "/neg_sig_dfl";

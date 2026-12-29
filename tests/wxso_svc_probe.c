@@ -1,23 +1,8 @@
-/* W6.5 svc-patch guard probe: under --wx-so-fallback a file-backed main ELF
- * (dynamic executable with PT_INTERP) must NOT be svc-patched, while the same
- * binary without --wx-so-fallback is patched normally.
- *
- * The probe carries one exact `mov x8, #56; svc #0` sequence in its own
- * .text, checks that the guest syscall still works (seccomp trap tier), and
- * inspects the instruction after the movz:
- *   unpatched -> 0xd4000001 (svc #0)
- *   patched   -> top 6 bits == 0x14000000 (b <relay>)
- *
- * Self-contained so it builds either against Alpine musl or a host glibc:
- *   $CC -O1 -Wall tests/wxso_svc_probe.c -o wxso_svc_probe
- *   clang --target=aarch64-linux-gnu -O1 -Wall -DWXSO_NO_CRT \
- *     -fPIE -pie -nostdlib -fno-stack-protector -Wl,-e,_start \
- *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
- *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
- *     tests/wxso_svc_probe.c -o wxso_svc_probe
- * Run: bin/fastproot --clean-env [--wx-so-fallback] -r <root> \
- *         -b <lib dir> /work/wxso_svc_probe <unpatched|patched>
- */
+/* Under --wx-so-fallback a file-backed main ELF (PT_INTERP) must NOT be
+ * svc-patched; without the flag it is patched. Carries one mov x8,#56; svc
+ * sequence and inspects the instruction after movz (svc #0 vs b <relay>).
+ * Self-contained: build host or Alpine musl (-DWXSO_NO_CRT); run under
+ * fastproot with arg unpatched|patched. */
 typedef unsigned long usize;
 typedef long ssize;
 

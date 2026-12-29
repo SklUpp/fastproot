@@ -1,9 +1,6 @@
-/* Standalone W3.5 probe for src/ro_bind.c: partial-tail sync termination,
- * mirror dedup, hash-index path (distinct mmap regions), and per-process
- * (dev, ino) hash-table lookups.  Host C probe, run manually:
- *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/manual/w3_overlay_probe.c \
- *      -o /tmp/w3_overlay_probe && /tmp/w3_overlay_probe
- */
+/* Host probe for src/ro_bind.c: partial-tail sync termination, mirror dedup,
+ * hash-index path (distinct mmap regions), per-process (dev,ino) lookups.
+ * Build: cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude w3_overlay_probe.c -o probe */
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,8 +13,7 @@ FpConfig *g_cfg = &test_cfg;
 FpProcState g_state;
 fp_gate_t g_fp_gate;
 
-/* ro_bind.c references this overlay.c helper (detached-temp provenance);
- * stubbed like tests/unit/stubs.c. */
+/* ro_bind.c references this overlay.c helper; stubbed like tests/unit/stubs.c. */
 void fp_overlay_tmp_detached_clear(void) {}
 
 int fp_snprintf(char *buf, size_t size, const char *fmt, ...)

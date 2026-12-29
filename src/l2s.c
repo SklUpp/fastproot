@@ -1,21 +1,15 @@
-/* l2s -- split from trap.c (Wave 4, behavior-preserving).
- * Link2symlink verdict cache, hardlink conversion, and backing-file GC.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* l2s -- link2symlink verdict cache, hardlink conversion, backing-file GC. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
-/* Per-fd link2symlink verdict cache for FP_NR_fstat.  `known` says the fd
- * has been probed via /proc/self/fd/N, `is` records whether that path is an
- * l2s backing; a hit skips readlink+strstr on every later fstat.  Every path
- * that replaces/installs a descriptor clears the affected bits. */
+/* Per-fd fstat verdict cache; hit skips readlink+strstr. */
 uint64_t g_l2s_fd_known[FP_L2S_FD_WORDS];
 uint64_t g_l2s_fd_is[FP_L2S_FD_WORDS];
-/* close(2) is Tier 0 unless --track-close, so a closed fd can be reused by
- * an untrapped syscall before any clear hook runs: validate the cached
- * verdict against the descriptor's (dev, ino) identity too. */
+/* close(2) is Tier 0 unless --track-close, so an fd can be reused before a
+ * clear hook: validate the cached verdict against (dev,ino) too. */
 uint64_t g_l2s_fd_dev[FP_L2S_FD_MAX];
 uint64_t g_l2s_fd_ino[FP_L2S_FD_MAX];
 
@@ -50,9 +44,8 @@ void l2s_fd_clear_all(void) {
     }
 }
 
-/* Resolve a link2symlink target to the host path of its backing file.
- * Supports relative "./.fp.l2s.*" targets (next to link_host) and absolute
- * guest targets containing "/.fp.l2s." (e.g. "/work/.fp.l2s.<id>"). */
+/* Resolve an l2s target to the host backing path; supports relative
+ * "./.fp.l2s.*" (next to link_host) and absolute guest targets. */
 int l2s_resolve_target(const char *link_host, const char *target,
                               char *out_host) {
     if (!target || !target[0]) return -1;
@@ -81,14 +74,9 @@ int l2s_resolve_target(const char *link_host, const char *target,
 
 static volatile uint32_t g_l2s_seq;
 
-/* -L hardlink emulation for a regular source file: move the source to a
- * hidden sibling, then point both names at it as symlinks, so stat NOFOLLOW
- * on either swaps to the target (l2s postprocessing) and the pair reads as
- * one regular file with nlink >= 2.  Same-directory pairs use a relative
- * "./.fp.l2s.<pid>.<seq>" target so a later rename of the directory keeps
- * the links valid; cross-directory pairs use a ".fp.l2s.x.<pid>.<seq>"
- * backing and an absolute guest target.  Preflights the destination
- * directory before mutating the source and rolls back on failure. */
+/* -L hardlink: move source to hidden sibling, point both names at it as
+ * symlinks so NOFOLLOW stat swaps and nlink >= 2. Same-dir uses relative
+ * "./.fp.l2s.<pid>.<seq>"; cross-dir ".fp.l2s.x." + absolute target. */
 int l2s_convert_and_link(FpScratch *s) {
     const char *hsl = fp_strrchr(s->host1, '/');
     const char *gsl = fp_strrchr(s->guest1, '/');
@@ -107,9 +95,7 @@ int l2s_convert_and_link(FpScratch *s) {
     fp_snprintf(tag, sizeof(tag),
                 same_dir ? ".fp.l2s.%ld.%u" : ".fp.l2s.x.%ld.%u", pid, seq);
     fp_snprintf(probe, sizeof(probe), ".fp.l2s.probe.%ld.%u", pid, seq);
-    /* Preflight the target directory before mutating the source: a
-     * permission error on link(2) must not turn the source into an l2s
-     * symlink when the target directory cannot accept the replacement. */
+    /* Preflight target dir before mutating source: link failure must not convert it. */
     size_t td_ok = 0;
     if (tdlen + 1 + fp_strlen(probe) < FP_PATH_MAX) {
         fp_memcpy(s->scratch, s->host2, tdlen);
@@ -158,8 +144,7 @@ int l2s_convert_and_link(FpScratch *s) {
     }
     if (fp_sc3(FP_NR_symlinkat, (long)s->scratch2,
                FP_AT_FDCWD, (long)s->host2) != 0) {
-        /* Roll back the source conversion when the final link cannot
-         * be created. */
+        /* Roll back the source conversion if the final link fails. */
         (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, 0);
         (void)fp_sc4(FP_NR_renameat, FP_AT_FDCWD,
                      (long)s->scratch, FP_AT_FDCWD, (long)s->host1);
@@ -170,8 +155,7 @@ int l2s_convert_and_link(FpScratch *s) {
     return 0;
 }
 
-/* A relative local target "./.fp.l2s.<id>" (not a cross-dir backing or a
- * marker-suffixed name) is eligible for reference-counted GC. */
+/* Relative local "./.fp.l2s.<id>" target (no marker) is GC-eligible. */
 int l2s_local_base(const char *target) {
     if (!target || fp_strncmp(target, "./.fp.l2s.", 10) != 0) return 0;
     const char *b = target + 2;
@@ -182,11 +166,8 @@ int l2s_local_base(const char *target) {
     return 1;
 }
 
-/* Try to remove a local backing file after an unlink (or a rename replacing
- * a -L symlink) left a directory with no remaining "./.fp.l2s.<id>" link.
- * A ".fp.l2s.<id>.x" marker pins the backing while a cross-directory link
- * references it.  link_host is the path whose directory is scanned; target
- * is the symlink target text read from that directory entry. */
+/* Remove local backing after unlink/rename leaves no "./.fp.l2s.<id>" link;
+ * a ".fp.l2s.<id>.x" marker pins it for a cross-dir link. */
 void l2s_gc_for_target(FpScratch *s, const char *link_host,
                               const char *target) {
     if (!l2s_local_base(target)) return;
@@ -231,8 +212,7 @@ void l2s_gc_for_target(FpScratch *s, const char *link_host,
                 (struct fp_linux_dirent64 *)(s->scratch + off);
             size_t rl = de->d_reclen;
             if (rl < 20 || off + rl > (size_t)dn) { ref = 1; break; }
-            /* Only symlinks (or DT_UNKNOWN, where the fs did not report
-             * a type) can reference a local l2s backing. */
+            /* Only symlinks (or DT_UNKNOWN) can reference a local backing. */
             if ((de->d_type == 10 /* DT_LNK */ || de->d_type == 0 /* DT_UNKNOWN */) &&
                 fp_strcmp(de->d_name, ".") != 0 &&
                 fp_strcmp(de->d_name, "..") != 0) {
@@ -263,9 +243,7 @@ void l2s_gc_after_unlink(FpScratch *s) {
     l2s_gc_for_target(s, s->host1, s->host2);
 }
 
-/* rmdir cleanup may delete local l2s backing files, but never cross-dir
- * ".fp.l2s.x.*" backings or marker ".x" files: those pin a cross-directory
- * link that survives the source directory. */
+/* rmdir cleanup may delete local backings, never ".fp.l2s.x.*" or ".x" markers. */
 int l2s_rmdir_removable(const char *name) {
     if (fp_strncmp(name, ".fp.l2s.", 8) != 0) return 0;
     if (fp_strncmp(name, ".fp.l2s.x.", 10) == 0) return 0;

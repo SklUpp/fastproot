@@ -1,7 +1,5 @@
-# ---------------------------------------------------------------- neg_opaque
-# Full lifecycle inside a recreated (rmdir+mkdir) opaque dir and after a
-# rename over a stale child whiteout: create/write/list/stat/rename/
-# unlink/rmdir must all work on upper objects; markers hide lower only.
+# Recreated (rmdir+mkdir) opaque dir and rename over stale whiteout: all ops
+# work on upper objects; markers hide lower only.
 mkdir -p "$LOWER/ocdir/sub"
 printf 'OLD\n' > "$LOWER/ocdir/old"
 printf 'SUB\n' > "$LOWER/ocdir/sub/oldsub"
@@ -206,8 +204,7 @@ EXP_SHA=$(python3 -c "import hashlib; h=hashlib.sha256(); [h.update(bytes([i])*1
 [ "$(sha256sum "$UPPER/big.bin" 2>/dev/null | cut -d' ' -f1)" = "$EXP_SHA" ] \
   || { echo "FAIL: big copy-up >16MiB sha256 mismatch"; exit 1; }
 
-# copy-up carries xattrs (best effort: skipped where the filesystem
-# rejects user.* xattrs) and mirrors the lower directory mode exactly.
+# copy-up carries user.* xattrs (best effort) and mirrors lower dir mode.
 mkdir -p "$LOWER/rod0555"
 printf 'cu\n' > "$LOWER/cux.bin"
 chmod 644 "$LOWER/cux.bin"
@@ -252,8 +249,7 @@ sys.exit(0 if n==1 and b.raw[:1]==b"C" else 1)' "$UPPER/cux.bin" \
 fi
 chmod 755 "$LOWER/rod0555" "$UPPER/rod0555" 2>/dev/null || true
 
-# ---------------------------------------------------------------- neg_fdmut
-# fd-based mutations on an O_RDONLY lower fd must copy up, never touch lower.
+# fd-based mutations on O_RDONLY lower fd copy up, never touch lower.
 cat > "$TD/neg_fdmut1.c" <<EOF
 $PRELUDE
 static long g_ts[4] = {1000000000,0,1000000000,0};
@@ -282,8 +278,7 @@ try:
 except Exception:
     sys.exit(0)' "$LOWER/fdtest/file" \
   || { echo "FAIL: lower xattr mutated via fd"; exit 1; }
-# With -L hardlink emulation the upper source may be an .fp.l2s.* symlink
-# (relative ./ or guest-absolute target text): resolve it for host checks.
+# With -L upper source may be .fp.l2s.* symlink (relative or abs): resolve for host checks.
 _upfile="$UPPER/fdtest/file"
 if [ -L "$_upfile" ]; then
     _uptgt=$(readlink -f "$_upfile") && _upfile="$_uptgt"
