@@ -5,6 +5,7 @@
  *   /work/repl   mode 0644, content "old\n"
  *   /work/<60 x 'ж'>  (120 UTF-8 bytes), content "c"
  *   /work/<250 x 'A'> content "L"
+ *   /ovdir       lower-only directory (no upper counterpart)
  * Run as: bin/fastproot --clean-env --overlay=UPPER -0 -k 6.6.0-fastproot \
  *            -r LOWER /w1_overlay_probe
  * Exit 0 on success; non-zero identifies the failing scenario.
@@ -33,6 +34,7 @@ static long slen(const char *s) {
     return n;
 }
 static unsigned char stbuf[256];
+static unsigned char stxbuf[256];
 static long st_mode(const char *p) {
     long r = sc6(79, -100, (long)p, (long)stbuf, 0, 0, 0); /* newfstatat */
     if (r != 0) return r;
@@ -80,6 +82,22 @@ static long rd_all(const char *p, char *out, long cap) {
 }
 void _start(void) {
     char small[8];
+    /* (p2-3) lower-only overlay dir opened by fd BEFORE any getdents64:
+     * fstat, newfstatat(AT_EMPTY_PATH) and statx(AT_EMPTY_PATH) must all
+     * publish the merged-view st_nlink=1 contract, matching path stat and
+     * the post-getdents fd path. */
+    long dfd = sc6(56, -100, (long)"/ovdir", 040000 | 02000000, 0, 0, 0);
+    if (dfd < 0) ex(40);
+    if (sc6(80, dfd, (long)stbuf, 0, 0, 0, 0) != 0) ex(41);
+    if (*(unsigned int *)(stbuf + 20) != 1) ex(42);
+    if (sc6(79, dfd, (long)"", (long)stbuf, 0x1000, 0, 0) != 0) ex(43);
+    if (*(unsigned int *)(stbuf + 20) != 1) ex(44);
+    long sxr = sc6(291, dfd, (long)"", 0x1000, 0x7ff, (long)stxbuf, 0);
+    if (sxr == 0 && *(unsigned int *)(stxbuf + 16) != 1) ex(45);
+    if (sxr != 0 && sxr != -38) ex(46);
+    if (sc6(79, -100, (long)"/ovdir", (long)stbuf, 0, 0, 0) != 0) ex(47);
+    if (*(unsigned int *)(stbuf + 20) != 1) ex(48);
+    if (sc6(57, dfd, 0, 0, 0, 0, 0) != 0) ex(49);
     /* (a1) whiteouted lower fd: fchmod must not resurrect the removed name */
     long fd = sc6(56, -100, (long)"/work/rofd", 0, 0, 0, 0);
     if (fd < 0) ex(1);

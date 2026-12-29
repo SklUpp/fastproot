@@ -536,6 +536,24 @@ static int overlay_dir_nlink_fix(const char *guest) {
     return 1;
 }
 
+/* Resolve the guest spelling of an open directory fd and report whether
+ * the overlay dir st_nlink=1 contract applies.  The vdir table answers
+ * registered dirs without a syscall; otherwise /proc/self/fd/N is
+ * detranslated with fp_detranslate_path(), which covers rootfs,
+ * overlay_lower and explicit binds alike. */
+static int overlay_fd_nlink_fix(int fd, FpScratch *s) {
+    if (!g_cfg->overlay_lower[0] || fd < 0) return 0;
+    if (fp_vdir_guest(fd, s->guest2, FP_PATH_MAX))
+        return overlay_dir_nlink_fix(s->guest2);
+    fp_snprintf(s->guest2, FP_PATH_MAX, "/proc/self/fd/%d", fd);
+    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->guest2,
+                    (long)s->scratch2, FP_PATH_MAX - 1);
+    if (n <= 0) return 0;
+    s->scratch2[n] = '\0';
+    if (fp_detranslate_path(s->scratch2, s->guest2) != 0) return 0;
+    return overlay_dir_nlink_fix(s->guest2);
+}
+
 /* --- MAP_SHARED tracking -------------------------------------------------
  * svc-patching writes through the mapping; on a shared file mapping that
  * reaches the page cache and corrupts the file.  Ranges created by a trapped
@@ -1411,8 +1429,7 @@ static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a
             if (FP_S_ISDIR(sp->st_mode) && special == FP_SPECIAL_NONE) {
                 if (!l2s_empty_fd) {
                     if (overlay_dir_nlink_fix(s->guest1)) sp->st_nlink = 1;
-                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
-                           overlay_dir_nlink_fix(s->guest1)) {
+                } else if (overlay_fd_nlink_fix((int)a0, s)) {
                     sp->st_nlink = 1;
                 }
             }
@@ -1568,8 +1585,7 @@ static __attribute__((noinline)) long handle_statx(long a0, long a1, long a2, lo
             if (FP_S_ISDIR(spx->stx_mode) && special == FP_SPECIAL_NONE) {
                 if (!l2s_empty_fd) {
                     if (overlay_dir_nlink_fix(s->guest1)) spx->stx_nlink = 1;
-                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
-                           overlay_dir_nlink_fix(s->guest1)) {
+                } else if (overlay_fd_nlink_fix((int)a0, s)) {
                     spx->stx_nlink = 1;
                 }
             }
@@ -2912,41 +2928,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 FpScratch *nprev = NULL;
                 FpScratch *ns = fp_scratch_acquire_save(&nprev);
                 if (ns) {
-                    int fixed = 0;
-                    int got_vdir = fp_vdir_guest((int)a0, ns->guest1, FP_PATH_MAX);
-                    if (got_vdir)
-                        fixed = overlay_dir_nlink_fix(ns->guest1);
-                    if (!got_vdir) {
-                        /* Unregistered dirfd: resolve via the fd link and
-                         * strip the upper (rootfs) prefix, with boundary
-                         * checks so sibling prefixes (/upper2 for rootfs
-                         * /upper) never synthesize a false guest path. */
-                        fp_snprintf(ns->host1, FP_PATH_MAX, "/proc/self/fd/%d",
-                                    (int)a0);
-                        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
-                                        (long)ns->host1, (long)ns->guest1,
-                                        FP_PATH_MAX - 1);
-                        if (n > 0) {
-                            ns->guest1[n] = '\0';
-                            size_t rl = g_cfg->rootfs_len;
-                            const char *gp = NULL;
-                            if (rl > 0 && fp_strncmp(ns->guest1, g_cfg->rootfs, rl) == 0) {
-                                if ((size_t)n == rl)
-                                    gp = "/";
-                                else if (ns->guest1[rl] == '/')
-                                    gp = ns->guest1 + rl;
-                                else if (rl == 1)
-                                    gp = ns->guest1; /* rootfs "/" */
-                                else if (g_cfg->rootfs[rl - 1] == '/') {
-                                    fp_snprintf(ns->host1, FP_PATH_MAX, "/%s",
-                                                ns->guest1 + rl);
-                                    gp = ns->host1;
-                                }
-                            }
-                            if (gp) fixed = overlay_dir_nlink_fix(gp);
-                        }
-                    }
-                    if (fixed) st->st_nlink = 1;
+                    if (overlay_fd_nlink_fix((int)a0, ns)) st->st_nlink = 1;
                     fp_scratch_release_restore(ns, nprev);
                 }
             }
@@ -3251,6 +3233,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             long n = fp_sc4(FP_NR_readlinkat, a0, a1, (long)s->scratch, FP_PATH_MAX - 1);
             if (n < 0) { res = n; break; }
             s->scratch[n] = '\0';
+            if (g_cfg->link2symlink &&
+                fp_strstr(s->scratch, "/.fp.l2s.") != NULL) {
+                res = -FP_EINVAL;
+                break;
+            }
             const char *g = host_link_to_guest(s->scratch, (int)a0, s);
             res = write_readlink_str(g ? g : s->scratch, (char *)a2, (size_t)a3);
             break;
