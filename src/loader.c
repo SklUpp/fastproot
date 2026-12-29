@@ -64,7 +64,7 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             while (s[slen]) slen++;
             int pad = width > slen ? width - slen : 0;
             if (!left_justify) while (pad-- > 0) PUTC(' ');
-            while (*s) { PUTC(*s++); }
+            while (*s) { char ch = *s++; PUTC(ch); } /* consume even when full: PUTC(*s++) lets the optimizer drop the advance on the full path and spin */
             if (left_justify) while (pad-- > 0) PUTC(' ');
         } else if (*fmt == 'd' || *fmt == 'u' || *fmt == 'x' || *fmt == 'p') {
             int is_neg = 0;
@@ -101,7 +101,8 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             while (n > 0) PUTC(tmp[--n]);
             if (left_justify) while (pad-- > 0) PUTC(' ');
         } else if (*fmt == 'c') {
-            PUTC((char)va_arg(ap, int));
+            char ch = (char)va_arg(ap, int); /* consume even when full (see %s) */
+            PUTC(ch);
         } else if (*fmt == '%') {
             PUTC('%');
         }
