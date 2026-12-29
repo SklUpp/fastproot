@@ -10,8 +10,13 @@
 #               (CONFIG_ARM64_16K_PAGES=y, CONFIG_ARM64_4K_PAGES unset).
 #
 # A minimal initramfs is assembled from an Alpine minirootfs plus
-# bin/fastproot, the loader/preload, and static guest probes.  The QEMU
-# console log must contain FP_QEMU_PASS and must not contain FP_QEMU_FAIL.
+# bin/fastproot, the loader/preload, and guest probes.  The QEMU console
+# log must contain FP_QEMU_PASS and must not contain FP_QEMU_FAIL.  Guest
+# checks cover --probe (ok + dir_epoch=shm), static guest/rootfs/pvm/
+# neg_clr probes, runtime ENOSYS fallbacks, dynamic Alpine /bin/sh in
+# full/preload-only/svc-patch-only tiers plus /sbin/apk, a compact
+# --overlay smoke with host-side lower/upper/whiteout assertions, and the
+# W6 SysV SHM dynamic probes.
 # The Makefile has no static launcher target: bin/fastproot links the host C
 # library, so the script copies the host ld-linux/libc closure reported by
 # ldd into the initramfs (Alpine supplies the musl guest userland).
@@ -21,7 +26,7 @@
 #   ALPINE_TARBALL            path to alpine-minirootfs-*-aarch64.tar.gz
 #                             (default: downloads the pinned 3.21.3 tarball)
 #   FP_BIN, LOADER_BIN, PRELOAD_BIN  fastproot artifacts (default bin/*)
-#   CC                        C compiler for the guest probe (default clang)
+#   CC                        C compiler for guest/static/dynamic probes (default clang)
 #   QEMU_BIN                  qemu-system-aarch64
 #   QEMU_TIMEOUT              seconds per boot (default 180)
 #   WORK_DIR                  scratch dir (default mktemp -d)
@@ -206,7 +211,149 @@ SECTIONS {
 LDEOF
 build_probe neg_clr "$ROOT/tests/neg_clr.c" -Wl,-T,"$WORK/neg_clr.ld"
 
-# Rootfs fixture for the -r, pvm and neg_clr checks.
+# Selective runtime-fallback probe (freestanding): installs a guest seccomp
+# filter returning ENOSYS for openat2/renameat2/statx/faccessat2/fchmodat2/
+# close_range plus process_vm_readv/writev (the CROSS_MEMORY_ATTACH=n world)
+# and verifies the documented runtime fallbacks, including EFAULT on a bad
+# openat2 how pointer handled via kernel-mediated guest-memory copies.
+cat > "$WORK/fallback_probe.c" <<'EOF'
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+static long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static void wstr(const char *s) { sc6(64, 1, (long)s, slen(s), 0, 0, 0); }
+static void fail(long c) {
+    wstr("FALLBACK_FAIL\n");
+    sc6(94, c, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+struct how { u64 flags, mode, resolve; };
+struct sock_filter { u16 code; u8 jt, jf; u32 k; };
+struct sock_fprog { u16 len; struct sock_filter *filter; };
+
+#define SECCOMP_RET_ERRNO 0x00050000
+#define SECCOMP_RET_ALLOW 0x7fff0000
+static struct sock_filter g_filt[] = {
+    { 0x20, 0, 0, 0 },                    /* A = seccomp_data.nr */
+    { 0x15, 0, 1, 437 },                  /* openat2 */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 276 },                  /* renameat2 */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 436 },                  /* close_range */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 291 },                  /* statx */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 439 },                  /* faccessat2 */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 452 },                  /* fchmodat2 */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 270 },                  /* process_vm_readv */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 271 },                  /* process_vm_writev */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x06, 0, 0, SECCOMP_RET_ALLOW },
+};
+
+#define AT_FDCWD (-100)
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0100
+#define O_TRUNC 01000
+#define O_CLOEXEC 02000000
+
+void _start(void) {
+    if (sc6(167, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0) != 0) fail(1);
+    struct sock_fprog prog = { (u16)(sizeof(g_filt) / sizeof(g_filt[0])), g_filt };
+    if (sc6(277, 1 /* SECCOMP_SET_MODE_FILTER */, 0, (long)&prog, 0, 0, 0) != 0)
+        fail(2);
+
+    struct how h = { O_RDONLY | O_CLOEXEC, 0, 0 };
+    long fd = sc6(437, AT_FDCWD, (long)"/work/w2p", (long)&h, sizeof(h), 0, 0);
+    if (fd < 0) fail(3);
+    char b = 0;
+    if (sc6(63, fd, (long)&b, 1, 0, 0, 0) != 1 || b != 'P') fail(4);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    if (sc6(437, AT_FDCWD, (long)"/work/w2p", 16, sizeof(h), 0, 0) != -14)
+        fail(5);
+
+    struct how hw = { O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0 };
+    fd = sc6(437, AT_FDCWD, (long)"/work/fb_one", (long)&hw, sizeof(hw), 0, 0);
+    if (fd < 0) fail(6);
+    if (sc6(64, fd, (long)"a", 1, 0, 0, 0) != 1) fail(7);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+
+    unsigned char st[256];
+    for (int i = 0; i < 256; i++) st[i] = 0;
+    if (sc6(291, AT_FDCWD, (long)"/work/fb_one", 0, 0x7ff, (long)st, 0) != 0)
+        fail(8);
+    if ((*(u16 *)(st + 28) & 0170000U) != 0100000U) fail(9);
+
+    if (sc6(439, AT_FDCWD, (long)"/work/fb_one", 4, 0, 0, 0) != 0) fail(10);
+    if (sc6(452, AT_FDCWD, (long)"/work/fb_one", 0600, 0, 0, 0) != 0) fail(11);
+    if (sc6(79, AT_FDCWD, (long)"/work/fb_one", (long)st, 0, 0, 0) != 0) fail(12);
+    if ((*(u32 *)(st + 16) & 07777U) != 0600U) fail(13);
+
+    fd = sc6(56, AT_FDCWD, (long)"/work/fb_r1",
+             O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0) fail(14);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    if (sc6(276, AT_FDCWD, (long)"/work/fb_r1",
+            AT_FDCWD, (long)"/work/fb_r2", 0, 0) != 0) fail(15);
+    if (sc6(79, AT_FDCWD, (long)"/work/fb_r2", (long)st, 0, 0, 0) != 0) fail(16);
+    if (sc6(79, AT_FDCWD, (long)"/work/fb_r1", (long)st, 0, 0, 0) != -2) fail(17);
+
+    fd = sc6(56, AT_FDCWD, (long)"/etc/alpine-release", O_RDONLY, 0, 0, 0);
+    if (fd < 0) fail(18);
+    long fa = sc6(25, fd, 0 /* F_DUPFD */, 40, 0, 0, 0);
+    long fb = sc6(25, fd, 0, 40, 0, 0, 0);
+    if (fa < 40 || fb < 40 || fa == fb) fail(19);
+    if (sc6(436, fa, fb, 0, 0, 0, 0) != 0) fail(20);
+    if (sc6(25, fa, 1 /* F_GETFD */, 0, 0, 0, 0) != -9) fail(21);
+    if (sc6(25, fb, 1, 0, 0, 0, 0) != -9) fail(22);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+
+    wstr("FALLBACK_OK\n");
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+EOF
+build_probe fallback_probe "$WORK/fallback_probe.c" -Wl,-z,max-page-size=16384
+
+# Dynamic musl probes link against the Alpine minirootfs libc (SONAME
+# libc.musl-aarch64.so.1) so libfp_preload / svc-patch paths run on real kernels.
+[ -e "$INITROOT/lib/libc.musl-aarch64.so.1" ] ||
+    fail "Alpine minirootfs lacks lib/libc.musl-aarch64.so.1"
+build_dyn_probe() { # <name> <src>
+    local name=$1 src=$2
+    "$CC" ${probe_target[@]+"${probe_target[@]}"} -O2 -fPIE -pie -nostdlib \
+        -fno-stack-protector -Wl,-e,_start \
+        -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+        -Wl,-z,max-page-size=16384 \
+        -o "$INITROOT/opt/$name" "$src" \
+        -L"$INITROOT/lib" -Wl,-l:libc.musl-aarch64.so.1 ||
+        fail "cannot build dynamic probe $name"
+    chmod 755 "$INITROOT/opt/$name"
+}
+build_dyn_probe w6_shm_probe "$ROOT/tests/w6_shm_probe.c"
+build_dyn_probe w6_shm_recheck2 "$ROOT/tests/w6_shm_recheck2.c"
+
+# Rootfs fixture for the -r, pvm, neg_clr, fallback and overlay checks.
 mkdir -p "$INITROOT/rootfs/etc" "$INITROOT/rootfs/opt" "$INITROOT/rootfs/work" ||
     fail "cannot create initramfs rootfs fixture"
 printf '3.21.3\n' > "$INITROOT/rootfs/etc/alpine-release" ||
@@ -217,10 +364,30 @@ cp "$INITROOT/opt/fp-qemu-guest" "$INITROOT/rootfs/opt/fp-qemu-guest" ||
     fail "cannot install rootfs guest"
 cp "$INITROOT/opt/w2_trap_probe" "$INITROOT/rootfs/opt/w2_trap_probe" ||
     fail "cannot install rootfs w2 probe"
+# Lower tree for the --overlay smoke (must stay untouched by guest writes).
+mkdir -p "$INITROOT/rootfs/ovl/dir/sub" ||
+    fail "cannot create rootfs overlay fixture"
+printf 'LOWER_A\n' > "$INITROOT/rootfs/ovl/fileA" ||
+    fail "cannot write rootfs ovl fileA"
+printf 'LOWER_B\n' > "$INITROOT/rootfs/ovl/dir/sub/fileB" ||
+    fail "cannot write rootfs ovl fileB"
+printf 'LOWER_DEL\n' > "$INITROOT/rootfs/ovl/delme" ||
+    fail "cannot write rootfs ovl delme"
+printf 'LOWER_REC\n' > "$INITROOT/rootfs/ovl/recme" ||
+    fail "cannot write rootfs ovl recme"
 cp "$INITROOT/opt/neg_clr" "$INITROOT/rootfs/opt/neg_clr" ||
     fail "cannot install rootfs neg_clr"
+cp "$INITROOT/opt/fallback_probe" "$INITROOT/rootfs/opt/fallback_probe" ||
+    fail "cannot install rootfs fallback_probe"
+cp "$INITROOT/opt/w6_shm_probe" "$INITROOT/rootfs/opt/w6_shm_probe" ||
+    fail "cannot install rootfs w6_shm_probe"
+cp "$INITROOT/opt/w6_shm_recheck2" "$INITROOT/rootfs/opt/w6_shm_recheck2" ||
+    fail "cannot install rootfs w6_shm_recheck2"
 chmod 755 "$INITROOT/rootfs/opt/fp-qemu-guest" \
-    "$INITROOT/rootfs/opt/w2_trap_probe" "$INITROOT/rootfs/opt/neg_clr"
+    "$INITROOT/rootfs/opt/w2_trap_probe" "$INITROOT/rootfs/opt/neg_clr" \
+    "$INITROOT/rootfs/opt/fallback_probe" \
+    "$INITROOT/rootfs/opt/w6_shm_probe" \
+    "$INITROOT/rootfs/opt/w6_shm_recheck2"
 
 cat > "$INITROOT/init" <<'EOF'
 #!/bin/sh
@@ -228,6 +395,15 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev 2>/dev/null || true
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mkdir -p /dev/shm /tmp/shm
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+if ( : > /dev/shm/.wtest ) 2>/dev/null; then
+    rm -f /dev/shm/.wtest
+    shm_bind=/dev/shm
+else
+    shm_bind=/tmp/shm
+fi
+echo "FP_QEMU_SHM_DIR $shm_bind"
 echo "FP_QEMU_BOOT $(uname -r)"
 fail=0
 /bin/fastproot --probe >/tmp/probe.json 2>/tmp/probe.err
@@ -241,6 +417,14 @@ else
     cat /tmp/probe.err
     fail=1
 fi
+de=$(sed -n 's/.*"dir_epoch":"\([^"]*\)".*/\1/p' /tmp/probe.json 2>/dev/null)
+echo "FP_QEMU_DIR_EPOCH got=${de:-missing} want=shm"
+if [ "$de" = "shm" ]; then
+    echo "FP_QEMU_PASS dir_epoch"
+else
+    echo "FP_QEMU_CHECK_FAIL dir_epoch got=${de:-missing} want=shm"
+    fail=1
+fi
 check_guest() { # <label> <command...>
     guest_label=$1
     shift
@@ -252,6 +436,36 @@ check_guest() { # <label> <command...>
     else
         echo "FP_QEMU_CHECK_FAIL guest $guest_label rc=$guest_rc"
         cat "/tmp/$guest_label.err"
+        fail=1
+    fi
+}
+check_cmd() { # <label> <expected-output> <command...>
+    cmd_label=$1
+    cmd_want=$2
+    shift 2
+    cmd_out=$("$@" 2>"/tmp/$cmd_label.err")
+    cmd_rc=$?
+    echo "FP_QEMU_CMD $cmd_label out=$cmd_out rc=$cmd_rc"
+    if [ "$cmd_rc" -eq 0 ] && [ "$cmd_out" = "$cmd_want" ]; then
+        echo "FP_QEMU_PASS $cmd_label"
+    else
+        echo "FP_QEMU_CHECK_FAIL $cmd_label rc=$cmd_rc out=$cmd_out"
+        cat "/tmp/$cmd_label.err"
+        fail=1
+    fi
+}
+check_contains() { # <label> <fixed-output-needle> <command...>
+    has_label=$1
+    has_want=$2
+    shift 2
+    has_out=$("$@" 2>"/tmp/$has_label.err")
+    has_rc=$?
+    echo "FP_QEMU_CMD $has_label out=$has_out rc=$has_rc"
+    if [ "$has_rc" -eq 0 ] && printf '%s\n' "$has_out" | grep -qF "$has_want"; then
+        echo "FP_QEMU_PASS $has_label"
+    else
+        echo "FP_QEMU_CHECK_FAIL $has_label rc=$has_rc want=$has_want"
+        cat "/tmp/$has_label.err"
         fail=1
     fi
 }
@@ -276,6 +490,76 @@ if [ "$rc" -eq 0 ]; then
 else
     echo "FP_QEMU_CHECK_FAIL neg_clr rc=$rc"
     cat /tmp/neg_clr.err
+    fail=1
+fi
+# Runtime ENOSYS fallbacks (openat2/renameat2/statx/faccessat2/fchmodat2/
+# close_range) with process_vm_* denied, in both dispatch tiers.
+check_cmd fallback FALLBACK_OK /bin/fastproot --clean-env -r /rootfs /opt/fallback_probe
+check_cmd fallback_nosvc FALLBACK_OK /bin/fastproot --clean-env --no-svc-patch -r /rootfs /opt/fallback_probe
+# Dynamic Alpine userland: full tiers, preload-only (Tier A), svc-patch-only
+# (Tier B), plus a second dynamic C binary (/sbin/apk).
+check_cmd dynsh QEMU_GUEST_OK /bin/fastproot --clean-env -r / /bin/sh -c 'echo QEMU_GUEST_OK'
+check_cmd dynsh_preload QEMU_GUEST_OK /bin/fastproot --clean-env --no-svc-patch -r / /bin/sh -c 'echo QEMU_GUEST_OK'
+check_cmd dynsh_svcpatch QEMU_GUEST_OK /bin/fastproot --clean-env --no-preload -r / /bin/sh -c 'echo QEMU_GUEST_OK'
+check_contains dynbin apk-tools /bin/fastproot --clean-env -r / /sbin/apk --version
+# Compact --overlay smoke: create, lower copy-up/append, delete+recreate,
+# lower-directory rename; host-side assertions check lower/upper/whiteout.
+rm -rf /tmp/upper
+mkdir -p /tmp/upper
+check_cmd overlay QEMU_OVL_OK /bin/fastproot --clean-env -r /rootfs \
+    --overlay=/tmp/upper -b /bin:/bin -b /usr:/usr -b /lib:/lib \
+    /bin/busybox sh -c 'set -e
+echo NEW > /ovl/newfile
+grep -q "^NEW$" /ovl/newfile
+echo MOD >> /ovl/fileA
+grep -q "^MOD$" /ovl/fileA
+rm /ovl/delme
+[ ! -e /ovl/delme ]
+rm /ovl/recme
+[ ! -e /ovl/recme ]
+echo RE > /ovl/recme
+grep -q "^RE$" /ovl/recme
+mv /ovl/dir /ovl/dir2
+[ ! -e /ovl/dir ]
+grep -q "^LOWER_B$" /ovl/dir2/sub/fileB
+echo QEMU_OVL_OK'
+ov_bad=0
+[ "$(cat /rootfs/ovl/fileA 2>/dev/null)" = "LOWER_A" ] || { echo "FP_QEMU_OVL lower_fileA"; ov_bad=1; }
+[ "$(cat /rootfs/ovl/delme 2>/dev/null)" = "LOWER_DEL" ] || { echo "FP_QEMU_OVL lower_delme"; ov_bad=1; }
+[ "$(cat /rootfs/ovl/recme 2>/dev/null)" = "LOWER_REC" ] || { echo "FP_QEMU_OVL lower_recme"; ov_bad=1; }
+[ "$(cat /rootfs/ovl/dir/sub/fileB 2>/dev/null)" = "LOWER_B" ] || { echo "FP_QEMU_OVL lower_dir"; ov_bad=1; }
+[ ! -e /rootfs/ovl/dir2 ] || { echo "FP_QEMU_OVL lower_dir2"; ov_bad=1; }
+[ "$(cat /tmp/upper/ovl/newfile 2>/dev/null)" = "NEW" ] || { echo "FP_QEMU_OVL upper_newfile"; ov_bad=1; }
+grep -qx "LOWER_A" /tmp/upper/ovl/fileA 2>/dev/null || { echo "FP_QEMU_OVL upper_fileA_base"; ov_bad=1; }
+grep -qx "MOD" /tmp/upper/ovl/fileA 2>/dev/null || { echo "FP_QEMU_OVL upper_fileA_mod"; ov_bad=1; }
+[ "$(cat /tmp/upper/ovl/recme 2>/dev/null)" = "RE" ] || { echo "FP_QEMU_OVL upper_recme"; ov_bad=1; }
+[ -f /tmp/upper/.fp-wh/ovl/delme.wh ] || { echo "FP_QEMU_OVL whiteout_delme"; ov_bad=1; }
+[ ! -e /tmp/upper/ovl/delme ] || { echo "FP_QEMU_OVL upper_delme"; ov_bad=1; }
+if [ "$ov_bad" -eq 0 ]; then
+    echo "FP_QEMU_PASS overlay_host"
+else
+    echo "FP_QEMU_CHECK_FAIL overlay_host"
+    fail=1
+fi
+# W6 SysV SHM dynamic probes (mt stress, X11 RMID-while-attached, recreate).
+w6_binds="-b /dev -b /proc -b /lib"
+if [ "$shm_bind" != "/dev/shm" ]; then
+    w6_binds="$w6_binds -b $shm_bind:/dev/shm"
+fi
+check_contains w6_mt "PASS w6-shm mt-stress" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_probe mt
+check_contains w6_x11 "PASS w6-shm x11-rmid-attach" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_probe x11
+check_contains w6_deleted "PASS w6-shm2 deleted-reuse" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 deleted
+check_contains w6_xdeleted "PASS w6-shm2 xproc-deleted-reuse" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 xdeleted
+shm_leak=0
+for f in "$shm_bind"/.fp-sysv-*; do
+    [ -e "$f" ] || continue
+    echo "FP_QEMU_SHM_LEAK $f"
+    shm_leak=1
+done
+if [ "$shm_leak" -eq 0 ]; then
+    echo "FP_QEMU_PASS shm_clean"
+else
+    echo "FP_QEMU_CHECK_FAIL shm_clean"
     fail=1
 fi
 if [ "$fail" -eq 0 ]; then
