@@ -1095,6 +1095,35 @@ static void t_file_backed_mem_write_fail(void)
     ENDCASE();
 }
 
+static void t_file_backed_mem_short_write(void)
+{
+    CASE("file-backend-mem-short-write");
+    void *mem = unit_map(8192);
+    uintptr_t P = (uintptr_t)mem;
+    FpSvcSite sites[2];
+    sites[0].site = (uint32_t *)(P + 0x10);
+    sites[0].branch = 0x14000011U;
+    sites[1].site = (uint32_t *)(P + 0x1010);
+    sites[1].branch = 0x14000022U;
+    *(uint32_t *)sites[0].site = SVCW;
+    *(uint32_t *)sites[1].site = SVCW;
+    stub_mem_reset();
+    stub_mprot_reset();
+    icache_reset();
+    stub_pwrite_short_once(2); /* first pwrite copies 2 of 4 bytes */
+    publish_sites(sites, 2, NULL, 0, 0, 1);
+    EXPECT(*(uint32_t *)sites[0].site != 0x14000011U); /* partial word landed */
+    EXPECT(*(uint32_t *)sites[1].site == SVCW);        /* loop stopped */
+    EXPECT(stub_mem_opens() == 1);
+    EXPECT(stub_pwrite_calls() == 1); /* no retry on short write */
+    EXPECT(stub_pwrite_ok() == 1);
+    EXPECT(stub_mprot_count() == 0);
+    EXPECT(icache_flush_calls == 0); /* flush only on full-word success */
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(mem, 8192);
+    ENDCASE();
+}
+
 static void t_st_guaranteed_skip_stat(void)
 {
     CASE("st-guaranteed-skips-stat");
@@ -1263,6 +1292,7 @@ int main(void)
     t_file_backed_mem_publish();
     t_file_backed_mem_open_fail();
     t_file_backed_mem_write_fail();
+    t_file_backed_mem_short_write();
     t_st_guaranteed_skip_stat();
     t_seal_fail_atomic();
     SUMMARY("svc_patch");

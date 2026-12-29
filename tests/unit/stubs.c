@@ -306,6 +306,7 @@ static int pwrite_calls;
 static int pwrite_ok;
 static int pwrite_fail_after = -1;
 static int pwrite_eintr_left;
+static int pwrite_short_once = -1; /* >=0: next kind-3 pwrite returns this count */
 
 /* ---- fixed /proc/self/stat: single-threaded (num_threads = 1) ----
  * Field 20 after ")" must read 1; the module parses it by counting tokens. */
@@ -590,6 +591,14 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         }
         if (pwrite_fail_after >= 0 && pwrite_ok >= pwrite_fail_after)
             return -FP_EIO;
+        if (pwrite_short_once >= 0) {
+            int n = pwrite_short_once;
+            pwrite_short_once = -1;
+            if ((size_t)n)
+                fp_memcpy((void *)(uintptr_t)a3, (const void *)a1, (size_t)n);
+            pwrite_ok++;
+            return n;
+        }
         if ((size_t)a2)
             fp_memcpy((void *)(uintptr_t)a3, (const void *)a1, (size_t)a2);
         pwrite_ok++;
@@ -826,11 +835,13 @@ void stub_mem_reset(void)
     pwrite_ok = 0;
     pwrite_fail_after = -1;
     pwrite_eintr_left = 0;
+    pwrite_short_once = -1;
 }
 int stub_mem_opens(void) { return mem_opens; }
 void stub_mem_open_fail(int fail) { mem_open_fail = fail; }
 void stub_pwrite_fail_after(int n) { pwrite_fail_after = n; }
 void stub_pwrite_eintr(int count) { pwrite_eintr_left = count; }
+void stub_pwrite_short_once(int n) { pwrite_short_once = n; }
 int stub_pwrite_calls(void) { return pwrite_calls; }
 int stub_pwrite_ok(void) { return pwrite_ok; }
 

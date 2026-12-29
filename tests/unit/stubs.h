@@ -35,6 +35,7 @@ int stub_mem_opens(void);
 void stub_mem_open_fail(int fail);
 void stub_pwrite_fail_after(int n); /* 0-based successful-write limit; <0 off */
 void stub_pwrite_eintr(int count);  /* first count attempts return -EINTR */
+void stub_pwrite_short_once(int n); /* next pwrite copies+returns n (<4 short write) */
 int stub_pwrite_calls(void);
 int stub_pwrite_ok(void);
 
