@@ -4463,6 +4463,115 @@ cp "$TD/neg_auxv" "$ROOT/neg_auxv"
 expect_rc "C2 auxv AT_UID/EUID/GID/EGID from g_state" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_auxv
 
+# C4: statfs ST_RDONLY on :ro binds; security.capability EOPNOTSUPP
+# under -0; concurrent DAC widen refcount keeps 0555 dirs intact.
+cat > "$TD/neg_statfs.c" <<EOF
+$PRELUDE
+void _start(void){
+ char buf[120];
+ if(sc6(43,(long)"/rohost",(long)buf,0,0,0,0)!=0) ex(85);
+ if(!(*(unsigned long*)(buf+80)&1UL)) ex(81);
+ if(sc6(43,(long)"/",(long)buf,0,0,0,0)!=0) ex(86);
+ if(*(unsigned long*)(buf+80)&1UL) ex(82);
+ ex(0);
+}
+EOF
+build_probe neg_statfs "$TD/neg_statfs.c"
+cp "$TD/neg_statfs" "$ROOT/neg_statfs"
+expect_rc "C4 statfs ST_RDONLY on ro bind only" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" -b "$TD/rohost:/rohost:ro" /neg_statfs
+cat > "$TD/neg_cap.c" <<EOF
+$PRELUDE
+void _start(void){
+ unsigned char capv[20];
+ int i; for(i=0;i<20;i++) capv[i]=0;
+ capv[3]=0x02; capv[4]=1; /* v2 magic, permitted=CAP_CHOWN */
+ long r=sc6(5,(long)"/etc/alpine-release",(long)"security.capability",(long)capv,20,0,0);
+ if(r==-95) ex(95); /* EOPNOTSUPP */
+ if(r==-1) ex(1);   /* EPERM */
+ ex(50);
+}
+EOF
+build_probe neg_cap "$TD/neg_cap.c"
+cp "$TD/neg_cap" "$ROOT/neg_cap"
+"$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_cap >/dev/null 2>&1; crc=$?
+[ "$crc" -eq 95 ] || fail "C4 capability under -0: rc=$crc want=95 (EOPNOTSUPP)"
+ok "C4 security.capability -> EOPNOTSUPP under -0"
+"$FP" --clean-env -k 6.6.0-fastproot -r "$ROOT" /neg_cap >/dev/null 2>&1; crc=$?
+[ "$crc" -eq 1 ] || fail "C4 capability without -0: rc=$crc want=1 (EPERM)"
+ok "C4 security.capability stays EPERM without -0"
+mkdir -p "$ROOT/d0555" "$ROOT/work"
+chmod 0555 "$ROOT/d0555"
+cat > "$TD/neg_dac.c" <<EOF
+$PRELUDE
+#define NTHR 8
+#define NITER 200
+static unsigned char stks[NTHR][65536] __attribute__((aligned(16)));
+static unsigned long tlsbuf[8];
+static volatile long done_v;
+static volatile long err_v;
+static void inc_done(void){
+ long old,news,st;
+ __asm__ volatile("1: ldxr %0,[%3]\n\tadd %1,%0,#1\n\tstxr %w2,%1,[%3]\n\tcbnz %w2,1b\n\t"
+   : "=&r"(old),"=&r"(news),"=&r"(st) : "r"(&done_v) : "memory");
+ (void)old;(void)news;(void)st;
+}
+static void thread_main(long idx){
+ char path[32];
+ const char *pre="/d0555/f";
+ int n=0;
+ for(int i=0;pre[i];i++) path[n++]=pre[i];
+ path[n++]=(char)('0'+idx);
+ path[n]=0;
+ for(int it=0;it<NITER;it++){
+   long fd=sc6(56,-100,(long)path,1|64|2048,0644,0,0);
+   if(fd<0){ err_v=fd; break; }
+   sc6(64,fd,(long)"x",1,0,0,0);
+   sc6(57,fd,0,0,0,0,0);
+   long ur=sc6(35,-100,(long)path,0,0,0,0);
+   if(ur!=0){ err_v=ur; break; }
+ }
+ inc_done();
+ sc6(93,0,0,0,0,0,0);
+ for(;;){}
+}
+static long clone_one(long idx){
+ unsigned char *stk=stks[idx];
+ *(unsigned long*)(stk+65536-8)=(unsigned long)idx;
+ register long r8 __asm__("x8")=220;
+ register long x0 __asm__("x0")=0x90f00;
+ register long x1 __asm__("x1")=(long)(stk+65536);
+ register long x2 __asm__("x2")=0, x3 __asm__("x3")=(long)tlsbuf, x4 __asm__("x4")=0;
+ __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+ if(x0==0){
+   long me=*(long*)(stk+65536-8);
+   thread_main(me);
+   for(;;){}
+ }
+ return x0;
+}
+__attribute__((naked)) void _start(void){ __asm__ volatile("mov x0, sp\n\tb _start_c\n"); }
+void _start_c(long *sp){
+ (void)sp;
+ for(long i=0;i<NTHR;i++) if(clone_one(i)<0) ex(77);
+ long spin=0;
+ while(done_v<NTHR){
+   if((++spin & 0x3FFFFF)==0) sc6(124,0,0,0,0,0,0);
+   if(spin>2000000000L) ex(78);
+ }
+ if(err_v) ex(79);
+ char buf[144];
+ if(sc6(79,-100,(long)"/d0555",(long)buf,0,0,0)!=0) ex(80);
+ if((*(unsigned int*)(buf+16)&0777U)!=0555U) ex(86);
+ ex(0);
+}
+EOF
+build_probe neg_dac "$TD/neg_dac.c"
+cp "$TD/neg_dac" "$ROOT/work/neg_dac"
+expect_rc "C4 DAC refcount churn keeps 0555" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /work/neg_dac
+chmod 0755 "$ROOT/d0555"
+
 # W6.5/ADR 0011: preload mmap fallback under a guest seccomp filter that
 # returns EACCES for file-backed PROT_EXEC mmap (EOF tail, MAP_FIXED,
 # MAP_SHARED honesty).  Prefer the Alpine musl libc (host clang can cross

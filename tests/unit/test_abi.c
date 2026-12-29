@@ -117,6 +117,10 @@ int main(void)
         return 1;
     if (FP_AT_FDCWD != -100)
         return 1;
+    /* statfs layout pins (C4): 120-byte struct, f_flags at offset 80. */
+    _Static_assert(sizeof(struct fp_statfs) == 120, "fp_statfs size");
+    _Static_assert(__builtin_offsetof(struct fp_statfs, f_flags) == 80,
+                   "fp_statfs f_flags offset");
     printf("PASS abi-headers (all static asserts held at compile time)\n");
     printf("SUMMARY abi: cases 1 pass / 0 fail, checks 2 (0 failed)\n");
     return 0;

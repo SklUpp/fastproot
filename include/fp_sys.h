@@ -354,6 +354,22 @@ struct fp_statx {
     uint64_t __spare3[12];
 };
 
+/* aarch64 struct statfs (asm-generic): 120 bytes, f_flags at 80. */
+struct fp_statfs {
+    uint64_t f_type;
+    uint64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    uint64_t f_fsid;
+    uint64_t f_namelen;
+    uint64_t f_frsize;
+    uint64_t f_flags;
+    uint64_t f_spare[4];
+};
+
 struct fp_utsname {
     char sysname[65];
     char nodename[65];
