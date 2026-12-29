@@ -199,6 +199,7 @@ static int reg_dup_fail;
 static int reg_close_calls;
 static int reg_close_guest;
 static int reg_pread_calls;
+static int reg_takeover_after;
 
 static unsigned char reg_buf[4096];
 static size_t reg_len;
@@ -366,12 +367,13 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
     }
     case FP_NR_pread64: {
         reg_pread_calls++;
+        int was_registry = reg_fd_is_registry((int)a0);
         const unsigned char *src = NULL;
         size_t slen = 0;
         if (reg_fd_is_guest((int)a0)) {
             src = guest_buf;
             slen = guest_len;
-        } else if (reg_fd_is_registry((int)a0)) {
+        } else if (was_registry) {
             src = reg_buf;
             slen = reg_len;
         } else {
@@ -384,6 +386,31 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         if (n > (size_t)a2)
             n = (size_t)a2;
         memcpy((void *)a1, src + off, n);
+        if (was_registry && reg_takeover_after > 0 &&
+            --reg_takeover_after == 0) {
+            /* Guest reuses this fd number mid-sync: the same number now
+             * serves a foreign file carrying attacker records. */
+            int fd = (int)a0;
+            for (int i = 0; i < REG_LOW_MAX; i++) {
+                if (fd == reg_low_fd[i] && reg_low_used[i]) {
+                    reg_low_used[i] = 0;
+                    guest_low_idx = i;
+                }
+            }
+            for (int i = 0; i < REG_HIGH_MAX; i++) {
+                if (fd == reg_high_fd[i] && reg_high_used[i]) {
+                    reg_high_used[i] = 0;
+                    guest_high_idx = i;
+                }
+            }
+            memset(guest_buf, 0, sizeof(guest_buf));
+            guest_len = 0;
+            for (uint64_t i = 0; i < 64; i++) {
+                uint64_t rec[2] = { 0x900000 + i, 0xa00000 + i };
+                memcpy(guest_buf + guest_len, rec, sizeof(rec));
+                guest_len += sizeof(rec);
+            }
+        }
         return (long)n;
     }
     case FP_NR_close: {
@@ -456,6 +483,7 @@ static void setup(void)
     reg_close_calls = 0;
     reg_close_guest = 0;
     reg_pread_calls = 0;
+    reg_takeover_after = 0;
     memset(&scratch_store, 0, sizeof(scratch_store));
     memset(g_ro_ino, 0, sizeof(g_ro_ino));
     g_ro_ino_n = 0;
@@ -1041,6 +1069,46 @@ static void t_rd_fd_protection(void)
     ENDCASE();
 }
 
+static void t_rd_mid_sync_takeover(void)
+{
+    CASE("rd-mid-sync-takeover");
+    setup();
+    add_bind("/ro", "/ro", 1);
+    /* Ephemeral path: RLIMIT too small so each sync opens a low fd. */
+    test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ - 1;
+    fp_ro_registry_init();
+    memset(reg_buf, 0, sizeof(reg_buf));
+    reg_len = 0;
+    for (uint64_t i = 0; i < 64; i++) {
+        uint64_t rec[2] = { 0x1000 + i, 0x2000 + i };
+        memcpy(reg_buf + reg_len, rec, sizeof(rec));
+        reg_len += sizeof(rec);
+    }
+    EXPECT(reg_len == 1024);       /* two 512-byte pread64 chunks */
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+    /* Guest takes over the low fd number right after the first chunk. */
+    reg_takeover_after = 1;
+    EXPECT(ro_global_has_stat(0x1000, 0x2000) == 1);
+    /* Sync stopped after the first chunk, ignored the foreign bytes, and
+     * never closed the reused (guest-owned) descriptor. */
+    EXPECT(g_ro_seen_n == 32);
+    EXPECT(reg_close_guest == 0);
+    EXPECT(g_ro_rd_fd == -1);
+    /* The next sync opens a fresh low fd and completes the real tail; the
+     * attacker records that sat at offset 512 of the foreign file were
+     * never mirrored. */
+    EXPECT(ro_global_has_stat(0x900000 + 32, 0xa00000 + 32) == 0);
+    EXPECT(reg_close_guest == 0);
+    EXPECT(ro_global_has_stat(0x1000 + 32, 0x2000 + 32) == 1);
+    EXPECT(ro_global_has_stat(0x1000 + 63, 0x2000 + 63) == 1);
+    EXPECT(g_ro_seen_n == 64);
+    EXPECT(g_ro_rd_fd == -1);
+    ENDCASE();
+}
+
 int main(void)
 {
     t_ro_deny();
@@ -1053,5 +1121,6 @@ int main(void)
     t_fd_guest_ro_no_ro();
     t_fd_overlay_upper();
     t_rd_fd_protection();
+    t_rd_mid_sync_takeover();
     SUMMARY("ro_bind");
 }
