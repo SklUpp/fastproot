@@ -348,7 +348,11 @@ this table before merge.
   `g_dirfd_safe`/`g_vdir_probed`; `src/sock_unix.c` owns abstract-namespace
   aliasing; `src/fake_proc.c` owns `/proc` synthesis, gated by
   `proc_resolves_to_host`; `src/ro_bind.c` owns the `:ro` `(dev,ino)`
-  registry; `src/cred.c` owns fake-id setters. Cross-file declarations:
+  registry; `src/cred.c` owns fake-id setters; `src/guest_mem.c` owns
+  guest-range validation, the safecopy fd cache, and staged guest-path
+  helpers; `src/l2s.c` owns the link2symlink fd verdict cache, conversion,
+  and backing-file GC; `src/dac.c` owns fake-id0 DAC-override eligibility,
+  widening/restore slots, and EACCES retry wrappers. Cross-file declarations:
   `include/fp_trap_internal.h`.
 - `Makefile`: `LOADER_CFLAGS` carries `-Wframe-larger-than=2048` (build
   error over budget; large buffers live in `FpScratch`).
