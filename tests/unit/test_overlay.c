@@ -302,19 +302,19 @@ static void t_encoding(void)
         int plain = c >= 0x80 || (c >= '0' && c <= '9') ||
                     (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                     c == '_' || c == '-';
-        EXPECT(ov_enc_plain((unsigned char)c) == plain);
+        EXPECT(fp_ov_enc_plain((unsigned char)c) == plain);
     }
 
     char out[512];
     size_t len = 0;
-    EXPECT(ov_enc_component(out, sizeof(out), &len, "Ab_09-", 6) == 1);
+    EXPECT(fp_ov_enc_component(out, sizeof(out), &len, "Ab_09-", 6) == 1);
     EXPECT(len == 6);
     out[len] = '\0';
     EXPECT(strcmp(out, "Ab_09-") == 0);
 
     const char special[] = "a.b c/\xC3\xA9";
     len = 0;
-    EXPECT(ov_enc_component(out, sizeof(out), &len, special,
+    EXPECT(fp_ov_enc_component(out, sizeof(out), &len, special,
                             sizeof(special) - 1) == 1);
     out[len] = '\0';
     EXPECT(strcmp(out, "a%2Eb%20c%2F\xC3\xA9") == 0);
@@ -325,9 +325,9 @@ static void t_encoding(void)
     out[0] = 'x';
     out[1] = 'y';
     len = 2;
-    EXPECT(ov_enc_component(out, 4, &len, "ab", 2) == 0); /* no room left */
+    EXPECT(fp_ov_enc_component(out, 4, &len, "ab", 2) == 0); /* no room left */
     EXPECT(len == 2);
-    EXPECT(ov_enc_component(out, 5, &len, "ab", 2) == 1);
+    EXPECT(fp_ov_enc_component(out, 5, &len, "ab", 2) == 1);
     out[len] = '\0';
     EXPECT(strcmp(out, "xyab") == 0 && len == 4);
 
@@ -336,7 +336,7 @@ static void t_encoding(void)
     memset(plain240, 'a', 240);
     len = 0;
     char buf300[300];
-    EXPECT(ov_enc_component(buf300, sizeof(buf300), &len, plain240, 240) == 1);
+    EXPECT(fp_ov_enc_component(buf300, sizeof(buf300), &len, plain240, 240) == 1);
     buf300[len] = '\0';
     EXPECT(len == 240 && strncmp(buf300, plain240, 240) == 0);
 
@@ -346,29 +346,29 @@ static void t_encoding(void)
     snprintf(want_hash, sizeof(want_hash), "H.%016llx",
              (unsigned long long)test_fnv64(plain241, 241));
     len = 0;
-    EXPECT(ov_enc_component(buf300, sizeof(buf300), &len, plain241, 241) == 1);
+    EXPECT(fp_ov_enc_component(buf300, sizeof(buf300), &len, plain241, 241) == 1);
     buf300[len] = '\0';
     EXPECT(len == 18);
     EXPECT(strcmp(buf300, want_hash) == 0);
 
     /* Hash form capacity: 18 chars need cap >= 19. */
     len = 0;
-    EXPECT(ov_enc_component(buf300, 18, &len, plain241, 241) == 0);
+    EXPECT(fp_ov_enc_component(buf300, 18, &len, plain241, 241) == 0);
     len = 0;
-    EXPECT(ov_enc_component(buf300, 19, &len, plain241, 241) == 1 && len == 18);
+    EXPECT(fp_ov_enc_component(buf300, 19, &len, plain241, 241) == 1 && len == 18);
 
     /* Expansion pushes over the 240-byte threshold (81 spaces -> 243). */
     char spaces[81];
     memset(spaces, ' ', 81);
     len = 0;
-    EXPECT(ov_enc_component(buf300, sizeof(buf300), &len, spaces, 81) == 1);
+    EXPECT(fp_ov_enc_component(buf300, sizeof(buf300), &len, spaces, 81) == 1);
     buf300[len] = '\0';
     EXPECT(len == 18 && strncmp(buf300, "H.", 2) == 0);
 
     /* Embedded NUL is encoded, not treated as terminator. */
     const char nulcmp[] = {'a', '\0', 'b'};
     len = 0;
-    EXPECT(ov_enc_component(out, sizeof(out), &len, nulcmp, 3) == 1);
+    EXPECT(fp_ov_enc_component(out, sizeof(out), &len, nulcmp, 3) == 1);
     out[len] = '\0';
     EXPECT(strcmp(out, "a%00b") == 0);
     ENDCASE();
