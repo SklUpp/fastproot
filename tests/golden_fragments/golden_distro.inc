@@ -300,9 +300,10 @@ if debian_ready; then
     mkdir -p "$SHMD/shm"
     cp "$ROOT_DIR/tests/w6_shm_probe.c" "$SHMD/w6_shm_probe.c"
     # The probe carries its own _start (musl scaffold), so link -nostdlib
-    # against libc only; -lc must follow the source file.
+    # against libc only; -lc must follow the source file. -lgcc resolves
+    # the __aarch64_cas* outline-atomics helpers the mt CAS expands to.
     "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall -nostdlib \
-      -o /opt/shmprobe/w6_shm_probe /opt/shmprobe/w6_shm_probe.c -lc ||
+      -o /opt/shmprobe/w6_shm_probe /opt/shmprobe/w6_shm_probe.c -lc -lgcc ||
       fail "w6_shm_probe guest build failed"
     # mt (8-thread stress) is gated again after the SHM lock/table race
     # fixes; it was 20x stable locally.  An explicit /dev/shm bind keeps
