@@ -187,44 +187,58 @@ static int g_mt_fail;
 static int g_mt_errno;
 static int g_mt_shared_id;
 
+/* First failure wins: later workers must not overwrite the originating step
+ * or its errno while successful workers drain their in-flight iterations.
+ * Inline stlxr keeps the -nostdlib probe link libgcc-free (outline-atomics
+ * CAS helpers are not resolvable without -lgcc in the guest builds). */
+static void mt_fail_at(int step, int e) {
+    for (;;) {
+        int cur = __atomic_load_n(&g_mt_fail, __ATOMIC_ACQUIRE);
+        if (cur != 0) return;
+        int status;
+        __asm__ volatile("stlxr %w[st], %w[step], [%[addr]]"
+                         : [st] "=r"(status)
+                         : [step] "r"(step), [addr] "r"(&g_mt_fail)
+                         : "memory");
+        if (status == 0) {
+            g_mt_errno = e;
+            return;
+        }
+    }
+}
+
 static void *mt_worker(void *arg) {
     long tid = (long)arg;
     for (int i = 0; i < MT_ITERS; i++) {
         ERRNO = 0;
         int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
-        if (id < 0) { g_mt_errno = ERRNO; g_mt_fail = 1; return 0; }
+        if (id < 0) { mt_fail_at(1, ERRNO); return 0; }
         ERRNO = 0;
         char *p = (char *)shmat(id, 0, 0);
-        if (p == (char *)-1) { g_mt_errno = ERRNO; g_mt_fail = 2; return 0; }
+        if (p == (char *)-1) { mt_fail_at(2, ERRNO); return 0; }
         p[0] = (char)(tid + i + 1);
         p[4095] = (char)(tid ^ i);
         if (p[0] != (char)(tid + i + 1) || p[4095] != (char)(tid ^ i)) {
-            g_mt_errno = 0;
-            g_mt_fail = 3;
+            mt_fail_at(3, 0);
             return 0;
         }
         ERRNO = 0;
-        if (shmdt(p) != 0) { g_mt_errno = ERRNO; g_mt_fail = 4; return 0; }
+        if (shmdt(p) != 0) { mt_fail_at(4, ERRNO); return 0; }
         ERRNO = 0;
-        if (shmctl(id, IPC_RMID, 0) != 0) {
-            g_mt_errno = ERRNO;
-            g_mt_fail = 5;
-            return 0;
-        }
+        if (shmctl(id, IPC_RMID, 0) != 0) { mt_fail_at(5, ERRNO); return 0; }
 
         ERRNO = 0;
         char *q = (char *)shmat(g_mt_shared_id, 0, 0);
-        if (q == (char *)-1) { g_mt_errno = ERRNO; g_mt_fail = 6; return 0; }
+        if (q == (char *)-1) { mt_fail_at(6, ERRNO); return 0; }
         long off = 512 + tid * 16;
         q[off] = (char)(tid + 1);
         q[off + 8] = (char)(i + 3);
         if (q[off] != (char)(tid + 1) || q[off + 8] != (char)(i + 3)) {
-            g_mt_errno = 0;
-            g_mt_fail = 7;
+            mt_fail_at(7, 0);
             return 0;
         }
         ERRNO = 0;
-        if (shmdt(q) != 0) { g_mt_errno = ERRNO; g_mt_fail = 8; return 0; }
+        if (shmdt(q) != 0) { mt_fail_at(8, ERRNO); return 0; }
     }
     return 0;
 }

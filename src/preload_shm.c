@@ -45,6 +45,8 @@
 #define FP_SHM_LOCK_UN     8
 #define FP_SHM_FUTEX_WAIT_PRIVATE 128
 #define FP_SHM_FUTEX_WAKE_PRIVATE 129
+#define FP_SHM_ETIMEDOUT 110
+#define FP_SHM_LOCK_SLICES 12U /* 12 x 5s timeout slices = ~60s total */
 
 #define FP_SYSV_MAX_SEGS   64
 #define FP_SYSV_MAX_MAPS   128
@@ -129,9 +131,10 @@ static unsigned int g_shm_tmp_seq;
  * differs from ours) can be stolen instead of wedging the child, while a
  * same-thread reentry (owner == self, e.g. from a signal handler) fails
  * immediately with EBUSY.  Same-pid contention sleeps on a futex event
- * counter after a short spin: a bounded sched_yield loop exhausted its
- * budget while the holder did trapped file I/O under single-CPU TCG
- * (8-thread mt stress on Linux 4.4), returning spurious EBUSY. */
+ * counter after a short spin (no yield-budget exhaustion while the holder
+ * does trapped file I/O under single-CPU TCG); waits use 5s relative
+ * timeout slices and a ~60s total budget, after which EBUSY is returned as
+ * a failsafe for a holder that died mid-section. */
 static uint64_t g_shm_lock;
 /* Unlock event counter used as the futex word (32-bit aligned). */
 static uint32_t g_shm_wake_seq;
@@ -148,6 +151,10 @@ static uint64_t shm_self_owner(void) {
 static int shm_lock(void) {
     uint64_t self = shm_self_owner();
     uint32_t self_pid = (uint32_t)(self >> 32);
+    unsigned timeouts = 0;
+    struct fp_timespec wait_ts;
+    wait_ts.tv_sec = 5;
+    wait_ts.tv_nsec = 0;
     for (unsigned spin = 0; ; spin++) {
         uint64_t cur = __atomic_load_n(&g_shm_lock, __ATOMIC_RELAXED);
         if (cur == 0) {
@@ -176,7 +183,12 @@ static int shm_lock(void) {
         if (cur == self) return 0;
         if ((uint32_t)(cur >> 32) != self_pid) continue;
         long fr = raw_sc(FP_NR_futex, (long)&g_shm_wake_seq,
-                         FP_SHM_FUTEX_WAIT_PRIVATE, (long)seq, 0, 0, 0);
+                         FP_SHM_FUTEX_WAIT_PRIVATE, (long)seq,
+                         (long)&wait_ts, 0, 0);
+        if (fr == -FP_SHM_ETIMEDOUT) {
+            if (++timeouts >= FP_SHM_LOCK_SLICES) return 0;
+            continue;
+        }
         if (fr == -FP_EINTR || fr == -FP_EAGAIN) continue;
         if (fr < 0)
             (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
