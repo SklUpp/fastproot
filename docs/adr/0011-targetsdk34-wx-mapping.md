@@ -66,7 +66,11 @@ prove execute permission when `/proc` is restricted.
   loader-mapped shared objects on demand, without changing the launch ABI.
 - Positive: preload `mmap`/`mmap64` interception lets guest code paths that
   request file-backed executable mappings degrade to the anonymous copy
-  path without losing `MAP_FIXED` placement or leaking partial mappings.
+  path while preserving `MAP_FIXED` placement.  Disclosed window: with
+  `MAP_FIXED`, a mid-fallback failure (e.g. file truncated between the
+  denied `mmap` and the `pread64` copy) leaves the replaced range
+  `PROT_NONE` instead of restoring the caller's original mapping, which
+  a failing native `mmap(MAP_FIXED)` would have preserved.
 - Negative: anonymous copies duplicate the ELF bytes in RAM and lose
   file-backed per-page sharing; the copy path is slower and uses more memory.
 - Negative: the flag does not affect shared libraries mapped by the guest's
