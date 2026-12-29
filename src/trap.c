@@ -788,8 +788,13 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
         res = dac_open_override(attempt_host, s->guest1, fl, mode, open2, res, s);
     long out = open_tail(res, fl, mode, open2 && (open2->resolve & FP_RESOLVE_CACHED), s);
     if (out >= 0 && (fl & FP_O_CREAT) && !used_override &&
-        special == FP_SPECIAL_NONE && g_cfg->overlay_lower[0])
+        special == FP_SPECIAL_NONE && g_cfg->overlay_lower[0]) {
         (void)fp_overlay_clear_whiteout(s->guest1);
+        /* A successful create can add a regular file under upper/.fp-wh/
+         * through the guest-visible marker namespace; publish the epoch
+         * only after the mutation so sibling ancestor caches miss. */
+        fp_dircache_invalidate();
+    }
     return out;
 }
 
@@ -1971,7 +1976,9 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
         }
         res = dac_rename_override(nr, a4, s, res);
         if (res == 0) {
-            fp_dircache_invalidate();
+            /* Overlay marker updates must land before the epoch bump so a
+             * sibling that observes the new epoch cannot cache the pre-marker
+             * ancestor state. */
             if (g_cfg->overlay_lower[0]) {
                 (void)fp_overlay_clear_whiteout(s->guest2);
                 /* Destination dir: children of the old lower destination
@@ -2025,6 +2032,7 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
                 if ((rflags & 2U) == 0 && fp_strcmp(s->guest1, s->guest2) != 0)
                     (void)fp_overlay_whiteout(s->guest1);
             }
+            fp_dircache_invalidate();
         }
         if (res == 0 && l2s_dst_rel)
             l2s_gc_for_target(s, s->host2, s->xhost1);
@@ -2065,9 +2073,9 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                     if (ro2) { res = ro2; break; }
                     res = fp_overlay_link_fd(tfd, s->host2, s);
                     if (res == 0) {
-                        fp_dircache_invalidate();
                         if (g_cfg->overlay_lower[0])
                             (void)fp_overlay_clear_whiteout(s->guest2);
+                        fp_dircache_invalidate();
                     }
                     break;
                 }
@@ -2109,8 +2117,8 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                         }
                     }
                     if (res == 0) {
-                        fp_dircache_invalidate();
                         if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+                        fp_dircache_invalidate();
                     }
                     break;
                 }
@@ -2135,8 +2143,8 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                     res = fp_overlay_link_fd((int)a0, s->host2, s);
             }
             if (res == 0) {
-                fp_dircache_invalidate();
                 if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+                fp_dircache_invalidate();
             }
             break;
         }
@@ -2298,8 +2306,8 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
             }
         }
         if (res == 0) {
-            fp_dircache_invalidate();
             if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+            fp_dircache_invalidate();
         }
         break;
     } while (0);
@@ -3327,11 +3335,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
         res = dac_mkdir_override(s, res, a2);
         if (res == 0) {
-            fp_dircache_invalidate();
             if (g_cfg->overlay_lower[0]) {
                 (void)fp_overlay_clear_whiteout(s->guest1);
                 if (had_wh) (void)fp_overlay_mark_opaque(s->guest1);
             }
+            fp_dircache_invalidate();
         }
         break;
     }
@@ -3402,8 +3410,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         }
         if (res == 0) {
             if (l2s_rel) l2s_gc_after_unlink(s);
-            fp_dircache_invalidate();
             if (g_cfg->overlay_lower[0]) (void)fp_overlay_whiteout(s->guest1);
+            fp_dircache_invalidate();
         }
         break;
     }
@@ -3415,7 +3423,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (ro) { res = ro; break; }
         res = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, a2, a3);
         res = dac_mknod_override(s, res, a2, a3);
-        if (res == 0) { fp_dircache_invalidate(); if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1); }
+        if (res == 0) {
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1);
+            fp_dircache_invalidate();
+        }
         break;
     }
 
@@ -3432,7 +3443,10 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (ro) { res = ro; break; }
         res = fp_sc3(FP_NR_symlinkat, a0, FP_AT_FDCWD, (long)s->host1);
         res = dac_symlink_override(a0, s, res);
-        if (res == 0) { fp_dircache_invalidate(); if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1); }
+        if (res == 0) {
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1);
+            fp_dircache_invalidate();
+        }
         break;
     }
 

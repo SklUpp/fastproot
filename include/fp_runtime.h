@@ -173,6 +173,10 @@ int fp_host_is_ro_prefix(const char *host_path);
 int fp_proc_escape_subpath(const char *guest_path);
 int fp_vdir_guest(int fd, char *out, size_t out_sz);
 void fp_dircache_invalidate(void);
+/* Snapshot the directory invalidation epoch; *shared is 1 when the returned
+ * snapshot is the cross-process shared word and 0 for the process-local
+ * fallback. */
+uint32_t fp_dir_epoch_snapshot(int *shared);
 void fp_locks_reset_after_fork(void);
 int fp_guest_range_ok(const void *ptr, size_t len, int want_write);
 int fp_in_vfork_child(void);

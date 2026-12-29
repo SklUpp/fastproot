@@ -26,6 +26,15 @@ FpConfig *g_cfg = &test_cfg;
 FpProcState g_state; /* ov_can_trunc reads euid/fsuid (B3) */
 fp_gate_t g_fp_gate;
 
+/* Unit syscall model has no shared runtime dir; report the local fallback
+ * epoch so the epoch-keyed ancestor cache stays bypassed. */
+uint32_t fp_dir_epoch_snapshot(int *shared)
+{
+    if (shared)
+        *shared = 0;
+    return 1;
+}
+
 int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
 {
     va_list ap;

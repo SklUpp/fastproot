@@ -193,6 +193,10 @@ static void dir_epoch_map_init(void) {
 
 static inline volatile uint32_t *dir_epoch_word(void) {
     uint32_t st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
+    /* Steady state (shared word mapped): skip the init/wait branches.  The
+     * release store that published state 2 also published g_dir_epoch_shm. */
+    if (st == 2U)
+        return g_dir_epoch_shm;
     if (st == 0) {
         uint32_t expect = 0;
         if (__atomic_compare_exchange_n(&g_dir_epoch_state, &expect, 1U, 0,
@@ -214,6 +218,20 @@ static inline volatile uint32_t *dir_epoch_word(void) {
 
 static inline uint32_t dir_epoch_load(void) {
     return __atomic_load_n(dir_epoch_word(), __ATOMIC_ACQUIRE);
+}
+
+uint32_t fp_dir_epoch_snapshot(int *shared) {
+    volatile uint32_t *w = dir_epoch_word();
+    uint32_t epoch = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+    if (shared) {
+        /* Acquire on the state load pairs with the release store that
+         * published state 2 and g_dir_epoch_shm together; re-reading the
+         * pointer after that check and comparing it to the returned word
+         * keeps the flag coherent with this snapshot. */
+        uint32_t st = __atomic_load_n(&g_dir_epoch_state, __ATOMIC_ACQUIRE);
+        *shared = (st == 2U && g_dir_epoch_shm == w);
+    }
+    return epoch;
 }
 
 void fp_dircache_invalidate(void) {
@@ -768,23 +786,24 @@ static int guest_dev_whitelist_host(const char *guest_path, char *host_out) {
     return 0;
 }
 
-int fp_guest_to_host(const char *guest_path, char *host_out) {
-    size_t glen = fp_strlen(guest_path);
+static int guest_to_host_len(const char *guest_path, size_t glen, char *host_out) {
     uint32_t matched_glen = 0;
     for (uint32_t i = 0; i < g_cfg->nbinds; i++) {
         const FpBind *b = &g_cfg->binds[i];
         if (path_is_prefix(b->guest, b->glen, guest_path, glen)) {
             matched_glen = b->glen;
             const char *rest = (b->glen == 1) ? guest_path : guest_path + b->glen;
+            size_t restlen = (b->glen == 1) ? glen : glen - b->glen;
             if (b->hlen == 1 && b->host[0] == '/') {
-                fp_strcpy(host_out, rest[0] ? rest : "/");
-            } else if (rest[0] == '\0') {
+                if (restlen) fp_memcpy(host_out, rest, restlen + 1);
+                else fp_strcpy(host_out, "/");
+            } else if (restlen == 0) {
                 fp_strcpy(host_out, b->host);
             } else {
-                if (b->hlen + fp_strlen(rest) >= FP_PATH_MAX)
+                if (b->hlen + restlen >= FP_PATH_MAX)
                     return -FP_ENAMETOOLONG;
                 fp_memcpy(host_out, b->host, b->hlen);
-                fp_strcpy(host_out + b->hlen, rest);
+                fp_memcpy(host_out + b->hlen, rest, restlen + 1);
             }
             break;
         }
@@ -793,22 +812,25 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
         if (g_cfg->android_compat && g_cfg->shm_dir[0] &&
             is_guest_dev_shm(guest_path)) {
             const char *rest = guest_path + 8;
-            if (fp_strlen(g_cfg->shm_dir) + fp_strlen(rest) >= FP_PATH_MAX)
+            size_t restlen = glen - 8;
+            size_t sl = fp_strlen(g_cfg->shm_dir);
+            if (sl + restlen >= FP_PATH_MAX)
                 return -FP_ENAMETOOLONG;
-            fp_snprintf(host_out, FP_PATH_MAX, "%s%s", g_cfg->shm_dir, rest);
+            fp_memcpy(host_out, g_cfg->shm_dir, sl);
+            fp_memcpy(host_out + sl, rest, restlen + 1);
         } else {
             int dr = guest_dev_whitelist_host(guest_path, host_out);
             if (dr < 0) return dr;
             if (!dr) {
                 if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
-                    fp_strcpy(host_out, guest_path);
-                } else if (fp_strcmp(guest_path, "/") == 0) {
+                    fp_memcpy(host_out, guest_path, glen + 1);
+                } else if (glen == 1 && guest_path[0] == '/') {
                     fp_strcpy(host_out, g_cfg->rootfs);
                 } else {
                     if (g_cfg->rootfs_len + glen >= FP_PATH_MAX)
                         return -FP_ENAMETOOLONG;
                     fp_memcpy(host_out, g_cfg->rootfs, g_cfg->rootfs_len);
-                    fp_strcpy(host_out + g_cfg->rootfs_len, guest_path);
+                    fp_memcpy(host_out + g_cfg->rootfs_len, guest_path, glen + 1);
                 }
                 if (g_cfg->overlay_lower[0]) {
                     FpScratch *ovs = fp_overlay_bound_scratch();
@@ -823,6 +845,10 @@ int fp_guest_to_host(const char *guest_path, char *host_out) {
         }
     }
     return 0;
+}
+
+int fp_guest_to_host(const char *guest_path, char *host_out) {
+    return guest_to_host_len(guest_path, fp_strlen(guest_path), host_out);
 }
 
 /* Component-walk lookup: resolve an existing upper/lower object without
@@ -920,13 +946,10 @@ static void ent_str_copy(char *out, const char *in, size_t max) {
     out[i] = '\0';
 }
 
-static int dircache_lookup(const char *guest_dir, char *host_out) {
-    size_t n = fp_strlen(guest_dir);
+static int dircache_lookup(const char *guest_dir, size_t n, char *host_out) {
     uint32_t h = fnv1a(guest_dir, n);
     uint32_t base = (h & (FP_DC_BUCKETS - 1)) * 2U;
     uint32_t epoch = dir_epoch_load();
-    uint64_t now = read_ticks();
-    uint64_t ttl = ttl_ticks();
 
     for (uint32_t w = 0; w < 2; w++) {
         FpDirEntry *e = &g_dircache[base + w];
@@ -934,6 +957,8 @@ static int dircache_lookup(const char *guest_dir, char *host_out) {
         if (s1 & 1U) continue;
         if (e->epoch != epoch || e->hash != h) continue;
         if (!ent_str_eq(e->guest, guest_dir, FP_PATH_MAX)) continue;
+        uint64_t now = read_ticks();
+        uint64_t ttl = ttl_ticks();
         if ((now - e->ts_ticks) >= ttl) continue;
         ent_str_copy(host_out, e->host, FP_PATH_MAX);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -943,9 +968,8 @@ static int dircache_lookup(const char *guest_dir, char *host_out) {
     return 0;
 }
 
-static void dircache_store(const char *guest_dir, const char *host_dir) {
+static void dircache_store(const char *guest_dir, size_t n, const char *host_dir) {
     if (fp_in_vfork_child()) return;
-    size_t n = fp_strlen(guest_dir);
     if (n >= FP_PATH_MAX || fp_strlen(host_dir) >= FP_PATH_MAX)
         return;
     uint32_t h = fnv1a(guest_dir, n);
@@ -1047,14 +1071,13 @@ static long verified_dir_open(const char *host_dir) {
  * host_dir owned by the caller (borrowed here, then duplicated above
  * FP_FD_CACHE_MIN).  Otherwise the host path is opened component-wise with
  * O_NOFOLLOW, never blindly. */
-static int fdcache_pin(const char *guest_dir, const char *host_dir, int verified_fd,
-                       int *slot_out) {
+static int fdcache_pin(const char *guest_dir, size_t n, const char *host_dir,
+                       int verified_fd, int *slot_out) {
     if (slot_out) *slot_out = -1;
     /* Pinned host fds live at >= FP_FD_CACHE_MIN and there are up to
      * FP_FD_CACHE_SZ of them: equality with FP_FD_CACHE_MIN would make the
      * very first F_DUPFD_CLOEXEC fail with EMFILE. */
     if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ || fp_in_vfork_child()) return -1;
-    size_t n = fp_strlen(guest_dir);
     if (n == 0 || n >= FP_PATH_MAX) return -1;
     uint32_t h = fnv1a(guest_dir, n);
     uint32_t idx = h & (FP_FD_CACHE_SZ - 1);
@@ -1292,6 +1315,37 @@ static size_t compact_path(const char *prefix, const char *user_path, char *out)
     return pos;
 }
 
+/* One-pass classifier for an absolute clean-path candidate.  Returns 1 when
+ * the path is canonical (no empty, "." or ".." components), 0 when
+ * compact_path() can normalise it (empty/"." components only), -1 when it
+ * contains ".." and must use the component walker.  len_out is the string
+ * length and last_slash_out the index of the last '/' (valid when >= 0). */
+static int clean_abs_scan(const char *p, size_t *len_out, size_t *last_slash_out) {
+    size_t i = 0, last = 0;
+    int compact = 0;
+    if (p[0] != '/') return -1;
+    while (p[i]) {
+        if (p[i] != '/') { i++; continue; }
+        size_t start = i + 1;
+        size_t j = start;
+        while (p[j] && p[j] != '/') j++;
+        size_t clen = j - start;
+        if (clen == 0) {
+            compact = 1;
+        } else if (clen == 1 && p[start] == '.') {
+            compact = 1;
+        } else if (clen == 2 && p[start] == '.' && p[start + 1] == '.') {
+            return -1;
+        } else {
+            last = i;
+        }
+        i = j;
+    }
+    *len_out = i;
+    *last_slash_out = last;
+    return compact ? 0 : 1;
+}
+
 /* Check if path is clean (no '.', '..', '//', or '/proc') and try fast parent
  * verification via lock-free dircache or single O_PATH open.
  */
@@ -1311,63 +1365,65 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
     if (g_cfg->overlay_lower[0]) return 0;
 
     const char *full_guest = user_path;
+    size_t glen = 0, last_slash_idx = 0;
     if (user_path[0] != '/') {
         if (dirfd != FP_AT_FDCWD) return 0;
         fp_cwd_get(s->scratch2, FP_PATH_MAX);
-        if (!compact_path(s->scratch2, user_path, s->scratch2)) return 0;
+        glen = compact_path(s->scratch2, user_path, s->scratch2);
+        if (!glen) return 0;
         full_guest = s->scratch2;
+        last_slash_idx = glen;
+        while (last_slash_idx > 0 && full_guest[last_slash_idx - 1] != '/')
+            last_slash_idx--;
+        if (last_slash_idx == 0) return 0;
+        last_slash_idx--;
     } else {
-        int has_dup = 0;
-        const char *p = user_path + 1;
-        while (*p) {
-            const char *sl = fp_strchr(p, '/');
-            size_t clen = sl ? (size_t)(sl - p) : fp_strlen(p);
-            if (clen == 0) { has_dup = 1; break; }
-            if (clen == 1 && p[0] == '.') { has_dup = 1; break; }
-            if (clen == 2 && p[0] == '.' && p[1] == '.') return 0;
-            if (!sl) break;
-            p = sl + 1;
-        }
-        if (has_dup) {
-            if (!compact_path(NULL, user_path, s->scratch2)) return 0;
+        int scan = clean_abs_scan(user_path, &glen, &last_slash_idx);
+        if (scan < 0) return 0;
+        if (scan == 0) {
+            glen = compact_path(NULL, user_path, s->scratch2);
+            if (!glen) return 0;
             full_guest = s->scratch2;
+            last_slash_idx = glen;
+            while (last_slash_idx > 0 && full_guest[last_slash_idx - 1] != '/')
+                last_slash_idx--;
+            if (last_slash_idx == 0) return 0;
+            last_slash_idx--;
         }
     }
+    if (last_slash_idx + 1 >= glen) return 0;
     if (fp_strncmp(full_guest, "/proc", 5) == 0 && (full_guest[5] == '\0' || full_guest[5] == '/'))
         return 0;
-    const char *last_slash = fp_strrchr(full_guest, '/');
-    if (!last_slash || last_slash[1] == '\0')
-        return 0;
+    const char *last_slash = full_guest + last_slash_idx;
 
     int have_parent = 0;
     int verified_fd = -1;
     if (last_slash != full_guest) {
-        size_t plen = (size_t)(last_slash - full_guest);
-        if (plen >= FP_PATH_MAX) return 0;
+        size_t plen = last_slash_idx;
         fp_memcpy(s->guest2, full_guest, plen);
         s->guest2[plen] = '\0';
 
-        if (dircache_lookup(s->guest2, s->host2)) {
+        if (dircache_lookup(s->guest2, plen, s->host2)) {
             have_parent = 1;
         } else {
-            if (fp_guest_to_host(s->guest2, s->scratch) < 0)
+            if (guest_to_host_len(s->guest2, plen, s->scratch) < 0)
                 return 0;
             long vfd = verified_dir_open(s->scratch);
             if (vfd < 0) return 0;
             verified_fd = (int)vfd;
-            fp_strcpy(s->host2, s->scratch);
-            dircache_store(s->guest2, s->host2);
+            fp_memcpy(s->host2, s->scratch, fp_strlen(s->scratch) + 1);
+            dircache_store(s->guest2, plen, s->host2);
             have_parent = 1;
         }
     }
 
-    if (fp_strlen(full_guest) >= FP_PATH_MAX) {
+    if (glen >= FP_PATH_MAX) {
         if (verified_fd >= 0) fp_sc1(FP_NR_close, verified_fd);
         return 0;
     }
     if (guest_out)
-        fp_strcpy(guest_out, full_guest);
-    if (fp_guest_to_host(full_guest, host_out) < 0) {
+        fp_memcpy(guest_out, full_guest, glen + 1);
+    if (guest_to_host_len(full_guest, glen, host_out) < 0) {
         if (verified_fd >= 0) fp_sc1(FP_NR_close, verified_fd);
         return 0;
     }
@@ -1392,7 +1448,8 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
         int used_pin = 0;
         if (can_pin) {
             int pslot = -1;
-            int pfd = fdcache_pin(s->guest2, s->host2, verified_fd, &pslot);
+            int pfd = fdcache_pin(s->guest2, last_slash_idx, s->host2,
+                                  verified_fd, &pslot);
             if (verified_fd >= 0) {
                 fp_sc1(FP_NR_close, verified_fd);
                 verified_fd = -1;
@@ -1429,21 +1486,17 @@ static int try_fast_clean(int dirfd, const char *user_path, int follow_final,
         }
     } else if (can_pin && pinned_dirfd && pinned_slot && base_out && guest_out) {
         int pslot = -1;
-        int pfd = fdcache_pin(s->guest2, s->host2, verified_fd, &pslot);
+        int pfd = fdcache_pin(s->guest2, last_slash_idx, s->host2,
+                              verified_fd, &pslot);
         if (verified_fd >= 0) {
             fp_sc1(FP_NR_close, verified_fd);
             verified_fd = -1;
         }
         if (pfd == -FP_ELOOP) return 0;
         if (pfd > 0) {
-            const char *gsl = fp_strrchr(guest_out, '/');
-            if (gsl && gsl[1]) {
-                *pinned_dirfd = pfd;
-                *pinned_slot = pslot;
-                *base_out = gsl + 1;
-            } else {
-                fp_fdcache_release(pslot);
-            }
+            *pinned_dirfd = pfd;
+            *pinned_slot = pslot;
+            *base_out = guest_out + last_slash_idx + 1;
         }
     }
     if (verified_fd >= 0) fp_sc1(FP_NR_close, verified_fd);
