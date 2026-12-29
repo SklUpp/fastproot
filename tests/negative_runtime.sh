@@ -4525,11 +4525,11 @@ static void thread_main(long idx){
  path[n]=0;
  for(int it=0;it<NITER;it++){
    long fd=sc6(56,-100,(long)path,1|64|2048,0644,0,0);
-   if(fd<0){ err_v=fd; break; }
+   if(fd<0){ err_v=120+(-fd<60?-fd:60); break; } /* open errno, CI-visible */
    sc6(64,fd,(long)"x",1,0,0,0);
    sc6(57,fd,0,0,0,0,0);
    long ur=sc6(35,-100,(long)path,0,0,0,0);
-   if(ur!=0){ err_v=ur; break; }
+   if(ur!=0){ err_v=170+(ur<0&&-ur<60?-ur:60); break; } /* unlink errno */
  }
  inc_done();
  sc6(93,0,0,0,0,0,0);
@@ -4559,7 +4559,7 @@ void _start_c(long *sp){
    if((++spin & 0x3FFFFF)==0) sc6(124,0,0,0,0,0,0);
    if(spin>2000000000L) ex(78);
  }
- if(err_v) ex(79);
+ if(err_v) ex((int)err_v); /* 120+e=open errno, 170+e=unlink errno */
  char buf[144];
  if(sc6(79,-100,(long)"/d0555",(long)buf,0,0,0)!=0) ex(80);
  if((*(unsigned int*)(buf+16)&0777U)!=0555U) ex(86);
@@ -4643,8 +4643,11 @@ expect_rc "B2 overlay dir nlink=1 (fstatat/statx)" 0 \
 cat > "$TD/neg_nlinkfd.c" <<EOF
 $PRELUDE
 void _start(void){
- long fd=sc6(56,-100,(long)"/finddir",65536|2048,0,0,0);
- if(fd<0) ex(100+(-fd<99?-fd:99)); /* 90-era: encodes errno for CI diagnosis */
+ /* arm64 asm/fcntl.h: O_DIRECTORY=040000 (16384), O_NONBLOCK=04000 (2048);
+  * 65536 would be O_DIRECT, which modern kernels reject with EINVAL on
+  * directories (the original probe bug behind the Ubuntu CI failure). */
+ long fd=sc6(56,-100,(long)"/finddir",16384|2048,0,0,0);
+ if(fd<0) ex(100+(-fd<99?-fd:99)); /* encodes errno for CI diagnosis */
  char buf[144];
  if(sc6(80,fd,(long)buf,0,0,0,0)!=0) ex(91);
  if(*(unsigned int*)(buf+20)!=1) ex(92);

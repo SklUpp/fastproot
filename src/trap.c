@@ -1789,7 +1789,11 @@ static int dac_widen_ref(const char *host, uint32_t want_bits,
                    (long)(cur | want_bits), 0) != 0) {
             if (--slot->refs == 0) slot->used = 0;
             tid_lock_release(&g_dac_word);
-            return 0;
+            /* Transient chmod failure (e.g. EINTR): re-stat and retry
+             * instead of reporting "no widen needed", which would send
+             * the caller down a bare retry that re-fails EACCES once a
+             * peer's restore lands in the window. */
+            continue;
         }
         *dev_out = (uint64_t)st.st_dev;
         *ino_out = (uint64_t)st.st_ino;
@@ -1832,6 +1836,14 @@ int dac_parent_widen(const char *host, char *parent, size_t cap,
      * takes a ref even when bits are sufficient). */
     uint64_t dev = 0, ino = 0;
     int wr = dac_widen_ref(parent, 0300U, &dev, &ino);
+    /* Transient lock contention must not drop us into the legacy
+     * chmod/restore pair: a legacy restore can land inside a peer's
+     * refcounted retry window and re-deny its open.  Retry the
+     * refcounted path first; legacy remains the last resort. */
+    for (int tries = 0; wr < 0 && tries < 8; tries++) {
+        __asm__ __volatile__("yield" ::: "memory");
+        wr = dac_widen_ref(parent, 0300U, &dev, &ino);
+    }
     if (wr > 0) { *orig = o; *dev_out = dev; *ino_out = ino; return 2; }
     if (wr == 0) return 0;
     /* Table full / lock contention: legacy widen/restore pair, but
