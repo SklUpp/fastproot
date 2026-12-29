@@ -26,8 +26,9 @@ expect_rc "wave1 dircache warm-pin fork invalidation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$WROOT" \
     /w1_dircache_probe warm
 
-# Concurrent first-start race: N=8 processes initialize the directory epoch
-# from a fresh (zero-length) .fp-dir-epoch in their fresh rt dir at once.
+# Concurrent first-start race: N=8 processes start at once, each initializing
+# the directory epoch in its own fresh rt dir (per-process mkdtemp rt dirs,
+# so this exercises concurrent starts, not same-file init contention).
 # All must start without crash/SIGBUS and still invalidate cross-process.
 RACE_N=8
 RACE_PIDS=""

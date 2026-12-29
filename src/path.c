@@ -217,11 +217,16 @@ static inline uint32_t dir_epoch_load(void) {
 }
 
 void fp_dircache_invalidate(void) {
+    /* Zero is the cache-entry "no epoch" sentinel: the CAS loop makes
+     * MAX -> 1 a single atomic transition (never exposes 0). */
     volatile uint32_t *word = dir_epoch_word();
-    uint32_t next = __atomic_add_fetch(word, 1, __ATOMIC_ACQ_REL);
-    /* Zero is the cache-entry "no epoch" sentinel: wrap to 1, never 0. */
-    if (next == 0)
-        __atomic_add_fetch(word, 1, __ATOMIC_ACQ_REL);
+    uint32_t cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t next = cur == 0xffffffffU ? 1U : cur + 1U;
+        if (__atomic_compare_exchange_n(word, &cur, next, 1, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            break;
+    }
 }
 
 void fp_locks_reset_after_fork(void) {
