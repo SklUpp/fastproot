@@ -65,6 +65,23 @@ static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {
 struct how { unsigned long long flags, mode, resolve; };
 static char buf[4096];
 static char fail_b[2];
+static long app(char *o, long n, const char *s) {
+    while (*s && n < 255) o[n++] = *s++;
+    return n;
+}
+static long appnum(char *o, long n, long v) {
+    char r[24];
+    int m = 0;
+    if (v == 0) r[m++] = '0';
+    while (v > 0) { r[m++] = (char)('0' + v % 10); v /= 10; }
+    while (m > 0) o[n++] = r[--m];
+    return n;
+}
+static long open2b(long dfd, const char *p, unsigned resolve) {
+    struct how h;
+    h.flags = 0; h.mode = 0; h.resolve = resolve;
+    return sc6(437, dfd, (long)p, (long)&h, sizeof(h), 0, 0);
+}
 static struct how hb, he, hi, hs, ho, hbs, hir;
 static char *argv[2];
 static char *envp[2];
@@ -195,6 +212,96 @@ void _start(void) {
     if (sc6(437, -100, (long)"/work/sub/file", (long)&hok, sizeof(hok), 0, 0) != -22) fail(44);
     hok.mode = 0; hok.flags = 1ULL << 40; /* flags openat would truncate */
     if (sc6(437, -100, (long)"/work/sub/file", (long)&hok, sizeof(hok), 0, 0) != -22) fail(45);
+    /* openat2 RESOLVE_BENEATH magic links: /proc/{self,thread-self,pid}/
+     * {cwd,exe,fd/N} must not escape the dirfd scope, even when subsequent
+     * components return inside it.  RESOLVE_NO_MAGICLINKS still yields
+     * ELOOP; RESOLVE_IN_ROOT and an unscoped open keep their behavior. */
+    if (sc6(49, (long)"/", 0, 0, 0, 0, 0) != 0) fail(47);
+    long mpfd = sc6(56, -100, (long)"/proc", 0x200000 | 0x4000, 0, 0, 0);
+    if (mpfd < 0) fail(48);
+    long mrfd = sc6(56, -100, (long)"/", 0x200000 | 0x4000, 0, 0, 0);
+    if (mrfd < 0) fail(49);
+    long mpid = sc6(172, 0, 0, 0, 0, 0, 0);
+    if (mpid <= 0) fail(50);
+    {
+        char p[256];
+        long n, r;
+        n = app(p, 0, "self/cwd/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(51);
+        n = app(p, 0, "thread-self/cwd/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(52);
+        n = 0; n = appnum(p, n, mpid);
+        n = app(p, n, "/cwd/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(53);
+        n = app(p, 0, "self/fd/"); n = appnum(p, n, mrfd);
+        n = app(p, n, "/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(54);
+        n = app(p, 0, "thread-self/fd/"); n = appnum(p, n, mrfd);
+        n = app(p, n, "/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(55);
+        n = 0; n = appnum(p, n, mpid);
+        n = app(p, n, "/fd/"); n = appnum(p, n, mrfd);
+        n = app(p, n, "/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(56);
+        n = app(p, 0, "self/cwd"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(57);
+        n = app(p, 0, "thread-self/cwd"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(58);
+        n = 0; n = appnum(p, n, mpid);
+        n = app(p, n, "/cwd"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(59);
+        n = app(p, 0, "self/fd/"); n = appnum(p, n, mrfd); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(60);
+        n = app(p, 0, "self/exe"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(61);
+        n = app(p, 0, "thread-self/exe"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(62);
+        n = 0; n = appnum(p, n, mpid);
+        n = app(p, n, "/exe"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r >= 0) sc6(57, r, 0, 0, 0, 0, 0);
+        if (r != -18) fail(63);
+        n = app(p, 0, "self/cwd"); p[n] = 0;
+        if (open2b(mpfd, p, 0x0a) != -40) fail(64);
+        n = app(p, 0, "self/cwd/proc/self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x10);
+        if (r < 0) fail(65);
+        sc6(57, r, 0, 0, 0, 0, 0);
+        n = app(p, 0, "self/cwd"); p[n] = 0;
+        r = open2b(mpfd, p, 0);
+        if (r < 0) fail(66);
+        sc6(57, r, 0, 0, 0, 0, 0);
+        n = app(p, 0, "self/status"); p[n] = 0;
+        r = open2b(mpfd, p, 0x08);
+        if (r < 0) fail(67);
+        sc6(57, r, 0, 0, 0, 0, 0);
+    }
+    sc6(57, mrfd, 0, 0, 0, 0, 0);
+    sc6(57, mpfd, 0, 0, 0, 0, 0);
     /* memfd + execveat(AT_EMPTY_PATH): copy the whole ELF, not one 4K chunk */
     long pfd = sc6(56, -100, (long)"/work/payload", 0, 0, 0, 0);
     if (pfd < 0) fail(11);
