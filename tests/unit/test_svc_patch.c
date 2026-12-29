@@ -353,6 +353,14 @@ static uint8_t *mkelf_note(uint32_t *text, uint8_t *desc20)
     return e;
 }
 
+/* Drive the patcher with the same safe ehdr/phdr split the loader uses. */
+static void patch_synth(uintptr_t bias, uint8_t *elf, const char *hint)
+{
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + eh->e_phoff);
+    fp_svc_patch_elf(bias, eh, ph, hint, 0);
+}
+
 /* Cache path the module derives from the note descriptor. */
 static void cache_path_for(const uint8_t *desc20, char *out, size_t out_sz)
 {
@@ -398,7 +406,7 @@ static void t_cache_roundtrip(void)
     uint32_t textA[3] = { MOVZ(56), SVCW, NOPW };
     uint8_t *elfA = mkelf_note(textA, desc);
     uintptr_t biasA = (uintptr_t)elfA;
-    fp_svc_patch_elf(biasA, elfA, "unit-a", 0);
+    patch_synth(biasA, elfA, "unit-a");
     {
         uint32_t *w = (uint32_t *)(biasA + TEXT_OFF);
         EXPECT(w[0] == MOVZ(56));
@@ -415,7 +423,7 @@ static void t_cache_roundtrip(void)
     uint32_t textB[3] = { MOVZ(221), SVCW, NOPW };
     uint8_t *elfB = mkelf_note(textB, desc);
     uintptr_t biasB = (uintptr_t)elfB;
-    fp_svc_patch_elf(biasB, elfB, "unit-b", 0);
+    patch_synth(biasB, elfB, "unit-b");
     {
         uint32_t *w = (uint32_t *)(biasB + TEXT_OFF);
         EXPECT((w[1] & 0xfc000000U) == 0x14000000U);
@@ -446,7 +454,7 @@ static int run_cache_variant(uint64_t magic, uint32_t gen, uint32_t count,
     uint8_t *elf = mkelf_note(text, (uint8_t *)desc);
     uintptr_t bias = (uintptr_t)elf;
     stub_mprot_reset();
-    fp_svc_patch_elf(bias, elf, "unit-v", 0);
+    patch_synth(bias, elf, "unit-v");
     uint32_t w = *(uint32_t *)(bias + TEXT_OFF + 4);
     int patched = (w & 0xfc000000U) == 0x14000000U;
     unit_unmap(elf, RO_OFF + 64);
@@ -532,7 +540,7 @@ static void t_scan_edges(void)
     fp_memset(desc, 0xab, sizeof(desc));
     uint8_t *elf = mkelf_note(text, desc);
     uintptr_t bias = (uintptr_t)elf;
-    fp_svc_patch_elf(bias, elf, "unit-edge", 0);
+    patch_synth(bias, elf, "unit-edge");
     {
         uint32_t *w = (uint32_t *)(bias + TEXT_OFF);
         EXPECT(w[0] == SVCW);
@@ -570,7 +578,7 @@ static void t_scan_limit_warn(void)
     }
     uintptr_t bias = (uintptr_t)(e + 120);
     stub_write_reset();
-    fp_svc_patch_elf(bias, e, "unit-limit", 0);
+    fp_svc_patch_elf(bias, eh, ph, "unit-limit", 0);
     EXPECT((text[1] & 0xfc000000U) == 0x14000000U);
     EXPECT(text[2 * MAX_SVC_SITES + 1] == SVCW); /* 8193rd site survives */
     EXPECT(stub_write_calls_fd(2) == 1);
@@ -581,10 +589,33 @@ static void t_scan_limit_warn(void)
         EXPECT(msg != 0 && strstr(msg, "unit-limit") != 0);
     }
     /* Second call: warn-once latch holds, no second write. */
-    fp_svc_patch_elf(bias, e, "unit-limit", 0);
+    fp_svc_patch_elf(bias, eh, ph, "unit-limit", 0);
     EXPECT(stub_write_calls_fd(2) == 1);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(e, total);
+    ENDCASE();
+}
+
+static void t_safe_phdrs(void)
+{
+    CASE("safe-phdrs");
+    uint32_t text[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t desc[20];
+    for (int i = 0; i < 20; i++)
+        desc[i] = (uint8_t)(0xa0 + i);
+    uint8_t *elf = mkelf_note(text, desc);
+    Elf64_Ehdr eh;
+    fp_memcpy(&eh, elf, sizeof(eh));
+    Elf64_Phdr ph[4];
+    fp_memcpy(ph, elf + 64, sizeof(ph));
+    /* e_phoff no longer points at the passed table: the patcher must use
+     * the phdr argument, never fabricate phdrs from eh + e_phoff. */
+    eh.e_phoff = 0x7ffffff0ULL;
+    uintptr_t bias = (uintptr_t)elf;
+    fp_svc_patch_elf(bias, &eh, ph, "unit-safe", 0);
+    EXPECT((*(uint32_t *)(bias + TEXT_OFF + 4) & 0xfc000000U) == 0x14000000U);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf, RO_OFF + 64);
     ENDCASE();
 }
 
@@ -702,6 +733,7 @@ int main(void)
     t_cache_flags_fakeid0();
     t_scan_edges();
     t_scan_limit_warn();
+    t_safe_phdrs();
     t_group_runs();
     t_group_empty();
     t_shared_page_prot();

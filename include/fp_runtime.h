@@ -3,6 +3,7 @@
 
 #include "fp_config.h"
 #include "fp_sys.h"
+#include <elf.h>
 
 /* Special path markers returned by fp_translate_path */
 #define FP_SPECIAL_NONE      0
@@ -276,8 +277,12 @@ long fp_preload_dispatch(long a0, long a1, long a2, long a3, long a4, long a5, l
 long fp_exec_in_process(const char *user_path, char *const argv[], char *const envp[],
                         int dirfd, int flags, uint64_t exec_mask, int has_mask);
 
-/* Binary svc #0 patcher (svc_patch.c) */
-void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint);
+/* Binary svc #0 patcher (svc_patch.c).  ehdr/phdrs are the loader's safe
+ * file-read copies (LoadedElf.ehdr_copy/phdrs), never pointers derived from
+ * guest mappings that may be PROT_NONE or unreadable. */
+void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
+                      const Elf64_Phdr *phdrs, const char *path_hint,
+                      uintptr_t relay_hint);
 int fp_svc_is_supported_nr(int nr);
 /* Probe metrics: how many registry rows this build can patch, and the cache
  * format generation a stale .fp-svc-* file must match. */
