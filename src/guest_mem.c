@@ -123,7 +123,14 @@ static volatile int g_pvm_unavailable = 0;
 volatile int g_safecopy_fd = -1;
 volatile uint64_t g_safecopy_word = 0;
 
-static int safecopy_fd_create(void) {
+/* Identity of the cached memfd, protected by g_safecopy_word alongside the
+ * descriptor.  A stale descriptor number may have been reused by the guest
+ * outside the tracked close/dup3 paths, so fstat catches that before any
+ * pwrite into what would now be a foreign guest fd. */
+static uint64_t g_safecopy_dev = 0;
+static uint64_t g_safecopy_ino = 0;
+
+static int safecopy_fd_create(uint64_t *dev_out, uint64_t *ino_out) {
     if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ ||
         fp_in_vfork_child())
         return -1;
@@ -131,7 +138,15 @@ static int safecopy_fd_create(void) {
     if (raw < 0) return -1;
     long fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, FP_FD_CACHE_MIN);
     fp_sc1(FP_NR_close, raw);
-    return fd >= FP_FD_CACHE_MIN ? (int)fd : -1;
+    if (fd < FP_FD_CACHE_MIN) return -1;
+    struct fp_stat st;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0) {
+        fp_sc1(FP_NR_close, fd);
+        return -1;
+    }
+    *dev_out = (uint64_t)st.st_dev;
+    *ino_out = (uint64_t)st.st_ino;
+    return (int)fd;
 }
 
 static long safecopy_cached(void *dst, const void *src, size_t len) {
@@ -144,9 +159,24 @@ static long safecopy_cached(void *dst, const void *src, size_t len) {
     long ret = -FP_ENOSYS;
     for (int attempt = 0; attempt < 2; attempt++) {
         long fd = __atomic_load_n(&g_safecopy_fd, __ATOMIC_ACQUIRE);
+        if (fd >= 0) {
+            struct fp_stat st;
+            if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0 ||
+                (uint64_t)st.st_dev != g_safecopy_dev ||
+                (uint64_t)st.st_ino != g_safecopy_ino) {
+                /* Descriptor number no longer names our memfd: drop the
+                 * cache entry without closing it (the guest owns it now)
+                 * and create a fresh memfd below. */
+                __atomic_store_n(&g_safecopy_fd, -1, __ATOMIC_RELEASE);
+                fd = -1;
+            }
+        }
         if (fd < 0) {
-            int nfd = safecopy_fd_create();
+            uint64_t dev, ino;
+            int nfd = safecopy_fd_create(&dev, &ino);
             if (nfd < 0) { ret = -FP_ENOSYS; break; }
+            g_safecopy_dev = dev;
+            g_safecopy_ino = ino;
             __atomic_store_n(&g_safecopy_fd, nfd, __ATOMIC_RELEASE);
             fd = nfd;
         }
