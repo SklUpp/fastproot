@@ -676,7 +676,7 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
                 long pp = fp_sc6(FP_NR_mmap, 0, (long)pool_sz,
                                  FP_PROT_READ | FP_PROT_WRITE,
                                  FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-                if (pp < 0) return (int)pp;
+                if (pp < 0) fp_sc1(FP_NR_exit_group, 126);
                 *arg_pool_io = (char *)pp;
             }
             char *arg_pool = *arg_pool_io;
