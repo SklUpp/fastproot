@@ -4446,6 +4446,56 @@ else
     echo "  SKIP: wxso preload probe (no musl lib or glibc host target)"
 fi
 
+# --------------------------------------------------------------- B2 nlink
+# Overlay directories must report st_nlink=1 (OverlayFS contract): an
+# upper dir without subdirs carries nlink=2, and GNU find's leaf
+# optimization would then skip lower subdirectories entirely.
+mkdir -p "$LOWER/finddir/sub" "$UPPER/finddir"
+printf 'leaf\n' > "$LOWER/finddir/sub/leaf"
+printf 'up\n' > "$UPPER/finddir/upfile"
+cat > "$TD/neg_nlink.c" <<EOF
+$PRELUDE
+static unsigned int mode_at(char *b){ return *(unsigned int*)(b+16); }
+static unsigned int nlink_at(char *b){ return *(unsigned int*)(b+20); }
+static void check_path(const char *p, long badmode){
+ char buf[144];
+ if(sc6(79,-100,(long)p,(long)buf,0,0,0)!=0) ex(80);
+ if((mode_at(buf)&0170000U)!=0040000U) ex(badmode);
+ if(nlink_at(buf)!=1) ex(badmode+1);
+ char xbuf[256];
+ long i; for(i=0;i<256;i++) xbuf[i]=0;
+ long sxr=sc6(332,-100,(long)p,0,0x7ff,(long)xbuf,0);
+ if(sxr==-38) return; /* host without statx: newfstatat check above stands */
+ if(sxr!=0) ex(badmode+2);
+ if((*(unsigned short*)(xbuf+28)&0170000U)!=0040000U) ex(badmode+3);
+ if(*(unsigned int*)(xbuf+16)!=1) ex(badmode+4);
+}
+void _start(void){
+ check_path("/finddir",86);
+ check_path("/finddir/sub",96);
+ ex(0);
+}
+EOF
+build_probe neg_nlink "$TD/neg_nlink.c"
+cp "$TD/neg_nlink" "$LOWER/neg_nlink"
+expect_rc "B2 overlay dir nlink=1 (fstatat/statx)" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_nlink
+cat > "$TD/neg_nlinkfd.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd=sc6(56,-100,(long)"/finddir",65536|2048,0,0,0);
+ if(fd<0) ex(90);
+ char buf[144];
+ if(sc6(80,fd,(long)buf,0,0,0,0)!=0) ex(91);
+ if(*(unsigned int*)(buf+20)!=1) ex(92);
+ ex(0);
+}
+EOF
+build_probe neg_nlinkfd "$TD/neg_nlinkfd.c"
+cp "$TD/neg_nlinkfd" "$LOWER/neg_nlinkfd"
+expect_rc "B2 overlay dir fstat nlink=1 (-L)" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -L -k 6.6.0-fastproot -r "$LOWER" /neg_nlinkfd
+
 # Tight stack rlimit: launcher and loader must either run the guest or
 # exit cleanly (126) through their stack-floor guards -- never segfault
 # or misplace the guest stack.  96 KiB sits below both 128 KiB floors

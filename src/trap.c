@@ -1034,8 +1034,11 @@ static __attribute__((noinline)) long overlay_merge_dirents(
     /* Continuation pass: idx must carry the previously emitted total,
      * not just this pass's synth entries -- otherwise the /dev
      * whitelist loop after this merge skips entries that were never
-     * emitted (idx < emitted stays true for the first items). */
-    if (use_off) *idx += emitted;
+     * emitted (idx < emitted stays true for the first items).  Raise
+     * only (B2): the bind loop above already advanced *idx over bind
+     * candidates that are part of `emitted`, so += double-counts them
+     * and the /dev loop would skip entries never emitted. */
+    if (use_off && *idx < emitted) *idx = emitted;
     char *dbuf = s->ov_data;
     int done = 0;
     int lower_eof = 0;
@@ -1494,6 +1497,24 @@ static void fill_virtual_dir_stat(struct fp_stat *st) {
     st->st_blksize = (int)g_page_size;
     st->st_uid = guest_owner_uid(g_cfg->real_uid);
     st->st_gid = guest_owner_gid(g_cfg->real_gid);
+}
+
+/* B2: overlay directories report st_nlink=1 (Linux OverlayFS contract).
+ * A merged dir whose upper side has no subdirectories carries the
+ * upper nlink=2, and GNU find's leaf optimization then skips every
+ * lower subdirectory.  Explicit binds and the virtual /proc, /dev,
+ * /sys trees keep their native nlink. */
+static int overlay_dir_nlink_fix(const char *guest) {
+    if (!g_cfg->overlay_lower[0] || !guest || guest[0] != '/') return 0;
+    if (fp_guest_has_covering_bind(guest)) return 0;
+    static const char *const excl[3] = {"/proc", "/dev", "/sys"};
+    for (int i = 0; i < 3; i++) {
+        size_t n = fp_strlen(excl[i]);
+        if (fp_strncmp(guest, excl[i], n) == 0 &&
+            (guest[n] == '\0' || guest[n] == '/'))
+            return 0;
+    }
+    return 1;
 }
 
 /* --- MAP_SHARED tracking -------------------------------------------------
@@ -3253,6 +3274,42 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 }
                 if (is_l2s) st->st_nlink = 2;
             }
+            if (FP_S_ISDIR(st->st_mode) && st->st_nlink == 2 &&
+                g_cfg->overlay_lower[0]) {
+                FpScratch *nprev = NULL;
+                FpScratch *ns = fp_scratch_acquire_save(&nprev);
+                if (ns) {
+                    int fixed = 0;
+                    if (fp_vdir_guest((int)a0, ns->guest1, FP_PATH_MAX))
+                        fixed = overlay_dir_nlink_fix(ns->guest1);
+                    if (!fixed) {
+                        /* Unregistered dirfd: resolve via the fd link and
+                         * strip the upper (rootfs) prefix. */
+                        fp_snprintf(ns->host1, FP_PATH_MAX, "/proc/self/fd/%d",
+                                    (int)a0);
+                        long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                        (long)ns->host1, (long)ns->guest1,
+                                        FP_PATH_MAX - 1);
+                        if (n > 0) {
+                            ns->guest1[n] = '\0';
+                            size_t rl = g_cfg->rootfs_len;
+                            if (rl == 1 && ns->guest1[0] == '/') {
+                                fixed = overlay_dir_nlink_fix(ns->guest1);
+                            } else if (rl > 0 && rl < (size_t)n &&
+                                       fp_strncmp(ns->guest1, g_cfg->rootfs, rl) == 0) {
+                                const char *gp = ns->guest1 + rl;
+                                if (gp[0] != '/') {
+                                    fp_snprintf(ns->host1, FP_PATH_MAX, "/%s", gp);
+                                    gp = ns->host1;
+                                }
+                                fixed = overlay_dir_nlink_fix(gp);
+                            }
+                        }
+                    }
+                    if (fixed) st->st_nlink = 1;
+                    fp_scratch_release_restore(ns, nprev);
+                }
+            }
             st->st_uid = guest_owner_uid(st->st_uid);
             st->st_gid = guest_owner_gid(st->st_gid);
             if (copy_to_guest((void *)a1, &stbuf, sizeof(stbuf)) < 0)
@@ -3981,6 +4038,15 @@ clone_dispatch:;
                  * creates a system user. */
                 sp->st_nlink = 2;
             }
+            if (FP_S_ISDIR(sp->st_mode) && special == FP_SPECIAL_NONE) {
+                if (!l2s_empty_fd) {
+                    if (overlay_dir_nlink_fix(s->guest1)) sp->st_nlink = 1;
+                } else if (sp->st_nlink == 2 &&
+                           fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
+                           overlay_dir_nlink_fix(s->guest1)) {
+                    sp->st_nlink = 1;
+                }
+            }
             sp->st_uid = guest_owner_uid(sp->st_uid);
             sp->st_gid = guest_owner_gid(sp->st_gid);
             if (!a2)
@@ -4124,6 +4190,15 @@ clone_dispatch:;
                        spx->stx_nlink == 1 && FP_S_ISREG(spx->stx_mode) &&
                        special == FP_SPECIAL_NONE) {
                 spx->stx_nlink = 2;
+            }
+            if (FP_S_ISDIR(spx->stx_mode) && special == FP_SPECIAL_NONE) {
+                if (!l2s_empty_fd) {
+                    if (overlay_dir_nlink_fix(s->guest1)) spx->stx_nlink = 1;
+                } else if (spx->stx_nlink == 2 &&
+                           fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
+                           overlay_dir_nlink_fix(s->guest1)) {
+                    spx->stx_nlink = 1;
+                }
             }
             spx->stx_uid = guest_owner_uid(spx->stx_uid);
             spx->stx_gid = guest_owner_gid(spx->stx_gid);
