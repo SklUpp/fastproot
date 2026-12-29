@@ -46,10 +46,6 @@ static volatile int g_ov_mode_fallback;
  * the shared fallback mode is used. */
 static volatile uint64_t g_ov_seq;
 
-void fp_overlay_after_fork(void) {
-    fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
-}
-
 /* A guest clone(CLONE_SETTLS) can install TPIDR_EL0 == 0 (or a thread
  * simply starts with an unset TLS pointer).  Folding that to key 1 made
  * every such thread share one mode word; fall back to the kernel tid. */
@@ -542,6 +538,21 @@ typedef struct {
 } OvAncCacheEntry;
 static OvAncCacheEntry g_ov_anc_cache[OV_ANC_SETS * OV_ANC_WAYS];
 static uint32_t g_ov_anc_rr[OV_ANC_SETS];
+
+void fp_overlay_after_fork(void) {
+    fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
+    /* An ancestor-cache writer that was mid-copy dies with the parent and
+     * leaves seq odd; the child is single-threaded after fork, so reset the
+     * torn entry to empty (epoch 0) and publish an even sequence. */
+    for (int i = 0; i < OV_ANC_SETS * OV_ANC_WAYS; i++) {
+        OvAncCacheEntry *e = &g_ov_anc_cache[i];
+        uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+        if (s & 1U) {
+            e->epoch = 0;
+            __atomic_store_n(&e->seq, s + 1U, __ATOMIC_RELEASE);
+        }
+    }
+}
 
 static uint32_t ov_anc_hash(const char *s, size_t n) {
     uint32_t h = 2166136261U;

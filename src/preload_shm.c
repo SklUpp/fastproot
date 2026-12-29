@@ -218,12 +218,12 @@ static long sysv_now(void) {
 }
 
 static unsigned int sysv_cur_euid(void) {
-    long r = raw_sc(FP_NR_geteuid, 0, 0, 0, 0, 0, 0);
+    long r = fp_call(FP_NR_geteuid, 0, 0, 0, 0, 0, 0);
     return r < 0 ? 0U : (unsigned int)r;
 }
 
 static unsigned int sysv_cur_egid(void) {
-    long r = raw_sc(FP_NR_getegid, 0, 0, 0, 0, 0, 0);
+    long r = fp_call(FP_NR_getegid, 0, 0, 0, 0, 0, 0);
     return r < 0 ? 0U : (unsigned int)r;
 }
 
@@ -445,10 +445,14 @@ static long sysv_write_full(long fd, const void *buf, size_t len) {
     return 0;
 }
 
-/* Write data to path via a same-directory temporary file and publish with
- * link()+unlink() (atomic no-replace; renameat2(RENAME_NOREPLACE) fallback),
- * so readers only ever observe a complete file.  replace=1 is used only for
- * the existing meta update in IPC_SET. */
+/* Write data to path via a same-directory temporary file so readers only
+ * ever observe a complete file.  replace=1 (the existing meta update in
+ * IPC_SET) publishes with a single atomic renameat().  replace=0 (meta and
+ * key-index creation, always under the ctl EX flock) tries
+ * renameat2(RENAME_NOREPLACE) first, falls back to linkat()+unlink() when
+ * the kernel/filesystem lacks RENAME_NOREPLACE, and to renameat() when
+ * linkat is denied (e.g. link2symlink/sdcard) and the target is absent.
+ * Every failure path removes the temp file and never touches the target. */
 static long sysv_publish_file(const char *path, const void *data, size_t len,
                               unsigned int mode, int replace) {
     char tmp[FP_SYSV_PATH_MAX];
@@ -483,50 +487,39 @@ static long sysv_publish_file(const char *path, const void *data, size_t len,
         return wr;
     }
     sysv_fd_guard_cleanup(&tf);
-    long lr = fp_call(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
-                      FP_AT_FDCWD, (long)path, 0, 0);
-    if (lr == 0) {
+    if (replace) {
+        long rr = fp_call(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
+                          FP_AT_FDCWD, (long)path, 0, 0);
+        if (rr == 0) return 0;
         sysv_unlink_path(tmp);
-        return 0;
+        return rr;
     }
-    if (lr == -FP_EEXIST && !replace) {
-        sysv_unlink_path(tmp);
-        return -FP_EEXIST;
-    }
-    if (lr == -FP_ENOSYS || lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL ||
-        lr == -FP_EPERM) {
-        long nr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
-                          FP_AT_FDCWD, (long)path, 1, 0);
-        if (nr == 0) return 0;
-        if (nr != -FP_EEXIST || !replace) {
+    long nr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
+                      FP_AT_FDCWD, (long)path, 1 /* RENAME_NOREPLACE */, 0);
+    if (nr == 0) return 0;
+    if (nr == -FP_ENOSYS || nr == -FP_EINVAL || nr == -FP_EOPNOTSUPP) {
+        long lr = fp_call(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
+                          FP_AT_FDCWD, (long)path, 0, 0);
+        if (lr == 0) {
             sysv_unlink_path(tmp);
-            return nr;
-        }
-        lr = -FP_EEXIST; /* target exists while replacing: use exchange */
-    }
-    if (lr == -FP_EEXIST && replace) {
-        long xr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
-                          FP_AT_FDCWD, (long)path, 2, 0);
-        if (xr == 0) {
-            sysv_unlink_path(tmp); /* tmp now holds the old meta */
             return 0;
         }
-        if (xr == -FP_ENOSYS || xr == -FP_EOPNOTSUPP || xr == -FP_EINVAL) {
-            sysv_unlink_path(path);
-            long r2 = fp_call(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
-                              FP_AT_FDCWD, (long)path, 0, 0);
-            if (r2 == 0) {
+        if (lr == -FP_EACCES || lr == -FP_EPERM || lr == -FP_ENOSYS ||
+            lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL) {
+            if (!sysv_path_exists(path)) {
+                long rr = fp_call(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
+                                  FP_AT_FDCWD, (long)path, 0, 0);
+                if (rr == 0) return 0;
                 sysv_unlink_path(tmp);
-                return 0;
+                return rr;
             }
-            sysv_unlink_path(tmp);
-            return r2;
+            lr = -FP_EEXIST;
         }
         sysv_unlink_path(tmp);
-        return xr;
+        return lr;
     }
     sysv_unlink_path(tmp);
-    return lr;
+    return nr;
 }
 
 /* ---------- metadata sidecar ---------- */
@@ -1162,13 +1155,18 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     lockf.fd = -1;
     lockf.fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
     if (lockf.fd >= 0) {
-        long lr = shm_flock(lockf.fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
-        for (int tries = 0; lr == -FP_EAGAIN && tries < 4096; tries++) {
-            (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
-            lr = shm_flock(lockf.fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
-        }
-        if (lr != 0) {
+        /* Blocking SH: every LOCK_EX on a backing file is non-blocking, so
+         * no cycle is possible; the earlier EX|NB probe under ctl already
+         * cleared the deleted-with-attachments case.  Filesystems without
+         * flock support simply skip the attachment marker. */
+        long lr = shm_flock(lockf.fd, FP_SHM_LOCK_SH);
+        if (lr == -FP_ENOSYS || lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL ||
+            lr == -FP_ENOLCK) {
             sysv_fd_guard_cleanup(&lockf);
+        } else if (lr != 0) {
+            sysv_fd_guard_cleanup(&lockf);
+            set_err_int((int)-lr);
+            return (void *)(uintptr_t)-1;
         }
     }
 
