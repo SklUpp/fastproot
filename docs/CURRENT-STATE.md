@@ -129,7 +129,7 @@ bounds-checked).
   diff-check, probe/negative (incl. `tests/w2_trap_probe.c`
   modes)/fallback/compat/security/parallel_cache/fp_rootfs (22/0)/
   overlay_fuzz/features/fuzz_args (100 cases)/workloads (78)/
-  perf-gate, both emu profiles launching guests, `tests/w2_fast_probe.sh`,
+  perf-gate, both emu profiles launching guests, `tests/manual/w2_fast_probe.sh`,
   SysV SHM roundtrip probe. QEMU boot and GSI Bionic probe are
   CI-executed only (see `scripts/ci-qemu-test.sh`,
   `scripts/ci-bionic-probe.sh`).

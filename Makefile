@@ -105,7 +105,7 @@ ANALYZE_BASELINE = \
 	"src/loader.c:core.NullDereference:Array access (from variable 'argv') results in a null pointer dereference" \
 	"src/loader.c:core.FixedAddressDereference:Dereference of a fixed address" \
 	"src/path.c:core.NullDereference:Array access (from variable 'out') results in a null pointer dereference"
-SHELL_LINT_SRCS = tests/*.sh tests/envs/*.sh tests/fuzz/*.sh tests/unit/*.sh scripts/*.sh scripts/fp-rootfs
+SHELL_LINT_SRCS = tests/*.sh tests/manual/*.sh tests/envs/*.sh tests/fuzz/*.sh tests/unit/*.sh scripts/*.sh scripts/fp-rootfs
 
 lint:
 	@set -e; \

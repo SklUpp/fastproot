@@ -1,7 +1,7 @@
 /* Standalone W3.5 probe for src/ro_bind.c: partial-tail sync termination,
  * mirror dedup, hash-index path (distinct mmap regions), and per-process
  * (dev, ino) hash-table lookups.  Host C probe, run manually:
- *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/w3_overlay_probe.c \
+ *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/manual/w3_overlay_probe.c \
  *      -o /tmp/w3_overlay_probe && /tmp/w3_overlay_probe
  */
 #include <stdarg.h>
@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../src/ro_bind.c"
+#include "../../src/ro_bind.c"
 
 static FpConfig test_cfg;
 FpConfig *g_cfg = &test_cfg;

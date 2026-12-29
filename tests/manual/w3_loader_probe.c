@@ -6,7 +6,7 @@
  *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
  *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
  *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
- *     tests/w3_loader_probe.c -o probe
+ *     tests/manual/w3_loader_probe.c -o probe
  *   bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot \
  *     -r <alpine-root> -b <probe-dir>:/mnt /mnt/probe
  * Exit 0 prints "PASS sysv-shm-roundtrip"; any failure prints "FAIL <step>".

@@ -11,7 +11,7 @@
  *  - fp_overlay_link_fd materializes an unlinked/detached fd into upper with
  *    strict no-replace publish and preserves mode/scratch fields.
  * Build/run:
- *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/w6_overlay_probe.c \
+ *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/manual/w6_overlay_probe.c \
  *      -o /tmp/w6_overlay_probe && /tmp/w6_overlay_probe
  */
 #include <stdarg.h>
@@ -29,7 +29,7 @@ extern int fp_overlay_tmp_fd(void) __attribute__((weak));
 extern int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s)
     __attribute__((weak));
 
-#include "../src/overlay.c"
+#include "../../src/overlay.c"
 
 static FpConfig test_cfg;
 FpConfig *g_cfg = &test_cfg;

@@ -3,7 +3,7 @@
 # Set FP_ROOT (and optionally FP_SH) to include guest-visible probes.
 set -u
 
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FP=${FP:-$REPO/bin/fastproot}
 
 fail() { echo "w2_fast_probe: FAIL: $*" >&2; exit 1; }
