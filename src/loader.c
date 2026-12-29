@@ -1,5 +1,6 @@
 #include "fp_runtime.h"
 #include <elf.h>
+#include "fp_icache.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
 
@@ -17,33 +18,7 @@ extern uint32_t fp_guest_argc;
 extern uint32_t fp_guest_envc;
 extern uint32_t fp_guest_auxv_words;
 
-static uintptr_t ctr_line(unsigned shift) {
-    uint64_t ctr = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t line = 4ULL << ((ctr >> shift) & 0xfULL);
-    /* Pre-4.6 kernels do not emulate CTR_EL0 across big.LITTLE cores; a
-     * 64-byte report from one core could skip lines on a 32-byte core, so
-     * never step more than 32 bytes per maintenance instruction. */
-    if (!line || (line & (line - 1)) != 0 || line > 32)
-        line = 32;
-    return line;
-}
-
-void __clear_cache(void *start, void *end) {
-    /* CTR_EL0: IminLine is bits [3:0], DminLine is bits [19:16] (in words).
-     * They differ on some cores; stepping IC IVAU by DminLine would skip
-     * I-cache lines when IminLine < DminLine. */
-    uintptr_t dline = ctr_line(16);
-    uintptr_t iline = ctr_line(0);
-    uintptr_t s = (uintptr_t)start & ~(dline - 1) & ~(iline - 1);
-    uintptr_t e = (uintptr_t)end;
-    for (uintptr_t p = s; p < e; p += dline)
-        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish" ::: "memory");
-    for (uintptr_t p = s; p < e; p += iline)
-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish\nisb" ::: "memory");
-}
+void __clear_cache(void *start, void *end) { fp_icache_flush(start, end); }
 
 /* Pre-gate syscall fallback before FP_GATE_ADDR is mapped */
 static long bootstrap_gate(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
