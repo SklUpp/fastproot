@@ -1479,11 +1479,14 @@ expect_rc "waveA symlink trailing slash mid-path" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_symslash
 
 # clone3 argument validation: signal bits in flags, CLONE_PIDFD with a
-# NULL pidfd slot, flags bits >= 32, and out-of-range exit_signal are
-# all EINVAL before any translation to legacy clone.
+# NULL pidfd slot, flags bits >= 32, out-of-range exit_signal, and
+# stack/stack_size mismatch are all EINVAL before any translation to
+# legacy clone; size > 88 accepts an all-zero tail (chunked scan) and
+# rejects a nonzero tail with E2BIG.
 cat > "$TD/neg_wa_clone3val.c" <<EOF
 $PRELUDE
 static unsigned long ca[11];
+static unsigned long tail[1032];
 static long try3(void){ return sc6(435,(long)ca,88,0,0,0,0); }
 static void zero(void){ for(int i=0;i<11;i++) ca[i]=0; }
 void _start(void){
@@ -1492,6 +1495,22 @@ void _start(void){
  zero(); ca[0]=(1ULL<<32); ca[4]=17; if (try3()!=-22) ex(4);
  zero(); ca[4]=65; if (try3()!=-22) ex(5);
  zero(); ca[4]=0x100; if (try3()!=-22) ex(6);
+ zero(); ca[4]=17; ca[5]=1; if (try3()!=-22) ex(7);
+ zero(); ca[4]=17; ca[6]=4096; if (try3()!=-22) ex(8);
+ for(int i=0;i<1032;i++) tail[i]=0;
+ tail[4]=17;
+ tail[11]=1;
+ if (sc6(435,(long)tail,96,0,0,0,0)!=-7) ex(9);
+ tail[11]=0;
+ tail[524]=1; /* nonzero in the second 4 KiB tail chunk */
+ if (sc6(435,(long)tail,88+4096+64,0,0,0,0)!=-7) ex(10);
+ tail[524]=0;
+ long pid = sc6(435,(long)tail,88+4096+64,0,0,0,0);
+ if (pid==0) { sc6(94,42,0,0,0,0,0); for(;;) {} }
+ if (pid<0) ex(11);
+ int st=0;
+ if (sc6(260,pid,(long)&st,0,0,0,0)!=pid) ex(12);
+ if (((st>>8)&0xff)!=42) ex(13);
  ex(0);
 }
 EOF

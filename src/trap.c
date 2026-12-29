@@ -2209,8 +2209,19 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                 fp_memcmp(s->guest1, s->guest2,
                                           (size_t)(gsl - s->guest1)) == 0;
                             if (same_dir) {
+                                /* Repeated links land on an already-
+                                 * converted .fp.l2s.* symlink; under -0
+                                 * the destination parent may be 0555. */
+                                uint32_t orig = 0;
+                                uint64_t dev = 0, ino = 0;
+                                int w = 0;
+                                if (dac_override_eligible(s->host2, s->guest2))
+                                    w = dac_parent_widen(s->host2, s->ov_lo,
+                                                         FP_PATH_MAX, &orig,
+                                                         &dev, &ino);
                                 res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
                                              FP_AT_FDCWD, (long)s->host2);
+                                dac_parent_restore_w(s->ov_lo, orig, w, dev, ino);
                             } else {
                                 const char *hsl = fp_strrchr(s->host1, '/');
                                 const char *base = s->scratch + 2;
@@ -2229,6 +2240,21 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                         s->xhost1[hdlen + 1 + blen] = '.';
                                         s->xhost1[hdlen + 1 + blen + 1] = 'x';
                                         s->xhost1[hdlen + 1 + blen + 2] = '\0';
+                                        /* Marker lives in the source parent,
+                                         * the symlink in the destination
+                                         * parent; both may be 0555 under -0.
+                                         * Restore both on every exit. */
+                                        uint32_t o1 = 0, o2 = 0;
+                                        uint64_t d1 = 0, i1 = 0, d2 = 0, i2 = 0;
+                                        int w1 = 0, w2 = 0;
+                                        if (dac_override_eligible(s->host1, s->guest1))
+                                            w1 = dac_parent_widen(s->host1, s->ov_up,
+                                                                 FP_PATH_MAX, &o1,
+                                                                 &d1, &i1);
+                                        if (dac_override_eligible(s->host2, s->guest2))
+                                            w2 = dac_parent_widen(s->host2, s->ov_lo,
+                                                                 FP_PATH_MAX, &o2,
+                                                                 &d2, &i2);
                                         long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
                                                           (long)s->xhost1,
                                                           FP_O_WRONLY | FP_O_CREAT | FP_O_CLOEXEC,
@@ -2251,6 +2277,8 @@ static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, l
                                         } else {
                                             res = mfd;
                                         }
+                                        dac_parent_restore_w(s->ov_lo, o2, w2, d2, i2);
+                                        dac_parent_restore_w(s->ov_up, o1, w1, d1, i1);
                                     }
                                 }
                             }

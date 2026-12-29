@@ -6,6 +6,7 @@ expect_rc "w2 l2s gc" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w
 expect_rc "w2 l2s cross" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-cross
 expect_rc "w2 l2s fstat" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-fstat
 expect_rc "w2 l2s empty readlink" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-empty-readlink
+expect_rc "w2 l2s 0555 triple link" 0 "$FP" --clean-env -L -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe l2s-0555
 expect_rc "w2 dac override" 0 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe dac
 expect_rc "w2 dac negative" 0 "$FP" --clean-env -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe dac-neg
 expect_rc "w2 brk degrade" 0 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /w2_trap_probe brk-degrade

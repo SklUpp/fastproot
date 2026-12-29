@@ -342,6 +342,46 @@ static void thr_altstack_after_fork(void) {
 }
 
 
+/* Sizes above sizeof(clone_args) are accepted only when every trailing
+ * byte is zero (kernel copy_struct_from_user returns E2BIG on a nonzero
+ * extra byte).  Scan in FP_PATH_MAX chunks through a scratch slot that is
+ * released before handle_clone runs, stopping at the first nonzero byte;
+ * no arbitrary cap preserves kernel semantics for large all-zero tails.
+ * A bad tail pointer reports EFAULT. */
+static long clone3_tail_ok(long uargs, long size) {
+    FpScratch *prev = NULL;
+    int owned = 0;
+    FpScratch *s = trap_scratch_get(&prev, &owned);
+    if (!s) return -FP_ENOMEM;
+    long r = 0;
+    unsigned long off = 88;
+    unsigned long end = (unsigned long)size;
+    while (off < end) {
+        unsigned long rem = end - off;
+        size_t chunk = rem > FP_PATH_MAX ? FP_PATH_MAX : (size_t)rem;
+        long cr;
+        do {
+            cr = copy_from_guest(s->scratch2,
+                                 (void *)((const char *)uargs + off),
+                                 chunk);
+        } while (cr == -FP_EINTR);
+        if (cr < 0) {
+            r = -FP_EFAULT;
+            break;
+        }
+        for (size_t i = 0; i < chunk; i++) {
+            if (s->scratch2[i] != 0) {
+                r = -FP_E2BIG;
+                break;
+            }
+        }
+        if (r) break;
+        off += chunk;
+    }
+    trap_scratch_put(s, prev, owned);
+    return r;
+}
+
 long handle_clone3(long a0, long a1, long a2, long a3, long a4,
                    struct fp_ucontext *uc) {
         /* Basic clone3 -> clone translation for the plain shapes glibc
@@ -358,6 +398,10 @@ long handle_clone3(long a0, long a1, long a2, long a3, long a4,
         if (cpy < 64) return -FP_EINVAL;
         if (copy_from_guest(ca, (void *)a0, (size_t)cpy) < 0)
             return -FP_EFAULT;
+        if (a1 > 88) {
+            long tr = clone3_tail_ok(a0, a1);
+            if (tr < 0) return tr;
+        }
         /* flags low byte carries exit_signal only in legacy clone;
          * clone3 keeps it separate (ca[4]).  CLONE_PIDFD (0x1000) with
          * ca[1] == 0 must not leak into the legacy parent_tid slot,
@@ -367,6 +411,9 @@ long handle_clone3(long a0, long a1, long a2, long a3, long a4,
         if (ca[0] & (0xffULL | 0x1000ULL | (~0ULL << 32)))
             return -FP_EINVAL;
         if ((ca[4] & ~0xffULL) || ca[4] > 64) return -FP_EINVAL;
+        /* clone3 requires stack and stack_size to be both set or both
+         * zero; a half-specified stack is EINVAL before stack setup. */
+        if ((ca[5] == 0) != (ca[6] == 0)) return -FP_EINVAL;
         if (ca[1] || ca[8] || ca[9] || ca[10])
             return -FP_ENOSYS; /* pidfd / set_tid / cgroup: unsupported */
         {

@@ -14,6 +14,9 @@
  *   l2s-empty-readlink
  *               -L readlinkat(fd,"") on a link2symlink name is EINVAL,
  *               matching the path form and never leaking .fp.l2s.*.
+ *   l2s-0555    -L -0: repeated links onto an already-converted .fp.l2s.*
+ *               symlink inside a 0555 directory succeed (same-dir and
+ *               cross-dir marker creation) and restore the directory mode.
  *   dac         -0: EACCES on a rootfs file is bypassed by temporary owner
  *               bits; mode restored; bind/proc exclusions stay EACCES.
  *               Expects /work/w2d only; optional /mnt/locked and /ro/locked
@@ -284,6 +287,38 @@ static void run_l2s_empty_readlink(void) {
     ex(0);
 }
 
+static void run_l2s_0555(void) {
+    mkdir_ok("/work/w2h");
+    mkdir_ok("/work/w2h2");
+    if (make_file("/work/w2h/a", "H5\n", 3) != 0) ex(110);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2h", 0555, 0, 0, 0) != 0) ex(111);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2h2", 0555, 0, 0, 0) != 0) ex(112);
+    install_linkat_eperm();
+    /* First link converts a into an l2s symlink pair (a, b). */
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/a",
+            AT_FDCWD, (long)"/work/w2h/b", 0, 0) != 0) ex(113);
+    /* Second and third links land on the converted .fp.l2s.* symlink
+     * inside the 0555 directory. */
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/b",
+            AT_FDCWD, (long)"/work/w2h/c", 0, 0) != 0) ex(114);
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/c",
+            AT_FDCWD, (long)"/work/w2h/d", 0, 0) != 0) ex(115);
+    if (!read_eq("/work/w2h/a", "H5\n", 3)) ex(116);
+    if (!read_eq("/work/w2h/b", "H5\n", 3)) ex(117);
+    if (!read_eq("/work/w2h/c", "H5\n", 3)) ex(118);
+    if (!read_eq("/work/w2h/d", "H5\n", 3)) ex(119);
+    /* Cross-directory link from the l2s symlink: marker creation in the
+     * source 0555 parent and symlink creation in the destination 0555
+     * parent must both widen and restore. */
+    if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/d",
+            AT_FDCWD, (long)"/work/w2h2/e", 0, 0) != 0) ex(120);
+    if (!read_eq("/work/w2h2/e", "H5\n", 3)) ex(121);
+    u32 mode = 0;
+    if (stat_at("/work/w2h", &mode, 0) != 0 || (mode & 0777U) != 0555) ex(122);
+    if (stat_at("/work/w2h2", &mode, 0) != 0 || (mode & 0777U) != 0555) ex(123);
+    ex(0);
+}
+
 /* ------------------------------------------------------------------ W5.1 */
 static void run_dac(void) {
     mkdir_ok("/work");
@@ -411,6 +446,7 @@ void probe_main(long *sp) {
     else if (eqs(mode, "l2s-cross")) run_l2s_cross();
     else if (eqs(mode, "l2s-fstat")) run_l2s_fstat();
     else if (eqs(mode, "l2s-empty-readlink")) run_l2s_empty_readlink();
+    else if (eqs(mode, "l2s-0555")) run_l2s_0555();
     else if (eqs(mode, "dac")) run_dac();
     else if (eqs(mode, "dac-neg")) run_dac_neg();
     else if (eqs(mode, "brk-degrade")) run_brk_degrade();
