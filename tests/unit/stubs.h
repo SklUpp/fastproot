@@ -25,6 +25,10 @@ void stub_mprot_clear_fail(void);
 void stub_munmap_reset(void);
 int stub_munmap_count(void);
 
+/* Count of openat("/proc/self/stat") calls (svc_patch thread check). */
+void stub_stat_reset(void);
+int stub_stat_opens(void);
+
 /* In-memory file store backing cache-file openat/read/write/rename. */
 void stub_cache_inject(const char *path, const void *data, size_t len);
 int stub_cache_exists(const char *path);
