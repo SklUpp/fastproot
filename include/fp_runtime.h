@@ -298,7 +298,9 @@ typedef struct {
     uintptr_t relay_hint;
 } FpSvcPatchReq;
 #define FP_SVC_PATCH_BATCH_MAX 4
-void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs);
+/* guaranteed_st=1: caller knows the process is single-threaded (the loader
+ * right after execve) and skips the /proc/self/stat check.  =0 keeps it. */
+void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_st);
 void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
                       const Elf64_Phdr *phdrs, const char *path_hint,
                       uintptr_t relay_hint);

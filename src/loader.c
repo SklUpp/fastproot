@@ -561,7 +561,7 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
                                char *const orig_argv[], char *const envp[],
                                char *guest_out, char *host_out, int follow,
                                char **prefix_out, int *prefix_cnt, int *consume_argv0,
-                               char *arg_pool, size_t pool_sz,
+                               char **arg_pool_io, size_t pool_sz,
                                FpScratch *s) {
     /* Scratch-field discipline for cursors that must survive the loop:
      * `s` here is a slot acquired privately by resolve_exec_target, so
@@ -670,6 +670,17 @@ static int __attribute__((noinline)) resolve_inner(const char *user_path, int di
             size_t olen = opt ? (fp_strlen(opt) + 1) : 0;
             if (pool_off + ilen + slen + olen >= pool_sz) return -FP_E2BIG;
 
+            /* Allocate the shebang string pool lazily on the first "#!"
+             * file: the common direct-exec path never touches it. */
+            if (!*arg_pool_io) {
+                long pp = fp_sc6(FP_NR_mmap, 0, (long)pool_sz,
+                                 FP_PROT_READ | FP_PROT_WRITE,
+                                 FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+                if (pp < 0) return (int)pp;
+                *arg_pool_io = (char *)pp;
+            }
+            char *arg_pool = *arg_pool_io;
+
             char *saved_interp = arg_pool + pool_off;
             fp_memcpy(saved_interp, interp, ilen);
             pool_off += ilen;
@@ -714,7 +725,7 @@ static int __attribute__((noinline)) resolve_exec_target(const char *user_path, 
                                char *const orig_argv[], char *const envp[],
                                char *guest_out, char *host_out, int follow,
                                char **prefix_out, int *prefix_cnt, int *consume_argv0,
-                               char *arg_pool, size_t pool_sz,
+                               char **arg_pool_io, size_t pool_sz,
                                FpScratch *s) {
     (void)s;
     FpScratch *prev = NULL;
@@ -723,7 +734,7 @@ static int __attribute__((noinline)) resolve_exec_target(const char *user_path, 
     int rc = resolve_inner(user_path, dirfd, search_path, orig_argv, envp,
                            guest_out, host_out, follow,
                            prefix_out, prefix_cnt, consume_argv0,
-                           arg_pool, pool_sz, rs);
+                           arg_pool_io, pool_sz, rs);
     fp_scratch_release_restore(rs, prev);
     return rc;
 }
@@ -1068,7 +1079,7 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
                                  s->guest2, s->host2,
                                  !(flags & FP_AT_SYMLINK_NOFOLLOW),
                                  shebang_prefix, &shebang_cnt, &consume_argv0,
-                                 arg_pool, arg_pool_sz, s);
+                                 &arg_pool, arg_pool_sz, s);
     } else if (exec_fd >= 0) {
         rc = validate_elf_fd(exec_fd, s);
     }
@@ -1803,6 +1814,20 @@ static void init_proc_state(char *const envp[], const char *guest_target, FpScra
     }
 }
 
+/* 16-byte aligned bump allocation inside the loader scratch slot's
+ * stack_pad (128 KiB).  The loader holds its slot for the whole of
+ * fp_loader_main, so stack_pad is neither the installed SIGSYS altstack
+ * (g_runtime_altstack in scratch.c) nor the active dispatch stack (the
+ * handler switches sp into a slot acquired separately; this slot is
+ * in_use and cannot be re-acquired).  Returns NULL unless the whole
+ * request fits; callers fall back to mmap. */
+static void *loader_arena_alloc(char *base, size_t *off, size_t cap, size_t n) {
+    size_t a = (*off + 15U) & ~(size_t)15U;
+    if (a > cap || n > cap - a) return NULL;
+    *off = a + n;
+    return base + a;
+}
+
 /* Bottom of the kernel [stack] VMA containing sp, from /proc/self/maps,
  * or 0 when unavailable.  Only the address arithmetic is used; the
  * buffer is BSS so the loader frame limit (-Wframe-larger-than=2048)
@@ -1984,10 +2009,9 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     init_proc_state(orig_envp, raw_target, s);
 
-    long pool_p = fp_sc6(FP_NR_mmap, 0, FP_SHEBANG_POOL_MAX, FP_PROT_READ | FP_PROT_WRITE,
-                         FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-    if (pool_p < 0) fp_sc1(FP_NR_exit_group, 126);
-    char *shebang_pool = (char *)pool_p;
+    /* Allocated lazily inside resolve_exec_target only once a "#!" header
+     * is actually seen. */
+    char *shebang_pool = NULL;
 
     char *host_target = s->host1;
     char *canon_guest = s->guest1;
@@ -2006,21 +2030,34 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         int rc = resolve_exec_target(raw_target, FP_AT_FDCWD, search_path, raw_argv, orig_envp,
                                      canon_guest, host_target, 1,
                                      shebang_prefix, &shebang_cnt, &consume_argv0,
-                                     shebang_pool, FP_SHEBANG_POOL_MAX, s);
+                                     &shebang_pool, FP_SHEBANG_POOL_MAX, s);
         if (rc < 0) {
             fp_exec_fail("cannot execute", raw_target, -rc);
         }
     }
     /* The shebang pool is only referenced when an interpreter chain was
      * expanded; release it for the common direct-exec path. */
-    if (shebang_cnt == 0)
-        fp_sc2(FP_NR_munmap, pool_p, FP_SHEBANG_POOL_MAX);
+    if (shebang_cnt == 0 && shebang_pool) {
+        fp_sc2(FP_NR_munmap, (long)shebang_pool, FP_SHEBANG_POOL_MAX);
+        shebang_pool = NULL;
+    }
+
+    size_t arena_off = 0;
+    size_t arena_cap = sizeof(s->stack_pad);
+    char *arena_base = s->stack_pad;
 
     int raw_argc = orig_argc - 2;
     size_t argv_blk_sz = ((size_t)raw_argc + (size_t)shebang_cnt + 4) * sizeof(char *);
-    long argv_blk = fp_sc6(FP_NR_mmap, 0, (long)argv_blk_sz, FP_PROT_READ | FP_PROT_WRITE,
-                           FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-    if (argv_blk < 0) fp_sc1(FP_NR_exit_group, 126);
+    long argv_blk = (long)loader_arena_alloc(arena_base, &arena_off,
+                                             arena_cap, argv_blk_sz);
+    int argv_heap = 0;
+    if (!argv_blk) {
+        argv_blk = fp_sc6(FP_NR_mmap, 0, (long)argv_blk_sz,
+                          FP_PROT_READ | FP_PROT_WRITE,
+                          FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if (argv_blk < 0) fp_sc1(FP_NR_exit_group, 126);
+        argv_heap = 1;
+    }
     char **guest_argv = (char **)argv_blk;
     int guest_argc = 0;
     if (shebang_cnt > 0) {
@@ -2035,13 +2072,20 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     guest_argv[guest_argc] = NULL;
     fp_snprintf(g_state.guest_exe, sizeof(g_state.guest_exe), "%s", canon_guest);
 
-    /* LoadedElf pair (4 KiB interp each) lives in one anonymous mmap:
-     * two stack copies alone blew the loader frame limit.  The macros
-     * keep every main_elf./interp_elf. use site unchanged. */
-    LoadedElf *main_elf_p = (LoadedElf *)fp_sc6(FP_NR_mmap, 0, 2 * sizeof(LoadedElf),
-        FP_PROT_READ | FP_PROT_WRITE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-    if ((long)main_elf_p < 0)
-        fp_exec_fail("cannot allocate ELF state", "", -((long)main_elf_p));
+    /* LoadedElf pair (~16 KiB): bump-allocated in the stack_pad arena
+     * instead of a per-exec mmap; two stack copies alone blew the loader
+     * frame limit.  The macros keep every main_elf./interp_elf. use site
+     * unchanged. */
+    LoadedElf *main_elf_p = (LoadedElf *)loader_arena_alloc(
+        arena_base, &arena_off, arena_cap, 2 * sizeof(LoadedElf));
+    int elf_heap = 0;
+    if (!main_elf_p) {
+        main_elf_p = (LoadedElf *)fp_sc6(FP_NR_mmap, 0, 2 * sizeof(LoadedElf),
+            FP_PROT_READ | FP_PROT_WRITE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if ((long)main_elf_p < 0)
+            fp_exec_fail("cannot allocate ELF state", "", -((long)main_elf_p));
+        elf_heap = 1;
+    }
     LoadedElf *interp_elf_p = main_elf_p + 1;
 #define main_elf (*main_elf_p)
 #define interp_elf (*interp_elf_p)
@@ -2101,7 +2145,7 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         r->relay_hint = main_elf.end_va;
     }
     if (svc_nreqs > 0)
-        fp_svc_patch_batch(svc_reqs, svc_nreqs);
+        fp_svc_patch_batch(svc_reqs, svc_nreqs, 1 /* execve leaves one thread */);
 
     /* Place guest stack on the real kernel [stack] VMA safely below
      * loader frames.  The reserve covers the pointer arrays built below
@@ -2172,8 +2216,16 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     int envc = 0;
     while (orig_envp[envc]) envc++;
-    long env_blk = fp_sc6(FP_NR_mmap, 0, (long)((size_t)(envc + 4) * sizeof(char *)),
-                          FP_PROT_READ | FP_PROT_WRITE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    size_t env_blk_sz = (size_t)(envc + 4) * sizeof(char *);
+    long env_blk = (long)loader_arena_alloc(arena_base, &arena_off,
+                                            arena_cap, env_blk_sz);
+    int env_heap = 0;
+    if (!env_blk) {
+        env_blk = fp_sc6(FP_NR_mmap, 0, (long)env_blk_sz,
+                         FP_PROT_READ | FP_PROT_WRITE,
+                         FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        env_heap = env_blk > 0;
+    }
     char **guest_envp = (env_blk > 0) ? (char **)env_blk : orig_envp;
     int guest_envc = 0;
     int injected_preload = 0;
@@ -2344,10 +2396,12 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_guest_auxv_addr = (uintptr_t)(stk + 1 + (size_t)guest_argc + 1 + (size_t)guest_envc + 1);
     fp_guest_auxv_words = (uint32_t)(naux * 2);
     /* The startup block now points straight into the guest stack; drop the
-     * temporary argv/envp pointer arrays. */
-    fp_sc2(FP_NR_munmap, argv_blk, (long)argv_blk_sz);
-    if (env_blk > 0)
-        fp_sc2(FP_NR_munmap, env_blk, (long)((size_t)(envc + 4) * sizeof(char *)));
+     * temporary argv/envp pointer arrays (arena allocations vanish with the
+     * slot release below). */
+    if (argv_heap)
+        fp_sc2(FP_NR_munmap, argv_blk, (long)argv_blk_sz);
+    if (env_heap)
+        fp_sc2(FP_NR_munmap, env_blk, (long)env_blk_sz);
 
     /* Update comm name from guest basename */
     const char *bname = fp_strrchr(canon_guest, '/');
@@ -2357,7 +2411,8 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
     fp_memcpy(comm, bname, fp_strnlen(bname, 15));
     fp_sc2(FP_NR_prctl, FP_PR_SET_NAME, (long)comm);
 
-    fp_sc2(FP_NR_munmap, (long)main_elf_p, (long)(2 * sizeof(LoadedElf)));
+    if (elf_heap)
+        fp_sc2(FP_NR_munmap, (long)main_elf_p, (long)(2 * sizeof(LoadedElf)));
     fp_scratch_release(s);
     fp_jump_to_guest((uint64_t)entry_pc, (uint64_t)guest_sp);
 }
