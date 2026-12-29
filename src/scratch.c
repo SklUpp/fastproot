@@ -139,47 +139,49 @@ FpScratch *fp_scratch_acquire(void) {
     /* Start each thread at its own slot so concurrent dispatches do not all
      * hammer slot 0's cache line, and test before exchanging (TTAS) so
      * spinners do not dirty shared state while a slot is busy.  TLS blocks
-     * can be page-aligned (identical low byte), so fold all token bytes. */
+     * can be page-aligned (identical low byte), so fold all token bytes.
+     * Bounded retry: under heavy thread counts (160-300) with slow
+     * fallbacks (no process_vm/memfd) every slot can be momentarily
+     * held; a brief bounded wait beats a spurious ENOMEM to the guest. */
     uint32_t tok = fp_thread_token();
-    uint32_t start = (tok ^ (tok >> 8) ^ (tok >> 16) ^ (tok >> 24)) &
-                     (uint32_t)(FP_SCRATCH_SLOTS - 1);
-    for (uint32_t k = 0; k < FP_SCRATCH_SLOTS; k++) {
-        uint32_t i = (start + k) & (uint32_t)(FP_SCRATCH_SLOTS - 1);
-        if (__atomic_load_n(&g_scratch_state[i].in_use, __ATOMIC_RELAXED))
-            continue;
-        if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U,
-                                __ATOMIC_ACQUIRE) != 0)
-            continue;
-        {
-            /* Slot is exclusively ours (in_use just flipped), so no
+    uint32_t start =
+        (tok ^ (tok >> 8) ^ (tok >> 16) ^ (tok >> 24)) & (uint32_t)(FP_SCRATCH_SLOTS - 1);
+    for (int pass = 0; pass < 256; pass++) {
+        if (pass) (void)fp_sc1(FP_NR_sched_yield, 0);
+        for (uint32_t k = 0; k < FP_SCRATCH_SLOTS; k++) {
+            uint32_t i = (start + k) & (uint32_t)(FP_SCRATCH_SLOTS - 1);
+            if (__atomic_load_n(&g_scratch_state[i].in_use, __ATOMIC_RELAXED)) continue;
+            if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U, __ATOMIC_ACQUIRE) !=
+                0)
+                continue;
+            {
+                /* Slot is exclusively ours (in_use just flipped), so no
              * exchange on mapped is needed: load it, mprotect, and only
              * then publish mapped=1.  Publishing first would strand
              * mapped=1 on a PROT_NONE slot if mprotect failed, or if a
              * concurrent fork copied the flag into a child whose page
              * was not yet mprotect'd. */
-            if (g_scratch_guarded &&
-                !__atomic_load_n(&g_scratch_state[i].mapped, __ATOMIC_RELAXED)) {
-                FpScratch *slot = scratch_slot(i);
-                if (fp_sc3(FP_NR_mprotect, (long)slot,
-                           (long)g_scratch_slotbytes,
-                           FP_PROT_READ | FP_PROT_WRITE) < 0) {
-                    __atomic_store_n(&g_scratch_state[i].in_use, 0U,
-                                     __ATOMIC_RELEASE);
-                    continue;
+                if (g_scratch_guarded &&
+                    !__atomic_load_n(&g_scratch_state[i].mapped, __ATOMIC_RELAXED)) {
+                    FpScratch *slot = scratch_slot(i);
+                    if (fp_sc3(FP_NR_mprotect, (long)slot, (long)g_scratch_slotbytes,
+                               FP_PROT_READ | FP_PROT_WRITE) < 0) {
+                        __atomic_store_n(&g_scratch_state[i].in_use, 0U,
+                                         __ATOMIC_RELEASE);
+                        continue;
+                    }
+                    __atomic_store_n(&g_scratch_state[i].mapped, 1U, __ATOMIC_RELEASE);
                 }
-                __atomic_store_n(&g_scratch_state[i].mapped, 1U,
-                                 __ATOMIC_RELEASE);
-            }
-            FpScratch *slot = scratch_slot(i);
-            /* Default owner holds the slot's data: only fp_svc_dispatch
+                FpScratch *slot = scratch_slot(i);
+                /* Default owner holds the slot's data: only fp_svc_dispatch
              * explicitly marks its stack slot unbusy so the svc dispatcher
              * can reuse it via fp_scratch_from_sp().  Any other acquired
              * slot (vfork snapshot vs, nested signal handler slot, ...) can
              * never be claimed by a same-stack re-entry. */
-            __atomic_store_n(&g_scratch_state[i].data_busy, 1U,
-                             __ATOMIC_RELEASE);
-            fp_overlay_bind_scratch(slot);
-            return slot;
+                __atomic_store_n(&g_scratch_state[i].data_busy, 1U, __ATOMIC_RELEASE);
+                fp_overlay_bind_scratch(slot);
+                return slot;
+            }
         }
     }
     return NULL;
