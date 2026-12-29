@@ -144,6 +144,58 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
     return n > 0 ? 0 : -1;
 }
 
+/* Feature mask from the loader-measured "name=0/1 ..." table.  Token order
+ * is the FP_FEAT_* bit order pinned by test_registry.c. */
+static uint32_t doctor_feature_mask(const char *feats, unsigned *nbits) {
+    uint32_t mask = 0;
+    unsigned bit = 0;
+    const char *p = feats;
+    while (*p && bit < 32) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *eq = strchr(p, '=');
+        if (!eq || (eq[1] != '0' && eq[1] != '1')) break;
+        if (eq[1] == '1') mask |= 1U << bit;
+        bit++;
+        const char *sp = strchr(eq + 1, ' ');
+        if (!sp) break;
+        p = sp + 1;
+    }
+    if (nbits) *nbits = bit;
+    return mask;
+}
+
+/* Mirror install_seccomp()'s traced-array count (launcher_bpf.c) from the
+ * same registry rows so doctor reports the active config's BPF jump budget.
+ * Deepest equality jt is the tree root: 2 * n_traced - 1. */
+static int doctor_bpf_max_jt(const FpConfig *cfg, int *traced_out) {
+    static const FpNrDesc rows[] = { FP_NR_TABLE_ROWS };
+    int n_traced = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const FpNrDesc *d = &rows[i];
+        if (d->tiers & FP_TIER_FAST_ALLOW) {
+            if (d->nr == FP_NR_ioctl) continue;
+            if (d->nr == FP_NR_close && cfg->track_close) {
+                n_traced++;
+                continue;
+            }
+            if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
+                ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
+                ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink)) {
+                n_traced++;
+            }
+            continue;
+        }
+        if (!(d->tiers & FP_TIER_BPF_TRACED)) continue;
+        if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) continue;
+        if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) continue;
+        if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) continue;
+        n_traced++;
+    }
+    if (traced_out) *traced_out = n_traced;
+    return n_traced > 0 ? 2 * n_traced - 1 : 0;
+}
+
 /* Human-readable preflight.  Reuses the same gate/probe helpers as --probe so
  * doctor and the real launch cannot disagree about the kernel/runtime state. */
 static int doctor_item(const char *name, int ok, const char *detail, int *fail) {
@@ -249,6 +301,13 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     snprintf(path, sizeof(path), "%s%s", cfg->rootfs, shell);
     doctor_item("guest-shell", doctor_shell_ok(cfg->rootfs, shell), path, &fail);
     snprintf(path, sizeof(path), "%s/etc/os-release", cfg->rootfs);
+    if (access(path, R_OK) != 0) {
+        char alpine[PATH_MAX];
+        if (snprintf(alpine, sizeof(alpine), "%s/etc/alpine-release",
+                     cfg->rootfs) < (int)sizeof(alpine) &&
+            access(alpine, R_OK) == 0)
+            snprintf(path, sizeof(path), "%s", alpine);
+    }
     doctor_item("os-release", access(path, R_OK) == 0, path, &fail);
 
     doctor_item("loader", cfg->loader_path[0] && access(cfg->loader_path, X_OK) == 0,
@@ -278,6 +337,27 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     doctor_item("link2symlink", 1,
                 cfg->link2symlink ? "auto (fallback enabled)" : "disabled", &fail);
     if (feat_ok) printf("features: %s\n", feats);
+    printf("page-size: %llu (%s)\n", (unsigned long long)cfg->page_size,
+           cfg->page_size == 4096 ? "4K" :
+           cfg->page_size == 16384 ? "16K" : "other");
+    if (feat_ok) {
+        unsigned fbits = 0, fon = 0;
+        uint32_t fmask = doctor_feature_mask(feats, &fbits);
+        for (unsigned i = 0; i < fbits; i++)
+            if (fmask & (1U << i)) fon++;
+        printf("feature-mask: 0x%08x (%u/%u)\n", (unsigned)fmask, fon, fbits);
+    } else {
+        printf("feature-mask: unavailable (loader probe failed)\n");
+    }
+    /* dir_epoch lives in the loader process (g_dir_epoch_state in path.c);
+     * the launcher cannot observe whether the runtime mapping is SHM or
+     * local, so report that instead of guessing. */
+    printf("dir-epoch: unavailable (loader-private state)\n");
+    {
+        int traced = 0;
+        int max_jt = doctor_bpf_max_jt(cfg, &traced);
+        printf("bpf-headroom: max_jt=%d/255 (traced=%d)\n", max_jt, traced);
+    }
     printf("result: %s\n", fail ? "FAIL" : "ok");
     return fail ? 1 : 0;
 }
