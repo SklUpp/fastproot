@@ -29,7 +29,8 @@
 #   FP_BIN, LOADER_BIN, PRELOAD_BIN  fastproot artifacts (default bin/*)
 #   CC                        C compiler for guest/static/dynamic probes (default clang)
 #   QEMU_BIN                  qemu-system-aarch64
-#   QEMU_TIMEOUT              seconds per boot (default 240)
+#   QEMU_TIMEOUT              seconds per boot (default 300)
+#   QEMU_MT_REPS              w6_shm_probe mt repetitions (default 3)
 #   WORK_DIR                  scratch dir (default mktemp -d)
 #
 # Usage: KERNEL_44=... KERNEL_612=... scripts/ci-qemu-test.sh
@@ -44,15 +45,22 @@ CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
 QEMU_BIN=${QEMU_BIN:-qemu-system-aarch64}
 # QEMU_TIMEOUT is per kernel boot, not total.  The added dynamic Alpine
 # launches (sh x3, apk), fallback probes x2, overlay smoke and W6 SHM
-# probes (mt = 8 threads x 120 iterations inside w6_shm_probe) add an
-# estimated 20-60 s under TCG; 240 s fits the +1-2 min/kernel budget
-# (release.yml job timeout-minutes: 180 is far above two boots).
-QEMU_TIMEOUT=${QEMU_TIMEOUT:-240}
+# probes (w6_shm_probe mt = 8 threads x 120 iterations, repeated
+# QEMU_MT_REPS times, plus pg and w6_shm_recheck2 rmid/fork/set/uid)
+# add an estimated 60-120 s under TCG; 300 s keeps margin over the
+# +1-2 min/kernel budget (release.yml job timeout-minutes: 180 is far
+# above two boots).
+QEMU_TIMEOUT=${QEMU_TIMEOUT:-300}
+QEMU_MT_REPS=${QEMU_MT_REPS:-3}
 ALPINE_TARBALL=${ALPINE_TARBALL:-}
 ALPINE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz
 
 fail() { echo "ci-qemu-test: FAIL: $*" >&2; exit 1; }
 note() { echo "ci-qemu-test: $*"; }
+case $QEMU_MT_REPS in
+    ''|*[!0-9]*) fail "QEMU_MT_REPS must be a positive integer: $QEMU_MT_REPS" ;;
+esac
+[ "$QEMU_MT_REPS" -ge 1 ] || fail "QEMU_MT_REPS must be >= 1: $QEMU_MT_REPS"
 
 [ -n "${KERNEL_44:-}" ] || fail "KERNEL_44 not set (Linux 4.4 LTS 4K Image)"
 [ -n "${KERNEL_612:-}" ] || fail "KERNEL_612 not set (Linux 6.12 LTS 16K Image)"
@@ -590,8 +598,18 @@ w6_binds="-b /dev -b /proc -b /lib"
 if [ "$shm_bind" != "/dev/shm" ]; then
     w6_binds="$w6_binds -b $shm_bind:/dev/shm"
 fi
-check_contains w6_mt "PASS w6-shm mt-stress" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_probe mt
+mt_reps=__QEMU_MT_REPS__
+mt_rep=1
+while [ "$mt_rep" -le "$mt_reps" ]; do
+    check_contains "mt_rep_$mt_rep" "PASS w6-shm mt-stress" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_probe mt
+    mt_rep=$((mt_rep + 1))
+done
 check_contains w6_x11 "PASS w6-shm x11-rmid-attach" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_probe x11
+check_contains w6_pg "PASS w6-shm pg-nattch" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_probe pg
+check_contains w6_rmid "PASS w6-shm2 rmid-race" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 rmid
+check_contains w6_fork "PASS w6-shm2 fork-lock" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 fork
+check_contains w6_set "PASS w6-shm2 set-bad-id" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 set
+check_contains w6_uid "PASS w6-shm2 uid-virtual-creds" /bin/fastproot --clean-env -0 -r /rootfs $w6_binds /opt/w6_shm_recheck2 uid
 check_contains w6_deleted "PASS w6-shm2 deleted-reuse" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 deleted
 check_contains w6_xdeleted "PASS w6-shm2 xproc-deleted-reuse" /bin/fastproot --clean-env -r /rootfs $w6_binds /opt/w6_shm_recheck2 xdeleted
 shm_leak=0
@@ -613,6 +631,11 @@ else
 fi
 poweroff -f
 EOF
+# QEMU_MT_REPS is a host-side knob; substitute the placeholder into the
+# quoted init script before packing the initramfs.
+sed "s/__QEMU_MT_REPS__/$QEMU_MT_REPS/" "$INITROOT/init" > "$INITROOT/init.new" &&
+    mv "$INITROOT/init.new" "$INITROOT/init" ||
+    fail "cannot substitute QEMU_MT_REPS into init"
 chmod 755 "$INITROOT/init"
 
 INITRAMFS="$WORK/initramfs.cpio.gz"

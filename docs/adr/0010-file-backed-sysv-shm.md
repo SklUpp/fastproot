@@ -41,8 +41,22 @@ tracer or a launch-ABI change.
   `shmctl(IPC_STAT)` fills `shmid64_ds` from `.meta` plus `fstat`, probing
   foreign attachments with a non-blocking exclusive flock so `shm_nattch`
   is nonzero for segments attached only by other processes; `IPC_SET`
-  publishes the new metadata (tmp + `linkat`/`renameat2`) under the control
-  lock and is visible cross-process; the backing file mode never changes.
+  publishes the new metadata (tmp + rename/`linkat` publish under the
+  control lock) and is visible cross-process; the backing file mode never
+  changes. Publish paths work with `--no-link2symlink`: `IPC_SET` replaces
+  atomically with `renameat`/`renameat2`, and creation tries
+  `renameat2(RENAME_NOREPLACE)` before falling back to `linkat` (with
+  `EACCES`/`EPERM`/`ENOSYS`/`EOPNOTSUPP`/`EINVAL` falling back to
+  `renameat` after an existence check).
+- Guest identity is virtual under `-0` (and `-i`): the preload reads the
+  virtual `geteuid`/`getegid` through the gate dispatcher, so `.meta`
+  stores the virtual uid/gid, `IPC_STAT` reports it, and permission checks
+  (`shmat`/`shmget`/`IPC_RMID`/`IPC_SET`) compare the virtual caller id
+  against `.meta`. A guest that drops to virtual uid 1000 via
+  `setresuid` is therefore denied a virtual-root-owned `0600` segment
+  (`EACCES` on `shmat`, `EPERM` on `IPC_RMID`) and can still attach a
+  `0666` segment owned by virtual 0 (X11 MIT-SHM under `-0`), while the
+  backing file itself stays `0600`.
 - Every syscall the wrappers issue goes through the gate dispatcher, so path
   translation and seccomp policy apply; no host SysV IPC syscall is issued.
   ADR 0006 still governs the kernel-level boundary: the wrappers never call
@@ -51,15 +65,19 @@ tracer or a launch-ABI change.
 Limits (explicit, not silent): 64 live segments and 128 attachments per
 process; requested `shmat` addresses and `SHM_RND`/`SHM_REMAP` are accepted but
 the kernel chooses the address; permission checks use the `.meta` mode bits
-(owner/group/other class by uid/egid), but the backing file always stays
-`0600`, so a non-owner attach still fails at `open()` with `EACCES` (the
-metadata is readable for `IPC_STAT`/`IPC_RMID` owner checks); supplementary
-groups are not consulted; `SHM_LOCK`, `SHM_INFO`/`IPC_INFO` and `SHM_STAT`
-return `EINVAL`; recreating a named key after `IPC_RMID` succeeds
-immediately with a fresh generation id even while an old attachment pins
-the previous generation (never `EBUSY`); segments are visible across
-`fork` but a new launcher invocation has a fresh runtime `shm_dir` and
-`shmget` state.
+(owner/group/other class by uid/egid). Cross-uid works only *virtually*
+under `-0`/`-i`: the backing file always stays `0600` and is opened with the
+launcher's host credentials, so the `0600` mode restricts only processes
+with a different *host* UID, while virtual guest UIDs (including a guest
+that called `setresuid` away from virtual root) are governed by `.meta`
+(and `IPC_RMID`/`IPC_SET` owner checks); no helper process is introduced
+by design, so no host setuid broker exists. Metadata is readable for
+`IPC_STAT`/`IPC_RMID` owner checks; supplementary groups are not
+consulted; `SHM_LOCK`, `SHM_INFO`/`IPC_INFO` and `SHM_STAT` return `EINVAL`;
+recreating a named key after `IPC_RMID` succeeds immediately with a fresh
+generation id even while an old attachment pins the previous generation
+(never `EBUSY`); segments are visible across `fork` but a new launcher
+invocation has a fresh runtime `shm_dir` and `shmget` state.
 
 ## Consequences
 

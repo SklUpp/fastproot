@@ -333,6 +333,25 @@ if debian_ready; then
         fail "w6_shm_recheck2 $sc failed: $out"
     done
     pass "SysV SHM race scenarios (mt/rmid/get/symlink/errno/fork/deleted/set/xdeleted/setx)"
+    # Wave 3: virtual uid/egid under -0 (meta-based, no host credential
+    # change): created uid 0 is visible in IPC_STAT; after setresuid(1000)
+    # a 0600 segment owned by 0 denies shmat (EACCES) and IPC_RMID (EPERM),
+    # while a 0666 segment owned by 0 attaches and round-trips data.
+    out=$(env -u LD_PRELOAD "$FP" -0 -r "$DEB_ROOTFS" -b /dev -b /proc \
+          -b "$SHMD:/opt/shmprobe" -b "$SHMD/shm:/dev/shm" \
+          /opt/shmprobe/w6_shm_recheck2 uid 2>&1) ||
+      fail "w6_shm_recheck2 uid (-0) failed: $out"
+    pass "SysV SHM virtual-uid scenario under -0 (uid)"
+    # Wave 3: sysv_publish_file without link2symlink conversion: IPC_SET
+    # (rename/renameat2 publish) and deleted-segment shmget recreation must
+    # succeed with --no-link2symlink.
+    for sc in set deleted; do
+      out=$("${HB[@]}" --no-link2symlink -b "$SHMD:/opt/shmprobe" \
+            -b "$SHMD/shm:/dev/shm" \
+            /opt/shmprobe/w6_shm_recheck2 "$sc" 2>&1) ||
+        fail "w6_shm_recheck2 --no-link2symlink $sc failed: $out"
+    done
+    pass "SysV SHM --no-link2symlink (set/deleted)"
   else
     echo "  SKIP: SysV SHM scenarios (no Debian gcc)"
   fi

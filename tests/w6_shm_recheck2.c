@@ -18,6 +18,10 @@
  *            wedge recreation of the same key
  *   setx     fresh self-exec image: IPC_SET on a foreign-created id is
  *            visible via IPC_STAT; nonexistent id returns EINVAL
+ *   uid      run under -0: virtual creds create at uid 0, IPC_STAT reports
+ *            uid 0, after setresuid(1000) a 0600 segment refuses shmat
+ *            (EACCES) and IPC_RMID (EPERM) while a 0666 segment owned by 0
+ *            attaches/reads/writes and stays visible via IPC_STAT
  *
  * Guest build (glibc rootfs, no crt needed):
  *   clang --target=aarch64-linux-gnu -O2 -fPIE -pie -nostdlib \
@@ -57,6 +61,8 @@ extern void _exit(int code) __attribute__((noreturn));
 extern int __libc_start_main(int (*main)(int, char **, char **), int argc, char **argv,
                              void (*init)(void), void (*fini)(void), void (*ldso)(void));
 extern int *__errno_location(void);
+extern int setresuid(unsigned int ruid, unsigned int euid, unsigned int suid);
+extern unsigned int geteuid(void);
 
 #define ERRNO (*__errno_location())
 
@@ -1276,6 +1282,73 @@ static void run_setx(char **argv, char **envp) {
     pass("xproc-ipc-set");
 }
 
+/* ------------------------------------------------ virtual uid/egid (-0) */
+static void run_uid(void) {
+    int keya = 0x51a8a101;
+    int keyb = 0x51a8a201;
+    cleanup_key(keya);
+    cleanup_key(keyb);
+    int ida = shmget(keya, 4096, IPC_CREAT | 0600);
+    if (ida <= 0) fail_num("uid shmget A", ERRNO);
+    int idb = shmget(keyb, 4096, IPC_CREAT | 0666);
+    if (idb <= 0) fail_num("uid shmget B", ERRNO);
+
+    unsigned char ds[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+    if (shmctl(ida, IPC_STAT, ds) != 0) fail_num("uid IPC_STAT A", ERRNO);
+    unsigned int uid = 0;
+    __builtin_memcpy(&uid, ds + 4, 4);
+    if (uid != 0) {
+        out_str("  uid IPC_STAT A uid ");
+        out_num((long)uid);
+        out_str(" (expected 0)\n");
+        fail("uid virtual creds not in meta");
+    }
+
+    int pid = fork();
+    if (pid < 0) fail("uid fork");
+    if (pid == 0) {
+        if (setresuid(1000, 1000, 1000) != 0) _exit(41);
+        if (geteuid() != 1000) _exit(42);
+        ERRNO = 0;
+        void *pa = shmat(ida, 0, 0);
+        if (pa != (void *)-1) _exit(43);
+        if (ERRNO != 13 /* EACCES */) _exit(44);
+        ERRNO = 0;
+        if (shmctl(ida, IPC_RMID, 0) != -1) _exit(45);
+        if (ERRNO != 1 /* EPERM */) _exit(46);
+        char *pb = (char *)shmat(idb, 0, 0);
+        if (pb == (char *)-1) _exit(47);
+        pb[0] = 0x42;
+        pb[4095] = 0x24;
+        if (pb[0] != 0x42 || pb[4095] != 0x24) _exit(48);
+        if (shmdt(pb) != 0) _exit(49);
+        for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+        if (shmctl(idb, IPC_STAT, ds) != 0) _exit(50);
+        unsigned int buid = 0;
+        __builtin_memcpy(&buid, ds + 4, 4);
+        if (buid != 0) _exit(51);
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("uid wait");
+    if (st != 0) {
+        out_str("  uid child status ");
+        out_num(st);
+        out_str("\n");
+        fail("uid virtual creds child failed");
+    }
+    char *pb = (char *)shmat(idb, 0, 0);
+    if (pb == (char *)-1) fail_num("uid parent shmat B", ERRNO);
+    if (pb[0] != 0x42 || pb[4095] != 0x24) fail("uid cross-uid write lost");
+    if (shmdt(pb) != 0) fail_num("uid parent shmdt B", ERRNO);
+    if (shmctl(ida, IPC_RMID, 0) != 0) fail_num("uid RMID A", ERRNO);
+    if (shmctl(idb, IPC_RMID, 0) != 0) fail_num("uid RMID B", ERRNO);
+    cleanup_key(keya);
+    cleanup_key(keyb);
+    pass("uid-virtual-creds");
+}
+
 static int str_eq(const char *a, const char *b) {
     while (*a && *a == *b) {
         a++;
@@ -1298,13 +1371,15 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "xdeleted")) run_xdeleted();
     if (str_eq(which, "setx-child")) run_setx_child();
     if (all || str_eq(which, "setx")) run_setx(argv, envp);
+    /* uid requires -0 (virtual root); explicit-only, not part of "all". */
+    if (str_eq(which, "uid")) run_uid();
     if (str_eq(which, "stress")) run_stress();
     if (!all && !str_eq(which, "errno") && !str_eq(which, "fork") &&
         !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
         !str_eq(which, "symlink") && !str_eq(which, "deleted") &&
         !str_eq(which, "set") && !str_eq(which, "xdeleted") &&
         !str_eq(which, "setx") && !str_eq(which, "setx-child") &&
-        !str_eq(which, "stress"))
+        !str_eq(which, "uid") && !str_eq(which, "stress"))
         fail("unknown scenario");
     return 0;
 }

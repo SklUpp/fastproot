@@ -20,7 +20,8 @@ echo "== probe =="
 probe=$("$FP" --probe 2>&1) || bad "--probe exited nonzero"
 if command -v jq >/dev/null 2>&1; then
     printf '%s\n' "$probe" | jq -e '.ok and .abi == "aarch64" and .gate_ok
-        and .seccomp_ok and (.svc.nrs > 0) and (.cache.limit > 0)' >/dev/null &&
+        and .seccomp_ok and .dir_epoch == "shm"
+        and (.svc.nrs > 0) and (.cache.limit > 0)' >/dev/null &&
         ok "probe JSON" || bad "probe JSON: $probe"
 else
     skip "probe JSON (jq not installed)"

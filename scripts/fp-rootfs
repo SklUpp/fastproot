@@ -798,8 +798,10 @@ cmd_sync() {
     printf 'synced %s -> %s\n' "${rest_args[0]}" "${rest_args[1]}"
 }
 cmd_ps() {
-    local filter=${1:-} d d2 pid root name shown=0 w
+    local filter=${1:-} d pid root rootdir canon rootfs_val='' proc_cwd='' proc_prefix='' name shown=0
     local -a argv=()
+    rootdir=$(realpath -m -- "$ROOTDIR" 2>/dev/null) || rootdir=''
+    [ -n "$rootdir" ] || { printf 'no active sessions\n'; return 0; }
     for d in /proc/[0-9]*; do
         pid=${d##*/}
         # NUL-split argv: the old tr-to-space form let $cmd word-split
@@ -811,22 +813,32 @@ cmd_ps() {
             *fastproot*) ;;
             *) continue ;;
         esac
-        root=''
-        for d2 in "$ROOTDIR"/*; do
-            [ -d "$d2" ] || continue
-            name=${d2##*/}
-            # Whole-word match only: a substring test conflates roots
-            # such as "deb" with "debian-trixie" in the same cmdline.
-            for w in "${argv[@]}"; do
-                case "$w" in
-                    "$d2"|"$d2/"|"--rootfs=$d2"|"--rootfs=$d2/") root=$name; break ;;
-                esac
-            done
-            [ -n "$root" ] && break
-        done
-        [ -n "$root" ] || continue
-        [ -z "$filter" ] || [ "$root" = "$filter" ] || continue
-        printf '%s %s %s\n' "$pid" "$root" "${argv[*]}"
+        # Only the rootfs flag value identifies the session root (same
+        # parser as kill): -b values, guest argv, and an overridden -r
+        # never list a process, and -r must resolve under ROOTDIR.
+        proc_cwd=$(readlink -- "/proc/$pid/cwd" 2>/dev/null || :)
+        proc_prefix=$(read_process_prefix "$pid" 2>/dev/null || :)
+        rootfs_val=$(rootfs_flag_value "$proc_cwd" "$proc_prefix" "${argv[@]}")
+        rootfs_under_rootdir "$rootfs_val" "$proc_cwd" || continue
+        if [ "${rootfs_val#/}" != "$rootfs_val" ]; then
+            canon=$(realpath -m -- "$rootfs_val" 2>/dev/null) || continue
+        else
+            [ -n "$proc_cwd" ] || continue
+            canon=$(realpath -m -- "$proc_cwd/$rootfs_val" 2>/dev/null) || continue
+        fi
+        [ -n "$canon" ] || continue
+        if [ "$rootdir" = / ]; then
+            name=${canon#/}
+        else
+            [ "$canon" != "$rootdir" ] || continue
+            case $canon in
+                "$rootdir"/*) name=${canon#"$rootdir"/} ;;
+                *) continue ;;
+            esac
+        fi
+        [ -n "$name" ] || continue
+        [ -z "$filter" ] || [ "$name" = "$filter" ] || continue
+        printf '%s %s %s\n' "$pid" "$name" "${argv[*]}"
         shown=1
     done
     [ "$shown" = 1 ] || printf 'no active sessions\n'

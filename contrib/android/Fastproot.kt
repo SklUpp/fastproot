@@ -32,6 +32,7 @@ data class ProbeResult(
     val seccompOk: Boolean,
     val rawJson: String,
     val link2symlink: Boolean = true,
+    val dirEpoch: String = "unknown",
 )
 
 /** Runs `fastproot --probe` and parses its JSON preflight report. */
@@ -79,6 +80,7 @@ fun probe(context: Context): ProbeResult {
             // JSONObject.optBoolean does not convert Integer values and
             // would always return the default true, even for 0.
             link2symlink = json.optInt("link2symlink", 1) != 0,
+            dirEpoch = json.optString("dir_epoch", "unknown"),
         )
     }.getOrElse {
         ProbeResult(false, "unknown", 0, "", "", false, false, raw)
@@ -117,10 +119,12 @@ fun buildCommand(
     workDir: String = "/",
     binds: List<String> = emptyList(),
     dns: List<String> = collectDns(context),
+    wxSoFallback: Boolean = false,
 ): ProcessBuilder {
     val cmd = mutableListOf(binaryPath(context).absolutePath)
     if (fakeRoot) cmd += "-0"
     if (link2symlink) cmd += "-L" else cmd += "--no-link2symlink"
+    if (wxSoFallback) cmd += "--wx-so-fallback"
     if (kernelRelease != null) cmd += listOf("-k", kernelRelease)
     if (umask != null) cmd += "--umask=$umask"
     if (cleanEnv) cmd += "--clean-env"
