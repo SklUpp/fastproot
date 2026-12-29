@@ -15,8 +15,9 @@
  * O_CREAT|O_EXCL.  A named key is represented by a separate index file
  * /dev/shm/.fp-sysv-k-<key> pointing at the live generation, and metadata
  * (key/mode/uid/gid/cpid/lpid/size/ctime) lives in .fp-sysv-<id>.meta.
- * Backing files always stay 0600.  A shared flock on /dev/shm/.fp-sysv.lock
- * serialises namespace mutations; it is always taken after the process-local
+ * Backing files always stay 0600.  An exclusive flock (LOCK_EX) on
+ * /dev/shm/.fp-sysv.lock serialises namespace mutations; it is always taken
+ * after the process-local
  * segment-table lock and is released before returning to guest code.
  *
  * Limits: 64 live segments and 128 attachments per process; requested attach
@@ -410,10 +411,12 @@ static long sysv_write_full(long fd, const void *buf, size_t len) {
     return 0;
 }
 
-/* Write data to path via a same-directory temporary file and rename(),
- * so readers only ever observe a complete file. */
+/* Write data to path via a same-directory temporary file and publish with
+ * link()+unlink() (atomic no-replace; renameat2(RENAME_NOREPLACE) fallback),
+ * so readers only ever observe a complete file.  replace=1 is used only for
+ * the existing meta update in IPC_SET. */
 static long sysv_publish_file(const char *path, const void *data, size_t len,
-                              unsigned int mode) {
+                              unsigned int mode, int replace) {
     char tmp[FP_SYSV_PATH_MAX];
     long pid = raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
     if (pid < 0) pid = 0;
@@ -433,6 +436,12 @@ static long sysv_publish_file(const char *path, const void *data, size_t len,
         return f;
     }
     if (tf.fd < 0) return -FP_EEXIST;
+    long fm = fp_call(FP_NR_fchmod, tf.fd, (long)mode, 0, 0, 0, 0);
+    if (fm != 0) {
+        sysv_fd_guard_cleanup(&tf);
+        sysv_unlink_path(tmp);
+        return fm < 0 ? fm : -FP_EIO;
+    }
     long wr = sysv_write_full(tf.fd, data, len);
     if (wr != 0) {
         sysv_fd_guard_cleanup(&tf);
@@ -440,16 +449,50 @@ static long sysv_publish_file(const char *path, const void *data, size_t len,
         return wr;
     }
     sysv_fd_guard_cleanup(&tf);
-    long lr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
+    long lr = fp_call(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
                       FP_AT_FDCWD, (long)path, 0, 0);
-    if (lr == -FP_ENOSYS || lr == -FP_EINVAL || lr == -FP_EOPNOTSUPP)
-        lr = fp_call(FP_NR_renameat, FP_AT_FDCWD, (long)tmp,
-                     FP_AT_FDCWD, (long)path, 0, 0);
-    if (lr != 0) {
+    if (lr == 0) {
         sysv_unlink_path(tmp);
-        return lr;
+        return 0;
     }
-    return 0;
+    if (lr == -FP_EEXIST && !replace) {
+        sysv_unlink_path(tmp);
+        return -FP_EEXIST;
+    }
+    if (lr == -FP_ENOSYS || lr == -FP_EOPNOTSUPP || lr == -FP_EINVAL ||
+        lr == -FP_EPERM) {
+        long nr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
+                          FP_AT_FDCWD, (long)path, 1, 0);
+        if (nr == 0) return 0;
+        if (nr != -FP_EEXIST || !replace) {
+            sysv_unlink_path(tmp);
+            return nr;
+        }
+        lr = -FP_EEXIST; /* target exists while replacing: use exchange */
+    }
+    if (lr == -FP_EEXIST && replace) {
+        long xr = fp_call(FP_NR_renameat2, FP_AT_FDCWD, (long)tmp,
+                          FP_AT_FDCWD, (long)path, 2, 0);
+        if (xr == 0) {
+            sysv_unlink_path(tmp); /* tmp now holds the old meta */
+            return 0;
+        }
+        if (xr == -FP_ENOSYS || xr == -FP_EOPNOTSUPP || xr == -FP_EINVAL) {
+            sysv_unlink_path(path);
+            long r2 = fp_call(FP_NR_linkat, FP_AT_FDCWD, (long)tmp,
+                              FP_AT_FDCWD, (long)path, 0, 0);
+            if (r2 == 0) {
+                sysv_unlink_path(tmp);
+                return 0;
+            }
+            sysv_unlink_path(tmp);
+            return r2;
+        }
+        sysv_unlink_path(tmp);
+        return xr;
+    }
+    sysv_unlink_path(tmp);
+    return lr;
 }
 
 /* ---------- metadata sidecar ---------- */
@@ -477,10 +520,10 @@ static long sysv_meta_read(int shmid, FpShmMeta *m) {
     return 0;
 }
 
-static long sysv_meta_write(int shmid, const FpShmMeta *m) {
+static long sysv_meta_write(int shmid, const FpShmMeta *m, int replace) {
     char path[FP_SYSV_PATH_MAX];
     if (sysv_meta_path(shmid, path, sizeof(path)) != 0) return -FP_ENAMETOOLONG;
-    return sysv_publish_file(path, m, sizeof(*m), 0644);
+    return sysv_publish_file(path, m, sizeof(*m), 0644, replace);
 }
 
 /* ---------- named key index ---------- */
@@ -526,7 +569,7 @@ static long sysv_index_write(int key, int shmid) {
     size_t o = 0;
     if (sysv_append_uint(num, sizeof(num), &o, (unsigned int)shmid) != 0)
         return -FP_ENAMETOOLONG;
-    return sysv_publish_file(path, num, o, 0644);
+    return sysv_publish_file(path, num, o, 0644, 0);
 }
 
 static void sysv_index_unlink(int key) {
@@ -654,8 +697,9 @@ static int sysv_record_map(void *addr, unsigned long len, int shmid, long lock_f
 }
 
 /* ---------- permission checks from meta ---------- */
+/* want is a 3-bit requested permission level (R=4, W=2, X=1) for the
+ * caller's class; no caller may pass a full 9-bit POSIX mode here. */
 static int sysv_perm_ok(const FpShmMeta *m, unsigned int want) {
-    want &= 7U;
     if (want == 0) return 1;
     unsigned int euid = sysv_cur_euid();
     if (euid == 0) return 1;
@@ -667,6 +711,18 @@ static int sysv_perm_ok(const FpShmMeta *m, unsigned int want) {
     else
         have = m->mode & 7U;
     return (want & ~have) == 0;
+}
+
+/* shmget() requests pass a full 9-bit POSIX mode on an existing segment:
+ * all requested mode bits must exist in meta.mode and the caller's class
+ * must grant every requested permission level. */
+static int sysv_mode_perm_ok(const FpShmMeta *m, unsigned int req_mode) {
+    req_mode &= 0777U;
+    if (req_mode == 0) return 1;
+    if ((req_mode & ~m->mode) != 0) return 0;
+    unsigned int levels =
+        ((req_mode >> 6) | (req_mode >> 3) | req_mode) & 7U;
+    return sysv_perm_ok(m, levels);
 }
 
 static int sysv_can_modify(const FpShmMeta *m) {
@@ -824,7 +880,7 @@ static long sysv_create_segment(int key, unsigned int mode, unsigned long size,
         m.lpid = 0;
         m.size = (uint64_t)size;
         m.ctime = (int64_t)now;
-        long mr = sysv_meta_write((int)cand, &m);
+        long mr = sysv_meta_write((int)cand, &m, 0);
         if (mr != 0) {
             sysv_unlink_path(path);
             return mr;
@@ -889,7 +945,7 @@ int shmget(int key, size_t size, int shmflg) {
             return shm_fail(FP_EEXIST);
         if (size != 0 && (unsigned long)size > (unsigned long)meta.size)
             return shm_fail(FP_EINVAL);
-        if (!sysv_perm_ok(&meta, mode)) return shm_fail(FP_EACCES);
+        if (!sysv_mode_perm_ok(&meta, mode)) return shm_fail(FP_EACCES);
         if (!sysv_seg_register(live_id, &meta, key)) return shm_fail(FP_ENOSPC);
         return live_id;
     }
@@ -916,36 +972,9 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         set_err_int(FP_ENAMETOOLONG);
         return (void *)(uintptr_t)-1;
     }
-    FpShmMu mu FP_SHM_CLEANUP(sysv_mu_cleanup);
-    mu.held = 0;
-    if (!sysv_mu_acquire(&mu)) {
-        set_err_int(FP_EBUSY);
-        return (void *)(uintptr_t)-1;
-    }
-    FpShmSeg *seg = sysv_seg_find(shmid);
-    if (seg && seg->deleted && seg->nattch == 0) {
-        /* Stale deleted local record: fall through to the fresh-attach path
-         * so a still-pinned X11-style segment remains attachable. */
-        seg->used = 0;
-        seg = NULL;
-    }
-    int fresh = (seg == NULL);
-    FpShmCtl ctl FP_SHM_CLEANUP(sysv_ctl_cleanup);
-    ctl.fd = -1;
-    if (fresh) {
-        long cr = sysv_ctl_acquire(&ctl);
-        if (cr != 0) {
-            set_err_int((int)-cr);
-            return (void *)(uintptr_t)-1;
-        }
-        seg = sysv_seg_find(shmid);
-        if (seg && seg->deleted && seg->nattch == 0) {
-            seg->used = 0;
-            seg = NULL;
-            fresh = 1;
-        }
-    }
 
+    /* Open/fstat the backing file without holding the local table lock or
+     * the cross-process control lock. */
     int oflags = ((shmflg & FP_SHM_SHM_RDONLY) ? FP_O_RDONLY : FP_O_RDWR) |
                  FP_O_NOFOLLOW | FP_O_CLOEXEC;
     FpShmFd backing FP_SHM_CLEANUP(sysv_fd_guard_cleanup);
@@ -955,14 +984,33 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         long e = backing.fd;
         backing.fd = -1;
         if (e == -FP_ENOENT) {
-            if (!fresh) sysv_seg_retire_if_zero(shmid);
-            set_err_int(e == -FP_ENOENT && !fresh ? FP_SHM_EIDRM : (int)-e);
+            int err = FP_EINVAL;
+            if (sysv_is_deleted(path)) {
+                err = FP_SHM_EIDRM;
+            } else {
+                FpShmMu mu FP_SHM_CLEANUP(sysv_mu_cleanup);
+                mu.held = 0;
+                if (!sysv_mu_acquire(&mu)) {
+                    set_err_int(FP_EBUSY);
+                    return (void *)(uintptr_t)-1;
+                }
+                FpShmSeg *s = sysv_seg_find(shmid);
+                if (s) {
+                    if (s->deleted) err = FP_SHM_EIDRM;
+                    if (s->nattch == 0) {
+                        s->deleted = 1;
+                        s->used = 0;
+                    }
+                }
+            }
+            set_err_int(err);
             return (void *)(uintptr_t)-1;
         }
         set_err_int((int)-e);
         return (void *)(uintptr_t)-1;
     }
     struct fp_stat st;
+    fp_memset(&st, 0, sizeof(st));
     long fr = fp_call(FP_NR_fstat, backing.fd, (long)&st, 0, 0, 0, 0);
     if (fr != 0 || st.st_size <= 0) {
         set_err_int(fr != 0 ? ((fr < 0 && fr >= -4095) ? (int)-fr : FP_EIO) : FP_EINVAL);
@@ -970,74 +1018,107 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     }
     unsigned long len = (unsigned long)st.st_size;
 
-    FpShmMeta meta;
+    int fresh = 1;
     int have_meta = 0;
-    long mr = sysv_meta_read(shmid, &meta);
-    if (mr == 0) {
-        have_meta = 1;
-    } else if (mr == -FP_ENOENT) {
-        if (fresh) {
-            set_err_int(FP_SHM_EIDRM);
-            return (void *)(uintptr_t)-1;
-        }
-        FpShmSeg *s2 = sysv_seg_find(shmid);
-        if (s2) {
-            fp_memset(&meta, 0, sizeof(meta));
-            meta.magic = FP_SYSV_META_MAGIC;
-            meta.version = FP_SYSV_META_VERSION;
-            meta.key = s2->key;
-            meta.mode = s2->mode;
-            meta.uid = s2->uid;
-            meta.gid = s2->gid;
-            meta.cpid = s2->cpid;
-            meta.size = s2->size;
-            meta.ctime = s2->ctime;
-            have_meta = 1;
-        }
-    } else if (mr == -FP_EIO || mr == -FP_ELOOP) {
-        set_err_int((int)-mr);
-        return (void *)(uintptr_t)-1;
-    } else {
-        set_err_int((int)-mr);
-        return (void *)(uintptr_t)-1;
-    }
-    if (have_meta) {
-        unsigned int want = 4U | ((shmflg & FP_SHM_SHM_RDONLY) ? 0U : 2U);
-        if (!sysv_perm_ok(&meta, want)) {
-            set_err_int(FP_EACCES);
-            return (void *)(uintptr_t)-1;
-        }
-    }
-
     int deleted_flag = 0;
-    if (fresh) {
-        if (sysv_is_deleted(path)) {
-            FpShmFd probe FP_SHM_CLEANUP(sysv_fd_guard_cleanup);
-            probe.fd = -1;
-            probe.fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
-            if (probe.fd < 0) {
-                long e = probe.fd;
-                probe.fd = -1;
-                set_err_int((int)-e);
-                return (void *)(uintptr_t)-1;
-            }
-            long er = shm_flock(probe.fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
-            if (er == 0) {
-                /* No live attachments: remove the dead generation. */
-                (void)sysv_remove_all_for_path(path);
-                sysv_seg_retire_if_zero(shmid);
-                set_err_int(FP_SHM_EIDRM);
-                return (void *)(uintptr_t)-1;
-            }
-            if (er != -FP_EAGAIN && er != -FP_ENOSYS &&
-                er != -FP_EOPNOTSUPP && er != -FP_EINVAL) {
-                set_err_int((int)-er);
-                return (void *)(uintptr_t)-1;
-            }
-            deleted_flag = 1;
+    int had_local_deleted = 0;
+    FpShmMeta meta;
+    fp_memset(&meta, 0, sizeof(meta));
+
+    /* Validation under mu -> ctl: local table lookup, meta/permission,
+     * deleted state.  Both locks are released before lock-probe and mmap. */
+    {
+        FpShmMu mu FP_SHM_CLEANUP(sysv_mu_cleanup);
+        mu.held = 0;
+        if (!sysv_mu_acquire(&mu)) {
+            set_err_int(FP_EBUSY);
+            return (void *)(uintptr_t)-1;
         }
-    } else {
-        deleted_flag = seg->deleted || sysv_is_deleted(path);
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        if (seg && seg->deleted) had_local_deleted = 1;
+        if (seg && seg->deleted && seg->nattch == 0) {
+            seg->used = 0;
+            seg = NULL;
+        }
+        fresh = (seg == NULL);
+        FpShmCtl ctl FP_SHM_CLEANUP(sysv_ctl_cleanup);
+        ctl.fd = -1;
+        if (fresh) {
+            long cr = sysv_ctl_acquire(&ctl);
+            if (cr != 0) {
+                set_err_int((int)-cr);
+                return (void *)(uintptr_t)-1;
+            }
+            seg = sysv_seg_find(shmid);
+            if (seg && seg->deleted) had_local_deleted = 1;
+            if (seg && seg->deleted && seg->nattch == 0) {
+                seg->used = 0;
+                seg = NULL;
+            }
+            fresh = (seg == NULL);
+        }
+        long mr = sysv_meta_read(shmid, &meta);
+        if (mr == 0) {
+            have_meta = 1;
+        } else if (mr == -FP_ENOENT) {
+            if (fresh) {
+                set_err_int((sysv_is_deleted(path) || had_local_deleted)
+                                ? FP_SHM_EIDRM : FP_EINVAL);
+                return (void *)(uintptr_t)-1;
+            }
+            if (seg) {
+                fp_memset(&meta, 0, sizeof(meta));
+                meta.magic = FP_SYSV_META_MAGIC;
+                meta.version = FP_SYSV_META_VERSION;
+                meta.key = seg->key;
+                meta.mode = seg->mode;
+                meta.uid = seg->uid;
+                meta.gid = seg->gid;
+                meta.cpid = seg->cpid;
+                meta.size = seg->size;
+                meta.ctime = seg->ctime;
+                have_meta = 1;
+            }
+        } else {
+            set_err_int((int)-mr);
+            return (void *)(uintptr_t)-1;
+        }
+        if (have_meta) {
+            unsigned int want = 4U | ((shmflg & FP_SHM_SHM_RDONLY) ? 0U : 2U);
+            if (!sysv_perm_ok(&meta, want)) {
+                set_err_int(FP_EACCES);
+                return (void *)(uintptr_t)-1;
+            }
+        }
+        if (fresh) {
+            if (sysv_is_deleted(path)) {
+                FpShmFd probe FP_SHM_CLEANUP(sysv_fd_guard_cleanup);
+                probe.fd = -1;
+                probe.fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+                if (probe.fd < 0) {
+                    long e = probe.fd;
+                    probe.fd = -1;
+                    set_err_int((int)-e);
+                    return (void *)(uintptr_t)-1;
+                }
+                long er = shm_flock(probe.fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
+                if (er == 0) {
+                    /* No live attachments: remove the dead generation. */
+                    (void)sysv_remove_all_for_path(path);
+                    sysv_seg_retire_if_zero(shmid);
+                    set_err_int(FP_SHM_EIDRM);
+                    return (void *)(uintptr_t)-1;
+                }
+                if (er != -FP_EAGAIN && er != -FP_ENOSYS &&
+                    er != -FP_EOPNOTSUPP && er != -FP_EINVAL) {
+                    set_err_int((int)-er);
+                    return (void *)(uintptr_t)-1;
+                }
+                deleted_flag = 1;
+            }
+        } else {
+            deleted_flag = (seg && seg->deleted) || sysv_is_deleted(path);
+        }
     }
 
     /* Keep the attachment lock on a distinct open file description: the
@@ -1066,38 +1147,83 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     }
     void *addr = (void *)(uintptr_t)m;
 
-    seg = sysv_seg_find(shmid);
-    int seg_created = 0;
-    if (!seg) {
-        seg = sysv_seg_take_slot();
-        if (!seg) {
+    /* Publish under re-acquired mu -> ctl after re-validating that the
+     * generation still exists and the deleted marker matches the decision
+     * made before lock-probe/mmap. */
+    {
+        FpShmMu mu2 FP_SHM_CLEANUP(sysv_mu_cleanup);
+        mu2.held = 0;
+        if (!sysv_mu_acquire(&mu2)) {
             (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
-            set_err_int(FP_ENOSPC);
+            set_err_int(FP_EBUSY);
             return (void *)(uintptr_t)-1;
         }
-        sysv_seg_set(seg, shmid,
-                     have_meta ? meta.key : shmid,
-                     (unsigned long)st.st_size,
-                     have_meta ? meta.mode : ((unsigned int)st.st_mode & 0777U),
-                     have_meta ? meta.uid : st.st_uid,
-                     have_meta ? meta.gid : st.st_gid,
-                     have_meta ? meta.cpid : 0,
-                     (have_meta && meta.ctime) ? (long)meta.ctime : st.fp_st_ctime,
-                     deleted_flag);
-        seg_created = 1;
-    } else if (deleted_flag) {
-        seg->deleted = 1;
+        FpShmCtl ctl2 FP_SHM_CLEANUP(sysv_ctl_cleanup);
+        ctl2.fd = -1;
+        long cr2 = sysv_ctl_acquire(&ctl2);
+        if (cr2 != 0) {
+            (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            set_err_int((int)-cr2);
+            return (void *)(uintptr_t)-1;
+        }
+        FpShmMeta meta2;
+        fp_memset(&meta2, 0, sizeof(meta2));
+        long mr2 = sysv_meta_read(shmid, &meta2);
+        int valid = 1;
+        if (have_meta) {
+            if (mr2 != 0) valid = 0;
+        } else {
+            if (mr2 != 0 && mr2 != -FP_ENOENT) valid = 0;
+        }
+        if (valid && sysv_backing_state(path) != 1) valid = 0;
+        int now_deleted = sysv_is_deleted(path);
+        if (valid && now_deleted != deleted_flag) valid = 0;
+        if (!valid) {
+            sysv_fd_guard_cleanup(&lockf);
+            if (now_deleted) (void)sysv_reap_locked(shmid, path);
+            (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            set_err_int(FP_SHM_EIDRM);
+            return (void *)(uintptr_t)-1;
+        }
+        FpShmSeg *seg = sysv_seg_find(shmid);
+        if (seg && seg->deleted && seg->nattch == 0) {
+            seg->used = 0;
+            seg = NULL;
+        }
+        int seg_created = 0;
+        if (!seg) {
+            seg = sysv_seg_take_slot();
+            if (!seg) {
+                sysv_fd_guard_cleanup(&lockf);
+                (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+                set_err_int(FP_ENOSPC);
+                return (void *)(uintptr_t)-1;
+            }
+            const FpShmMeta *use = have_meta ? &meta2 : NULL;
+            sysv_seg_set(seg, shmid,
+                         use ? use->key : shmid,
+                         (unsigned long)st.st_size,
+                         use ? use->mode : ((unsigned int)st.st_mode & 0777U),
+                         use ? use->uid : st.st_uid,
+                         use ? use->gid : st.st_gid,
+                         use ? use->cpid : 0,
+                         (use && use->ctime) ? (long)use->ctime : st.fp_st_ctime,
+                         deleted_flag);
+            seg_created = 1;
+        } else if (deleted_flag) {
+            seg->deleted = 1;
+        }
+        if (sysv_record_map(addr, len, shmid, lockf.fd) != 0) {
+            if (seg_created) seg->used = 0;
+            sysv_fd_guard_cleanup(&lockf);
+            (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            set_err_int(FP_ENOMEM);
+            return (void *)(uintptr_t)-1;
+        }
+        lockf.fd = -1; /* ownership transferred to the attachment table */
+        seg->nattch++;
+        return addr;
     }
-    long map_lock_fd = lockf.fd;
-    if (sysv_record_map(addr, len, shmid, map_lock_fd) != 0) {
-        if (seg_created) seg->used = 0;
-        (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
-        set_err_int(FP_ENOMEM);
-        return (void *)(uintptr_t)-1;
-    }
-    lockf.fd = -1; /* ownership transferred to the attachment table */
-    seg->nattch++;
-    return addr;
 }
 
 int shmdt(const void *shmaddr) {
@@ -1171,6 +1297,9 @@ int shmctl(int shmid, int cmd, void *buf) {
         if (bs < 0) return shm_fail((int)-bs);
         if (!have_meta && bs == 0) return shm_fail(FP_EINVAL);
         if (have_meta && !sysv_can_modify(&meta)) return shm_fail(FP_EPERM);
+        /* A repeated RMID on a segment already marked for deletion
+         * (deferred because attachments remain) is EINVAL. */
+        if (sysv_is_deleted(path)) return shm_fail(FP_EINVAL);
 
         FpShmSeg *seg = sysv_seg_find(shmid);
         int key = have_meta ? meta.key : (seg ? seg->key : 0);
@@ -1232,27 +1361,45 @@ int shmctl(int shmid, int cmd, void *buf) {
         long mr = sysv_meta_read(shmid, &meta);
         if (mr != 0) {
             if (mr == -FP_ENOENT) {
-                if (!sysv_path_exists(path)) return shm_fail(FP_EINVAL);
                 long bs = sysv_backing_state(path);
                 if (bs <= 0) return shm_fail(bs < 0 ? (int)-bs : FP_EINVAL);
+                struct fp_stat bst;
+                fp_memset(&bst, 0, sizeof(bst));
+                int have_bst = 0;
+                FpShmFd bf FP_SHM_CLEANUP(sysv_fd_guard_cleanup);
+                bf.fd = -1;
+                bf.fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+                if (bf.fd >= 0) {
+                    if (fp_call(FP_NR_fstat, bf.fd, (long)&bst, 0, 0, 0, 0) == 0)
+                        have_bst = 1;
+                } else if (-bf.fd == FP_EACCES) {
+                    if (fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)path,
+                                (long)&bst, FP_AT_SYMLINK_NOFOLLOW, 0, 0) == 0)
+                        have_bst = 1;
+                } else {
+                    long e = bf.fd;
+                    bf.fd = -1;
+                    return shm_fail((int)-e);
+                }
+                if (!have_bst) return shm_fail(FP_EIO);
                 FpShmSeg *s0 = sysv_seg_find(shmid);
                 fp_memset(&meta, 0, sizeof(meta));
                 meta.magic = FP_SYSV_META_MAGIC;
                 meta.version = FP_SYSV_META_VERSION;
                 meta.key = s0 ? s0->key : 0;
-                meta.mode = s0 ? s0->mode : 0600;
-                meta.uid = sysv_cur_euid();
-                meta.gid = sysv_cur_egid();
+                meta.mode = s0 ? s0->mode : ((unsigned int)bst.st_mode & 0777U);
+                meta.uid = bst.st_uid;
+                meta.gid = bst.st_gid;
                 meta.cpid = s0 ? s0->cpid : 0;
-                meta.size = s0 ? s0->size : 0;
-                meta.ctime = sysv_now();
+                meta.size = (unsigned long)bst.st_size;
+                meta.ctime = bst.fp_st_ctime;
             } else {
                 return shm_fail((int)-mr);
             }
         }
         if (!sysv_can_modify(&meta)) return shm_fail(FP_EPERM);
         meta.mode = want;
-        long wr = sysv_meta_write(shmid, &meta);
+        long wr = sysv_meta_write(shmid, &meta, 1);
         if (wr != 0) return shm_fail((int)-wr);
         FpShmSeg *seg = sysv_seg_find(shmid);
         if (seg) seg->mode = want;

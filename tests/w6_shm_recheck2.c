@@ -49,6 +49,7 @@ extern int symlink(const char *target, const char *linkpath);
 extern int unlink(const char *path);
 extern int execve(const char *path, char *const argv[], char *const envp[]);
 extern int alarm(unsigned int seconds);
+extern unsigned int umask(unsigned int mask);
 extern unsigned long pthread_create(unsigned long *tid, const void *attr,
                                     void *(*start)(void *), void *arg);
 extern int pthread_join(unsigned long tid, void **ret);
@@ -217,6 +218,12 @@ static void index_path(int key, char *out, usize cap) {
     }
     while (n > 0 && o + 1 < cap) out[o++] = d[--n];
     out[o] = '\0';
+}
+
+static unsigned long stat_nattch_val(const void *buf) {
+    unsigned long n = 0;
+    __builtin_memcpy(&n, (const char *)buf + 88, 8);
+    return n;
 }
 
 static unsigned int path_mode0777(const char *path) {
@@ -872,6 +879,18 @@ static void run_deleted(void) {
     p[8191] = 0x6b;
     if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("deleted RMID", ERRNO);
 
+    /* A repeated RMID on a segment already marked deferred-delete is EINVAL. */
+    ERRNO = 0;
+    int rr = shmctl(sid, IPC_RMID, 0);
+    if (rr != -1 || ERRNO != 22 /* EINVAL */) {
+        out_str("  deleted second RMID r=");
+        out_num(rr);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("deleted second RMID errno");
+    }
+
     /* The key was removed while still attached: a non-creating lookup must
      * report ENOENT, not the removed segment. */
     ERRNO = 0;
@@ -913,6 +932,17 @@ static void run_deleted(void) {
     seg_meta_path(sid, meta, sizeof(meta));
     if (path_exists(path) || path_exists(marker) || path_exists(meta))
         fail("deleted detach left backing files");
+    /* RMID on a fully removed generation is EINVAL as well. */
+    ERRNO = 0;
+    rr = shmctl(sid, IPC_RMID, 0);
+    if (rr != -1 || ERRNO != 22 /* EINVAL */) {
+        out_str("  deleted removed RMID r=");
+        out_num(rr);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("deleted RMID after removal errno");
+    }
     if (q[0] != 0x11 || q[8191] != 0x22) fail("deleted new data lost after old detach");
     if (shmdt(q) != 0) fail_num("deleted new shmdt", ERRNO);
     if (shmctl(sid2, IPC_RMID, 0) != 0) fail_num("deleted new RMID", ERRNO);
@@ -952,6 +982,74 @@ static void run_set(void) {
         fail("IPC_SET bad shmid errno");
     }
 
+    /* shmat on a never-existent id must be EINVAL, not EIDRM. */
+    ERRNO = 0;
+    void *badp = shmat(badid, 0, 0);
+    if (badp != (void *)-1 || ERRNO != 22 /* EINVAL */) {
+        out_str("  shmat bad errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("shmat bad shmid errno");
+    }
+
+    /* P1: shmget mode requests come from meta, not a 3-bit mask of the
+     * entire 9-bit mode. */
+    int pkey = 0x51a89e02;
+    cleanup_key(pkey);
+    int pid0 = shmget(pkey, 4096, IPC_CREAT | 0000);
+    if (pid0 <= 0) fail_num("perm mode0 shmget", ERRNO);
+    ERRNO = 0;
+    int pr = shmget(pkey, 0, IPC_CREAT | 0600);
+    if (pr != -1 || ERRNO != 13 /* EACCES */) {
+        out_str("  perm mode0 0600 r=");
+        out_num(pr);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("shmget mode0 0600 must be EACCES");
+    }
+    pr = shmget(pkey, 0, IPC_CREAT | 0000);
+    if (pr != pid0) fail("shmget mode0 0000");
+    if (shmctl(pid0, IPC_RMID, 0) != 0) fail_num("perm mode0 RMID", ERRNO);
+    cleanup_key(pkey);
+
+    int pkey2 = 0x51a89e03;
+    cleanup_key(pkey2);
+    int pid2 = shmget(pkey2, 4096, IPC_CREAT | 0600);
+    if (pid2 <= 0) fail_num("perm 0600 shmget", ERRNO);
+    ERRNO = 0;
+    pr = shmget(pkey2, 0, IPC_CREAT | 0666);
+    if (pr != -1 || ERRNO != 13 /* EACCES */) {
+        out_str("  perm 0666 r=");
+        out_num(pr);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("shmget 0666 on 0600 must be EACCES");
+    }
+    pr = shmget(pkey2, 0, IPC_CREAT | 0600);
+    if (pr != pid2) fail("shmget 0600 on 0600");
+    if (shmctl(pid2, IPC_RMID, 0) != 0) fail_num("perm 0600 RMID", ERRNO);
+    cleanup_key(pkey2);
+
+    /* Published meta/index must land 0644 even under umask 077, while the
+     * backing file stays 0600. */
+    int ukey = 0x51a89e04;
+    cleanup_key(ukey);
+    unsigned int saved_um = umask(077);
+    int uid = shmget(ukey, 4096, IPC_CREAT | 0600);
+    (void)umask(saved_um);
+    if (uid <= 0) fail_num("umask shmget", ERRNO);
+    char up[96], um[96], ui[96];
+    seg_path(uid, up, sizeof(up), 0);
+    seg_meta_path(uid, um, sizeof(um));
+    index_path(ukey, ui, sizeof(ui));
+    if (path_mode0777(up) != 0600U) fail("umask backing mode not 0600");
+    if (path_mode0777(um) != 0644U) fail("umask meta mode not 0644");
+    if (path_mode0777(ui) != 0644U) fail("umask index mode not 0644");
+    if (shmctl(uid, IPC_RMID, 0) != 0) fail_num("umask RMID", ERRNO);
+    cleanup_key(ukey);
+
     int key = 0x51a89e01;
     cleanup_key(key);
     int sid = shmget(key, 4096, IPC_CREAT | 0600);
@@ -979,6 +1077,7 @@ static void run_set(void) {
         unsigned int got = 0;
         __builtin_memcpy(&got, st + 20, 4);
         if ((got & 0777U) != 0400U) _exit(32);
+        if (stat_nattch_val(st) < 1) _exit(37);
         char bp[96];
         seg_path(sid, bp, sizeof(bp), 0);
         if (path_mode0777(bp) != 0600U) _exit(33);
@@ -994,9 +1093,12 @@ static void run_set(void) {
     unsigned int m400 = 0400;
     __builtin_memcpy(ds + 20, &m400, 4);
     if (shmctl(sid, IPC_SET, ds) != 0) fail_num("set IPC_SET 0400", ERRNO);
+    char *par_ro = (char *)shmat(sid, 0, SHM_RDONLY);
+    if (par_ro == (char *)-1) fail_num("set parent attach", ERRNO);
     write_one(to_child[1], 'S');
     char ack = 0;
     read_all(to_parent[0], &ack, 1);
+    if (shmdt(par_ro) != 0) fail_num("set parent detach", ERRNO);
     if (ack != 'M') fail("set child ack");
     int cst = 0;
     if (waitpid(pid, &cst, 0) != pid) fail("set wait child");
