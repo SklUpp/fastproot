@@ -2186,7 +2186,10 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                 fp_strncmp(ev, "__FP_PROBE=", 11) == 0 ||
                 fp_strncmp(ev, "__FP_FEATS=", 11) == 0 ||
                 fp_strncmp(ev, "__FP_SECCOMP=", 13) == 0 ||
-                fp_strncmp(ev, "__FP_WXSO=", 10) == 0 ||
+                /* __FP_WXSO deliberately NOT stripped here: the preload
+                 * tier reads it from environ to enable its mmap(PROT_EXEC)
+                 * fallback (W6.5); the guest sees one service variable,
+                 * like LD_PRELOAD itself. */
                 fp_strncmp(ev, "FP_CFG_FD=", 10) == 0 ||
                 fp_strncmp(ev, "FP_CFG_FILE=", 12) == 0)
                 continue;

@@ -86,6 +86,83 @@ static int fortify_ok(size_t len, size_t buflen) {
     return 0;
 }
 
+/* ---------- mmap with --wx-so-fallback (W6.5, ADR 0011) ---------- */
+
+/* Preload exports its own mmap so an ld.so file-backed PROT_EXEC mapping
+ * that the host refuses (W^X / execmod) can degrade to the anonymous-copy
+ * path: reserve PROT_NONE, copy the file window in, mprotect to the
+ * requested protections.  Only active under __FP_WXSO=1 (loader adds it
+ * to the guest env only when --wx-so-fallback is set); otherwise every
+ * call forwards untouched. */
+extern char **environ;
+
+static int g_wxso_state; /* 0 unknown, 1 on, 2 off */
+static int wxso_enabled(void) {
+    if (g_wxso_state) return g_wxso_state == 1;
+    g_wxso_state = 2;
+    if (environ) {
+        for (char **e = environ; *e; e++) {
+            if ((*e)[0] == '_' && (*e)[1] == '_' && (*e)[2] == 'F' &&
+                (*e)[3] == 'P' && (*e)[4] == '_' && (*e)[5] == 'W' &&
+                (*e)[6] == 'X' && (*e)[7] == 'S' && (*e)[8] == 'O' &&
+                (*e)[9] == '=' && (*e)[10] == '1' && (*e)[11] == '\0')
+                g_wxso_state = 1;
+        }
+    }
+    return g_wxso_state == 1;
+}
+
+static void *ret_ptr(long r) {
+    if (r < 0 && r >= -4095L) {
+        if (__errno_location) {
+            int *ep = __errno_location();
+            if (ep) *ep = (int)(-r);
+        }
+        return (void *)(uintptr_t)-1;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset) {
+    long r = fp_call(FP_NR_mmap, (long)addr, (long)len, (long)prot,
+                     (long)flags, (long)fd, (long)offset);
+    if (!wxso_enabled() || fd < 0 || len == 0 ||
+        !(prot & FP_PROT_EXEC) || (flags & FP_MAP_ANONYMOUS))
+        return ret_ptr(r);
+    if (!(r == -FP_EACCES || r == -FP_EPERM)) return ret_ptr(r);
+    /* Fallback (ADR 0011 copy path): anonymous reservation, copy the
+     * file window [offset, offset+len), then apply requested prot. */
+    long base = fp_call(FP_NR_mmap, (long)addr, (long)len, FP_PROT_NONE,
+                        FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    if (base < 0 && base >= -4095L) return ret_ptr(base);
+    char buf[4096];
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done < sizeof(buf) ? len - done : sizeof(buf);
+        long n = fp_call(FP_NR_pread64, (long)fd, (long)(buf),
+                         (long)chunk, (long)(offset + (long)done), 0, 0);
+        if (n <= 0) {
+            long e = n < 0 ? n : -FP_EIO;
+            (void)fp_call(FP_NR_munmap, base, (long)len, 0, 0, 0, 0);
+            if (__errno_location) {
+                int *ep = __errno_location();
+                if (ep) *ep = (int)(-e);
+            }
+            return (void *)(uintptr_t)-1;
+        }
+        /* copy_to_guest equivalent here is a plain buffer write: base is
+         * our own fresh anonymous mapping, not a guest-supplied pointer. */
+        __builtin_memcpy((void *)(uintptr_t)(base + (long)done), buf, (size_t)n);
+        done += (size_t)n;
+    }
+    long mr = fp_call(FP_NR_mprotect, base, (long)len, (long)prot, 0, 0, 0);
+    if (mr < 0) {
+        (void)fp_call(FP_NR_munmap, base, (long)len, 0, 0, 0, 0);
+        return ret_ptr(mr);
+    }
+    return (void *)(uintptr_t)base;
+}
+
 /* ---------- open family ---------- */
 
 int openat(int dirfd, const char *path, int flags, ...) {
