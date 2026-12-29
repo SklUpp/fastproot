@@ -1606,6 +1606,20 @@ static __attribute__((noinline)) long handle_statx(long a0, long a1, long a2, lo
     } while (0);
     return res;
 }
+/* Merged-view rename conflict check shared by the read-mode fail-before-
+ * copy-up pass and the post-translation pass: source/destination type
+ * conflict, then non-empty destination directory (upper entries plus
+ * lower entries not hidden by whiteouts/opaque markers). */
+static int ren_merged_conflict(int src_dir, int dst_dir, const char *dst_guest,
+                               FpScratch *s) {
+    if (!src_dir && dst_dir) return -FP_EISDIR;
+    if (src_dir && !dst_dir) return -FP_ENOTDIR;
+    if (src_dir && dst_dir &&
+        fp_overlay_dir_has_visible_children(dst_guest, s))
+        return -FP_ENOTEMPTY;
+    return 0;
+}
+
 static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1, long a2,
                                                       long a3, long a4, FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -1763,13 +1777,10 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
                     if (!pre_err && (rflags & 2U) && have_src && !have_dst) pre_err = -FP_ENOENT;
                     if (!pre_err && have_src && have_dst && (rflags & 3U) == 0 &&
                         fp_strcmp(s->xguest1, s->guest2) != 0) {
-                        int src_dir = FP_S_ISDIR(pre_src_st.st_mode) != 0;
-                        int dst_dir = FP_S_ISDIR(pre_dst_st.st_mode) != 0;
-                        if (!src_dir && dst_dir) pre_err = -FP_EISDIR;
-                        else if (src_dir && !dst_dir) pre_err = -FP_ENOTDIR;
-                        else if (src_dir && dst_dir &&
-                                 fp_overlay_dir_has_visible_children(s->guest2, s))
-                            pre_err = -FP_ENOTEMPTY;
+                        pre_err = ren_merged_conflict(
+                            FP_S_ISDIR(pre_src_st.st_mode) != 0,
+                            FP_S_ISDIR(pre_dst_st.st_mode) != 0,
+                            s->guest2, s);
                     }
                 }
             }
@@ -1867,83 +1878,12 @@ static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1,
             if ((have_up || have_lo) &&
                 fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
                        (long)&src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                int src_dir = FP_S_ISDIR(src_st.st_mode) != 0;
-                int dst_dir = have_up ? FP_S_ISDIR(up_st.st_mode) != 0
-                                      : FP_S_ISDIR(lo_st.st_mode) != 0;
-                if (!src_dir && dst_dir) { res = -FP_EISDIR; break; }
-                if (src_dir && !dst_dir) { res = -FP_ENOTDIR; break; }
-                if (src_dir && dst_dir) {
-                    int nonempty = 0;
-                    if (have_up) {
-                        long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
-                                          FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-                        if (dfd >= 0) {
-                            /* Scratch buffers, not stack: these arrays
-                             * inflated every dispatch frame by ~4.5 KiB. */
-                            char *dbuf = s->ov_data;
-                            long rn;
-                            while (!nonempty &&
-                                   (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
-                                                (long)FP_PATH_MAX)) > 0) {
-                                for (long off = 0;
-                                     off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
-                                    struct fp_linux_dirent64 *de =
-                                        (struct fp_linux_dirent64 *)(dbuf + off);
-                                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                                        off + (long)de->d_reclen > rn)
-                                        break;
-                                    const char *nm = de->d_name;
-                                    if (fp_strcmp(nm, ".") != 0 && fp_strcmp(nm, "..") != 0 &&
-                                        fp_strcmp(nm, ".fp-wh") != 0 &&
-                                        fp_strcmp(nm, ".fp-cu") != 0) {
-                                        nonempty = 1;
-                                        break;
-                                    }
-                                    off += (long)de->d_reclen;
-                                }
-                            }
-                            fp_sc1(FP_NR_close, dfd);
-                        }
-                    }
-                    if (!nonempty && have_lo) {
-                        /* Lower children still visible through the merged
-                         * destination (not whiteouted) block the rename. */
-                        if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                        g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX) {
-                            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->scratch,
-                                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-                            if (dfd >= 0) {
-                                char *dbuf = s->ov_data;
-                                char *child = s->xguest1;  /* fp_overlay_gone uses ov_tmp1/ov_tmp2 internally */
-                                long rn;
-                                while (!nonempty &&
-                                       (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
-                                                    (long)FP_PATH_MAX)) > 0) {
-                                    for (long off = 0;
-                                         off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
-                                        struct fp_linux_dirent64 *de =
-                                            (struct fp_linux_dirent64 *)(dbuf + off);
-                                        if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                                            off + (long)de->d_reclen > rn)
-                                            break;
-                                        const char *nm = de->d_name;
-                                        if (fp_strcmp(nm, ".") != 0 &&
-                                            fp_strcmp(nm, "..") != 0 &&
-                                            fp_snprintf(child, FP_PATH_MAX, "%s/%s",
-                                                        s->guest2, nm) < FP_PATH_MAX &&
-                                            !fp_overlay_gone(child)) {
-                                            nonempty = 1;
-                                            break;
-                                        }
-                                        off += (long)de->d_reclen;
-                                    }
-                                }
-                                fp_sc1(FP_NR_close, dfd);
-                            }
-                        }
-                    }
-                    if (nonempty) { res = -FP_ENOTEMPTY; break; }
-                }
+                int cc = ren_merged_conflict(
+                    FP_S_ISDIR(src_st.st_mode) != 0,
+                    have_up ? FP_S_ISDIR(up_st.st_mode) != 0
+                            : FP_S_ISDIR(lo_st.st_mode) != 0,
+                    s->guest2, s);
+                if (cc) { res = cc; break; }
             }
         }
         /* A plain rename over a -L symlink removes the only name keeping a

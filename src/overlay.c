@@ -474,6 +474,21 @@ static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch 
     return ov_marker_is_file_s_n(guest, fp_strlen(guest), suffix, s);
 }
 
+/* Mirror-tree invariant: markers live under upper/.fp-wh/<encoded prefix>/,
+ * and every marker creation (fp_overlay_whiteout_s, fp_overlay_mark_opaque_s,
+ * and any guest open inside the directory) can only add files below an
+ * existing directory.  So a missing upper/.fp-wh/<prefix> directory proves
+ * no deeper ancestor prefix can carry a .wh/.opaque marker. */
+static int ov_marker_dir_exists_s_n(const char *guest, size_t glen, FpScratch *s) {
+    char *p = s->ov_tmp1;
+    struct fp_stat st;
+    if (!ov_marker_path_n(guest, glen, p, FP_PATH_MAX, "")) return 0;
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
+               FP_AT_SYMLINK_NOFOLLOW) != 0)
+        return 0;
+    return (st.st_mode & 0170000U) == 0040000U;
+}
+
 static int ov_marker_is_file(const char *guest, const char *suffix) {
     OvScratchGuard g;
     FpScratch *s = ov_guard_acquire(&g);
@@ -500,24 +515,31 @@ static int ov_upper_exists_guest_n(const char *guest_prefix,
 
 
 enum { ANC_NONE = 0, ANC_WHITEOUT, ANC_OPAQUE, ANC_SHADOWED };
-/* Epoch-keyed negative cache for the ancestor classifier.  An entry records
- * that the ancestor prefix K (the parent directory of the queried guest) and
+/* Epoch-keyed 2-way set-associative negative cache for the ancestor
+ * classifier (128 sets x 2 ways = 256 entries, 528 bytes each, ~132 KiB BSS
+ * -- the same budget as the old 32 x 4 KiB array).  An entry records that
+ * the ancestor prefix K (the parent directory of the queried guest) and
  * every prefix above it carried no .wh/.opaque marker at `epoch`.  Only
  * ANC_NONE results are stored, so marker removals or shadow-status changes
  * never stale-fill it.  Invalidation is the shared dir_epoch alone (no TTL):
  * every mutation that can create a visibility marker bumps the epoch after
  * the marker exists (trap.c), and the cache is disabled when the shared
  * cross-process word is unavailable (process-local fallback epoch cannot
- * observe sibling mutations). */
-#define OV_ANC_CACHE_SZ 32
+ * observe sibling mutations).  Keys are stored verbatim up to
+ * OV_ANC_KEY_MAX-1 bytes; longer ancestor prefixes bypass the cache instead
+ * of aliasing a truncated key. */
+#define OV_ANC_KEY_MAX 512
+#define OV_ANC_WAYS 2
+#define OV_ANC_SETS 128
 typedef struct {
     volatile uint32_t seq;
     uint32_t epoch;
     uint32_t hash;
     uint32_t klen;
-    char key[FP_PATH_MAX];
+    char key[OV_ANC_KEY_MAX];
 } OvAncCacheEntry;
-static OvAncCacheEntry g_ov_anc_cache[OV_ANC_CACHE_SZ];
+static OvAncCacheEntry g_ov_anc_cache[OV_ANC_SETS * OV_ANC_WAYS];
+static uint32_t g_ov_anc_rr[OV_ANC_SETS];
 
 static uint32_t ov_anc_hash(const char *s, size_t n) {
     uint32_t h = 2166136261U;
@@ -549,23 +571,39 @@ static size_t ov_anc_prefix_len(const char *guest) {
 }
 
 static int ov_anc_cache_hit(const char *guest, size_t klen, uint32_t epoch) {
+    if (klen == 0 || klen >= OV_ANC_KEY_MAX) return 0;
     uint32_t h = ov_anc_hash(guest, klen);
-    OvAncCacheEntry *e = &g_ov_anc_cache[h & (OV_ANC_CACHE_SZ - 1)];
-    uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
-    if (s1 & 1U) return 0;
-    if (e->epoch != epoch || e->hash != h || e->klen != (uint32_t)klen)
-        return 0;
-    if (fp_memcmp(e->key, guest, klen) != 0) return 0;
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != s1)
-        return 0;
-    return 1;
+    OvAncCacheEntry *ways =
+        &g_ov_anc_cache[(h & (OV_ANC_SETS - 1)) * OV_ANC_WAYS];
+    for (int i = 0; i < OV_ANC_WAYS; i++) {
+        OvAncCacheEntry *e = &ways[i];
+        uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1U) || s1 == 0) continue;
+        if (e->epoch != epoch || e->hash != h || e->klen != (uint32_t)klen)
+            continue;
+        if (fp_memcmp(e->key, guest, klen) != 0) continue;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != s1)
+            continue;
+        return 1;
+    }
+    return 0;
 }
 
 static void ov_anc_cache_store(const char *guest, size_t klen, uint32_t epoch) {
-    if (klen == 0 || klen >= FP_PATH_MAX) return;
+    if (klen == 0 || klen >= OV_ANC_KEY_MAX) return;
     uint32_t h = ov_anc_hash(guest, klen);
-    OvAncCacheEntry *e = &g_ov_anc_cache[h & (OV_ANC_CACHE_SZ - 1)];
+    uint32_t set = h & (OV_ANC_SETS - 1);
+    OvAncCacheEntry *ways = &g_ov_anc_cache[set * OV_ANC_WAYS];
+    /* Prefer a never-written way, else alternate victims within the set. */
+    uint32_t victim;
+    if (__atomic_load_n(&ways[0].seq, __ATOMIC_RELAXED) == 0)
+        victim = 0;
+    else if (__atomic_load_n(&ways[1].seq, __ATOMIC_RELAXED) == 0)
+        victim = 1;
+    else
+        victim = __atomic_fetch_add(&g_ov_anc_rr[set], 1U, __ATOMIC_RELAXED) & 1U;
+    OvAncCacheEntry *e = &ways[victim];
     uint32_t s0 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED) & ~1U;
     if (!__atomic_compare_exchange_n(&e->seq, &s0, s0 + 1U, 0,
                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
@@ -634,6 +672,9 @@ static int ov_ancestor_state_s(const char *guest, FpScratch *s) {
                     shadowed = 1;
                 else
                     return ANC_WHITEOUT;
+            } else if (!ov_marker_dir_exists_s_n(guest, pl, s)) {
+                /* No deeper marker can live under an absent prefix dir. */
+                break;
             }
         }
         p = q;
@@ -1001,39 +1042,69 @@ static int ov_copy_fd_data(long in, long out, FpScratch *s) {
         }
     }
     char *buf = s->ov_data;
+    long cap = FP_PATH_MAX;
+    long map = 0;
+    struct fp_stat fst;
+    if (fp_sc2(FP_NR_fstat, in, (long)&fst) == 0 &&
+        (fst.st_mode & 0170000U) == 0100000U &&
+        fst.st_size >= 65536) {
+        /* Large file on the 4.4-style read/write fallback: stage through a
+         * 64 KiB anonymous mmap instead of 4 KiB reads (never a stack
+         * buffer).  Any mmap failure falls back to ov_data. */
+        for (;;) {
+            map = fp_sc6(FP_NR_mmap, 0, 65536,
+                         FP_PROT_READ | FP_PROT_WRITE,
+                         FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+            if (map != -FP_EINTR) break;
+        }
+        if (map > 0) { buf = (char *)map; cap = 65536; }
+    }
     int err = 0;
     for (;;) {
-        r = fp_sc3(FP_NR_read, in, (long)buf, FP_PATH_MAX);
+        r = fp_sc3(FP_NR_read, in, (long)buf, cap);
         if (r == 0) break;
         if (r < 0) { if (r == -FP_EINTR) continue; err = (int)r; break; }
         long off = 0;
         while (off < r) {
             long w = fp_sc3(FP_NR_write, out, (long)(buf + off), r - off);
             if (w < 0) { if (w == -FP_EINTR) continue; err = (int)w; break; }
+            if (w == 0) { err = -FP_EIO; break; }
             off += w;
         }
         if (err) break;
     }
+    if (map > 0) (void)fp_sc2(FP_NR_munmap, map, 65536);
     return err;
 }
 
 /* Best-effort xattr carry-over for copy-up.  Runs after ov_copy_fd_data,
  * when ov_data is free; never touches caller path buffers (ov_up, ov_lo,
- * ov_tmp1, ov_tmp2, ov_guest all carry live paths during copy-up). */
+ * ov_tmp1, ov_tmp2, ov_guest all carry live paths during copy-up).  Values
+ * up to the full 4 KiB ov_data buffer are carried (the old 512 B stack
+ * buffer silently dropped larger xattrs); the name list shares ov_data so
+ * it is re-fetched before each name after an fgetxattr overwrote it. */
 static void ov_copy_xattrs(long in_fd, long out_fd, FpScratch *s) {
     char *list = s->ov_data;
     long ln = fp_sc3(FP_NR_flistxattr, in_fd, (long)list, FP_PATH_MAX);
     if (ln <= 0 || ln > FP_PATH_MAX) return;
-    char val[512];
+    char name[256];  /* XATTR_NAME_MAX + NUL */
     size_t off = 0;
+    int refetch = 0;
     while (off < (size_t)ln) {
-        const char *name = list + off;
-        size_t nlen = fp_strlen(name) + 1;
+        if (refetch) {
+            ln = fp_sc3(FP_NR_flistxattr, in_fd, (long)list, FP_PATH_MAX);
+            if (ln <= 0 || ln > FP_PATH_MAX || off >= (size_t)ln) break;
+        }
+        refetch = 1;
+        const char *nm = list + off;
+        size_t nlen = fp_strlen(nm) + 1;
         if (off + nlen > (size_t)ln) break;
-        long vs = fp_sc4(FP_NR_fgetxattr, in_fd, (long)name, (long)val,
-                         (long)sizeof(val));
-        if (vs >= 0 && vs <= (long)sizeof(val))
-            (void)fp_sc5(FP_NR_fsetxattr, out_fd, (long)name, (long)val,
+        if (nlen > sizeof(name)) { off += nlen; continue; }
+        fp_memcpy(name, nm, nlen);
+        long vs = fp_sc4(FP_NR_fgetxattr, in_fd, (long)name, (long)list,
+                         FP_PATH_MAX);
+        if (vs >= 0 && vs <= FP_PATH_MAX)
+            (void)fp_sc5(FP_NR_fsetxattr, out_fd, (long)name, (long)list,
                          (unsigned long)vs, 0);
         off += nlen;
     }
