@@ -69,9 +69,14 @@ Allow anonymous copy fallback for shared-library mappings when the host
 denies writable+executable file mapping (for example under Android SELinux
 \fBexecmod\fR restrictions), and accept execute mode bits when
 \fBfaccessat\fR(\fBX_OK\fR) is denied with \fBEACCES\fR. Off by default.
-Limited scope: until the preload tier intercepts the guest linker's
-\fBmmap\fR(\fBPROT_EXEC\fR, \fIfd\fR), this covers loading of the main ELF and
-its \fBPT_INTERP\fR, but not third-party shared objects in dynamic guests.
+The internal marker \fB__FP_WXSO=1\fR is exported to the guest environment;
+with the preload tier active, guest \fBmmap\fR/\fBmmap64\fR calls that reach
+it through the PLT retry denied file-backed executable mappings as an
+anonymous copy (preserving \fBMAP_FIXED\fR/\fBMAP_FIXED_NOREPLACE\fR, zero
+EOF tail, and I-cache maintenance before \fBmprotect\fR(\fBPROT_EXEC\fR);
+\fBMAP_SHARED\fR is not substituted). The dynamic linker's own internal
+\fBsvc\fR instructions bypass the PLT, so mappings it issues directly still
+rely on the loader's mapping path and host policy.
 .TP
 .B \-\-isolate\-abstract\-sockets, \-\-share\-abstract\-sockets
 Tag abstract AF_UNIX names per runtime view, or share the host namespace

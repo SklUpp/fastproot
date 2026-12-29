@@ -4412,6 +4412,40 @@ expect_rc "seccomp strict rejected, process alive" 0 \
 expect_rc "guest ERRNO filter proxied, open works" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe killallow
 
+# W6.5/ADR 0011: preload mmap fallback under a guest seccomp filter that
+# returns EACCES for file-backed PROT_EXEC mmap (EOF tail, MAP_FIXED,
+# MAP_SHARED honesty).  Prefer the Alpine musl libc (host clang can cross
+# link the self-contained probe), else a glibc host target.
+WX_LIB="$ENVROOT/alpine/lib"
+if [ -f "$WX_LIB/ld-musl-aarch64.so.1" ] && [ -f "$WX_LIB/libc.musl-aarch64.so.1" ]; then
+    "$CC" --target=aarch64-linux-gnu -O1 -Wall -DWXSO_NO_CRT \
+        -fPIE -pie -nostdlib -fno-stack-protector -Wl,-e,_start \
+        -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+        -L "$WX_LIB" -Wl,-l:libc.musl-aarch64.so.1 \
+        "$FPROOT_REPO/tests/wxso_probe.c" -o "$TD/wxso_probe" ||
+        fail "cannot build musl wxso_probe"
+    WXLIB=(-b "$WX_LIB:/lib")
+    WXRUN=1
+elif "$CC" -dumpmachine 2>/dev/null | grep -q -- '-linux-gnu'; then
+    "$CC" -O1 -Wall "$FPROOT_REPO/tests/wxso_probe.c" -o "$TD/wxso_probe" ||
+        fail "cannot build wxso_probe"
+    WXLIB=()
+    for p in /lib /lib64 /usr/lib /usr/lib64; do
+        [ -d "$p" ] && WXLIB+=(-b "$p")
+    done
+    WXRUN=1
+else
+    WXRUN=0
+fi
+if [ "$WXRUN" = 1 ]; then
+    cp "$TD/wxso_probe" "$ROOT/work/wxso_probe"
+    expect_rc "wxso preload mmap fallback eof/fixed/shared" 0 \
+        "$FP" --clean-env --wx-so-fallback -0 -k 6.6.0-fastproot \
+        -r "$ROOT" "${WXLIB[@]}" /work/wxso_probe
+else
+    echo "  SKIP: wxso preload probe (no musl lib or glibc host target)"
+fi
+
 # Tight stack rlimit: launcher and loader must either run the guest or
 # exit cleanly (126) through their stack-floor guards -- never segfault
 # or misplace the guest stack.  96 KiB sits below both 128 KiB floors

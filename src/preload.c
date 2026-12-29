@@ -12,6 +12,13 @@ static inline long fp_call(long nr, long a0, long a1, long a2, long a3, long a4,
     return fn(a0, a1, a2, a3, a4, a5, nr);
 }
 
+/* Tier-0 syscalls never need path/credential translation: enter the raw
+ * gate stub directly (mov x8,x6; svc #0) and skip dispatch_syscall. */
+static inline long raw_sc(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    fp_dispatch_fn raw = (fp_dispatch_fn)(uintptr_t)FP_GATE_ADDR;
+    return raw(a0, a1, a2, a3, a4, a5, nr);
+}
+
 static inline int ret_int(long r) {
     if (r < 0 && r >= -4095L) {
         if (__errno_location) {
@@ -90,26 +97,33 @@ static int fortify_ok(size_t len, size_t buflen) {
 
 /* Preload exports its own mmap so an ld.so file-backed PROT_EXEC mapping
  * that the host refuses (W^X / execmod) can degrade to the anonymous-copy
- * path: reserve PROT_NONE, copy the file window in, mprotect to the
- * requested protections.  Only active under __FP_WXSO=1 (loader adds it
- * to the guest env only when --wx-so-fallback is set); otherwise every
- * call forwards untouched. */
+ * path: map an anonymous read/write reservation at the requested address,
+ * pread the file window directly into it, flush the I-cache, then mprotect
+ * to the requested protections.  Only active under __FP_WXSO=1 (loader
+ * adds it to the guest env only when --wx-so-fallback is set); otherwise
+ * every call forwards untouched.  ld.so's own internal syscalls bypass the
+ * PLT, so mmap interception covers guest code paths that call mmap/mmap64
+ * through the dynamic symbol table. */
 extern char **environ;
 
 static int g_wxso_state; /* 0 unknown, 1 on, 2 off */
 static int wxso_enabled(void) {
-    if (g_wxso_state) return g_wxso_state == 1;
-    g_wxso_state = 2;
+    int st = __atomic_load_n(&g_wxso_state, __ATOMIC_ACQUIRE);
+    if (st) return st == 1;
+    st = 2;
     if (environ) {
         for (char **e = environ; *e; e++) {
             if ((*e)[0] == '_' && (*e)[1] == '_' && (*e)[2] == 'F' &&
                 (*e)[3] == 'P' && (*e)[4] == '_' && (*e)[5] == 'W' &&
                 (*e)[6] == 'X' && (*e)[7] == 'S' && (*e)[8] == 'O' &&
-                (*e)[9] == '=' && (*e)[10] == '1' && (*e)[11] == '\0')
-                g_wxso_state = 1;
+                (*e)[9] == '=' && (*e)[10] == '1' && (*e)[11] == '\0') {
+                st = 1;
+                break;
+            }
         }
     }
-    return g_wxso_state == 1;
+    __atomic_store_n(&g_wxso_state, st, __ATOMIC_RELEASE);
+    return st == 1;
 }
 
 static void *ret_ptr(long r) {
@@ -123,45 +137,85 @@ static void *ret_ptr(long r) {
     return (void *)(uintptr_t)r;
 }
 
+static uintptr_t preload_ctr_line(unsigned shift) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t line = 4ULL << ((ctr >> shift) & 0xfULL);
+    /* Pre-4.6 kernels do not emulate CTR_EL0 across big.LITTLE cores; a
+     * 64-byte report from one core could skip lines on a 32-byte core, so
+     * never step more than 32 bytes per maintenance instruction. */
+    if (!line || (line & (line - 1)) != 0 || line > 32)
+        line = 32;
+    return line;
+}
+
+static void preload_clear_cache(void *start, void *end) {
+    /* Mirror loader.c __clear_cache: CTR_EL0 IminLine is bits [3:0],
+     * DminLine is bits [19:16] (words); flush data to PoU, barrier, then
+     * invalidate each I-cache line and synchronize. */
+    uintptr_t dline = preload_ctr_line(16);
+    uintptr_t iline = preload_ctr_line(0);
+    uintptr_t s = (uintptr_t)start & ~(dline - 1) & ~(iline - 1);
+    uintptr_t e = (uintptr_t)end;
+    for (uintptr_t p = s; p < e; p += dline)
+        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uintptr_t p = s; p < e; p += iline)
+        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb ish\nisb" ::: "memory");
+}
+
+static void wxso_discard(long base, size_t len, int flags) {
+    /* Under MAP_FIXED the caller owned the range (often a PROT_NONE
+     * reservation): restore PROT_NONE instead of unmapping a foreign
+     * range.  Other flags created a fresh mapping we own and can unmap. */
+    if (flags & FP_MAP_FIXED)
+        (void)raw_sc(FP_NR_mprotect, base, (long)len, FP_PROT_NONE, 0, 0, 0);
+    else
+        (void)raw_sc(FP_NR_munmap, base, (long)len, 0, 0, 0, 0);
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset) {
-    long r = fp_call(FP_NR_mmap, (long)addr, (long)len, (long)prot,
-                     (long)flags, (long)fd, (long)offset);
-    if (!wxso_enabled() || fd < 0 || len == 0 ||
-        !(prot & FP_PROT_EXEC) || (flags & FP_MAP_ANONYMOUS))
+    long r = raw_sc(FP_NR_mmap, (long)addr, (long)len, (long)prot,
+                    (long)flags, (long)fd, (long)offset);
+    if (!((r == -FP_EACCES || r == -FP_EPERM) && wxso_enabled() &&
+          fd >= 0 && len > 0 && (prot & FP_PROT_EXEC) &&
+          !(flags & (FP_MAP_ANONYMOUS | FP_MAP_SHARED))))
         return ret_ptr(r);
-    if (!(r == -FP_EACCES || r == -FP_EPERM)) return ret_ptr(r);
-    /* Fallback (ADR 0011 copy path): anonymous reservation, copy the
-     * file window [offset, offset+len), then apply requested prot. */
-    long base = fp_call(FP_NR_mmap, (long)addr, (long)len, FP_PROT_NONE,
-                        FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    /* Fallback (ADR 0011 copy path): anonymous read/write reservation
+     * preserving FIXED/FIXED_NOREPLACE, direct pread into the mapping (EOF
+     * tail stays zero), I-cache maintenance, then requested prot. */
+    long aflags = FP_MAP_PRIVATE | FP_MAP_ANONYMOUS |
+                  ((long)flags & (FP_MAP_FIXED | FP_MAP_FIXED_NOREPLACE));
+    long base = raw_sc(FP_NR_mmap, (long)addr, (long)len,
+                       FP_PROT_READ | FP_PROT_WRITE, aflags, -1, 0);
     if (base < 0 && base >= -4095L) return ret_ptr(base);
-    char buf[4096];
     size_t done = 0;
     while (done < len) {
-        size_t chunk = len - done < sizeof(buf) ? len - done : sizeof(buf);
-        long n = fp_call(FP_NR_pread64, (long)fd, (long)(buf),
-                         (long)chunk, (long)(offset + (long)done), 0, 0);
-        if (n <= 0) {
-            long e = n < 0 ? n : -FP_EIO;
-            (void)fp_call(FP_NR_munmap, base, (long)len, 0, 0, 0, 0);
-            if (__errno_location) {
-                int *ep = __errno_location();
-                if (ep) *ep = (int)(-e);
-            }
-            return (void *)(uintptr_t)-1;
+        long n = raw_sc(FP_NR_pread64, (long)fd,
+                        base + (long)done, (long)(len - done),
+                        offset + (long)done, 0, 0);
+        if (n == -FP_EINTR) continue;
+        if (n == 0) break;
+        if (n < 0) {
+            wxso_discard(base, len, flags);
+            return ret_ptr(n);
         }
-        /* copy_to_guest equivalent here is a plain buffer write: base is
-         * our own fresh anonymous mapping, not a guest-supplied pointer. */
-        __builtin_memcpy((void *)(uintptr_t)(base + (long)done), buf, (size_t)n);
         done += (size_t)n;
     }
-    long mr = fp_call(FP_NR_mprotect, base, (long)len, (long)prot, 0, 0, 0);
+    if (prot & FP_PROT_EXEC)
+        preload_clear_cache((void *)(uintptr_t)base,
+                            (void *)(uintptr_t)(base + (long)len));
+    long mr = raw_sc(FP_NR_mprotect, base, (long)len, (long)prot, 0, 0, 0);
     if (mr < 0) {
-        (void)fp_call(FP_NR_munmap, base, (long)len, 0, 0, 0, 0);
+        wxso_discard(base, len, flags);
         return ret_ptr(mr);
     }
     return (void *)(uintptr_t)base;
 }
+
+void *mmap64(void *addr, size_t len, int prot, int flags, int fd, long offset)
+    __attribute__((weak, alias("mmap")));
 
 /* ---------- open family ---------- */
 

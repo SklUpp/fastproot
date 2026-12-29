@@ -46,6 +46,17 @@ prove execute permission when `/proc` is restricted.
    arithmetic is checked against page alignment overflow.
 4. `fp_exec_in_process()` retries an executable descriptor duplication with
    `F_DUPFD, 3` when `F_DUPFD, 200` fails under a small `RLIMIT_NOFILE`.
+5. The preload tier reads the internal `__FP_WXSO=1` marker from the guest
+   environment and exports `mmap`/`mmap64`. A file-backed executable mapping
+   denied with `EACCES`/`EPERM` is retried as an anonymous read/write
+   mapping with the same `MAP_FIXED`/`MAP_FIXED_NOREPLACE` semantics, the
+   file window is `pread64`-loaded directly (EOF tail remains zero), the
+   I-cache is cleaned/invalidated before `mprotect(PROT_EXEC)`, and
+   `MAP_SHARED` or anonymous requests are never substituted. The marker
+   stays visible to the preload tier (unlike other internal `__FP_*`
+   variables). Interception covers dynamic-symbol `mmap`/`mmap64` calls;
+   `ld.so`'s internal `svc` instructions bypass the PLT and are not
+   intercepted.
 
 ## Consequences
 
@@ -53,10 +64,14 @@ prove execute permission when `/proc` is restricted.
   loader works when `/proc/self/fd` execute checks are denied.
 - Positive: `--wx-so-fallback` avoids file-backed execute mappings for
   loader-mapped shared objects on demand, without changing the launch ABI.
+- Positive: preload `mmap`/`mmap64` interception lets guest code paths that
+  request file-backed executable mappings degrade to the anonymous copy
+  path without losing `MAP_FIXED` placement or leaking partial mappings.
 - Negative: anonymous copies duplicate the ELF bytes in RAM and lose
   file-backed per-page sharing; the copy path is slower and uses more memory.
 - Negative: the flag does not affect shared libraries mapped by the guest's
   own dynamic linker after startup; those still rely on host policy or the
-  preload tier.
+  preload tier, and `ld.so`'s internal syscalls bypass preload PLT
+  interception entirely.
 - Neutral: `--wx-so-fallback` is opt-in; default behavior keeps file-backed
   mappings for images the host permits.
