@@ -47,6 +47,10 @@
 #define FP_SHM_FUTEX_WAKE_PRIVATE 129
 #define FP_SHM_ETIMEDOUT 110
 #define FP_SHM_LOCK_SLICES 12U /* 12 x 5s timeout slices = ~60s total */
+/* EINTR/EAGAIN and other negative futex returns share this bounded wait
+ * budget (SLICES*1024), so the ~60s EBUSY failsafe still holds under a
+ * periodic-signal EINTR storm instead of spinning forever. */
+#define FP_SHM_LOCK_WAIT_BUDGET (FP_SHM_LOCK_SLICES * 1024U)
 
 #define FP_SYSV_MAX_SEGS   64
 #define FP_SYSV_MAX_MAPS   128
@@ -152,6 +156,7 @@ static int shm_lock(void) {
     uint64_t self = shm_self_owner();
     uint32_t self_pid = (uint32_t)(self >> 32);
     unsigned timeouts = 0;
+    unsigned waits = 0;
     struct fp_timespec wait_ts;
     wait_ts.tv_sec = 5;
     wait_ts.tv_nsec = 0;
@@ -189,9 +194,14 @@ static int shm_lock(void) {
             if (++timeouts >= FP_SHM_LOCK_SLICES) return 0;
             continue;
         }
-        if (fr == -FP_EINTR || fr == -FP_EAGAIN) continue;
-        if (fr < 0)
+        if (fr == -FP_EINTR || fr == -FP_EAGAIN) {
+            if (++waits >= FP_SHM_LOCK_WAIT_BUDGET) return 0;
+            continue;
+        }
+        if (fr < 0) {
+            if (++waits >= FP_SHM_LOCK_WAIT_BUDGET) return 0;
             (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
+        }
     }
 }
 

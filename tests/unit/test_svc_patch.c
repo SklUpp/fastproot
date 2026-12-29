@@ -985,7 +985,7 @@ static void t_file_backed_mem_publish(void)
     EXPECT(mprot_had_rwx() == 0);
     /* I-cache flushed for the published branch site. */
     uintptr_t site = (uintptr_t)(bias + TEXT_OFF + 4);
-    EXPECT(icache_flush_calls >= 1);
+    EXPECT(icache_flush_calls == 2); /* relay seal flush + site publish flush */
     EXPECT(icache_flush_lo <= site && site + sizeof(uint32_t) <= icache_flush_hi);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(elf, RO_OFF + 64);
@@ -1112,13 +1112,14 @@ static void t_file_backed_mem_short_write(void)
     icache_reset();
     stub_pwrite_short_once(2); /* first pwrite copies 2 of 4 bytes */
     publish_sites(sites, 2, NULL, 0, 0, 1);
-    EXPECT(*(uint32_t *)sites[0].site != 0x14000011U); /* partial word landed */
-    EXPECT(*(uint32_t *)sites[1].site == SVCW);        /* loop stopped */
+    EXPECT(*(uint32_t *)sites[0].site == 0x14000011U); /* remainder retry completed it */
+    EXPECT(*(uint32_t *)sites[1].site == 0x14000022U); /* loop continued to site 1 */
     EXPECT(stub_mem_opens() == 1);
-    EXPECT(stub_pwrite_calls() == 1); /* no retry on short write */
-    EXPECT(stub_pwrite_ok() == 1);
+    /* site0: short(2) + remainder(2); site1: full 4. */
+    EXPECT(stub_pwrite_calls() == 3);
+    EXPECT(stub_pwrite_ok() == 3);
     EXPECT(stub_mprot_count() == 0);
-    EXPECT(icache_flush_calls == 0); /* flush only on full-word success */
+    EXPECT(icache_flush_calls == 2); /* one flush per completed site */
     EXPECT(stub_unexpected() == 0);
     unit_unmap(mem, 8192);
     ENDCASE();

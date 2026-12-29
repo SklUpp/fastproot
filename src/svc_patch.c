@@ -704,12 +704,20 @@ static void __attribute__((noinline)) publish_sites_mem(FpSvcSite *sites,
     if (mem < 0)
         return;
     for (size_t k = 0; k < n; k++) {
-        long w;
-        do {
-            w = fp_sc4(FP_NR_pwrite64, mem, (long)&sites[k].branch,
-                       sizeof(uint32_t), (long)(uintptr_t)sites[k].site);
-        } while (w == -FP_EINTR);
-        if (w != sizeof(uint32_t))
+        char *dst = (char *)sites[k].site;
+        const char *src = (const char *)&sites[k].branch;
+        size_t done = 0;
+        while (done < sizeof(uint32_t)) {
+            long w = fp_sc4(FP_NR_pwrite64, mem, (long)(src + done),
+                            (long)(sizeof(uint32_t) - done),
+                            (long)(uintptr_t)(dst + done));
+            if (w == -FP_EINTR)
+                continue; /* done unchanged: retry the same remainder */
+            if (w <= 0)
+                break;
+            done += (size_t)w;
+        }
+        if (done != sizeof(uint32_t))
             break;
         fp_icache_flush((char *)sites[k].site, (char *)(sites[k].site + 1));
     }
