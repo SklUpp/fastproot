@@ -15,3 +15,42 @@ expect_rc "wave1 dircache/fdcache_pin fork isolation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$DCROOT" \
     /w1_dircache_probe "$DCCANARY"
 
+# Warm fdcache pin (open+getdents64): a fork child swaps /work/dir for a
+# fresh directory with NEW content; the parent must observe NEW through the
+# warm pin via the shared dir-epoch bump, with no c60 eviction pressure.
+WROOT="$TD/dircache_warm_root"
+mkdir -p "$WROOT/work/dir"
+printf 'ORIG\n' > "$WROOT/work/dir/passwd"
+cp "$TD/w1_dircache_probe" "$WROOT/w1_dircache_probe"
+expect_rc "wave1 dircache warm-pin fork invalidation" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$WROOT" \
+    /w1_dircache_probe warm
+
+# Concurrent first-start race: N=8 processes initialize the directory epoch
+# from a fresh (zero-length) .fp-dir-epoch in their fresh rt dir at once.
+# All must start without crash/SIGBUS and still invalidate cross-process.
+RACE_N=8
+RACE_PIDS=""
+ri=1
+while [ "$ri" -le "$RACE_N" ]; do
+    RR="$TD/dircache_race_$ri"
+    mkdir -p "$RR/work/dir"
+    printf 'ORIG\n' > "$RR/work/dir/passwd"
+    cp "$TD/w1_dircache_probe" "$RR/w1_dircache_probe"
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$RR" \
+        /w1_dircache_probe race >"$TD/race.$ri.out" 2>"$TD/race.$ri.err" &
+    RACE_PIDS="$RACE_PIDS $!"
+    ri=$((ri + 1))
+done
+race_bad=0
+for rp in $RACE_PIDS; do
+    wait "$rp" || race_bad=1
+done
+if [ "$race_bad" -ne 0 ]; then
+    for rf in "$TD"/race.*.err; do
+        [ -s "$rf" ] && sed 's/^/  race stderr: /' "$rf" >&2
+    done
+    fail "wave1 dircache concurrent first-start (N=$RACE_N): a process failed"
+fi
+ok "wave1 dircache concurrent first-start (N=$RACE_N)"
+
