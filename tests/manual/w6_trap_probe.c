@@ -2,7 +2,7 @@
  * Build with:
  *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
  *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *      -mno-outline-atomics -Wl,-e,_start tests/w6_trap_probe.c -o probe
+ *      -mno-outline-atomics -Wl,-e,_start tests/manual/w6_trap_probe.c -o probe
  * Modes (argv[1]):
  *   l2s-nlink0  -L -0 + linkat EPERM: fstat on an open fd whose l2s backing
  *               was unlinked must report st_nlink == 0 (not the emulated 2).

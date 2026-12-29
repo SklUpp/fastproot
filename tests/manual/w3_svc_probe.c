@@ -3,8 +3,8 @@
  * leftover temp file. */
 #include <stdio.h>
 #include <stddef.h>
-#include "unit/stubs.h"
-#include "../src/svc_patch.c"
+#include "../unit/stubs.h"
+#include "../../src/svc_patch.c"
 
 int main(void)
 {
