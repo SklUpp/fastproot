@@ -10,6 +10,7 @@ LOADER_CFLAGS = -O2 -Wall -Wextra -Wframe-larger-than=2048 -Iinclude -nostdlib -
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so
+LAUNCHER_SRCS = src/fastproot.c src/launcher_bpf.c src/launcher_probe.c src/launcher_snap.c
 
 PRELOAD_CFLAGS = -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -fno-stack-protector -fno-builtin -mno-outline-atomics -mgeneral-regs-only -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables -mbranch-protection=none -Iinclude
 PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
@@ -25,7 +26,7 @@ ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
 # The CI stub libc.so carries a SONAME only, so symbol resolution is
 # deferred to bionic at load time; ignore undefined symbols from object
 # files (not from shared libraries) to keep the link scoped.
-LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -mbranch-protection=none -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files -Wl,--pack-dyn-relocs=none $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o src/fastproot.c $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc $(ANDROID_BUILTINS)
+LAUNCHER_LINK = $(CC) $(ANDROID_CFLAGS) -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -O2 -Wall -Wextra -Iinclude -nostdlib -fPIE -pie -mbranch-protection=none -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,noexecstack -Wl,--unresolved-symbols=ignore-in-object-files -Wl,--pack-dyn-relocs=none $(ANDROID_LDFLAGS) $(ANDROID_SYSROOT)/lib/crtbegin_dynamic.o $(LAUNCHER_SRCS) $(ANDROID_SYSROOT)/lib/crtend_android.o -L$(ANDROID_STUBDIR) -lc $(ANDROID_BUILTINS)
 endif
 ifneq ($(ANDROID_SYSROOT),)
 LOADER_CFLAGS += $(ANDROID_CFLAGS)
@@ -39,8 +40,8 @@ all: $(ALL_BINS)
 bin:
 	mkdir -p bin
 
-bin/fastproot: src/fastproot.c include/fp_config.h include/fp_sys.h include/fp_nr_table.h include/fp_limits.h include/fp_overlay_enc.h | bin
-	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) $(LAUNCHER_LDFLAGS) src/fastproot.c) -o $@
+bin/fastproot: $(LAUNCHER_SRCS) include/fp_config.h include/fp_sys.h include/fp_nr_table.h include/fp_limits.h include/fp_overlay_enc.h include/fp_launcher_internal.h | bin
+	$(if $(ANDROID_SYSROOT),$(LAUNCHER_LINK),$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) $(LAUNCHER_LDFLAGS) $(LAUNCHER_SRCS)) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
 bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/overlay.c src/trap.c src/scratch.c src/sigframe.c src/vdir.c src/sock_unix.c src/fake_proc.c src/ro_bind.c src/cred.c src/nr_policy.c src/svc_patch.c src/features.c include/fp_config.h include/fp_sys.h include/fp_runtime.h include/fp_nr_table.h include/fp_limits.h include/fp_diag.h include/fp_trap_internal.h include/fp_overlay_enc.h | bin
@@ -126,7 +127,7 @@ lint:
 	status=0; new=0; debt=0; \
 	for f in src/*.c; do \
 		case $$f in \
-		src/fastproot.c) flags="$(CFLAGS)";; \
+		src/fastproot.c|src/launcher_*.c) flags="$(CFLAGS)";; \
 		src/preload.c) flags="$(filter-out -shared,$(PRELOAD_CFLAGS))";; \
 		*) flags="$(LOADER_CFLAGS)";; \
 		esac; \
