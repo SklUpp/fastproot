@@ -224,6 +224,7 @@
 #define FP_ELOOP        40
 #define FP_EADDRINUSE   98
 #define FP_EOPNOTSUPP   95
+#define FP_ENOLCK       37
 /* Open / AT flags (ARM64) */
 #define FP_O_RDONLY     0
 #define FP_O_WRONLY     1
