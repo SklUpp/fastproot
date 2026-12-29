@@ -94,8 +94,8 @@ set -e
 mkdir -p src/sub && printf "one\n" > src/sub/one.txt && printf "two\n" > src/two.txt
 tar czf a.tgz src; mkdir x1; tar xzf a.tgz -C x1
 [ "$(cat x1/src/sub/one.txt)" = one ] || exit 30
-if command -v xz >/dev/null; then tar cJf a.tar.xz src && mkdir x2 && tar xJf a.tar.xz -C x2 && [ "$(cat x2/src/two.txt)" = two ] || exit 31; fi
-if command -v zip >/dev/null && command -v unzip >/dev/null; then zip -q -r a.zip src && mkdir x3 && unzip -q a.zip -d x3 && [ "$(cat x3/src/two.txt)" = two ] || exit 32; fi
+if tar -J -cf /dev/null -T /dev/null 2>/dev/null; then tar cJf a.tar.xz src && mkdir x2 && tar xJf a.tar.xz -C x2 && [ "$(cat x2/src/two.txt)" = two ] || exit 31; else echo ARCH_SUBSKIP tar-no-J; fi
+if command -v zip >/dev/null && command -v unzip >/dev/null; then zip -q -r a.zip src && mkdir x3 && unzip -q a.zip -d x3 && [ "$(cat x3/src/two.txt)" = two ] || exit 32; else echo ARCH_SUBSKIP no-zip; fi
 echo EDGE_ARCH_OK
 '
 
@@ -294,18 +294,18 @@ T_ARGVENV="$PRE"'
 command -v python3 >/dev/null || { echo EDGE_SKIP; exit 77; }
 python3 << "PYEOF"
 import subprocess, os, sys, errno
-args = ["/usr/bin/python3", "-c", "import sys; print(len(sys.argv))"] + ["a%d" % i for i in range(1500)]
+args = [sys.executable, "-c", "import sys; print(len(sys.argv))"] + ["a%d" % i for i in range(1500)]
 out = subprocess.run(args, capture_output=True, text=True)
 assert out.stdout.strip() == "1501", out.stdout
 env = dict(os.environ)
 for i in range(400): env["FPV%d" % i] = "v" * 200
-out2 = subprocess.run(["/usr/bin/python3", "-c", "import os; print(len([k for k in os.environ if k.startswith(\"FPV\")]))"], capture_output=True, text=True, env=env)
+out2 = subprocess.run([sys.executable, "-c", "import os; print(len([k for k in os.environ if k.startswith(\"FPV\")]))"], capture_output=True, text=True, env=env)
 assert out2.stdout.strip() == "400", out2.stdout
 big = dict(os.environ); total = 0; i = 0
 while total < 3*1024*1024:
     big["BIGE%d" % i] = "v" * 1000; total += 1000; i += 1
 try:
-    os.execve("/usr/bin/python3", ["/usr/bin/python3", "-c", "print(1)"], big)
+    os.execve(sys.executable, [sys.executable, "-c", "print(1)"], big)
     raise AssertionError("e2big missing")
 except OSError as e:
     assert e.errno == errno.E2BIG, e.errno
@@ -445,11 +445,14 @@ PYEOF
 for r in "${ROOTS[@]}"; do run_battery "$r"; done
 
 # Closed-stdout launch: guest file writes must not be polluted by stdout.
-if [ -x "${ROOTS[0]}/usr/bin/python3" ] || [ -x "${ROOTS[0]}/bin/python3" ]; then
+PYBIN=""
+[ -x "${ROOTS[0]}/usr/bin/python3" ] && PYBIN=/usr/bin/python3
+[ -z "$PYBIN" ] && [ -x "${ROOTS[0]}/bin/python3" ] && PYBIN=/bin/python3
+if [ -n "$PYBIN" ]; then
     ROOT="${ROOTS[0]}"; ROOTNAME="$(basename "$ROOT")"
     CASEW="$TD/case"; rm -rf "$CASEW"; mkdir -p "$CASEW/shm"
     timeout 120 "$FP" -r "$ROOT" -b /dev -b /proc -b "$CASEW:/work" -b "$CASEW/shm:/dev/shm" -w /work \
-        -- /usr/bin/python3 -c "
+        -- "$PYBIN" -c "
 import os, sys
 fd = os.open('/work/stdtest.txt', os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
 os.write(fd, b'via_fd\n')
@@ -459,12 +462,15 @@ try:
 except OSError:
     pass
 " 1>&- >/dev/null 2>&1
-    if [ "$(cat "$CASEW/stdtest.txt" 2>/dev/null)" = "via_fd" ]; then
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ "$(cat "$CASEW/stdtest.txt" 2>/dev/null)" = "via_fd" ]; then
         PASS=$((PASS+1)); echo "PASS $ROOTNAME/CLOSED_STDOUT"
     else
         FAIL=$((FAIL+1)); FAILED+=("$ROOTNAME/CLOSED_STDOUT")
-        echo "FAIL $ROOTNAME/CLOSED_STDOUT content=[$(cat "$CASEW/stdtest.txt" 2>/dev/null)]"
+        echo "FAIL $ROOTNAME/CLOSED_STDOUT rc=$rc content=[$(cat "$CASEW/stdtest.txt" 2>/dev/null)]"
     fi
+else
+    SKIP=$((SKIP+1)); echo "SKIP $(basename "${ROOTS[0]}")/CLOSED_STDOUT"
 fi
 
 echo "EDGE_CASES pass=$PASS fail=$FAIL skip=$SKIP"
