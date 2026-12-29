@@ -1221,6 +1221,19 @@ static int scope_after_pop(char *cur_guest, const char *scope_base_guest,
     return -FP_EXDEV;
 }
 
+/* BENEATH must reject a magic-link target outside the dirfd scope at
+ * resolution time, before later components can walk back inside.  IN_ROOT
+ * keeps its existing clamping/final-path behavior. */
+static int scope_magic_target(const char *target, const char *scope_base_guest,
+                              unsigned flags) {
+    if (!scope_base_guest || (flags & FP_XLATE_IN_ROOT)) return 0;
+    size_t bl = fp_strlen(scope_base_guest);
+    if (bl <= 1) return 0;
+    if (path_is_prefix(scope_base_guest, bl, target, fp_strlen(target)))
+        return 0;
+    return -FP_EXDEV;
+}
+
 /* Compact a clean-path candidate into `out`, appended to `prefix` (the guest
  * cwd, or NULL for an absolute input).  Returns the resulting length, or 0 when
  * the path is unusable (trailing '/', embedded "..", overflow): the caller then
@@ -1748,6 +1761,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                     }
                     /* Follow /proc/self/exe to g_state.guest_exe */
                     if (g_state.guest_exe[0]) {
+                        int smrc = scope_magic_target(g_state.guest_exe,
+                                                      scope_base_guest, flags);
+                        if (smrc < 0) return smrc;
                         if (++symlinks > 40) return -FP_ELOOP;
                         cur_guest[0] = '/';
                         cur_guest[1] = '\0';
@@ -1789,6 +1805,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                     fp_cwd_get(cur_guest, FP_PATH_MAX);
                     if (vroot_len > 0 && fp_strlen(cur_guest) < vroot_len)
                         fp_strcpy(cur_guest, vroot);
+                    int smrc = scope_magic_target(cur_guest,
+                                                  scope_base_guest, flags);
+                    if (smrc < 0) return smrc;
                     continue;
                 } else if (same && fp_strncmp(what, "fd/", 3) == 0) {
                     if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
@@ -1818,6 +1837,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                      * when its host target is a scratch dir. */
                     if (fp_vdir_guest((int)fdnum, s->guest1, FP_PATH_MAX)) {
                         fp_strcpy(cur_guest, s->guest1);
+                        int smrc = scope_magic_target(cur_guest,
+                                                      scope_base_guest, flags);
+                        if (smrc < 0) return smrc;
                         continue;
                     }
                     if (fp_guest_to_host_lookup(cur_guest, cur_host) < 0)
@@ -1856,6 +1878,11 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                             }
                             return -FP_EACCES;
                         }
+                    }
+                    {
+                        int smrc = scope_magic_target(cur_guest,
+                                                      scope_base_guest, flags);
+                        if (smrc < 0) return smrc;
                     }
                     if (was_deleted) {
                         /* The descriptor names an unlinked inode: the

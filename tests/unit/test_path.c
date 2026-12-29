@@ -839,6 +839,42 @@ static void t_proc_special(void)
     ENDCASE();
 }
 
+static void t_proc_magic_scope(void)
+{
+    CASE("proc-magic-scope");
+    char host[FP_PATH_MAX], guest[FP_PATH_MAX];
+    int special = FP_SPECIAL_NONE;
+    preset();
+    fp_strcpy(g_state.guest_exe, "/bin/prog");
+    fp_cwd_set("/");
+    /* Direct BENEATH magic-link escapes are rejected in the walker. */
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
+             host, guest, &special, 0U, ts, "/proc") == -FP_EXDEV);
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/exe", 1,
+             host, guest, &special, 0U, ts, "/proc") == -FP_EXDEV);
+    /* Escape-and-return must fail at the magic link, not at the final path. */
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD,
+             "/proc/self/cwd/proc/self/status", 1,
+             host, guest, &special, 0U, ts, "/proc") == -FP_EXDEV);
+    /* No scope and a "/" scope keep the normal magic-link resolution. */
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
+             host, guest, &special, 0U, ts, NULL) == 0);
+    EXPECT_STREQ(guest, "/");
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/exe", 1,
+             host, guest, &special, 0U, ts, "/") == 0);
+    EXPECT_STREQ(guest, "/bin/prog");
+    /* RESOLVE_IN_ROOT keeps its existing deferred/clamped behavior. */
+    fp_cwd_set("/a");
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
+             host, guest, &special, FP_XLATE_IN_ROOT, ts, "/proc") == 0);
+    EXPECT_STREQ(guest, "/a");
+    /* NO_MAGICLINKS still wins over the scope check. */
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
+             host, guest, &special, FP_XLATE_NO_MAGICLINKS, ts, "/proc") == -FP_ELOOP);
+    postset();
+    ENDCASE();
+}
+
 static char g_foreign_path[FP_PATH_MAX];
 
 static void t_copy_scratch_scope(void)
@@ -929,6 +965,7 @@ int main(void)
     t_compat_dev_whitelist();
     t_compat_guest();
     t_proc_special();
+    t_proc_magic_scope();
     t_copy_scratch_scope();
     SUMMARY("path");
 }
