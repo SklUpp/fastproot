@@ -43,6 +43,8 @@
 #define FP_SHM_LOCK_EX     2
 #define FP_SHM_LOCK_NB     4
 #define FP_SHM_LOCK_UN     8
+#define FP_SHM_FUTEX_WAIT_PRIVATE 128
+#define FP_SHM_FUTEX_WAKE_PRIVATE 129
 
 #define FP_SYSV_MAX_SEGS   64
 #define FP_SYSV_MAX_MAPS   128
@@ -121,14 +123,18 @@ static FpShmMap g_shm_maps[FP_SYSV_MAX_MAPS];
 static unsigned int g_shm_priv_seq;
 static unsigned int g_shm_tmp_seq;
 /* One process-local lock protects the segment/map tables and the private
- * sequence counter.  Critical sections are tiny and never call guest code.
- * The owner word encodes ((pid << 32) | tid) so a lock inherited across fork
- * (owner pid differs from ours) can be stolen instead of wedging the child
- * for the whole yield budget, while a same-thread reentry (owner == self,
- * e.g. from a signal handler) fails immediately.  Acquisition stays bounded
- * so a thread killed mid-section cannot hang every later shm call: after a
- * short spin and up to 65536 sched_yield turns the caller gets EBUSY. */
+ * sequence counter.  Critical sections never call guest code, though they
+ * do perform file I/O for namespace validation/publishing.  The owner word
+ * encodes ((pid << 32) | tid) so a lock inherited across fork (owner pid
+ * differs from ours) can be stolen instead of wedging the child, while a
+ * same-thread reentry (owner == self, e.g. from a signal handler) fails
+ * immediately with EBUSY.  Same-pid contention sleeps on a futex event
+ * counter after a short spin: a bounded sched_yield loop exhausted its
+ * budget while the holder did trapped file I/O under single-CPU TCG
+ * (8-thread mt stress on Linux 4.4), returning spurious EBUSY. */
 static uint64_t g_shm_lock;
+/* Unlock event counter used as the futex word (32-bit aligned). */
+static uint32_t g_shm_wake_seq;
 
 static uint64_t shm_self_owner(void) {
     uint32_t pid = (uint32_t)raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -142,7 +148,7 @@ static uint64_t shm_self_owner(void) {
 static int shm_lock(void) {
     uint64_t self = shm_self_owner();
     uint32_t self_pid = (uint32_t)(self >> 32);
-    for (unsigned attempt = 0; attempt < 64U + 65536U; attempt++) {
+    for (unsigned spin = 0; ; spin++) {
         uint64_t cur = __atomic_load_n(&g_shm_lock, __ATOMIC_RELAXED);
         if (cur == 0) {
             if (__atomic_compare_exchange_n(&g_shm_lock, &cur, self, 0,
@@ -158,14 +164,30 @@ static int shm_lock(void) {
                 return 1;
             continue;
         }
-        if (attempt >= 64U)
+        if (spin < 64U) continue;
+        /* Same-pid contention: sample the unlock event counter, recheck the
+         * owner, then sleep until an unlock bumps the counter.  Unlock stores
+         * lock=0 before bumping the counter (release), so either the reload
+         * above observes a free lock or FUTEX_WAIT sees the changed counter
+         * and returns EAGAIN instead of losing the wakeup. */
+        uint32_t seq = __atomic_load_n(&g_shm_wake_seq, __ATOMIC_ACQUIRE);
+        cur = __atomic_load_n(&g_shm_lock, __ATOMIC_RELAXED);
+        if (cur == 0) continue;
+        if (cur == self) return 0;
+        if ((uint32_t)(cur >> 32) != self_pid) continue;
+        long fr = raw_sc(FP_NR_futex, (long)&g_shm_wake_seq,
+                         FP_SHM_FUTEX_WAIT_PRIVATE, (long)seq, 0, 0, 0);
+        if (fr == -FP_EINTR || fr == -FP_EAGAIN) continue;
+        if (fr < 0)
             (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
     }
-    return 0;
 }
 
 static void shm_unlock(void) {
     __atomic_store_n(&g_shm_lock, 0ULL, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_shm_wake_seq, 1U, __ATOMIC_RELEASE);
+    (void)raw_sc(FP_NR_futex, (long)&g_shm_wake_seq,
+                 FP_SHM_FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
 }
 
 static int shm_fail(int e) {
