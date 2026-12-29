@@ -478,13 +478,15 @@ static int ov_marker_is_file_s(const char *guest, const char *suffix, FpScratch 
  * and every marker creation (fp_overlay_whiteout_s, fp_overlay_mark_opaque_s,
  * and any guest open inside the directory) can only add files below an
  * existing directory.  So a missing upper/.fp-wh/<prefix> directory proves
- * no deeper ancestor prefix can carry a .wh/.opaque marker. */
+ * no deeper ancestor prefix can carry a .wh/.opaque marker.  The final
+ * component is followed (flags=0): the marker namespace is guest-visible, so
+ * .fp-wh/<prefix> can be a symlink to a real directory holding deeper
+ * markers; a symlink to a file or dangling link still fails S_ISDIR. */
 static int ov_marker_dir_exists_s_n(const char *guest, size_t glen, FpScratch *s) {
     char *p = s->ov_tmp1;
     struct fp_stat st;
     if (!ov_marker_path_n(guest, glen, p, FP_PATH_MAX, "")) return 0;
-    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st,
-               FP_AT_SYMLINK_NOFOLLOW) != 0)
+    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)p, (long)&st, 0) != 0)
         return 0;
     return (st.st_mode & 0170000U) == 0040000U;
 }

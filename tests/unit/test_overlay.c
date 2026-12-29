@@ -76,6 +76,7 @@ struct Node {
     int used;
     char path[NODE_PATH_MAX];
     unsigned int mode;
+    char target[NODE_PATH_MAX];
 };
 static struct Node nodes[NODES_MAX];
 
@@ -120,6 +121,7 @@ static int fs_del(const char *path)
         return -FP_ENOENT;
     nodes[i].used = 0;
     nodes[i].path[0] = '\0';
+    nodes[i].target[0] = '\0';
     return 0;
 }
 static int fs_mkdir(const char *path, unsigned int mode)
@@ -127,6 +129,63 @@ static int fs_mkdir(const char *path, unsigned int mode)
     if (fs_find(path) >= 0)
         return -FP_EEXIST;
     return fs_add(path, FP_S_IFDIR | (mode & 07777));
+}
+static int fs_symlink(const char *target, const char *path)
+{
+    if (!target || target[0] != '/')
+        return -FP_EINVAL;
+    int r = fs_add(path, FP_S_IFLNK | 0777);
+    if (r < 0)
+        return r;
+    int idx = fs_find(path);
+    snprintf(nodes[idx].target, sizeof(nodes[idx].target), "%s", target);
+    return 0;
+}
+/* Resolve symlinks in an absolute path like the kernel: each existing
+ * component that is a symlink is replaced by its absolute target; the final
+ * component is followed unless follow_final is 0 (AT_SYMLINK_NOFOLLOW). */
+static int fs_resolve(const char *path, char *out, size_t cap, int follow_final)
+{
+    if (!path || path[0] != '/' || strlen(path) >= cap)
+        return 0;
+    snprintf(out, cap, "%s", path);
+    for (int hop = 0; hop < 8; hop++) {
+        int replaced = 0;
+        char prefix[FP_PATH_MAX];
+        size_t plen = 0;
+        prefix[0] = '\0';
+        const char *p = out;
+        while (*p) {
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *e = p;
+            while (*e && *e != '/') e++;
+            size_t nlen = (size_t)(e - p);
+            if (plen + 1 + nlen + 1 > sizeof(prefix)) return 0;
+            prefix[plen++] = '/';
+            memcpy(prefix + plen, p, nlen);
+            plen += nlen;
+            prefix[plen] = '\0';
+            const char *q = e;
+            while (*q == '/') q++;
+            int final = (*q == '\0');
+            int idx = fs_find(prefix);
+            if (idx >= 0 && FP_S_ISLNK(nodes[idx].mode) &&
+                (!final || follow_final)) {
+                if (nodes[idx].target[0] != '/') return 0;
+                char next[FP_PATH_MAX];
+                int n = snprintf(next, sizeof(next), "%s%s%s",
+                                 nodes[idx].target, *q ? "/" : "", q);
+                if (n < 0 || (size_t)n >= sizeof(next)) return 0;
+                snprintf(out, cap, "%s", next);
+                replaced = 1;
+                break;
+            }
+            p = e;
+        }
+        if (!replaced) return 1;
+    }
+    return 0;
 }
 static struct OpenFd *ofd_find(int fd)
 {
@@ -188,6 +247,13 @@ static long overlay_gate(long a0, long a1, long a2, long a3, long a4,
         return gate_tgkill_other;
     case FP_NR_newfstatat: {
         const char *p = (const char *)a1;
+        char resolved[FP_PATH_MAX];
+        if (p && p[0] == '/') {
+            if (!fs_resolve(p, resolved, sizeof(resolved),
+                            (a3 & FP_AT_SYMLINK_NOFOLLOW) == 0))
+                return -FP_ENOENT;
+            p = resolved;
+        }
         int idx = fs_find(p);
         if (idx < 0)
             return -FP_ENOENT;
@@ -859,6 +925,23 @@ static void t_markers(void)
     /* Sibling subtree without a marker directory stays visible. */
     make_lower("/m1/other", 0);
     EXPECT(fp_overlay_gone("/m1/other") == 0);
+
+    /* Symlinked intermediate mirror directory: the guest-visible marker
+     * namespace can hold upper/.fp-wh/<prefix> as a symlink to a real dir
+     * carrying deeper markers.  The descent probe must follow that final
+     * symlink (flags=0), otherwise it breaks early and caches ANC_NONE,
+     * resurrecting /msym/m2/child. */
+    EXPECT(fs_mkdir("/u/.fp-wh/realdir", 0700) == 0);
+    EXPECT(fs_symlink("/u/.fp-wh/realdir", "/u/.fp-wh/msym") == 0);
+    EXPECT(fs_add("/u/.fp-wh/realdir/m2.wh", FP_S_IFREG | 0600) == 0);
+    make_lower("/msym/m2", 0);
+    make_lower("/msym/m2/child", 0);
+    EXPECT(fp_overlay_gone("/msym/m2") == 1);
+    EXPECT(fp_overlay_gone("/msym/m2/child") == 1);
+    /* Symlink to a regular file is not a directory: descent may stop. */
+    EXPECT(fs_add("/u/.fp-wh/realfile", FP_S_IFREG | 0600) == 0);
+    EXPECT(fs_symlink("/u/.fp-wh/realfile", "/u/.fp-wh/fsym") == 0);
+    EXPECT(fp_overlay_gone("/fsym/x") == 0);
 
     /* delete_lower: lower-only file gets whiteouted, then is ENOENT. */
     make_lower("/del", 0);
