@@ -127,109 +127,108 @@ static void proxy_emit_range(struct fp_bpf_insn *p, int *pos, uint64_t lo, uint6
 }
 
 /* Range of the loader image from /proc/self/maps (VMA pathname == exe).
- * Cached after first successful scan; failures yield [0,0) (the
+ * Streamed line by line (a guest can push the loader VMAs past any fixed
+ * maps-text window); only a successful scan is cached, so a transient
+ * failure can be retried by the next install.  Failures yield [0,0) (the
  * prologue then allows nothing and the guest filter applies as-is). */
 static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) {
-    static int tried;
-    if (g_loader_lo) {
-        *lo_out = g_loader_lo;
-        *hi_out = g_loader_hi;
+    uint64_t cached = __atomic_load_n(&g_loader_lo, __ATOMIC_ACQUIRE);
+    if (cached) {
+        *lo_out = cached;
+        *hi_out = __atomic_load_n(&g_loader_hi, __ATOMIC_ACQUIRE);
         return 1;
     }
-    if (tried) return 0;
-    tried = 1;
     /* No >=512B stack buffer in freestanding code: the exe path goes
-     * into the scratch host1 field (maps scan below uses scratch). */
+     * into host1, the read chunk into scratch, the line into scratch2. */
     char *exepath = s->host1;
-    long en = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/exe", (long)exepath,
-                     (long)FP_PATH_MAX - 1);
+    long en;
+    while ((en = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/exe",
+                        (long)exepath, (long)FP_PATH_MAX - 1)) == -FP_EINTR) {}
     if (en <= 0) return 0;
     exepath[en] = 0;
-    long fd = fp_sc3(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps", FP_O_RDONLY);
+    long fd;
+    while ((fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps",
+                        FP_O_RDONLY | FP_O_CLOEXEC, 0)) == -FP_EINTR) {}
     if (fd < 0) return 0;
-    char *buf = s->scratch;
-    size_t cap = FP_PATH_MAX;
+    char *chunk = s->scratch;
+    char *line = s->scratch2;
+    const size_t line_cap = FP_PATH_MAX;
     uint64_t lo = ~0ULL, hi = 0;
-    size_t len = 0;
-    int eof = 0;
-    while (!eof) {
-        long n = fp_sc3(FP_NR_read, fd, (long)(buf + len), (long)(cap - len));
-        if (n < 0) break;
-        if (n == 0) {
-            eof = 1;
-        }
-        len += (size_t)n;
-        size_t start = 0;
-        for (size_t i = 0; i <= len; i++) {
-            if (i == len || buf[i] == '\n') {
-                if (i > start) {
-                    /* line: lo-hi perms off dev ino pathname */
-                    uint64_t v_lo = 0, v_hi = 0;
-                    int ok = 1;
-                    size_t j = start;
-                    for (int part = 0; part < 2 && ok; part++) {
-                        uint64_t v = 0;
-                        int any = 0;
-                        while (j < i && buf[j] != '-' && buf[j] != ' ') {
-                            char c = buf[j];
-                            int d = (c >= '0' && c <= '9') ? c - '0' :
-                                (c >= 'a' && c <= 'f')     ? c - 'a' + 10 :
-                                (c >= 'A' && c <= 'F')     ? c - 'A' + 10 :
-                                                             -1;
-                            if (d < 0) {
-                                ok = 0;
+    size_t llen = 0;
+    int overflow = 0;
+    for (;;) {
+        long n = fp_sc3(FP_NR_read, fd, (long)chunk, (long)FP_PATH_MAX);
+        if (n == -FP_EINTR) continue;
+        if (n <= 0) break;
+        for (long i = 0; i < n; i++) {
+            char c = chunk[i];
+            if (c != '\n') {
+                if (llen < line_cap - 1) line[llen++] = c;
+                else overflow = 1;
+                continue;
+            }
+            if (!overflow && llen > 0) {
+                /* line: lo-hi perms off dev ino pathname */
+                uint64_t v_lo = 0, v_hi = 0;
+                int ok = 1;
+                size_t j = 0;
+                for (int part = 0; part < 2 && ok; part++) {
+                    uint64_t v = 0;
+                    int any = 0;
+                    while (j < llen && line[j] != '-' && line[j] != ' ') {
+                        char dch = line[j];
+                        int d = (dch >= '0' && dch <= '9') ? dch - '0' :
+                            (dch >= 'a' && dch <= 'f')  ? dch - 'a' + 10 :
+                            (dch >= 'A' && dch <= 'F')  ? dch - 'A' + 10 :
+                                                          -1;
+                        if (d < 0) {
+                            ok = 0;
+                            break;
+                        }
+                        v = (v << 4) | (uint64_t)d;
+                        any = 1;
+                        j++;
+                    }
+                    if (!any) ok = 0;
+                    if (part == 0) v_lo = v;
+                    else
+                        v_hi = v;
+                    if (j < llen && line[j] == '-') j++;
+                }
+                if (ok) {
+                    /* pathname is the field after ino: find it and
+                     * compare with exepath */
+                    size_t k = 0;
+                    int field = 0;
+                    while (k < llen && field < 5) {
+                        while (k < llen && line[k] == ' ') k++;
+                        if (k < llen && line[k] != ' ') field++;
+                        while (k < llen && line[k] != ' ') k++;
+                    }
+                    while (k < llen && line[k] == ' ') k++;
+                    size_t pl = (size_t)en;
+                    if (k + pl == llen) {
+                        int same = 1;
+                        for (size_t t = 0; t < pl; t++)
+                            if (line[k + t] != exepath[t]) {
+                                same = 0;
                                 break;
                             }
-                            v = (v << 4) | (uint64_t)d;
-                            any = 1;
-                            j++;
-                        }
-                        if (!any) ok = 0;
-                        if (part == 0) v_lo = v;
-                        else
-                            v_hi = v;
-                        if (j < i && buf[j] == '-') j++;
-                    }
-                    if (ok) {
-                        /* pathname is the field after ino: find it and
-                         * compare with exepath */
-                        size_t k = start;
-                        int field = 0;
-                        while (k < i && field < 5) {
-                            while (k < i && buf[k] == ' ') k++;
-                            if (k < i && buf[k] != ' ') field++;
-                            while (k < i && buf[k] != ' ') k++;
-                        }
-                        while (k < i && buf[k] == ' ') k++;
-                        size_t pl = (size_t)en;
-                        if (k + pl == i) {
-                            int same = 1;
-                            for (size_t t = 0; t < pl; t++)
-                                if (buf[k + t] != exepath[t]) {
-                                    same = 0;
-                                    break;
-                                }
-                            if (same) {
-                                if (v_lo < lo) lo = v_lo;
-                                if (v_hi > hi) hi = v_hi;
-                            }
+                        if (same) {
+                            if (v_lo < lo) lo = v_lo;
+                            if (v_hi > hi) hi = v_hi;
                         }
                     }
                 }
-                start = i + 1;
             }
+            llen = 0;
+            overflow = 0;
         }
-        if (start) {
-            for (size_t t = start; t < len; t++) buf[t - start] = buf[t];
-            len -= start;
-        }
-        if (eof) break;
-        if (len >= cap - 4096) break; /* pathological line; stop */
     }
     fp_sc1(FP_NR_close, fd);
     if (hi > lo && lo != ~0ULL) {
-        g_loader_lo = lo;
-        g_loader_hi = hi;
+        __atomic_store_n(&g_loader_hi, hi, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_loader_lo, lo, __ATOMIC_RELEASE);
         *lo_out = lo;
         *hi_out = hi;
         return 1;

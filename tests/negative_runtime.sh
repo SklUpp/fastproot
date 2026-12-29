@@ -1935,7 +1935,13 @@ expect_rc "guest ERRNO filter proxied, open works" 0 \
 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe mono \
     >/dev/null 2>&1; mrc=$?
 [ "$mrc" -eq 159 ] || fail "C1 monotonic has_trap: rc=$mrc want=159 (SIGSYS death)"
-ok "C1 monotonic guest seccomp has_trap"
+ ok "C1 monotonic guest seccomp has_trap"
+
+# Loader image range past >16 KiB of maps: the proxy prologue must still
+# find and allow-list the loader VMAs, so a guest filter killing
+# rt_sigreturn cannot kill the handler's restorer at the loader image IP.
+expect_rc "guest seccomp proxy loader range past 16KiB maps" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe range
 
 # C2: auxv AT_UID/EUID/GID/EGID must publish the live g_state ids
 # restored from __FP_IDS, not the static launch targets.  Probe:

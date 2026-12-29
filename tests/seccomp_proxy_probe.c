@@ -16,6 +16,39 @@ static long rd1(const char*p){
 struct sf { u16 code; u8 jt; u8 jf; unsigned int k; };
 struct sprog { u16 len; struct sf *filter; };
 static struct sf filt[4];
+static struct sf rfilt[4];
+static void run_loader_range(void){
+ /* More than 16 KiB of /proc/self/maps below the loader's own VMAs:
+  * 512 alternating pages produce 512 VMAs before the executable.  The
+  * proxy prologue must still find and allow-list the loader image.  A
+  * filter that kills rt_sigreturn (nr 139) traps the loader's restorer
+  * at the loader image IP: with the range found the proxy allows it,
+  * without the range the handler return dies by SIGSYS. */
+ /* Own fixture: the shared /work/w.txt is clobbered by earlier suites. */
+ { long wf = sc6(56, -100, (long)"/work/range_w.txt", 1 | 64 | 512, 0644, 0, 0);
+   if (wf < 0) ex(90);
+   if (sc6(64, wf, (long)"w", 1, 0, 0, 0) != 1) ex(90);
+   sc6(57, wf, 0, 0, 0, 0, 0); }
+ long p = sc6(222, 0, 512L * 4096, 3, 0x22, -1, 0);
+ if (p < 0) ex(91);
+ for (int i = 0; i < 512; i++)
+   if (sc6(226, p + (long)i * 4096, 4096, (i & 1) ? 1 : 0, 0, 0, 0) < 0)
+     ex(92);
+ rfilt[0].code = 0x20; rfilt[0].jt = 0; rfilt[0].jf = 0; rfilt[0].k = 0;
+ rfilt[1].code = 0x15; rfilt[1].jt = 0; rfilt[1].jf = 1; rfilt[1].k = 139;
+ rfilt[2].code = 0x06; rfilt[2].jt = 0; rfilt[2].jf = 0; rfilt[2].k = 0x00000000; /* KILL */
+ rfilt[3].code = 0x06; rfilt[3].jt = 0; rfilt[3].jf = 0; rfilt[3].k = 0x7fff0000; /* ALLOW */
+ struct sprog pr; pr.len = 4; pr.filter = rfilt;
+ if (sc6(277, 1, 0, (long)&pr, 0, 0, 0) < 0) ex(93);
+ long fd = sc6(56, -100, (long)"/work/range_w.txt", 0, 0, 0, 0);
+ if (fd < 0) ex(94);
+ char c = 0; long nn = -4;
+ for (int t = 0; t < 3 && nn == -4; t++) nn = sc6(63, fd, (long)&c, 1, 0, 0, 0);
+ if (nn < 0) ex(120 + -nn);          /* 124=EINTR residue, 113=EFAULT... */
+ if (nn != 1) ex(50);                /* short/EOF read */
+ if (c != 'w') ex(60 + (long)(unsigned char)c); /* wrong first byte */
+ ex(0);
+}
 static void install_trap_getpid(void){
  filt[0].code=0x20; filt[0].jt=0; filt[0].jf=0; filt[0].k=0;
  filt[1].code=0x15; filt[1].jt=0; filt[1].jf=1; filt[1].k=56;
@@ -75,6 +108,7 @@ void _start_c(long *sp) {
    ex(0);
  }
  if (argc >= 2 && argv[1][0] == 'm') run_mono();
+ if (argc >= 2 && argv[1][0] == 'r') run_loader_range();
  if(sc6(64,1,(long)"ARMED\n",6,0,0,0)!=6) ex(96);
  struct k_sa sa; sa.handler=(void*)on_sigsys; sa.flags=0x4UL; /* SA_SIGINFO */
  sa.restorer=(void*)sig_restorer; sa.mask=0;
