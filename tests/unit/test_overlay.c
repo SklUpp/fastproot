@@ -809,6 +809,15 @@ static void t_tls_key_invalidate(void)
 }
 
 /* ---- B2. slot exhaustion: mode lives in dispatch scratch, never shared ---- */
+static void fill_slots_live(void)
+{
+    for (int i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        g_ov_threads[i].key = 0x5000ULL + (uint64_t)i;
+        g_ov_threads[i].owner =
+            ((uint64_t)GATE_PID << 32) | (uint64_t)(1000 + i);
+    }
+}
+
 static void t_slot_exhaustion_mode(void)
 {
     CASE("slot-exhaustion-mode");
@@ -816,11 +825,7 @@ static void t_slot_exhaustion_mode(void)
     fp_strcpy(test_cfg.overlay_lower, "/l");
     gate_tgkill_other = 0; /* every occupier looks live: no slot reclaim */
 
-    for (int i = 0; i < FP_OV_THREAD_SLOTS; i++) {
-        g_ov_threads[i].key = 0x5000ULL + (uint64_t)i;
-        g_ov_threads[i].owner =
-            ((uint64_t)GATE_PID << 32) | (uint64_t)(1000 + i);
-    }
+    fill_slots_live();
     int idx = -1;
     EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
 
@@ -842,6 +847,65 @@ static void t_slot_exhaustion_mode(void)
     EXPECT(fp_overlay_bound_scratch() == NULL);
     fp_overlay_set_write(FP_OV_MODE_MUTATE);
     EXPECT(fp_overlay_mode() == FP_OV_MODE_READ);
+
+    /* B2a. Slotless unbind must not fall into the slot claim/sweep path. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_self = 0;
+    gate_tgkill_other = 0;
+    gate_tgkill_calls = 0;
+    uint64_t my_key = ov_thread_key();
+    fp_scratch_bind_key(&scratch_pool[0], my_key);
+    EXPECT(fp_scratch_find_bound(my_key) == &scratch_pool[0]);
+    fp_overlay_bind_scratch(NULL);
+    EXPECT(gate_tgkill_calls == 0);
+    EXPECT(count_slots_by_key(my_key, &idx) == 0);
+    EXPECT(fp_scratch_find_bound(my_key) == NULL);
+    EXPECT(fp_overlay_bound_scratch() == NULL);
+
+    /* B2b. Repeated failed all-slot sweeps back off within the cooldown. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_self = 0;
+    gate_tgkill_other = 0;
+    gate_tgkill_calls = 0;
+    EXPECT(ov_mode_slot() == NULL);
+    int sweep_calls = gate_tgkill_calls;
+    EXPECT(sweep_calls > 0);
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls == sweep_calls);
+    /* TLS-key invalidation resets the cooldown. */
+    fp_overlay_invalidate_tls_key(0x123456789aULL);
+    EXPECT(gate_tgkill_calls == sweep_calls);
+    gate_tgkill_calls = 0;
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls > 0);
+    /* Fork resets the cooldown too. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_calls = 0;
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls > 0);
+
+    /* B2c. Slotless mode-12 fd identity lives in the bound FpScratch. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_self = 0;
+    gate_tgkill_other = 0;
+    gate_tgkill_calls = 0;
+    memset(&scratch_pool[0], 0, sizeof(scratch_pool[0]));
+    uint64_t ckey = ov_thread_key();
+    fp_scratch_bind_key(&scratch_pool[0], ckey);
+    fp_overlay_set_fd_identity(1, 0x1234UL, 0x5678UL);
+    EXPECT(gate_tgkill_calls == 0);
+    EXPECT(scratch_pool[0].fd_id_valid == 1);
+    EXPECT(scratch_pool[0].fd_dev == 0x1234UL);
+    EXPECT(scratch_pool[0].fd_ino == 0x5678UL);
+    fp_overlay_set_fd_identity(0, 0x9aUL, 0xbcUL);
+    EXPECT(scratch_pool[0].fd_id_valid == 0);
+    EXPECT(scratch_pool[0].fd_dev == 0x9aUL);
+    EXPECT(scratch_pool[0].fd_ino == 0xbcUL);
+    EXPECT(count_slots_by_key(ckey, &idx) == 0);
 
     fp_overlay_after_fork();
     ENDCASE();

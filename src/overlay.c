@@ -35,6 +35,21 @@ static struct fp_ov_thread_slot g_ov_threads[FP_OV_THREAD_SLOTS];
  * owners are never evicted.  Slotless threads carry mode in their bound
  * FpScratch (never a shared word). */
 static volatile uint64_t g_ov_seq;
+/* Failed full-table reclaim sweeps back off so slotless threads do not issue
+ * hundreds of tgkill calls per trap while thread churn outpaces the table. */
+#define FP_OV_SWEEP_COOLDOWN_MS 50
+static volatile uint64_t g_ov_sweep_retry_at;
+
+static uint64_t ov_now_ticks(void) {
+    uint64_t v;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+static uint64_t ov_tick_freq(void) {
+    uint64_t f;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 19200000ULL;
+}
 
 /* TPIDR_EL0 == 0 (unset TLS) must use kernel tid, not a shared key. */
 static uint64_t ov_key_from_tp(uint64_t tp) {
@@ -84,9 +99,16 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
     __atomic_store_n(&g_ov_threads[idx].mode,
                      bound ? bound->ov_mode : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].scratch, bound, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ov_threads[idx].fd_id_valid, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ov_threads[idx].fd_dev, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ov_threads[idx].fd_ino, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ov_threads[idx].fd_dev,
+                     bound ? __atomic_load_n(&bound->fd_dev, __ATOMIC_RELAXED)
+                           : 0UL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ov_threads[idx].fd_ino,
+                     bound ? __atomic_load_n(&bound->fd_ino, __ATOMIC_RELAXED)
+                           : 0UL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ov_threads[idx].fd_id_valid,
+                     bound ? __atomic_load_n(&bound->fd_id_valid,
+                                             __ATOMIC_ACQUIRE)
+                           : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tmp_id, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tmp_fd, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ov_threads[idx].tmp_detached, 0, __ATOMIC_RELAXED);
@@ -103,6 +125,7 @@ static volatile int *ov_claim_slot(size_t idx, uint64_t key,
  * mapping so it claims a fresh slot instead of sharing a reclaimable word. */
 void fp_overlay_invalidate_tls_key(uint64_t tp) {
     if (!g_cfg || !g_cfg->overlay_lower[0]) return;
+    __atomic_store_n(&g_ov_sweep_retry_at, 0ULL, __ATOMIC_RELAXED);
     uint64_t key = ov_key_from_tp(tp);
     /* Scan before calibration syscalls so the common no-hit case stays syscall-free. */
     size_t first = FP_OV_THREAD_SLOTS;
@@ -222,9 +245,20 @@ static volatile int *ov_mode_slot(void) {
             continue; /* another thread took it; retry */
         }
         /* All slots occupied: reclaim only dead owners (never live), after
-         * calibrating tgkill (a fake ESRCH filter must disable reclaim). */
-        if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0)
+         * calibrating tgkill (a fake ESRCH filter must disable reclaim).
+         * Cooldown bounds repeated failed sweeps from slotless threads. */
+        uint64_t now = ov_now_ticks();
+        uint64_t retry_at =
+            __atomic_load_n(&g_ov_sweep_retry_at, __ATOMIC_RELAXED);
+        if (retry_at && now < retry_at)
             return NULL;
+        if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0) {
+            __atomic_store_n(&g_ov_sweep_retry_at,
+                             now + ov_tick_freq() * FP_OV_SWEEP_COOLDOWN_MS /
+                                       1000ULL,
+                             __ATOMIC_RELAXED);
+            return NULL;
+        }
         for (size_t i = 0; i < FP_OV_THREAD_SLOTS; i++) {
             size_t idx = (size_t)((h + i) & (FP_OV_THREAD_SLOTS - 1));
             uint64_t own = __atomic_load_n(&g_ov_threads[idx].owner, __ATOMIC_RELAXED);
@@ -240,6 +274,10 @@ static volatile int *ov_mode_slot(void) {
                                          (uint64_t)my_tid, (uint64_t)my_tgid);
             }
         }
+        __atomic_store_n(&g_ov_sweep_retry_at,
+                         ov_now_ticks() +
+                             ov_tick_freq() * FP_OV_SWEEP_COOLDOWN_MS / 1000ULL,
+                         __ATOMIC_RELAXED);
         return NULL;
     }
     return NULL;
@@ -287,6 +325,13 @@ void fp_overlay_set_fd_identity(int valid, unsigned long dev,
     if (!ov_active()) return;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
     if (!sl) {
+        FpScratch *s = fp_scratch_find_bound(ov_thread_key());
+        if (s) {
+            __atomic_store_n(&s->fd_dev, dev, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->fd_ino, ino, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->fd_id_valid, valid ? 1 : 0, __ATOMIC_RELEASE);
+            return;
+        }
         (void)ov_mode_slot();
         sl = ov_find_my_slot();
     }
@@ -307,19 +352,23 @@ FpScratch *fp_overlay_bound_scratch(void) {
 void fp_overlay_bind_scratch(FpScratch *s) {
     if (!ov_active()) return;
     struct fp_ov_thread_slot *sl = ov_find_my_slot();
-    if (!sl) {
-        (void)ov_mode_slot();   /* materialize this thread's slot */
-        sl = ov_find_my_slot();
-    }
     if (sl) {
         __atomic_store_n(&sl->scratch, s, __ATOMIC_RELEASE);
         return;
     }
     uint64_t key = ov_thread_key();
-    if (s)
-        fp_scratch_bind_key(s, key);
-    else
+    if (!s) {
+        /* Slotless unbind must not pay for (or sweep) a fresh claim. */
         fp_scratch_unbind_key(key);
+        return;
+    }
+    (void)ov_mode_slot();   /* materialize this thread's slot */
+    sl = ov_find_my_slot();
+    if (sl) {
+        __atomic_store_n(&sl->scratch, s, __ATOMIC_RELEASE);
+        return;
+    }
+    fp_scratch_bind_key(s, key);
 }
 
 static size_t ov_join(char *out, size_t cap, const char *a, const char *b) {
@@ -495,6 +544,7 @@ static uint32_t g_ov_anc_rr[OV_ANC_SETS];
 
 void fp_overlay_after_fork(void) {
     fp_memset((void *)g_ov_threads, 0, sizeof(g_ov_threads));
+    __atomic_store_n(&g_ov_sweep_retry_at, 0ULL, __ATOMIC_RELAXED);
     /* Reset a torn (odd-seq) entry left by a dying parent; child is single-threaded. */
     for (int i = 0; i < OV_ANC_SETS * OV_ANC_WAYS; i++) {
         OvAncCacheEntry *e = &g_ov_anc_cache[i];
@@ -2071,12 +2121,20 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         }
         if (tsl)
             __atomic_store_n(&tsl->tmp_detached, 0, __ATOMIC_RELEASE);
-        int fvalid = tsl &&
-            __atomic_load_n(&tsl->fd_id_valid, __ATOMIC_ACQUIRE);
-        uint64_t fdev = tsl ?
-            __atomic_load_n(&tsl->fd_dev, __ATOMIC_RELAXED) : 0;
-        uint64_t fino = tsl ?
-            __atomic_load_n(&tsl->fd_ino, __ATOMIC_RELAXED) : 0;
+        int fvalid = 0;
+        uint64_t fdev = 0, fino = 0;
+        if (tsl) {
+            fvalid = __atomic_load_n(&tsl->fd_id_valid, __ATOMIC_ACQUIRE);
+            fdev = __atomic_load_n(&tsl->fd_dev, __ATOMIC_RELAXED);
+            fino = __atomic_load_n(&tsl->fd_ino, __ATOMIC_RELAXED);
+        } else {
+            FpScratch *fs = fp_scratch_find_bound(ov_thread_key());
+            if (fs) {
+                fvalid = __atomic_load_n(&fs->fd_id_valid, __ATOMIC_ACQUIRE);
+                fdev = __atomic_load_n(&fs->fd_dev, __ATOMIC_RELAXED);
+                fino = __atomic_load_n(&fs->fd_ino, __ATOMIC_RELAXED);
+            }
+        }
         if (ue) {
             /* Existing upper wins only if it is the copy-up of the open inode;
              * unlinked+recreated (new dev/ino) uses a detached temp. */

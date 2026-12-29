@@ -217,6 +217,9 @@ FpScratch *fp_scratch_acquire(void) {
                 }
                 FpScratch *slot = scratch_slot(i);
                 slot->ov_mode = 0;
+                __atomic_store_n(&slot->fd_dev, 0UL, __ATOMIC_RELAXED);
+                __atomic_store_n(&slot->fd_ino, 0UL, __ATOMIC_RELAXED);
+                __atomic_store_n(&slot->fd_id_valid, 0, __ATOMIC_RELAXED);
                 __atomic_store_n(&g_scratch_bind_key[i], 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_scratch_bind_seq[i], 0, __ATOMIC_RELAXED);
                 /* Default owner holds the data; only fp_svc_dispatch marks
