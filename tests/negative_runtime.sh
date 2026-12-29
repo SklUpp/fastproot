@@ -51,75 +51,15 @@ elif command -v cksum >/dev/null 2>&1; then HASH="cksum"
 else echo "negative_runtime: no hash tool (sha256sum/shasum/cksum)" >&2; exit 2; fi
 hash_of() { $HASH "$1" 2>/dev/null | awk '{print $1}'; }
 
-fail() { echo "negative_runtime: FAIL: $*" >&2; exit 1; }
-ok() { echo "neg: ok $*"; }
+fail() { fp_fail "$@"; }
+ok() { fp_ok "$@"; }
+expect_rc() { fp_expect_rc "$@"; }
 
-# expect_rc <label> <expected-rc> <command...>
-expect_rc() {
-    local label=$1 want=$2; shift 2
-    # Restore the caller's errexit state afterwards: this script runs
-    # with set -u only, and a bare `set -e` here used to turn errexit
-    # on globally after the first case, aborting later cases silently.
-    local had_e=0
-    case $- in *e*) had_e=1 ;; esac
-    set +e
-    "$@" >"$TD/out.txt" 2>"$TD/err.txt"
-    local rc=$?
-    [ "$had_e" = 1 ] && set -e
-    if [ "$rc" -ne "$want" ]; then
-        echo "negative_runtime: FAIL $label: rc=$rc want=$want" >&2
-        sed 's/^/  stderr: /' "$TD/err.txt" >&2
-        exit 1
-    fi
-    ok "$label"
-}
+. "$(dirname "$SELF")/prelude.inc"
 
-PRELUDE='typedef unsigned short u16; typedef unsigned char u8;
-static long sc6(long n,long a0,long a1,long a2,long a3,long a4,long a5){
- register long r8 __asm__("x8")=n; register long x0 __asm__("x0")=a0;
- register long x1 __asm__("x1")=a1; register long x2 __asm__("x2")=a2;
- register long x3 __asm__("x3")=a3; register long x4 __asm__("x4")=a4;
- register long x5 __asm__("x5")=a5;
- __asm__ volatile("svc #0":"+r"(x0):"r"(r8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5):"memory");
- return x0; }
-static long slen(const char*s){ long n=0; while(s[n]) n++; return n; }
-static int seq(const char*a,const char*b){ long i=0; while(a[i]&&a[i]==b[i]) i++; return a[i]==b[i]; }
-static void ex(long c){ sc6(94,c,0,0,0,0,0); for(;;){} }
-static long rd1(const char*p){
- long fd=sc6(56,-100,(long)p,0,0,0,0); if(fd<0) return fd;
- char c=0; long n=sc6(63,fd,(long)&c,1,0,0,0); sc6(57,fd,0,0,0,0,0);
- return n==1 ? (long)(unsigned char)c : -1000-n; }
-'
-
-build_probe() { # <name> <c-source-file>
-    "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
-        -fno-stack-protector -fno-builtin -mgeneral-regs-only \
-        -mno-outline-atomics \
-        -Wl,-e,_start "$2" -o "$TD/$1" ||
-        fail "cannot build probe $1"
-}
 
 # ---------------------------------------------------------------- fixtures
-ROOT="$TD/root"; LOWER="$TD/lowerroot"; UPPER="$TD/upper"
-mkdir -p "$ROOT/etc" "$ROOT/work" "$ROOT/dev" \
-         "$LOWER/etc/sub" "$LOWER/loweronly/sub" "$UPPER"
-printf 'base\n' > "$ROOT/etc/alpine-release"
-printf 'base\n' > "$LOWER/etc/alpine-release"
-printf 'lower\n' > "$LOWER/etc/ovtest"
-printf 'wsrc\n' > "$LOWER/etc/wsrc"
-printf 'wdest\n' > "$LOWER/etc/wdest"
-printf 'detranslated\n' > "$LOWER/loweronly/sub/file.txt"
-printf 'guestnull\n' > "$ROOT/dev/null"
-printf 'guestzero\n' > "$ROOT/dev/zero"
-printf 'w\n' > "$ROOT/work/w.txt"
-mkdir -p "$TD/rohost"
-i=0
-while [ "$i" -lt 1100 ]; do
-    printf 'x' > "$TD/rohost/$(printf 'f%04d' "$i")"
-    i=$((i + 1))
-done
-LOWER_HASH_BEFORE=$(hash_of "$LOWER/etc/ovtest")
-RO_HASH_BEFORE=$(hash_of "$TD/rohost/f0000")
+make_neg_fixtures "$TD"
 
 # ---------------------------------------------------------------- neg_ov
 cat > "$TD/neg_ov.c" <<EOF
@@ -4525,11 +4465,11 @@ static void thread_main(long idx){
  path[n]=0;
  for(int it=0;it<NITER;it++){
    long fd=sc6(56,-100,(long)path,1|64|2048,0644,0,0);
-   if(fd<0){ err_v=fd; break; }
+   if(fd<0){ err_v=120+(-fd<60?-fd:60); break; } /* open errno, CI-visible */
    sc6(64,fd,(long)"x",1,0,0,0);
    sc6(57,fd,0,0,0,0,0);
    long ur=sc6(35,-100,(long)path,0,0,0,0);
-   if(ur!=0){ err_v=ur; break; }
+   if(ur!=0){ err_v=170+(ur<0&&-ur<60?-ur:60); break; } /* unlink errno */
  }
  inc_done();
  sc6(93,0,0,0,0,0,0);
@@ -4559,7 +4499,7 @@ void _start_c(long *sp){
    if((++spin & 0x3FFFFF)==0) sc6(124,0,0,0,0,0,0);
    if(spin>2000000000L) ex(78);
  }
- if(err_v) ex(79);
+ if(err_v) ex((int)err_v); /* 120+e=open errno, 170+e=unlink errno */
  char buf[144];
  if(sc6(79,-100,(long)"/d0555",(long)buf,0,0,0)!=0) ex(80);
  if((*(unsigned int*)(buf+16)&0777U)!=0555U) ex(86);
@@ -4643,8 +4583,11 @@ expect_rc "B2 overlay dir nlink=1 (fstatat/statx)" 0 \
 cat > "$TD/neg_nlinkfd.c" <<EOF
 $PRELUDE
 void _start(void){
- long fd=sc6(56,-100,(long)"/finddir",65536|2048,0,0,0);
- if(fd<0) ex(100+(-fd<99?-fd:99)); /* 90-era: encodes errno for CI diagnosis */
+ /* arm64 asm/fcntl.h: O_DIRECTORY=040000 (16384), O_NONBLOCK=04000 (2048);
+  * 65536 would be O_DIRECT, which modern kernels reject with EINVAL on
+  * directories (the original probe bug behind the Ubuntu CI failure). */
+ long fd=sc6(56,-100,(long)"/finddir",16384|2048,0,0,0);
+ if(fd<0) ex(100+(-fd<99?-fd:99)); /* encodes errno for CI diagnosis */
  char buf[144];
  if(sc6(80,fd,(long)buf,0,0,0,0)!=0) ex(91);
  if(*(unsigned int*)(buf+20)!=1) ex(92);

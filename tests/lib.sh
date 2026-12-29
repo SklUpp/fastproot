@@ -195,3 +195,105 @@ fp_net_probe() {
     fi
     return 0
 }
+
+
+# ---------------------------------------------------------------- PR-0 helpers
+
+# Create a private run directory and detect the C compiler.
+# Usage: fp_suite_init <td-prefix>
+# Sets TD and CC and installs a cleanup trap for EXIT/INT/TERM. Callers
+# with divergent traps or exit codes keep their own checks; returns 1 if
+# mktemp fails, 2 if no C compiler is available.
+fp_suite_init() { # <td-prefix>
+    local prefix=${1:?fp_suite_init: missing run-dir prefix}
+    TD=$(mktemp -d "$PROOT_TMP_DIR/$prefix.XXXXXX") || return 1
+    trap 'rm -rf "$TD"' EXIT INT TERM
+    CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
+    [ -n "$CC" ] || return 2
+}
+
+# Fail-fast helpers matching negative_runtime.sh's output format.
+# FP_FAIL_TAG/FP_OK_TAG may be overridden by a suite before calling them.
+FP_FAIL_TAG="${FP_FAIL_TAG:-negative_runtime}"
+FP_OK_TAG="${FP_OK_TAG:-neg}"
+
+fp_fail() { echo "$FP_FAIL_TAG: FAIL: $*" >&2; exit 1; }
+fp_ok() { echo "$FP_OK_TAG: ok $*"; }
+
+# fp_expect_rc <label> <expected-rc> <command...>
+fp_expect_rc() {
+    local label=$1 want=$2; shift 2
+    # Restore the caller's errexit state afterwards: a bare `set -e` here
+    # used to turn errexit on globally after the first case, aborting
+    # later cases silently.
+    local had_e=0
+    case $- in *e*) had_e=1 ;; esac
+    set +e
+    "$@" >"$TD/out.txt" 2>"$TD/err.txt"
+    local rc=$?
+    [ "$had_e" = 1 ] && set -e
+    if [ "$rc" -ne "$want" ]; then
+        echo "$FP_FAIL_TAG: FAIL $label: rc=$rc want=$want" >&2
+        sed 's/^/  stderr: /' "$TD/err.txt" >&2
+        exit 1
+    fi
+    fp_ok "$label"
+}
+
+# Build a freestanding aarch64 probe from source into $TD/<name>.
+build_probe() { # <name> <c-source-file>
+    "$CC" --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
+        -fno-stack-protector -fno-builtin -mgeneral-regs-only \
+        -mno-outline-atomics \
+        -Wl,-e,_start "$2" -o "$TD/$1" ||
+        fp_fail "cannot build probe $1"
+}
+
+# Build negative_runtime's shared fixture trees under <TD>.
+# Sets globals ROOT, LOWER, UPPER, LOWER_HASH_BEFORE, RO_HASH_BEFORE.
+# Requires hash_of (defined by negative_runtime.sh / fragments aggregator).
+make_neg_fixtures() { # <TD>
+    local td=$1
+    ROOT="$td/root"; LOWER="$td/lowerroot"; UPPER="$td/upper"
+    mkdir -p "$ROOT/etc" "$ROOT/work" "$ROOT/dev" \
+             "$LOWER/etc/sub" "$LOWER/loweronly/sub" "$UPPER"
+    printf 'base\n' > "$ROOT/etc/alpine-release"
+    printf 'base\n' > "$LOWER/etc/alpine-release"
+    printf 'lower\n' > "$LOWER/etc/ovtest"
+    printf 'wsrc\n' > "$LOWER/etc/wsrc"
+    printf 'wdest\n' > "$LOWER/etc/wdest"
+    printf 'detranslated\n' > "$LOWER/loweronly/sub/file.txt"
+    printf 'guestnull\n' > "$ROOT/dev/null"
+    printf 'guestzero\n' > "$ROOT/dev/zero"
+    printf 'w\n' > "$ROOT/work/w.txt"
+    mkdir -p "$td/rohost"
+    i=0
+    while [ "$i" -lt 1100 ]; do
+        printf 'x' > "$td/rohost/$(printf 'f%04d' "$i")"
+        i=$((i + 1))
+    done
+    LOWER_HASH_BEFORE=$(hash_of "$LOWER/etc/ovtest")
+    RO_HASH_BEFORE=$(hash_of "$td/rohost/f0000")
+}
+
+# Host shared libraries needed by dynamically linked guest binaries,
+# matching LIBBINDS in golden_suite.sh/run_tests.sh (golden's PREFIX
+# default is used when PREFIX is unset).
+FP_LIBBINDS=()
+for _p in /lib /lib64 /system /apex; do
+    [ -d "$_p" ] && FP_LIBBINDS+=(-b "$_p")
+done
+_pfx="${PREFIX:-/data/data/com.termux/files/usr}"
+[ -d "$_pfx" ] && FP_LIBBINDS+=(-b "$_pfx:$_pfx")
+unset _p _pfx
+
+# Build the golden_suite.sh root skeleton under <TD>.
+make_golden_root_skeleton() { # <TD>
+    local td=$1
+    mkdir -p "$td/root/work" "$td/root/tmp" "$td/root/proc" "$td/root/dev" \
+             "$td/root/system" "$td/root/apex" "$td/root/data/data/com.termux/files/usr" \
+             "$td/root/opt/sub" "$td/bind_opt" "$td/bind_sub"
+    echo "FROM_OPT" > "$td/bind_opt/tag.txt"
+    echo "FROM_SUB" > "$td/bind_sub/tag.txt"
+    echo "ROOT_ETC" > "$td/root/etc_file"
+}
