@@ -189,25 +189,12 @@ static int g_mt_shared_id;
 
 /* First failure wins: later workers must not overwrite the originating step
  * or its errno while successful workers drain their in-flight iterations.
- * Inline ldaxr/stlxr keeps the -nostdlib probe link libgcc-free (outline-
- * atomics CAS helpers are not resolvable without -lgcc in guest builds);
- * the ldaxr creates the exclusive reservation stlxr needs -- a bare
- * stlxr would always succeed and degrade to last-writer-wins. */
+ * __atomic_compare_exchange goes through the compiler's atomic expansion;
+ * the guest -nostdlib builds link it without libgcc outline helpers. */
 static void mt_fail_at(int step, int e) {
-    int cur, status = 1, zero = 0;
-    register int step_r __asm__("x9") = step;
-    register int *addr_r __asm__("x10") = &g_mt_fail;
-    __asm__ volatile(
-        "1: ldaxr %w[cur], [%[addr]]\n\t"
-        "cbnz %w[cur], 2f\n\t"
-        "stlxr %w[st], %w[step], [%[addr]]\n\t"
-        "cbnz %w[st], 1b\n\t"
-        "2:"
-        : [st] "=r"(status), [cur] "=r"(cur)
-        : [step] "r"(step_r), [addr] "r"(addr_r), [zero] "r"(zero)
-        : "memory");
-    (void)zero;
-    if (status == 0)
+    int cur = 0;
+    if (__atomic_compare_exchange_n(&g_mt_fail, &cur, step, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         g_mt_errno = e;
 }
 

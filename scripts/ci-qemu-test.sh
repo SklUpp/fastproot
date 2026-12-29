@@ -358,7 +358,7 @@ build_dyn_probe() { # <name> <src> [extra link args...]
         fail "cannot build dynamic probe $name"
     chmod 755 "$INITROOT/opt/$name"
 }
-build_dyn_probe w6_shm_probe "$ROOT/tests/w6_shm_probe.c"
+build_dyn_probe w6_shm_probe "$ROOT/tests/w6_shm_probe.c" -lgcc
 build_dyn_probe w6_shm_recheck2 "$ROOT/tests/w6_shm_recheck2.c" -lgcc
 
 # Rootfs fixture for the -r, pvm, neg_clr, fallback and overlay checks.
