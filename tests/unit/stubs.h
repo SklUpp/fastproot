@@ -17,6 +17,13 @@ const char *stub_last_write(int fd, long *len_out);
 void stub_mprot_reset(void);
 int stub_mprot_count(void);
 void stub_mprot_get(int i, uintptr_t *addr, size_t *len, long *prot);
+/* After stub_mprot_fail_prot(prot), calls whose requested prot matches
+ * exactly fail with -EACCES (still logged). Used for seal-rollback tests. */
+void stub_mprot_fail_prot(long prot);
+void stub_mprot_clear_fail(void);
+/* munmap call counter (relay pool rollback assertions). */
+void stub_munmap_reset(void);
+int stub_munmap_count(void);
 
 /* In-memory file store backing cache-file openat/read/write/rename. */
 void stub_cache_inject(const char *path, const void *data, size_t len);
