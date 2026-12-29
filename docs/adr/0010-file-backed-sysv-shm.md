@@ -44,7 +44,7 @@ tracer or a launch-ABI change.
   publishes the new metadata (tmp + rename/`linkat` publish under the
   control lock) and is visible cross-process; the backing file mode never
   changes. Publish paths work with `--no-link2symlink`: `IPC_SET` replaces
-  atomically with `renameat`/`renameat2`, and creation tries
+  atomically with `renameat`, and creation tries
   `renameat2(RENAME_NOREPLACE)` before falling back to `linkat` (with
   `EACCES`/`EPERM`/`ENOSYS`/`EOPNOTSUPP`/`EINVAL` falling back to
   `renameat` after an existence check).
