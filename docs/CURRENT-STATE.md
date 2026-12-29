@@ -88,8 +88,8 @@ bounds-checked).
 
 - Wave 2 (compat/stabilisation): extra overlay copy-up cleanups,
   `prctl(PR_SET_SECCOMP)` latch, `:rw` bind suffix, arm64 constant
-  cleanup in test helpers, `ANALYZE_BASELINE` triage. The licensing
-  decision remains deferred by the owner (see README).
+  cleanup in test helpers, `ANALYZE_BASELINE` triage. Licensed under the
+  MIT License (see `LICENSE`).
 - Wave 3 (performance): binary search over traced syscalls in
   `install_seccomp` (empty-subtree misses jump straight to
   `ret_allow`), O(1) scratch lookup, page-sized path copies, larger
@@ -123,7 +123,7 @@ bounds-checked).
   for cred/ro_bind/vdir/overlay; ADR 0009 (`CAP_DAC_OVERRIDE` under
   `-0`), ADR 0010 (file-backed SysV SHM in preload), ADR 0011
   (targetSdk 34/35 W^X, `--wx-so-fallback` via `__FP_WXSO=1` marker).
-  The licensing decision remains deferred by the owner.
+  Licensed under the MIT License (see `LICENSE`).
 - Waves 2–5 local verification: full plan §9 protocol on Termux —
   build (LOAD align 16 KiB), unit, lint `new=0`, docs-check,
   diff-check, probe/negative (incl. `tests/w2_trap_probe.c`
