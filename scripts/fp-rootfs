@@ -831,13 +831,15 @@ cmd_ps() {
     done
     [ "$shown" = 1 ] || printf 'no active sessions\n'
 }
-rootfs_flag_value() {
-    # Emit the value of the last rootfs flag (-r/--rootfs=) before the
-    # command.  Mirrors fastproot's option grammar: flag parsing stops at
-    # "--" or the first non-option word, and value-taking options consume
-    # the next word even when it looks like a flag.
+rootfs_flag_value() { # <process cwd> <argv...>
+    # Emit the rootfs path fastproot would use: the last -r/--rootfs=
+    # value (which wins over --distro), else $ROOTDIR/<distro>.  Mirrors
+    # fastproot's option grammar: stop at "--" or the first non-option
+    # word; unknown or incomplete options emit nothing (fail closed).
+    local proc_cwd=${1:-}
+    shift
     local -a argv=("$@")
-    local i=1 arg next val=''
+    local i=1 arg next val='' dval='' have_rootfs=0
     while [ "$i" -lt "${#argv[@]}" ]; do
         arg=${argv[$i]}
         case "$arg" in
@@ -849,43 +851,89 @@ rootfs_flag_value() {
             -r)
                 if [ $((i + 1)) -lt "${#argv[@]}" ]; then
                     val=${argv[$((i + 1))]}
+                    have_rootfs=1
                     i=$((i + 2))
                     continue
                 fi
-                break ;;
-            --rootfs=*) val=${arg#--rootfs=} ;;
-            -r=*) val=${arg#-r=} ;;
-            -i|--change-id|-b|--diag|--fake-proc-stat|--distro|-w|-k|--upper)
+                printf '\n'
+                return 0 ;;
+            --rootfs=*)
+                val=${arg#--rootfs=}
+                have_rootfs=1 ;;
+            --distro)
+                if [ $((i + 1)) -lt "${#argv[@]}" ]; then
+                    dval=${argv[$((i + 1))]}
+                    case $dval in
+                        ''|*/*|.|..) printf '\n'; return 0 ;;
+                    esac
+                    i=$((i + 1))
+                else
+                    printf '\n'
+                    return 0
+                fi ;;
+            --distro=*)
+                dval=${arg#--distro=}
+                case $dval in
+                    ''|*/*|.|..) printf '\n'; return 0 ;;
+                esac ;;
+            -i|--change-id|-b|-w|-k|--upper|--diag|--fake-proc-stat)
+                if [ $((i + 1)) -ge "${#argv[@]}" ]; then
+                    printf '\n'
+                    return 0
+                fi
                 i=$((i + 1)) ;;
             --overlay)
                 if [ $((i + 1)) -lt "${#argv[@]}" ]; then
                     next=${argv[$((i + 1))]}
                     case $next in
                         -*) ;;
-                        *)
-                            # fastproot takes the next word as the overlay
-                            # directory only when it is an existing dir.
+                        /*)
                             if [ -d "$next" ]; then
+                                i=$((i + 1))
+                            fi ;;
+                        '') ;;
+                        *)
+                            # Resolve relative overlay dirs against the
+                            # target process cwd, as fastproot's stat does.
+                            if [ -n "$proc_cwd" ] &&
+                               [ -d "$proc_cwd/$next" ]; then
                                 i=$((i + 1))
                             fi ;;
                     esac
                 fi ;;
+            --loader=*|--preload=*|--change-id=*|--overlay=*|--upper=*|\
+--umask=*|--pwd=*|--cwd=*|--kernel-release=*|--bind=*|--diag=*|\
+--fake-proc-stat=*)
+                ;;
+            -h|--help|--version|--probe|--doctor|-0|--root-id|-L|\
+--link2symlink|--no-link2symlink|--no-svc-patch|--no-preload|\
+--no-android-compat|--wx-so-fallback|--isolate-abstract-sockets|\
+--share-abstract-sockets|--track-close|--ephemeral|--diff|-v|\
+--verbose|--kill-on-exit|--no-kill-on-exit|--sysvipc|--no-sysvipc|\
+--ashmem-memfd|--shared-tmp|-p|--clean-env)
+                ;;
+            *)
+                printf '\n'
+                return 0 ;;
         esac
         i=$((i + 1))
     done
+    if [ "$have_rootfs" = 0 ] && [ -n "$dval" ]; then
+        val="$ROOTDIR/$dval"
+    fi
     printf '%s\n' "$val"
 }
 rootfs_under_rootdir() { # <rootfs flag value> [process cwd]
     local value=$1 cwd=${2:-} root canon
     [ -n "$value" ] || return 1
-    root=$(realpath -m -- "$ROOTDIR" 2>/dev/null) || root=${ROOTDIR%/}
+    root=$(realpath -m -- "$ROOTDIR" 2>/dev/null) || return 1
     [ -n "$root" ] || return 1
     if [ "${value#/}" != "$value" ]; then
-        canon=$(realpath -m -- "$value" 2>/dev/null) || canon=${value%/}
+        canon=$(realpath -m -- "$value" 2>/dev/null) || return 1
     elif [ -n "$cwd" ]; then
-        canon=$(realpath -m -- "$cwd/$value" 2>/dev/null) || canon=''
+        canon=$(realpath -m -- "$cwd/$value" 2>/dev/null) || return 1
     else
-        canon=''
+        return 1
     fi
     [ -n "$canon" ] || return 1
     if [ "$root" = / ]; then
@@ -912,8 +960,8 @@ cmd_kill() {
     esac
     # Only the rootfs flag value identifies the session root; guest argv
     # and -b/option values may legitimately mention paths under $ROOTDIR.
-    rootfs_val=$(rootfs_flag_value "${argv[@]}")
     proc_cwd=$(readlink -- "/proc/$pid/cwd" 2>/dev/null || :)
+    rootfs_val=$(rootfs_flag_value "$proc_cwd" "${argv[@]}")
     rootfs_under_rootdir "$rootfs_val" "$proc_cwd" ||
         die "refusing to signal process outside $ROOTDIR: $pid"
     kill -s "$sig" "$pid" || die "kill failed"

@@ -829,11 +829,20 @@ spawn_fake() {
     stop_fake
     return 1
 }
+KILL_SCRIPT_CWD=''
+run_fp_rootfs_kill() {
+    if [ -n "$KILL_SCRIPT_CWD" ]; then
+        ( cd "$KILL_SCRIPT_CWD" || exit 1
+          run_fp_rootfs "$@" )
+    else
+        run_fp_rootfs "$@"
+    fi
+}
 expect_kill_refused() {
     local label=$1 cwd=$2 rc=0 err=''
     shift 2
     spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
-    err=$(run_fp_rootfs kill "$FAKE_PID" TERM 2>&1 >/dev/null) || rc=$?
+    err=$(run_fp_rootfs_kill kill "$FAKE_PID" TERM 2>&1 >/dev/null) || rc=$?
     if [ "$rc" -eq 0 ]; then
         stop_fake
         lifecycle_fail "$label: kill accepted a non-matching rootfs flag"
@@ -850,7 +859,7 @@ expect_killed() {
     local label=$1 cwd=$2 out='' rc=0
     shift 2
     spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
-    out=$(run_fp_rootfs kill "$FAKE_PID" TERM 2>"$TD/kill.err") || rc=$?
+    out=$(run_fp_rootfs_kill kill "$FAKE_PID" TERM 2>"$TD/kill.err") || rc=$?
     if [ "$rc" -ne 0 ]; then
         stop_fake
         lifecycle_fail "$label: kill refused: $(cat "$TD/kill.err" 2>/dev/null)"
@@ -879,23 +888,64 @@ expect_kill_refused "kill rootfs flag after command" "$TD" \
     -r "$TD/kill-outside" /bin/true --rootfs="$TD/roots/demo"
 expect_kill_refused "kill sibling prefix rootdir" "$TD" \
     -r "$TD/roots2/demo" /bin/true
+# Forms fastproot's C parser rejects, plus incomplete flags.
+expect_kill_refused "kill -r= inline form" "$TD" \
+    -r="$TD/roots/demo" /bin/true
+expect_kill_refused "kill combined short flag" "$TD" \
+    -0L -r "$TD/roots/demo" /bin/true
+expect_kill_refused "kill attached -k value" "$TD" \
+    -k6.6.0 -r "$TD/roots/demo" /bin/true
+expect_kill_refused "kill attached -b value" "$TD" \
+    -b/dev -r "$TD/roots/demo" /bin/true
+expect_kill_refused "kill trailing -r missing value" "$TD" \
+    -r "$TD/roots/demo" -r
+expect_kill_refused "kill --distro explicit outside -r" "$TD" \
+    --distro demo -r "$TD/kill-outside" /bin/true
+expect_kill_refused "kill explicit outside -r before --distro" "$TD" \
+    -r "$TD/kill-outside" --distro demo /bin/true
+expect_kill_refused "kill --distro invalid name" "$TD" \
+    --distro demo/../demo /bin/true
 
-# Legitimate matches: -r with separate value, --rootfs=, -r=, trailing slash,
-# wrapper-style flags before -r, and relative -r resolved against process cwd.
+# Legitimate matches: -r with separate value, --rootfs=, --distro default,
+# trailing slash, wrapper-style flags before -r, relative -r resolved against
+# the process cwd, and every no-argument/inline flag accepted by the C parser.
 expect_killed "kill -r separate value" "$TD" \
     -r "$TD/roots/demo" /bin/true
 expect_killed "kill --rootfs= value" "$TD" \
     --rootfs="$TD/roots/demo" /bin/true
-expect_killed "kill -r= value" "$TD" \
-    -r="$TD/roots/demo" /bin/true
 expect_killed "kill -r trailing slash" "$TD" \
     -r "$TD/roots/demo/" /bin/true
 expect_killed "kill wrapper-style flags" "$TD" \
     -0 -L --clean-env -b /dev -b /proc -b /sys -r "$TD/roots/demo" /bin/true
+expect_killed "kill --distro default rootfs" "$TD" \
+    --distro demo /bin/true
+expect_killed "kill --distro= default rootfs" "$TD" \
+    --distro=demo /bin/true
 expect_killed "kill value flags before -r" "$TD" \
     -i 0:0 -w /tmp -r "$TD/roots/demo" /bin/true
 expect_killed "kill relative -r resolved from process cwd" "$TD/roots" \
     -r demo /bin/true
+expect_killed "kill recognized C flags" "$TD" \
+    -0 --root-id -L --link2symlink --no-link2symlink --no-svc-patch \
+    --no-preload --no-android-compat --wx-so-fallback \
+    --isolate-abstract-sockets --share-abstract-sockets --track-close \
+    --ephemeral --diff -v --verbose --kill-on-exit --no-kill-on-exit \
+    --sysvipc --no-sysvipc --ashmem-memfd --shared-tmp -p --clean-env \
+    --probe --doctor --loader=/x --preload=/x --change-id=0:0 --overlay= \
+    --upper=/x --umask=022 --pwd=/ --cwd=/ --kernel-release=6.6 --bind=/dev \
+    --diag=json --fake-proc-stat=off -i 0:0 -w /tmp -k 6.6.0 -b /dev \
+    -r "$TD/roots/demo" /bin/true
+
+# Bare --overlay resolves a relative directory against the target process
+# cwd, not fp-rootfs's cwd.
+mkdir -p "$TD/overlay-script-cwd/only-script" \
+         "$TD/overlay-target-cwd/only-target" || exit 2
+KILL_SCRIPT_CWD="$TD/overlay-script-cwd"
+expect_kill_refused "kill overlay dir only in script cwd" "$TD/overlay-target-cwd" \
+    --overlay only-script -r "$TD/roots/demo" /bin/true
+expect_killed "kill overlay dir only in target cwd" "$TD/overlay-target-cwd" \
+    --overlay only-target -r "$TD/roots/demo" /bin/true
+KILL_SCRIPT_CWD=''
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS kill_flag_parsing\n'
 
