@@ -14,7 +14,7 @@ uint64_t g_page_size = 4096;
 static struct fp_k_sigaction g_guest_sigsys_act;
 /* Owner-tagged lock word: low bit odd = held, low 32-bit sequence, high
  * 32-bit owner tid.  The owner is published atomically with the held bit. */
-static volatile uint64_t g_sigact_word = 0;
+volatile uint64_t g_sigact_word = 0;
 /* Guest seccomp filter state.  `pending` counts in-flight
  * seccomp(SECCOMP_SET_MODE_FILTER) calls so a concurrent handler treats the
  * filter as installed until the call returns; `installed` latches only on
@@ -338,7 +338,7 @@ static uintptr_t g_brk_base = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_committed = 0;
 static uintptr_t g_brk_limit = 0;
-static volatile uint64_t g_brk_word = 0;
+volatile uint64_t g_brk_word = 0;
 
 /* Loader records the guest initial argv/envp/auxv before jumping, so the
  * synthesized /proc/self/{cmdline,environ,auxv} describe the guest rather
@@ -448,338 +448,7 @@ static int trailing_fd_number(const char *path) {
  * translation cannot reach the mutable symlinks.  Unlike the /proc/self/fd
  * fallback below, this survives across processes and after the syscall fd is
  * closed. */
-/* CLONE_VFORK suspends only the calling task; sibling threads keep running and
- * can race the vfork snapshot/restore.  Demote vfork to a fork-like clone
- * whenever the thread group has more than one task.  /proc/self/task is the
- * authoritative view; if it is unavailable, a non-leader caller is still
- * detected with gettid != getpid. */
-static int process_has_other_threads(void) {
-    char buf[512];
-    long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/task",
-                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-    if (dfd >= 0) {
-        int count = 0, bad = 0;
-        for (;;) {
-            long n = fp_sc3(FP_NR_getdents64, dfd, (long)buf, sizeof(buf));
-            if (n == -FP_EINTR) continue;
-            if (n < 0) { bad = 1; break; }
-            if (n == 0) break;
-            long pos = 0;
-            while (pos < n) {
-                struct fp_linux_dirent64 *de =
-                    (struct fp_linux_dirent64 *)(buf + pos);
-                if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                    pos + (long)de->d_reclen > n) {
-                    bad = 1;
-                    break;
-                }
-                const char *nm = de->d_name;
-                if (nm[0] >= '0' && nm[0] <= '9') {
-                    const char *p = nm;
-                    while (*p >= '0' && *p <= '9') p++;
-                    if (*p == '\0' && ++count > 1) break;
-                }
-                pos += de->d_reclen;
-            }
-            if (bad || count > 1) break;
-        }
-        fp_sc1(FP_NR_close, dfd);
-        if (!bad) return count > 1;
-    }
-    {
-        long sfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/status",
-                          FP_O_RDONLY | FP_O_CLOEXEC, 0);
-        if (sfd >= 0) {
-            /* Chunked scan for "Threads:" with a 15-byte carry so the
-             * marker cannot hide across a 512-byte read boundary. */
-            char buf[512];
-            char scan[512 + 16];
-            size_t carry = 0;
-            for (;;) {
-                long n = fp_sc3(FP_NR_read, sfd, (long)buf, sizeof(buf));
-                if (n <= 0) break;
-                size_t sl = carry;
-                fp_memcpy(scan + sl, buf, (size_t)n);
-                sl += (size_t)n;
-                scan[sl] = '\0';
-                const char *p = fp_strstr(scan, "Threads:");
-                if (p) {
-                    p += 8;
-                    while (*p == ' ' || *p == '\t') p++;
-                    if (*p >= '0' && *p <= '9') {
-                        long threads = 0;
-                        while (*p >= '0' && *p <= '9')
-                            threads = threads * 10 + (*p++ - '0');
-                        fp_sc1(FP_NR_close, sfd);
-                        return threads > 1;
-                    }
-                    /* Marker at the very end: carry from it and continue. */
-                }
-                size_t keep = sl < 15 ? sl : 15;
-                fp_memcpy(scan, scan + sl - keep, keep);
-                carry = keep;
-            }
-            fp_sc1(FP_NR_close, sfd);
-        }
-    }
-    long tid = fp_sc0(FP_NR_gettid);
-    long pid = fp_sc0(FP_NR_getpid);
-    if (tid < 0 || pid < 0) return 0;
-    return tid != pid;
-}
 
-/* A vfork child runs translated syscalls in the parent's mm (CLONE_VM), so
- * chroot/setuid/prctl(dumpable) inside it would silently rewrite the frozen
- * parent's state. Snapshot before clone, restore once the parent resumes (it
- * is suspended for the child's whole life; single-threaded restore is
- * race-free; multithreaded callers are demoted to a fork-like clone above).
- * The snapshot lives in the vfork scratch slot's string fields; the child's
- * alternate stack is the separate stack_pad span above them. */
-static volatile uint32_t g_sigsys_kill_active;
-struct fp_vfork_hdr {
-    uint32_t id[8];
-    uint8_t dumpable;
-    uint8_t pad[3];
-    uint32_t sigsys_kill_active;   /* shared-mm flag: see vfork_snapshot */
-};
-_Static_assert(FP_SCRATCH_SLOTS > 2, "vfork needs dispatch, Tier B and vfork slots");
-_Static_assert(sizeof(((FpScratch *)0)->guest2) >= sizeof(struct fp_vfork_hdr),
-               "vfork snapshot header must fit guest2");
-_Static_assert(sizeof(((FpScratch *)0)->scratch) >= FP_DIRFD_SAFE_SZ,
-               "vfork dirfd snapshot must fit scratch");
-_Static_assert(sizeof(((FpScratch *)0)->stack_pad) >= FP_ALTSTACK_FRAME_MIN,
-               "vfork child altstack must cover the dispatch frame");
-_Static_assert(offsetof(FpScratch, stack_pad) +
-                   sizeof(((FpScratch *)0)->stack_pad) <= sizeof(FpScratch),
-               "stack_pad must be inside FpScratch");
-
-static void vfork_snapshot(FpScratch *vs) {
-    struct fp_vfork_hdr *h = (struct fp_vfork_hdr *)(void *)vs->guest2;
-    h->id[0] = g_state.uid;   h->id[1] = g_state.euid;
-    h->id[2] = g_state.suid;  h->id[3] = g_state.fsuid;
-    h->id[4] = g_state.gid;   h->id[5] = g_state.egid;
-    h->id[6] = g_state.sgid;  h->id[7] = g_state.fsgid;
-    h->dumpable = g_state.dumpable;
-    /* The vfork child shares this mm: if it dies via the guest-seccomp
-     * SIGSYS kill path it sets g_sigsys_kill_active=1 in shared memory.
-     * Without restore, the parent would keep answering later foreign
-     * SIGSYS traps with silent success. */
-    h->sigsys_kill_active =
-        __atomic_load_n(&g_sigsys_kill_active, __ATOMIC_RELAXED);
-    fp_virtual_root_get(vs->host1, FP_PATH_MAX);
-    fp_cwd_get(vs->guest1, FP_PATH_MAX);
-    fp_memcpy(vs->scratch, g_dirfd_safe, sizeof(g_dirfd_safe));
-}
-
-static void vfork_restore(const FpScratch *vs) {
-    const struct fp_vfork_hdr *h = (const struct fp_vfork_hdr *)(const void *)vs->guest2;
-    g_state.uid = h->id[0];   g_state.euid = h->id[1];
-    g_state.suid = h->id[2];  g_state.fsuid = h->id[3];
-    g_state.gid = h->id[4];   g_state.egid = h->id[5];
-    g_state.sgid = h->id[6];  g_state.fsgid = h->id[7];
-    g_state.dumpable = h->dumpable;
-    __atomic_store_n(&g_sigsys_kill_active, h->sigsys_kill_active,
-                     __ATOMIC_RELAXED);
-    fp_virtual_root_set(vs->host1);
-    fp_cwd_set(vs->guest1);
-    fp_memcpy(g_dirfd_safe, vs->scratch, sizeof(g_dirfd_safe));
-}
-
-/* Per-thread altstacks for shared-VM clone children (CLONE_THREAD and raw
- * CLONE_VM).  Each pool slot records the child tid returned by clone; a
- * later allocation reuses the mapping once kill(tid, 0) answers -ESRCH, so
- * a long-lived process creating threads sequentially (pthread_create, Go,
- * Rust) does not leak 128 KiB of VA/RSS per thread.  States: 0 = free,
- * -1 = claim in progress, >0 = owner tid. */
-#define FP_THR_ALT_SLOTS 256
-static struct {
-    unsigned char *asp;
-    volatile long tgid;
-    volatile long tid;
-} g_thr_alts[FP_THR_ALT_SLOTS];
-#define FP_UNPOOLED_ALT_SLOTS 128
-static struct {
-    unsigned char *asp;
-    volatile long tgid;
-    volatile long tid;
-} g_unpooled_alts[FP_UNPOOLED_ALT_SLOTS];
-
-static int thr_alt_owner_dead(long tg, long t, long my_tgid) {
-    if (tg <= 0 || t <= 0) return 0;
-    long r = fp_sc3(FP_NR_tgkill, tg, t, 0);
-    return r == -FP_ESRCH || (r == -FP_EPERM && tg != my_tgid);
-}
-
-/* Calibrate tgkill against ourselves before trusting ESRCH/EPERM
- * verdicts from it: a guest seccomp filter that fakes tgkill errors
- * must never make live altstack owners look dead. */
-static int thr_alt_kill_ok(long my_tgid) {
-    long my_tid = fp_sc0(FP_NR_gettid);
-    return fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) == 0;
-}
-
-/* Release one unpooled slot: claim it (tid -> -1), unmap its altstack
- * and publish it empty.  Aborted/forked slots used to keep asp != NULL
- * with tid == 0, which neither claim nor track would ever reuse. */
-static void unpooled_slot_release(int i) {
-    long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
-    if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return;
-    unsigned char *a = g_unpooled_alts[i].asp;
-    if (a) {
-        fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
-        g_unpooled_alts[i].asp = NULL;
-    }
-    __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
-}
-
-static void thr_altstack_track_unpooled(unsigned char *asp, long child_tid,
-                                        long child_tgid) {
-    if (!asp) return;
-    long my_tgid = fp_sc0(FP_NR_getpid);
-    int kill_ok = 0;
-    for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
-        long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
-        if (t < 0) continue;
-        if (t > 0) {
-            if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
-            if (!kill_ok) continue;
-            long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
-            if (!thr_alt_owner_dead(tg, t, my_tgid)) continue;
-        }
-        if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            continue;
-        unsigned char *old = g_unpooled_alts[i].asp;
-        if (old) fp_sc2(FP_NR_munmap, (long)old, FP_RUNTIME_ALTSTACK_SIZE);
-        g_unpooled_alts[i].asp = asp;
-        __atomic_store_n(&g_unpooled_alts[i].tgid, child_tgid, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_unpooled_alts[i].tid, child_tid, __ATOMIC_RELEASE);
-        return;
-    }
-}
-
-static unsigned char *thr_altstack_claim(int *slot_out) {
-    *slot_out = -1;
-    long my_tgid = fp_sc0(FP_NR_getpid);
-    int kill_ok = 0;
-    for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
-        long t = __atomic_load_n(&g_thr_alts[i].tid, __ATOMIC_ACQUIRE);
-        if (t == 0) {
-            if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                continue;
-        } else if (t > 0) {
-            if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
-            long tg = __atomic_load_n(&g_thr_alts[i].tgid, __ATOMIC_RELAXED);
-            if (!kill_ok || !thr_alt_owner_dead(tg, t, my_tgid))
-                continue; /* live, unknown, or seccomp-denied probe */
-            if (!__atomic_compare_exchange_n(&g_thr_alts[i].tid, &t, -1L, 0,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                continue;
-        } else {
-            continue; /* claim in progress */
-        }
-        unsigned char *a = g_thr_alts[i].asp;
-        if (!a) {
-            long m = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
-                            FP_PROT_READ | FP_PROT_WRITE,
-                            FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-            if (m <= 0) {
-                __atomic_store_n(&g_thr_alts[i].tgid, 0L, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
-                return NULL;
-            }
-            a = (unsigned char *)m;
-            g_thr_alts[i].asp = a;
-        }
-        *slot_out = i;
-        return a;
-    }
-    /* Pool full of live owners: reclaim a dead tracked unpooled mapping
-     * (slot encodes FP_THR_ALT_SLOTS + index) instead of leaking a fresh
-     * 128 KiB mapping per extra thread.  Ownerless burned slots
-     * (tid == 0 with a mapping left by an abort/fork) are reused
-     * directly -- the frame copy overwrites the stale contents. */
-    for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
-        long t = __atomic_load_n(&g_unpooled_alts[i].tid, __ATOMIC_ACQUIRE);
-        if (t < 0) continue;
-        if (t > 0) {
-            if (!kill_ok) kill_ok = thr_alt_kill_ok(my_tgid);
-            long tg = __atomic_load_n(&g_unpooled_alts[i].tgid, __ATOMIC_RELAXED);
-            if (!kill_ok || !thr_alt_owner_dead(tg, t, my_tgid)) continue;
-        }
-        /* Claim first, read asp only while holding tid == -1:
-         * unpooled_slot_release() munmaps and NULLs asp under the
-         * same claim (tid -> -1 ... -> 0), so a pre-CAS asp read
-         * could return a mapping already unmapped by a concurrent
-         * release.  A NULL under our claim means the slot was just
-         * released: hand it back and move on. */
-        if (!__atomic_compare_exchange_n(&g_unpooled_alts[i].tid, &t, -1L, 0,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            continue;
-        unsigned char *a = g_unpooled_alts[i].asp;
-        if (!a) {
-            __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
-            continue;
-        }
-        *slot_out = FP_THR_ALT_SLOTS + i;
-        return a;
-    }
-    return NULL;
-}
-
-static void thr_altstack_commit(int slot, long child_tid, long child_tgid) {
-    if (slot >= 0 && slot < FP_THR_ALT_SLOTS) {
-        __atomic_store_n(&g_thr_alts[slot].tgid, child_tgid, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_thr_alts[slot].tid, child_tid, __ATOMIC_RELEASE);
-    } else if (slot >= FP_THR_ALT_SLOTS &&
-               slot < FP_THR_ALT_SLOTS + FP_UNPOOLED_ALT_SLOTS) {
-        int i = slot - FP_THR_ALT_SLOTS;
-        __atomic_store_n(&g_unpooled_alts[i].tgid, child_tgid, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_unpooled_alts[i].tid, child_tid, __ATOMIC_RELEASE);
-    }
-}
-
-static void thr_altstack_abort(int slot) {
-    if (slot >= 0 && slot < FP_THR_ALT_SLOTS) {
-        __atomic_store_n(&g_thr_alts[slot].tgid, 0L, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_thr_alts[slot].tid, 0L, __ATOMIC_RELEASE);
-    } else if (slot >= FP_THR_ALT_SLOTS &&
-               slot < FP_THR_ALT_SLOTS + FP_UNPOOLED_ALT_SLOTS) {
-        /* Unmap and clear: leaving asp set with tid == 0 burned the
-         * slot for both claim and track forever. */
-        unpooled_slot_release(slot - FP_THR_ALT_SLOTS);
-    }
-}
-static void thr_altstack_after_fork(void) {
-    uintptr_t sp;
-    __asm__ __volatile__("mov %0, sp" : "=r"(sp));
-    for (int i = 0; i < FP_THR_ALT_SLOTS; i++) {
-        __atomic_store_n(&g_thr_alts[i].tgid, 0L, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_thr_alts[i].tid, 0L, __ATOMIC_RELEASE);
-    }
-    for (int i = 0; i < FP_UNPOOLED_ALT_SLOTS; i++) {
-        unsigned char *a = g_unpooled_alts[i].asp;
-        if (a) {
-            uintptr_t lo = (uintptr_t)a;
-            uintptr_t hi = lo + FP_RUNTIME_ALTSTACK_SIZE;
-            /* A forking thread >256 uses an unpooled altstack as its live
-             * handler stack; the child resumes on it, so unmapping it would
-             * fault.  Leave it mapped and ownerless (tid=0) so claim/track
-             * can reuse the slot. */
-            if (sp < lo || sp >= hi) {
-                fp_sc2(FP_NR_munmap, (long)a, FP_RUNTIME_ALTSTACK_SIZE);
-                g_unpooled_alts[i].asp = NULL;
-            }
-        }
-        __atomic_store_n(&g_unpooled_alts[i].tgid, 0L, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_unpooled_alts[i].tid, 0L, __ATOMIC_RELEASE);
-    }
-}
 static int is_clean_single_component(const char *s) {
     if (!s || s[0] == '\0' || s[0] == '/') return 0;
     if (s[0] == '.' && (s[1] == '\0' || (s[1] == '.' && s[2] == '\0'))) return 0;
@@ -809,621 +478,6 @@ static int dirfd_is_safe_guest(const char *guest_dir) {
         return 0;
     if (has_bind_children(guest_dir)) return 0;
     return 1;
-}
-
-/* dev/ino (and optionally dir-ness) of an fd, so a reused descriptor
- * number can be recognised.  Only directories may occupy vdir slots. */
-static long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
-    /* Markers hide lower entries only: an upper descriptor lists its real
-     * files even when stale markers name them.  Identify the side by
-     * comparing the fd identity with the upper dir path. */
-    int own_is_lower = 1;
-    if (g_cfg->overlay_lower[0] && dir_guest && dir_guest[0]) {
-        /* Identity probe uses the bound scratch, not a 4 KiB stack path:
-         * this runs inside dispatch on the altstack. */
-        FpScratch *bs = fp_overlay_bound_scratch();
-        int bacq = 0;
-        if (!bs) { bs = fp_scratch_acquire(); bacq = bs != NULL; }
-        if (bs) {
-            struct fp_stat fst, ust;
-            char *up = bs->ov_up;
-            if (fp_sc2(FP_NR_fstat, fd, (long)&fst) == 0 &&
-                fp_snprintf(up, FP_PATH_MAX, "%s%s", g_cfg->rootfs, dir_guest) < FP_PATH_MAX &&
-                fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&ust,
-                       FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino)
-                own_is_lower = 0;
-            if (bacq) fp_scratch_release(bs);
-        }
-    }
-    for (;;) {
-        long r = fp_sc3(FP_NR_getdents64, fd, (long)buf, (long)sz);
-        if (r <= 0 || (!g_cfg->link2symlink && !g_cfg->overlay_lower[0])) return r;
-        size_t off = 0, out = 0;
-        int moved = 0;
-        while (off + 20 <= (size_t)r) {
-            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)((char *)buf + off);
-            size_t rl = de->d_reclen;
-            if (rl < 20 || off + rl > (size_t)r) break;
-            int hide = (g_cfg->link2symlink && rl >= 28 && de->d_name[0] == '.' &&
-                        fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) ||
-                       (g_cfg->overlay_lower[0] && own_is_lower && dir_guest &&
-                        fp_overlay_hidden(dir_guest, de->d_name)) ||
-                       (dir_guest && fp_strcmp(dir_guest, "/") == 0 &&
-                        (fp_strcmp(de->d_name, ".fp-wh") == 0 ||
-                         fp_strcmp(de->d_name, ".fp-cu") == 0));
-            if (hide) {
-                moved = 1;
-            } else {
-                if (moved) {
-                    char *dst = (char *)buf + out;
-                    const char *src = (const char *)de;
-                    for (size_t k = 0; k < rl; k++) dst[k] = src[k];
-                }
-                out += rl;
-            }
-            off += rl;
-        }
-        if (!moved) return r;
-        if (out > 0) return (long)out;
-    }
-}
-
-static unsigned char dirent_type_from_mode(unsigned mode) {
-    switch (mode & 0170000U) {
-    case 0010000U: return 1;  /* FIFO */
-    case 0020000U: return 2;  /* CHR */
-    case 0040000U: return 4;  /* DIR */
-    case 0060000U: return 6;  /* BLK */
-    case 0100000U: return 8;  /* REG */
-    case 0120000U: return 10; /* LNK */
-    case 0140000U: return 12; /* SOCK */
-    default: return 0;        /* DT_UNKNOWN */
-    }
-}
-
-static const char *const g_dev_whitelist[] = {
-    "null", "zero", "full", "random", "urandom", "tty", "ptmx", "console",
-    "pts", "shm", "fd", "stdin", "stdout", "stderr"
-};
-#define FP_DEV_WHITELIST_N (sizeof(g_dev_whitelist) / sizeof(g_dev_whitelist[0]))
-
-/* Host object currently backing a whitelisted /dev leaf, or NULL when this
- * host does not offer it.  This mirrors android_compat_host_override() so the
- * listing agrees with what an open of the same name resolves to. */
-static const char *dev_whitelist_host(const char *name, char *buf, size_t bufsz) {
-    if (fp_strcmp(name, "pts") == 0) { fp_strcpy(buf, "/dev/pts"); return buf; }
-    if (fp_strcmp(name, "shm") == 0) {
-        if (g_cfg->shm_dir[0]) { fp_strcpy(buf, g_cfg->shm_dir); return buf; }
-        fp_strcpy(buf, "/dev/shm");
-        return buf;
-    }
-    if (fp_strcmp(name, "fd") == 0) { fp_strcpy(buf, "/proc/self/fd"); return buf; }
-    if (fp_strcmp(name, "stdin") == 0) { fp_strcpy(buf, "/proc/self/fd/0"); return buf; }
-    if (fp_strcmp(name, "stdout") == 0) { fp_strcpy(buf, "/proc/self/fd/1"); return buf; }
-    if (fp_strcmp(name, "stderr") == 0) { fp_strcpy(buf, "/proc/self/fd/2"); return buf; }
-    if (fp_strcmp(name, "console") == 0) { fp_strcpy(buf, "/dev/tty"); return buf; }
-    if (fp_snprintf(buf, bufsz, "/dev/%s", name) < 0) return NULL;
-    return buf;
-}
-
-
-static int dev_has_explicit_bind(void) {
-    for (uint32_t i = 0; i < g_cfg->nbinds; i++)
-        if (g_cfg->binds[i].glen == 4 &&
-            fp_strcmp(g_cfg->binds[i].guest, "/dev") == 0)
-            return 1;
-    return 0;
-}
-
-
-static long emit_guest_dirent(char *buf, size_t off, uint64_t ino, int64_t doff,
-                              uint16_t reclen, uint8_t dtype, const char *name,
-                              size_t nlen) {
-    struct fp_linux_dirent64 *de;
-    if (19 + nlen + 1 > reclen) return -FP_EINVAL;
-    de = (struct fp_linux_dirent64 *)(buf + off);
-    de->d_ino = ino;
-    de->d_off = doff;
-    de->d_reclen = reclen;
-    de->d_type = dtype;
-    fp_memcpy(de->d_name, name, nlen);
-    de->d_name[nlen] = '\0';
-    return 0;
-}
-
-/* Build one dirent in the scratch staging buffer and publish it with
- * copy_to_guest: a guest buffer whose later pages are unmapped answers
- * -EFAULT (or a short partial count) instead of faulting the loader. */
-static long emit_dirent_to_guest(void *buf, size_t off, FpScratch *s,
-                                 uint64_t ino, int64_t doff, uint16_t reclen,
-                                 uint8_t dtype, const char *name, size_t nlen) {
-    long er = emit_guest_dirent(s->dent_stage, 0, ino, doff, reclen, dtype,
-                                name, nlen);
-    if (er < 0) return er;
-    return copy_to_guest((char *)buf + off, s->dent_stage, reclen) < 0
-               ? -FP_EFAULT
-               : 0;
-}
-
-struct fp_seen_ent { const char *p; size_t n; };
-
-/* Overlay directory merge is kept out of handle_getdents64's own frame:
- * the dispatch stack is 32 KiB and the merge needs several path buffers.
- * Callers only enter here when --overlay is active. */
-int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
-                              int *wh_dir_exists);
-static __attribute__((noinline)) long overlay_merge_dirents(
-        int fd, char *buf, size_t sz, const char *dir_guest, size_t dlen,
-        struct fp_seen_ent *seen, int nseen, uint32_t *idx, uint32_t emitted,
-        size_t *out_off, uint32_t *cursor, int *truncated,
-        const char *cand_guest, const char *cand_rootfs, uint64_t *ov_off,
-        FpScratch *s) {
-    /* Path/dir buffers live in the scratch slot, not on the 32 KiB
-     * altstack: up+lo+dbuf alone were 12 KiB before this frame. */
-    char *up = s->ov_up, *lo = s->ov_lo;
-    struct fp_stat fst, ust, lst, st;
-    if (fp_snprintf(up, FP_PATH_MAX, "%s%s", g_cfg->rootfs, dir_guest) >= FP_PATH_MAX ||
-        fp_snprintf(lo, FP_PATH_MAX, "%s%s", g_cfg->overlay_lower, dir_guest) >= FP_PATH_MAX ||
-        fp_sc4(FP_NR_newfstatat, fd, (long)"", (long)&fst, FP_AT_EMPTY_PATH) != 0)
-        return 0;
-    int ustat = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)up, (long)&ust,
-                       FP_AT_SYMLINK_NOFOLLOW) == 0;
-    int lstat = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)lo, (long)&lst,
-                       FP_AT_SYMLINK_NOFOLLOW) == 0;
-    const char *other = NULL, *own = NULL;
-    if (ustat && fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino && lstat) {
-        other = lo; own = up;
-    } else if (lstat && fst.st_dev == lst.st_dev && fst.st_ino == lst.st_ino && ustat) {
-        other = up; own = lo;
-    }
-    if (!other) return 0;
-    /* W3.5: walk dir_guest's ancestors + check its marker dir once before
-     * the getdents loop.  A hidden/opaque dir means the lower side
-     * contributes nothing; with no upper/.fp-wh/<dir_guest> dir no
-     * per-child whiteout can exist, so fp_overlay_hidden() is skipped. */
-    int wh_dir_exists = 0;
-    int dir_hidden = fp_overlay_merge_precheck(dir_guest, s, &wh_dir_exists);
-    if (other == lo && dir_hidden) return 0;
-    long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)other,
-                      FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-    if (ofd < 0) return 0;
-    int use_off = 0;
-    if (*ov_off) {
-        long sr = fp_sc3(FP_NR_lseek, ofd, (long)*ov_off, 0 /* SEEK_SET */);
-        if (sr >= 0) use_off = 1;
-        else *ov_off = 0;
-    }
-    uint64_t next_off = use_off ? *ov_off : 0;
-    /* Continuation pass: idx must carry the previously emitted total,
-     * not just this pass's synth entries -- otherwise the /dev
-     * whitelist loop after this merge skips entries that were never
-     * emitted (idx < emitted stays true for the first items).  Raise
-     * only (B2): the bind loop above already advanced *idx over bind
-     * candidates that are part of `emitted`, so += double-counts them
-     * and the /dev loop would skip entries never emitted. */
-    if (use_off && *idx < emitted) *idx = emitted;
-    char *dbuf = s->ov_data;
-    int done = 0;
-    int lower_eof = 0;
-    while (!done && !*truncated) {
-        long dn = fp_sc3(FP_NR_getdents64, ofd, (long)dbuf, FP_PATH_MAX);
-        if (dn < 0) { *ov_off = 0; fp_sc1(FP_NR_close, ofd); return 0; }
-        if (dn == 0) { lower_eof = 1; break; }
-        size_t doff = 0;
-        while (doff + 20 <= (size_t)dn) {
-            struct fp_linux_dirent64 *d2 = (struct fp_linux_dirent64 *)(dbuf + doff);
-            size_t rl = d2->d_reclen;
-            if (rl < 20 || doff + rl > (size_t)dn) break;
-            doff += rl;
-            const char *nm = d2->d_name;
-            size_t nlen = fp_strlen(nm);
-            uint64_t cur_off = (uint64_t)d2->d_off;
-            if (nlen == 0 || nlen >= 256 || fp_strcmp(nm, ".") == 0 ||
-                fp_strcmp(nm, "..") == 0 ||
-                (fp_strcmp(dir_guest, "/") == 0 &&
-                 (fp_strcmp(nm, ".fp-wh") == 0 ||
-                  fp_strcmp(nm, ".fp-cu") == 0)) ||
-                (other == lo && wh_dir_exists &&
-                 fp_overlay_hidden(dir_guest, nm))) {
-                next_off = cur_off;
-                continue;
-            }
-            int dup = 0;
-            for (int si = 0; si < nseen; si++)
-                if (seen[si].n == nlen && fp_memcmp(seen[si].p, nm, nlen) == 0) {
-                    dup = 1; break;
-                }
-            if (dup) { next_off = cur_off; continue; }
-            if (dlen + 1 + nlen >= FP_PATH_MAX) {
-                done = 1;
-                break;
-            }
-            char *cg = (char *)cand_guest;
-            char *cr = (char *)cand_rootfs;
-            if (dlen == 1) {
-                fp_memcpy(cg + 1, nm, nlen);
-                cg[0] = '/';
-                cg[1 + nlen] = '\0';
-            } else {
-                fp_memcpy(cg, dir_guest, dlen);
-                cg[dlen] = '/';
-                fp_memcpy(cg + dlen + 1, nm, nlen);
-                cg[dlen + 1 + nlen] = '\0';
-            }
-            if (fp_snprintf(cr, FP_PATH_MAX, "%s/%s", own, nm) >= FP_PATH_MAX) {
-                done = 1;
-                break;
-            }
-            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                       (long)cr, (long)&st,
-                       FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                /* other == up: skip only a visible own entry.  A hidden
-                 * own name (whiteout/opaque over lower) must not suppress
-                 * the upper file being merged. */
-                if (other != up || (!dir_hidden && !wh_dir_exists) ||
-                    !fp_overlay_hidden(dir_guest, nm)) {
-                    next_off = cur_off;
-                    continue;
-                }
-            }
-            if (!use_off) {
-                if ((*idx)++ < emitted) {
-                    next_off = cur_off;
-                    continue;
-                }
-            } else {
-                (*idx)++;
-            }
-            size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
-            if (*out_off + reclen > sz) { *truncated = 1; break; }
-            long er = emit_dirent_to_guest(buf, *out_off, s, d2->d_ino,
-                                           (int64_t)(FP_SYNTH_BASE + 0x100000 + *cursor),
-                                           (uint16_t)reclen,
-                                           d2->d_type ? d2->d_type : 0, nm, nlen);
-            if (er < 0) {
-                if (er == -FP_EFAULT && *out_off > 0) { *truncated = 1; break; }
-                fp_sc1(FP_NR_close, ofd);
-                return er;
-            }
-            *out_off += reclen;
-            (*cursor)++;
-            next_off = cur_off;
-        }
-    }
-    fp_sc1(FP_NR_close, ofd);
-    if (*truncated) *ov_off = next_off;
-    else if (lower_eof || done) *ov_off = 0;
-    else *ov_off = next_off;
-    return 0;
-}
-
-/* Reconstruct a directory fd's guest identity (inherited across exec or
- * evicted from a full table) and re-register it, then refresh the
- * snapshot outputs.  Shared by the first-probe and identity-mismatch
- * paths so both re-probe in the same getdents64 call. */
-static int vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
-                        int *is_syn, int *already_done, int *kernel_eof,
-                        uint32_t *emitted, uint64_t *eof_pos, uint64_t *ov_off,
-                        uint64_t *slot_dev, uint64_t *slot_ino) {
-    int ok = 0;
-    FpScratch *dprev = NULL;
-    FpScratch *ds = fp_scratch_acquire_save(&dprev);
-    if (!ds) return 0;
-    if (guest_dirfd_guest(fd, ds->guest1, FP_PATH_MAX, ds) == 0 &&
-        (has_bind_children(ds->guest1) ||
-         g_cfg->overlay_lower[0] ||
-         (g_cfg->android_compat && fp_strcmp(ds->guest1, "/dev") == 0))) {
-        ok = vdir_register(fd, ds->guest1, 0);
-        if (ok)
-            ok = vdir_snapshot(fd, dir_guest, dir_guest_sz, is_syn,
-                               already_done, kernel_eof, emitted, eof_pos,
-                               ov_off, slot_dev, slot_ino);
-        if (!ok && dir_guest && dir_guest_sz) {
-            /* g_vdirs full: still return the reconstructed guest path so
-             * read_dents_filtered can filter whiteouts without a slot. */
-            size_t n = fp_strlen(ds->guest1);
-            if (n < dir_guest_sz) fp_memcpy(dir_guest, ds->guest1, n + 1);
-            else dir_guest[0] = '\0';
-        }
-    }
-    fp_scratch_release_restore(ds, dprev);
-    return ok;
-}
-
-static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest) {
-    int is_syn = 0;
-    int already_done = 0;
-    int kernel_eof = 0;
-    uint32_t emitted = 0;
-    uint64_t eof_pos = 0;
-    uint64_t ov_off = 0;
-    uint64_t slot_dev = 0, slot_ino = 0;
-    dir_guest[0] = 0;
-
-    int have_slot = vdir_snapshot(fd, dir_guest, FP_PATH_MAX, &is_syn,
-                                  &already_done, &kernel_eof, &emitted,
-                                  &eof_pos, &ov_off, &slot_dev, &slot_ino);
-    if (!have_slot && fd >= 0 && !fp_in_vfork_child())
-        have_slot = vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn,
-                                 &already_done, &kernel_eof, &emitted,
-                                 &eof_pos, &ov_off, &slot_dev, &slot_ino);
-    if (have_slot && fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
-        __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
-
-    if (!have_slot || !dir_guest[0]) {
-        long r = read_dents_filtered(fd, buf, sz, dir_guest);
-        if (r < 0) { vdir_clear(fd); return r; }
-        return r;
-    }
-    if (dir_guest[0]) {
-        /* close() is native, so the fd number may be reused by a socket, pipe
-         * or another directory: answer with the kernel's own result for a
-         * stranger instead of a stale guest identity. */
-        uint64_t dev = 0, ino = 0;
-        if (vdir_fd_identity(fd, &dev, &ino, NULL) != 0 || dev != slot_dev || ino != slot_ino) {
-            vdir_clear(fd);
-            if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ && g_cfg->overlay_lower[0])
-                __atomic_store_n(&g_vdir_probed[fd], 0, __ATOMIC_RELAXED);
-            /* Re-probe in the same call: the whole directory may fit in
-             * this buffer, so deferring to the next call would lose the
-             * merged view for this listing. */
-            dir_guest[0] = '\0'; /* reprobe must not inherit the stale identity */
-            have_slot = 0;
-            if (!fp_in_vfork_child())
-                have_slot = vdir_reprobe(fd, dir_guest, FP_PATH_MAX, &is_syn,
-                                         &already_done, &kernel_eof, &emitted,
-                                         &eof_pos, &ov_off, &slot_dev,
-                                         &slot_ino);
-            if (!have_slot)
-                return read_dents_filtered(fd, buf, sz, dir_guest);
-            if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ)
-                __atomic_store_n(&g_vdir_probed[fd], 1, __ATOMIC_RELAXED);
-        }
-    }
-    if (!is_syn && (kernel_eof || already_done)) {
-        /* A seek/rewind moves f_pos away from the position where the kernel
-         * reported EOF; restart the whole listing then.  Kernels that reset a
-         * directory's f_pos to 0 at EOF make this indistinguishable from a
-         * rewind, so a second pass may still come back empty there. */
-        long pos = fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_CUR);
-        if (pos >= 0 && (uint64_t)pos != eof_pos) {
-            emitted = 0;
-            ov_off = 0;
-            already_done = 0;
-            kernel_eof = 0;
-        }
-    }
-    if (already_done) return 0;
-    if (!is_syn && !kernel_eof) {
-        long r = read_dents_filtered(fd, buf, sz, dir_guest);
-        if (r < 0) { vdir_clear(fd); return r; }
-        if (r > 0) return r;
-        kernel_eof = 1;
-        long pos = fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_CUR);
-        eof_pos = pos > 0 ? (uint64_t)pos : 0;
-        vdir_store(fd, emitted, 1, 0, eof_pos, ov_off);
-    }
-
-
-    size_t dlen = fp_strlen(dir_guest);
-    size_t out_off = 0;
-    struct fp_seen_ent *seen = NULL;  /* bound to s->guest1 after acquire below */
-    int nseen = 0;
-    struct fp_stat st;
-
-    uint32_t idx = 0, cursor = emitted;
-    int truncated = 0;
-    /* Synthetic entries are built in s->dent_stage and published one by
-     * one with copy_to_guest (see emit_dirent_to_guest): no up-front
-     * zero-fill probe of the guest buffer, and a buffer that faults
-     * part-way answers -EFAULT or a partial count, never a loader
-     * SIGSEGV.  The slot is taken before the dots loop for the same
-     * reason. */
-    FpScratch *sprev = NULL;
-    FpScratch *s = fp_scratch_acquire_save(&sprev);
-    if (!s) return -FP_ENOMEM;
-    char *cand_guest = s->scratch;
-    char *cand_rootfs = s->host2;
-    seen = (struct fp_seen_ent *)s->guest1;
-
-    if (is_syn) {
-        static const char *dots[2] = { ".", ".." };
-        for (int d = 0; d < 2; d++) {
-            size_t nlen = (size_t)(d + 1);
-            size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
-            if (idx++ < emitted) continue;
-            if (out_off + reclen > sz) { truncated = 1; break; }
-            long er = emit_dirent_to_guest(buf, out_off, s, (uint64_t)(d + 1),
-                                           (int64_t)(d + 1), (uint16_t)reclen, 4,
-                                           dots[d], nlen);
-            if (er < 0) {
-                if (er == -FP_EFAULT && out_off > 0) { truncated = 1; break; }
-                fp_scratch_release_restore(s, sprev);
-                return er;
-            }
-            out_off += reclen;
-            cursor++;
-        }
-    }
-
-
-    uint32_t total_items = g_cfg->nbinds + (g_cfg->android_compat ? 1U : 0U);
-    for (uint32_t i = 0; i < total_items && !truncated; i++) {
-        const char *bg = (i < g_cfg->nbinds) ? g_cfg->binds[i].guest : "/linkerconfig";
-        size_t bglen = fp_strlen(bg);
-        const char *sub = NULL;
-        if (dlen == 1 && dir_guest[0] == '/') {
-            if (bglen > 1 && bg[0] == '/') sub = bg + 1;
-        } else if (bglen > dlen && fp_memcmp(bg, dir_guest, dlen) == 0 && bg[dlen] == '/') {
-            sub = bg + dlen + 1;
-        }
-        if (!sub || !sub[0]) continue;
-        const char *sl = fp_strchr(sub, '/');
-        size_t nlen = sl ? (size_t)(sl - sub) : fp_strlen(sub);
-        if (nlen == 0 || nlen >= 256) continue;
-
-        int dup = 0;
-        for (int si = 0; si < nseen; si++) {
-            if (seen[si].n == nlen && fp_memcmp(seen[si].p, sub, nlen) == 0) {
-                dup = 1;
-                break;
-            }
-        }
-        if (dup) continue;
-        if (nseen < 256) {
-            seen[nseen].p = sub;
-            seen[nseen].n = nlen;
-            nseen++;
-        }
-
-        if (dlen == 1) {
-            cand_guest[0] = '/';
-            fp_memcpy(cand_guest + 1, sub, nlen);
-            cand_guest[1 + nlen] = '\0';
-        } else {
-            fp_memcpy(cand_guest, dir_guest, dlen);
-            cand_guest[dlen] = '/';
-            fp_memcpy(cand_guest + dlen + 1, sub, nlen);
-            cand_guest[dlen + 1 + nlen] = '\0';
-        }
-        if (!is_syn) {
-            int r_ok = 0;
-            if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
-                r_ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cand_guest,
-                               (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0);
-            } else if (g_cfg->rootfs_len + fp_strlen(cand_guest) < FP_PATH_MAX) {
-                fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s%s", g_cfg->rootfs, cand_guest);
-                r_ok = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)cand_rootfs,
-                               (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0);
-            }
-            if (r_ok) continue;
-        }
-
-        size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
-        if (idx++ < emitted) continue;
-        if (out_off + reclen > sz) { truncated = 1; break; }
-        long er = emit_dirent_to_guest(buf, out_off, s, 0x46500000ULL + i,
-                                       (int64_t)(FP_SYNTH_BASE + i + 1),
-                                       (uint16_t)reclen, 4, sub, nlen);
-        if (er < 0) {
-            if (er == -FP_EFAULT && out_off > 0) { truncated = 1; break; }
-            fp_scratch_release_restore(s, sprev);
-            return er;
-        }
-        out_off += reclen;
-        cursor++;
-    }
-
-    /* --overlay: merge the other tree into the directory listing. */
-    if (!truncated && g_cfg->overlay_lower[0] && dir_guest[0] == '/') {
-        long oer = overlay_merge_dirents(fd, (char *)buf, sz, dir_guest, dlen,
-                                         seen, nseen, &idx, emitted,
-                                         &out_off, &cursor, &truncated,
-                                         cand_guest, cand_rootfs, &ov_off, s);
-        if (oer < 0) { fp_scratch_release_restore(s, sprev); return oer; }
-    }
-
-    /* /dev is a whitelist zone unless an explicit -b SRC:/dev was supplied:
-     * the rootfs (or the synthetic fallback) owns the directory, and entries
-     * that exist only as compat path-resolution overlays are spliced in at
-     * EOF.  Names already present in the rootfs are skipped below. */
-    if (!truncated && g_cfg->android_compat && dlen == 4 &&
-        fp_memcmp(dir_guest, "/dev", 4) == 0 && !dev_has_explicit_bind()) {
-        char *hostbuf = s->ov_tmp1;
-        for (size_t di = 0; di < FP_DEV_WHITELIST_N && !truncated; di++) {
-            const char *name = g_dev_whitelist[di];
-            size_t nlen = fp_strlen(name);
-            const char *hostp = dev_whitelist_host(name, hostbuf, FP_PATH_MAX);
-            if (!hostp) continue;
-            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)hostp,
-                       (long)&st, FP_AT_SYMLINK_NOFOLLOW) != 0)
-                continue;
-            int dup = 0;
-            for (int si = 0; si < nseen; si++)
-                if (seen[si].n == nlen && fp_memcmp(seen[si].p, name, nlen) == 0) {
-                    dup = 1;
-                    break;
-                }
-            if (dup) continue;
-            if (g_cfg->overlay_lower[0]) {
-                struct fp_stat rst;
-                int present = 0;
-                if (g_cfg->rootfs_len + 5 + nlen < FP_PATH_MAX) {
-                    fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s/dev/%s",
-                                g_cfg->rootfs, name);
-                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                      (long)cand_rootfs, (long)&rst,
-                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
-                }
-                if (!present && !fp_overlay_hidden("/dev", name) &&
-                    fp_strlen(g_cfg->overlay_lower) + 5 + nlen < FP_PATH_MAX) {
-                    fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s/dev/%s",
-                                g_cfg->overlay_lower, name);
-                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                      (long)cand_rootfs, (long)&rst,
-                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
-                }
-                if (present) continue;
-            } else if (!is_syn) {
-                /* A real rootfs /dev entry is listed by the kernel already;
-                 * only absent names are spliced in. */
-                struct fp_stat rst;
-                int present = 0;
-                if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {
-                    fp_snprintf(cand_guest, FP_PATH_MAX, "/dev/%s", name);
-                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                      (long)cand_guest, (long)&rst,
-                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
-                } else if (g_cfg->rootfs_len + 5 + nlen < FP_PATH_MAX) {
-                    fp_snprintf(cand_rootfs, FP_PATH_MAX, "%s/dev/%s",
-                                g_cfg->rootfs, name);
-                    present = (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                      (long)cand_rootfs, (long)&rst,
-                                      FP_AT_SYMLINK_NOFOLLOW) == 0);
-                }
-                if (present) continue;
-                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)hostp,
-                           (long)&st, FP_AT_SYMLINK_NOFOLLOW) != 0)
-                    continue;
-            }
-            if (nseen < 256) {
-                seen[nseen].p = name;
-                seen[nseen].n = nlen;
-                nseen++;
-            }
-            size_t reclen = (19 + nlen + 1 + 7) & ~7ULL;
-            if (idx++ < emitted) continue;
-            if (out_off + reclen > sz) { truncated = 1; break; }
-            long er = emit_dirent_to_guest(buf, out_off, s, 0x46510000ULL + (uint64_t)di,
-                                           (int64_t)(FP_SYNTH_BASE + total_items + di + 1),
-                                           (uint16_t)reclen,
-                                           dirent_type_from_mode((unsigned)st.st_mode),
-                                           name, nlen);
-            if (er < 0) {
-                if (er == -FP_EFAULT && out_off > 0) { truncated = 1; break; }
-                fp_scratch_release_restore(s, sprev);
-                return er;
-            }
-            out_off += reclen;
-            cursor++;
-        }
-    }
-
-    vdir_store(fd, cursor, kernel_eof, truncated ? 0 : 1, eof_pos, ov_off);
-    fp_scratch_release_restore(s, sprev);
-    if (out_off == 0 && truncated) return -FP_EINVAL;
-    return (long)out_off;
-}
-
-static long handle_getdents64(int fd, void *buf, size_t sz) {
-    FpScratch *prev = NULL;
-    int owned = 0;
-    FpScratch *ss = trap_scratch_get(&prev, &owned);
-    if (!ss) return -FP_ENOMEM;
-    long r = handle_getdents64_buf(fd, buf, sz, ss->ov_guest);
-    trap_scratch_put(ss, prev, owned);
-    return r;
 }
 
 /* Guest-visible owner of a host file: our real id is presented as the
@@ -2017,6 +1071,1327 @@ static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmas
  * Discipline: a helper that borrows scratch/scratch2 must not assume the
  * caller still needs them afterwards unless saved via trap_scratch_get;
  * ov_* fields are owned by the overlay layer for the call duration. */
+/* Dispatch case helpers extracted from the slow switch (behavior-preserving;
+ * bodies kept verbatim).  Defined before dispatch_syscall_inner. */
+static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
+                                                    FpScratch *s) {
+    long res = -FP_ENOSYS;
+    int special = FP_SPECIAL_NONE;
+    do {
+        const char *upath = (const char *)a1;
+        int fl = (int)a2;
+        if (!upath) { res = -FP_EFAULT; break; }
+        /* build_open_flags(): O_TMPFILE with O_RDONLY is EINVAL before
+         * any lookup (even against a non-directory dirfd). */
+        if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE &&
+            (fl & FP_O_ACCMODE) == FP_O_RDONLY) {
+            res = -FP_EINVAL;
+            break;
+        }
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        long fake = fake_proc_open(supath, fl, s);
+        if (fake >= 0) { res = fake; break; }
+        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
+            if (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
+                res = -FP_EROFS;
+                break;
+            }
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
+            break;
+        }
+        if (!(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
+            ((fl & FP_O_TMPFILE) != FP_O_TMPFILE)) {
+            int pfd = -1, pslot = -1;
+            const char *bname = NULL;
+            if (fp_translate_clean_fd((int)a0, upath, s->host1, s->guest1,
+                                      &pfd, &pslot, &bname, s)) {
+                long deny = ro_deny_open(s->guest1, (int)fl);
+                if (deny) { fp_fdcache_release(pslot); res = deny; break; }
+                if (pfd > 0 && bname) {
+                    res = fp_sc4(FP_NR_openat, pfd, (long)bname, (long)(fl | FP_O_NOFOLLOW), a3);
+                    fp_fdcache_release(pslot);
+                    if (res == -FP_EBADF ||
+                        (res == -FP_ENOTDIR && !(fl & FP_O_DIRECTORY))) {
+                        fp_dircache_drop_fd(s->guest2);
+                        res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
+                    }
+                } else {
+                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
+                }
+                if (res == -FP_EACCES)
+                    res = dac_open_override(s->host1, s->guest1,
+                                            (int)a2 | FP_O_NOFOLLOW, a3, NULL,
+                                            res, s);
+                if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
+                    res = open_tail(res, (int)a2, a3, 0, s);
+                    break;
+                }
+            }
+        }
+        int follow = !((a2 & FP_O_NOFOLLOW) || ((a2 & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
+        int rc = fp_translate_path_ex((int)a0, upath, follow,
+                                      s->host1, s->guest1, &special,
+                                      FP_XLATE_FD_REOPEN, s);
+        if (rc < 0) { res = rc; break; }
+        long fake2 = fake_proc_open(s->guest1, (int)a2, s);
+        if (fake2 >= 0) { res = fake2; break; }
+        long ro = ro_deny_open(s->guest1, (int)a2);
+        if (ro) { res = ro; break; }
+        res = open_epilogue((int)a2, a3, special, s, NULL);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, long a3,
+                                                     FpScratch *s) {
+    long res = -FP_ENOSYS;
+    int special = FP_SPECIAL_NONE;
+    do {
+        const char *upath = (const char *)a1;
+        const struct fp_open_how *how_user = (const struct fp_open_how *)a2;
+        struct fp_open_how how_copy;
+        const struct fp_open_how *how = &how_copy;
+        if (a3 < (long)sizeof(how_copy)) { res = -FP_EINVAL; break; }
+        if (!how_user || copy_from_guest(&how_copy, how_user, sizeof(how_copy)) != 0) {
+            res = -FP_EFAULT;
+            break;
+        }
+        if (!upath) { res = -FP_EFAULT; break; }
+        /* openat2 rejects values openat(2) would truncate or ignore: keep the
+         * same validation on the openat fallback path. */
+        if ((how->flags >> 32) != 0) { res = -FP_EINVAL; break; }
+        if (how->mode && !(how->flags & FP_O_CREAT) &&
+            (how->flags & FP_O_TMPFILE) != FP_O_TMPFILE) {
+            res = -FP_EINVAL;
+            break;
+        }
+        if (how->mode & ~07777ULL) { res = -FP_EINVAL; break; }
+        uint64_t resf = how->resolve;
+        if (resf & ~(uint64_t)FP_RESOLVE_VALID) { res = -FP_EINVAL; break; }
+        if ((resf & FP_RESOLVE_BENEATH) && (resf & FP_RESOLVE_IN_ROOT)) {
+            res = -FP_EINVAL;
+            break;
+        }
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        if ((resf & (FP_RESOLVE_NO_MAGICLINKS | FP_RESOLVE_NO_SYMLINKS)) &&
+            fp_path_has_magiclink(supath)) {
+            res = -FP_ELOOP;
+            break;
+        }
+        unsigned xflags = FP_XLATE_FD_REOPEN;
+        if (resf & FP_RESOLVE_NO_SYMLINKS) xflags |= FP_XLATE_NO_SYMLINKS;
+        if (resf & FP_RESOLVE_NO_XDEV) xflags |= FP_XLATE_NO_XDEV;
+        if (resf & FP_RESOLVE_IN_ROOT) xflags |= FP_XLATE_IN_ROOT;
+        if (resf & FP_RESOLVE_NO_MAGICLINKS) xflags |= FP_XLATE_NO_MAGICLINKS;
+        int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
+        const char *path = upath;
+        int target_dfd = (int)a0;
+        if (scope) {
+            int gr = guest_dirfd_guest((int)a0, s->xhost1, FP_PATH_MAX, s);
+            if (gr < 0) { res = gr; break; }
+            int cr = open2_compose(s->xhost1, supath, (resf & FP_RESOLVE_IN_ROOT) != 0,
+                                   s->xguest1, FP_PATH_MAX);
+            if (cr < 0) { res = cr; break; }
+            path = s->xguest1;
+            target_dfd = FP_AT_FDCWD;
+        }
+        int fl = (int)how->flags;
+        int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
+        /* The lookup pass exists to pin overlay reads before any copy-up
+         * and to let EXDEV precede fake-proc synthesis.  Outside overlay
+         * and outside /proc the main walker enforces NO_XDEV itself via
+         * xflags, so a second full translation is skipped there. */
+        if ((resf & FP_RESOLVE_NO_XDEV) &&
+            (g_cfg->overlay_lower[0] || fp_strcmp(path, "/proc") == 0 ||
+             fp_strncmp(path, "/proc/", 6) == 0)) {
+            /* Lookup-only EXDEV verdict pass: pin the overlay to read
+             * mode so it cannot create or copy-up before the RO check
+             * below has run, and run before fake_proc_open (a synthetic
+             * /proc file still crosses a bind and has to fail EXDEV). */
+            int ov_saved = fp_overlay_mode();
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_READ);
+            int special_chk = FP_SPECIAL_NONE;
+            int chk = fp_translate_path_scoped_ex(target_dfd, path, follow,
+                                                  s->host1, s->guest1, &special_chk,
+                                                  xflags, s, scope ? s->xhost1 : NULL);
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved);
+            if (chk == -FP_EXDEV) { res = -FP_EXDEV; break; }
+        }
+        long fake = fake_proc_open(scope ? path : supath, (int)how->flags, s);
+        if (fake >= 0) { res = fake; break; }
+        if (g_cfg->preload_path[0] && fp_strcmp(scope ? path : supath, FP_PRELOAD_GUEST_PATH) == 0) {
+            if (how->flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
+                res = -FP_EROFS;
+                break;
+            }
+            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
+                         (long)how->flags, (long)how->mode);
+            break;
+        }
+        int rc = fp_translate_path_scoped_ex(target_dfd, path, follow,
+                                             s->host1, s->guest1, &special,
+                                             xflags, s, scope ? s->xhost1 : NULL);
+        if (rc < 0) { res = rc; break; }
+        if (scope && !guest_path_within(s->xhost1, s->guest1)) {
+            res = -FP_EXDEV;
+            break;
+        }
+        long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
+        if (fake2 >= 0) { res = fake2; break; }
+        long ro = ro_deny_open(s->guest1, (int)how->flags);
+        if (ro) { res = ro; break; }
+        struct fp_open_how host_how = *how;
+        /* Paths are already scoped/translated.  CACHED is still forwarded to
+         * the final host openat2 when available, so a cached-only caller keeps
+         * its non-blocking semantics; other resolve bits are implemented by
+         * the walker above and must not be re-applied to the translated path. */
+        host_how.resolve = how->resolve & FP_RESOLVE_CACHED;
+        res = open_epilogue((int)how->flags, (long)how->mode, special, s,
+                            fp_have(FP_FEAT_OPENAT2) ? &host_how : NULL);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_newfstatat(long a0, long a1, long a2, long a3,
+                                                        FpScratch *s) {
+    long res = -FP_ENOSYS;
+    int special = FP_SPECIAL_NONE;
+    do {
+        const char *upath = (const char *)a1;
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        if (a2 && fake_proc_meta(supath)) {
+            struct fp_stat tmp;
+            fake_proc_fill_stat(supath, &tmp);
+            res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+            break;
+        }
+        /* Native branches stat straight into the guest buffer (the kernel
+         * answers EFAULT itself) and patch uid/gid/nlink in place;
+         * branches needing a whole-struct swap (link2symlink NOFOLLOW
+         * target, cached stat, synthetic fills) keep the local buffer
+         * and the single copy_to_guest publish. */
+        int l2s_empty_fd = 0;
+        struct fp_stat lst;
+        struct fp_stat *sp = &lst;
+        int l2s_empty = (a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0';
+        int direct = a2 && !(g_cfg->link2symlink &&
+                             ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty));
+        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
+            res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, (long)&lst, a3);
+        } else if ((a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
+            l2s_empty_fd = 1;
+            fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
+            res = fp_sc4(FP_NR_newfstatat, a0, a1,
+                         (long)(direct ? (struct fp_stat *)a2 : &lst), a3);
+            if (direct && res == 0) sp = (struct fp_stat *)a2;
+        } else {
+            int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
+            /* The cleaner stats with lstat; only a NOFOLLOW request may
+             * publish those bytes directly into the guest buffer. */
+            int stat_direct = direct && (a3 & FP_AT_SYMLINK_NOFOLLOW);
+            struct fp_stat cached_st;
+            int cached_ok = 0;
+            int cached_rc = 0;
+            int rc = fp_translate_path_stat((int)a0, upath, follow,
+                                            s->host1, s->guest1, &special,
+                                            stat_direct ? (struct fp_stat *)a2
+                                                        : (a2 ? &cached_st : NULL),
+                                            &cached_ok, &cached_rc, s);
+            if (rc < 0) { res = rc; break; }
+            if (a2 && fake_proc_meta(s->guest1)) {
+                struct fp_stat tmp;
+                fake_proc_fill_stat(s->guest1, &tmp);
+                res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+                break;
+            }
+            if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD && a2) {
+                struct fp_stat tmp;
+                if (fill_special_link_stat(special, &tmp, s->scratch, FP_PATH_MAX) == 0) {
+                    res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+                    break;
+                }
+            }
+            int resolv_hit = g_cfg->resolv_override &&
+                             fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+                             android_compat_host_override(s->guest1, s->host2);
+            if (direct && special == FP_SPECIAL_NONE && !cached_ok && !resolv_hit)
+                sp = (struct fp_stat *)a2;
+            if (resolv_hit) {
+                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
+            } else if (cached_ok) {
+                if (stat_direct && special == FP_SPECIAL_NONE) {
+                    /* try_fast_clean already statted straight into the
+                     * guest buffer (kernel copy-out, -EFAULT safe);
+                     * resolv_hit is excluded by the else-if chain. */
+                    sp = (struct fp_stat *)a2;
+                } else {
+                    fp_memcpy(&lst, &cached_st, sizeof(lst));
+                }
+                res = cached_rc;
+            } else {
+                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)sp, a3);
+            }
+            if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
+                if (android_compat_host_override(s->guest1, s->host2)) {
+                    res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)sp, a3);
+                } else if (fp_is_virtual_bind_parent(s->guest1)) {
+                    if (a2) {
+                        struct fp_stat tmp;
+                        fill_virtual_dir_stat(&tmp);
+                        res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+                    } else {
+                        res = -FP_EFAULT;   /* kernel copy-out to NULL */
+                    }
+                    break;
+                }
+            }
+        }
+        if (res == 0) {
+            if (g_cfg->link2symlink &&
+                ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
+                FP_S_ISLNK(sp->st_mode) && special == FP_SPECIAL_NONE) {
+                /* AT_EMPTY_PATH: /proc/self/fd/N readlink yields the
+                 * symlink's own pathname, never its .fp.l2s.* target text;
+                 * readlinkat(fd, "") yields the target text itself. */
+                long n = l2s_empty_fd
+                    ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
+                             (long)s->scratch, FP_PATH_MAX - 1)
+                    : fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                             (long)s->scratch, FP_PATH_MAX - 1);
+                if (n > 0) {
+                    s->scratch[n] = '\0';
+                    const char *link_host = s->host1;
+                    int can_resolve = 1;
+                    if (l2s_empty_fd) {
+                        can_resolve = 0;
+                        long hn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                         (long)s->host1, (long)s->xhost1,
+                                         FP_PATH_MAX - 1);
+                        if (hn > 0) {
+                            s->xhost1[hn] = '\0';
+                            link_host = s->xhost1;
+                            can_resolve = 1;
+                        }
+                    }
+                    if (can_resolve &&
+                        fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                        l2s_resolve_target(link_host, s->scratch, s->host2) == 0) {
+                        struct fp_stat tgt;
+                        long rr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                         (long)&tgt, 0);
+                        if (rr == 0) {
+                            fp_memcpy(sp, &tgt, sizeof(*sp));
+                            if (sp->st_nlink == 1) sp->st_nlink = 2;
+                        }
+                    }
+                }
+            } else if (g_cfg->link2symlink && s->l2s_hit &&
+                       sp->st_nlink == 1 && FP_S_ISREG(sp->st_mode) &&
+                       special == FP_SPECIAL_NONE) {
+                /* A followed stat through a link2symlink backing file must look
+                 * like a real hardlink: shadow's useradd checks
+                 * stat(lock).st_nlink == 2 and aborts("lock file already used")
+                 * otherwise, which breaks every dpkg maintainer script that
+                 * creates a system user. */
+                sp->st_nlink = 2;
+            }
+            if (FP_S_ISDIR(sp->st_mode) && special == FP_SPECIAL_NONE) {
+                if (!l2s_empty_fd) {
+                    if (overlay_dir_nlink_fix(s->guest1)) sp->st_nlink = 1;
+                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
+                           overlay_dir_nlink_fix(s->guest1)) {
+                    sp->st_nlink = 1;
+                }
+            }
+            sp->st_uid = guest_owner_uid(sp->st_uid);
+            sp->st_gid = guest_owner_gid(sp->st_gid);
+            if (!a2)
+                res = -FP_EFAULT;   /* kernel copy-out to NULL */
+            else if (sp == &lst && copy_to_guest((void *)a2, &lst, sizeof(lst)) < 0)
+                res = -FP_EFAULT;
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_statx(long a0, long a1, long a2, long a3,
+                                                   long a4, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    int special = FP_SPECIAL_NONE;
+    do {
+        const char *upath = (const char *)a1;
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        /* Native branches statx straight into the guest buffer and patch
+         * uid/gid/nlink in place; swap/synthetic branches keep the local
+         * buffer + single copy_to_guest (see newfstatat). */
+        int l2s_empty_fd = 0;
+        struct fp_statx lstx;
+        struct fp_statx *spx = &lstx;
+        int l2s_empty = (a2 & FP_AT_EMPTY_PATH) && supath[0] == '\0';
+        int direct = a4 && fp_have(FP_FEAT_STATX) &&
+                     !(g_cfg->link2symlink &&
+                       ((a2 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty));
+        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
+            res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
+                             (uint32_t)a3, &lstx);
+        } else if ((a2 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
+            l2s_empty_fd = 1;
+            fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
+            res = direct ? host_statx_guest((int)a0, (const char *)a1, (int)a2,
+                                            (uint32_t)a3, (struct fp_statx *)a4)
+                         : host_statx((int)a0, (const char *)a1, (int)a2,
+                                      (uint32_t)a3, &lstx);
+            if (direct && res == 0) spx = (struct fp_statx *)a4;
+        } else {
+            int follow = !(a2 & FP_AT_SYMLINK_NOFOLLOW);
+            int rc = fp_translate_path((int)a0, upath, follow,
+                                       s->host1, s->guest1, &special, s);
+            if (rc < 0) { res = rc; break; }
+            if (a4 && fake_proc_meta(s->guest1)) {
+                struct fp_statx tmp;
+                fake_proc_fill_statx(s->guest1, &tmp);
+                res = copy_to_guest((void *)a4, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+                break;
+            }
+            if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD && a4) {
+                struct fp_stat lst;
+                if (fill_special_link_stat(special, &lst, s->scratch, FP_PATH_MAX) == 0) {
+                    struct fp_statx stx_s;
+                    fp_memset(&stx_s, 0, sizeof(stx_s));
+                    stx_s.stx_mask = 0x31f;
+                    stx_s.stx_blksize = (uint32_t)lst.st_blksize;
+                    stx_s.stx_nlink = (uint32_t)lst.st_nlink;
+                    stx_s.stx_uid = lst.st_uid;
+                    stx_s.stx_gid = lst.st_gid;
+                    stx_s.stx_mode = (uint16_t)lst.st_mode;
+                    stx_s.stx_ino = lst.st_ino;
+                    stx_s.stx_size = (uint64_t)lst.st_size;
+                    res = copy_to_guest((void *)a4, &stx_s, sizeof(stx_s)) == 0 ? 0 : -FP_EFAULT;
+                    break;
+                }
+            }
+            int resolv_hit = g_cfg->resolv_override &&
+                             fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
+                             android_compat_host_override(s->guest1, s->host2);
+            if (direct && special == FP_SPECIAL_NONE && !resolv_hit)
+                spx = (struct fp_statx *)a4;
+            if (resolv_hit) {
+                res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
+                                 (uint32_t)a3, &lstx);
+            } else {
+                res = spx == (struct fp_statx *)a4
+                          ? host_statx_guest(FP_AT_FDCWD, s->host1, (int)a2,
+                                             (uint32_t)a3, spx)
+                          : host_statx(FP_AT_FDCWD, s->host1, (int)a2,
+                                       (uint32_t)a3, spx);
+            }
+            if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
+                if (android_compat_host_override(s->guest1, s->host2)) {
+                    res = spx == (struct fp_statx *)a4
+                              ? host_statx_guest(FP_AT_FDCWD, s->host2, (int)a2,
+                                                 (uint32_t)a3, spx)
+                              : host_statx(FP_AT_FDCWD, s->host2, (int)a2,
+                                           (uint32_t)a3, spx);
+                } else if (fp_is_virtual_bind_parent(s->guest1)) {
+                    if (!a4) { res = -FP_EFAULT; break; }
+                    struct fp_statx tmp;
+                    fp_memset(&tmp, 0, sizeof(tmp));
+                    tmp.stx_mask = 0x1f;   /* TYPE|MODE|NLINK|UID|GID */
+                    tmp.stx_blksize = (uint32_t)g_page_size;
+                    tmp.stx_nlink = 2;
+                    tmp.stx_mode = FP_S_IFDIR | 0755;
+                    tmp.stx_uid = guest_owner_uid(g_cfg->real_uid);
+                    tmp.stx_gid = guest_owner_gid(g_cfg->real_gid);
+                    res = copy_to_guest((void *)a4, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
+                    break;
+                }
+            }
+        }
+        if (res == 0) {
+            if (g_cfg->link2symlink &&
+                ((a2 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
+                FP_S_ISLNK(spx->stx_mode) && special == FP_SPECIAL_NONE) {
+                long n = l2s_empty_fd
+                    ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
+                             (long)s->scratch, FP_PATH_MAX - 1)
+                    : fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                             (long)s->scratch, FP_PATH_MAX - 1);
+                if (n > 0) {
+                    s->scratch[n] = '\0';
+                    const char *link_host = s->host1;
+                    int can_resolve = 1;
+                    if (l2s_empty_fd) {
+                        can_resolve = 0;
+                        long hn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                         (long)s->host1, (long)s->xhost1,
+                                         FP_PATH_MAX - 1);
+                        if (hn > 0) {
+                            s->xhost1[hn] = '\0';
+                            link_host = s->xhost1;
+                            can_resolve = 1;
+                        }
+                    }
+                    if (can_resolve &&
+                        fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
+                        l2s_resolve_target(link_host, s->scratch, s->host2) == 0) {
+                        struct fp_statx tgtx;
+                        long rr = host_statx(FP_AT_FDCWD, s->host2, 0,
+                                             (uint32_t)a3, &tgtx);
+                        if (rr == 0) {
+                            fp_memcpy(spx, &tgtx, sizeof(*spx));
+                            if (spx->stx_nlink == 1) spx->stx_nlink = 2;
+                        }
+                    }
+                }
+            } else if (g_cfg->link2symlink && s->l2s_hit &&
+                       spx->stx_nlink == 1 && FP_S_ISREG(spx->stx_mode) &&
+                       special == FP_SPECIAL_NONE) {
+                spx->stx_nlink = 2;
+            }
+            if (FP_S_ISDIR(spx->stx_mode) && special == FP_SPECIAL_NONE) {
+                if (!l2s_empty_fd) {
+                    if (overlay_dir_nlink_fix(s->guest1)) spx->stx_nlink = 1;
+                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
+                           overlay_dir_nlink_fix(s->guest1)) {
+                    spx->stx_nlink = 1;
+                }
+            }
+            spx->stx_uid = guest_owner_uid(spx->stx_uid);
+            spx->stx_gid = guest_owner_gid(spx->stx_gid);
+            if (!a4)
+                res = -FP_EFAULT;   /* kernel copy-out to NULL */
+            else if (spx == &lstx && copy_to_guest((void *)a4, &lstx, sizeof(lstx)) < 0)
+                res = -FP_EFAULT;
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_renameat(long nr, long a0, long a1, long a2,
+                                                      long a3, long a4, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        uint32_t rflags = (nr == FP_NR_renameat2) ? (uint32_t)a4 : 0;
+        /* Kernel do_renameat2 validates flags before any lookup:
+         * unknown bits, and EXCHANGE combined with NOREPLACE or
+         * WHITEOUT, are EINVAL. */
+        if (nr == FP_NR_renameat2 &&
+            ((rflags & ~7U) != 0 || ((rflags & 2U) != 0 && (rflags & 5U) != 0))) {
+            res = -FP_EINVAL;
+            break;
+        }
+        if ((rflags & 4U) != 0) {
+            /* Pre-6.0 kernels EPERM whiteout creation without
+             * CAP_MKNOD before parent resolution; 6.0+ exempt the
+             * internal whiteout mknod from the capability check and
+             * the host kernel decides.  capget is not in the syscall
+             * registry and traps under guest seccomp, so read CapEff
+             * from /proc/self/status. */
+            long urc = fp_sc6(FP_NR_uname, (long)s->scratch, 0, 0, 0, 0, 0);
+            int major = 99;
+            if (urc == 0) {
+                const char *rel = s->scratch + 130; /* utsname.release */
+                major = 0;
+                while (*rel >= '0' && *rel <= '9') {
+                    major = major * 10 + (*rel - '0');
+                    rel++;
+                }
+            }
+            if (major < 6) {
+                unsigned long long eff = 0;
+                long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                                  (long)"/proc/self/status", FP_O_RDONLY, 0);
+                if (ofd >= 0) {
+                    long total = 0;
+                    const char *p = NULL;
+                    while (total < FP_PATH_MAX - 1) {
+                        long chunk = fp_sc3(FP_NR_read, ofd,
+                                            (long)(s->scratch + total),
+                                            FP_PATH_MAX - 1 - total);
+                        if (chunk <= 0) break;
+                        total += chunk;
+                        s->scratch[total] = '\0';
+                        p = fp_strstr(s->scratch, "CapEff:");
+                        if (p) break;
+                    }
+                    fp_sc1(FP_NR_close, ofd);
+                    if (p) {
+                        p += 7;
+                        while (*p == ' ' || *p == '\t') p++;
+                        while ((*p >= '0' && *p <= '9') ||
+                               (*p >= 'a' && *p <= 'f') ||
+                               (*p >= 'A' && *p <= 'F')) {
+                            unsigned d = (*p <= '9') ? (unsigned)(*p - '0')
+                                                     : (unsigned)((*p | 32) - 'a' + 10);
+                            eff = (eff << 4) | d;
+                            p++;
+                        }
+                    }
+                }
+                if (!(eff & (1ULL << 27))) { res = -FP_EPERM; break; }
+            }
+        }
+        {
+            /* Kernel order: getname(oldname) then getname(newname), both
+             * copy the user string before any parent (dirfd) lookup.  Check
+             * the old pointer first so renameat(AT_FDCWD, NULL, -1, "b")
+             * answers EFAULT like Linux, not ENOTDIR from newdirfd. */
+            char oc0 = 0;
+            if (copy_from_guest(&oc0, (void *)a1, 1) != 0) {
+                res = -FP_EFAULT;
+                break;
+            }
+            /* Kernel resolves both parents (filename_parent) before
+             * looking up the source: a non-directory newdirfd answers
+             * ENOTDIR even when the source is missing.  An absolute
+             * newpath ignores newdirfd entirely (renameat(AT_FDCWD,
+             * "/a", -1, "/b") must succeed), so validate it only for a
+             * relative newpath; an O_PATH symlink fd is not a directory
+             * parent and must not be followed. */
+            char nc0 = 0;
+            if (copy_from_guest(&nc0, (void *)a3, 1) != 0) {
+                res = -FP_EFAULT;
+                break;
+            }
+            if (oc0 == '\0' || nc0 == '\0') {
+                res = -FP_ENOENT;
+                break;
+            }
+            if (nc0 != '/' && (int)a2 != FP_AT_FDCWD) {
+                struct fp_stat pst;
+                long prc = fp_sc2(FP_NR_fstat, a2, (long)&pst);
+                if (prc != 0) { res = prc; break; }
+                if (!FP_S_ISDIR(pst.st_mode)) { res = -FP_ENOTDIR; break; }
+            }
+        }
+        if (g_cfg->overlay_lower[0] && (rflags & 4U) == 0) {
+            /* Fail-before-copy-up verdicts in read mode: the mode-8
+             * source translation below copies the lower tree up, so
+             * mountpoint/missing/RO/conflict answers the kernel would
+             * give anyway are taken here first, against the merged
+             * view, without mutating upper.  The post-translation
+             * checks below re-run identically on the mode-8/11 paths. */
+            int ov_saved_pre = fp_overlay_mode();
+            fp_overlay_set_write(FP_OV_MODE_READ);
+            int pre_err = 0;
+            struct fp_stat pre_src_st, pre_dst_st;
+            int have_src = 0, have_dst = 0;
+            int prc_pre = fp_translate_path((int)a0, (const char *)a1, 0,
+                                            s->host1, s->guest1, NULL, s);
+            if (prc_pre == 0 && fp_is_mountpoint(s->guest1))
+                pre_err = -FP_EBUSY;
+            if (!pre_err && prc_pre == 0) {
+                /* Park the source paths: the destination translate below
+                 * borrows host1/guest1 as walker cursors and would
+                 * clobber them before the source stat. */
+                fp_strcpy(s->xhost1, s->host1);
+                fp_strcpy(s->xguest1, s->guest1);
+                int prc_pre2 = fp_translate_path((int)a2, (const char *)a3, 0,
+                                                 s->host2, s->guest2, NULL, s);
+                if (prc_pre2 == 0 && fp_is_mountpoint(s->guest2))
+                    pre_err = -FP_EBUSY;
+                if (!pre_err && prc_pre2 == 0) {
+                    if (fp_overlay_gone(s->xguest1)) {
+                        pre_err = -FP_ENOENT;
+                    } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->xhost1,
+                                      (long)&pre_src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                        have_src = 1;
+                    } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                           g_cfg->overlay_lower, s->xguest1) < FP_PATH_MAX &&
+                               fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                                      (long)&pre_src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                        have_src = 1;
+                    } else {
+                        pre_err = -FP_ENOENT;
+                    }
+                    if (!pre_err) {
+                        long ro_pre = ro_deny(s->xguest1);
+                        if (!ro_pre) ro_pre = ro_deny(s->guest2);
+                        if (ro_pre) pre_err = (int)ro_pre;
+                    }
+                    if (!pre_err && !fp_overlay_gone(s->guest2)) {
+                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                   (long)&pre_dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                            have_dst = 1;
+                        } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                               g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX &&
+                                   fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                                          (long)&pre_dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                            have_dst = 1;
+                        }
+                    }
+                    if (!pre_err && (rflags & 1U) && have_dst) pre_err = -FP_EEXIST;
+                    if (!pre_err && (rflags & 2U) && have_src && !have_dst) pre_err = -FP_ENOENT;
+                    if (!pre_err && have_src && have_dst && (rflags & 3U) == 0 &&
+                        fp_strcmp(s->xguest1, s->guest2) != 0) {
+                        int src_dir = FP_S_ISDIR(pre_src_st.st_mode) != 0;
+                        int dst_dir = FP_S_ISDIR(pre_dst_st.st_mode) != 0;
+                        if (!src_dir && dst_dir) pre_err = -FP_EISDIR;
+                        else if (src_dir && !dst_dir) pre_err = -FP_ENOTDIR;
+                        else if (src_dir && dst_dir &&
+                                 fp_overlay_dir_has_visible_children(s->guest2, s))
+                            pre_err = -FP_ENOTEMPTY;
+                    }
+                }
+            }
+            fp_overlay_set_write(ov_saved_pre);
+            if (pre_err) { res = pre_err; break; }
+        }
+        /* Overlay rename source must be copied up first (mode 8): a
+         * read-mode translation would hand the kernel the lower path and
+         * rename (or fail on) the lower object instead of the upper copy. */
+        int ov_saved_src = fp_overlay_mode();
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_RENAME);
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
+        if (rc < 0) { res = rc; break; }
+        if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
+        fp_strcpy(s->xhost1, s->host1);
+        fp_strcpy(s->xguest1, s->guest1);
+        /* EXCHANGE needs the destination copied up too (mode 8); plain
+         * replacement uses mode 11 so the victim is never copied up. */
+        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write((rflags & 2U) ? FP_OV_MODE_RENAME : FP_OV_MODE_RENAME_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
+        if (rc < 0) { res = rc; break; }
+        if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
+        fp_strcpy(s->host1, s->xhost1);
+        fp_strcpy(s->guest1, s->xguest1);
+        if ((rflags & 4U) == 0) {
+            /* Kernel order (do_renameat2): both parents are resolved by
+             * the translates above, then the source is looked up
+             * (ENOENT if missing) before NOREPLACE destination
+             * existence is tested below.  WHITEOUT renames skip these
+             * pre-checks so the host kernel decides (its whiteout
+             * creation can answer EPERM after the lookups). */
+            if (g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1)) { res = -FP_ENOENT; break; }
+            {
+                struct fp_stat sst;
+                long r1 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                                 (long)&sst, FP_AT_SYMLINK_NOFOLLOW);
+                if (r1 != 0) {
+                    long r2 = -FP_ENOENT;
+                    int lo_ok = 0;
+                    if (g_cfg->overlay_lower[0] &&
+                        fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                    g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX) {
+                        r2 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                    (long)s->scratch, (long)&sst,
+                                    FP_AT_SYMLINK_NOFOLLOW);
+                        lo_ok = (r2 == 0);
+                    }
+                    if (!lo_ok) {
+                        res = (r1 == -FP_ENOENT && g_cfg->overlay_lower[0]) ? r2 : r1;
+                        break;
+                    }
+                }
+            }
+        }
+        long ro = ro_deny(s->guest1);
+        if (!ro) ro = ro_deny(s->guest2);
+        if (ro) { res = ro; break; }
+        if (g_cfg->overlay_lower[0] && (rflags & 3U)) {
+            /* NOREPLACE/EXCHANGE act on the merged view: a whiteout-only or
+             * lower-only destination is not the host upper path the kernel
+             * renameat2 would see, so decide visibility here. */
+            int dst_visible = 0;
+            if (!fp_overlay_gone(s->guest2)) {
+                struct fp_stat dst_st;
+                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                           (long)&dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                    dst_visible = 1;
+                } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                       g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX &&
+                           fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                                  (long)&dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                    dst_visible = 1;
+                }
+            }
+            if ((rflags & 1U) && dst_visible) { res = -FP_EEXIST; break; }
+            if ((rflags & 2U) && !dst_visible) { res = -FP_ENOENT; break; }
+        }
+        if (g_cfg->overlay_lower[0] && (rflags & 3U) == 0 &&
+            fp_strcmp(s->guest1, s->guest2) != 0 &&
+            !fp_overlay_gone(s->guest2)) {
+            /* (Self-rename excluded: rename(dir, dir) is a no-op success
+             * natively, even for a non-empty directory.) */
+            /* Plain rename onto a lower-only (or mixed) destination: mode
+             * 11 hands the kernel the upper path, which is missing there,
+             * so type/emptiness conflicts against the lower object would
+             * never be reported.  Check them against the merged view. */
+            struct fp_stat src_st, up_st, lo_st;
+            int have_up = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                 (long)&up_st, FP_AT_SYMLINK_NOFOLLOW) == 0;
+            int have_lo = 0;
+            if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                            g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX)
+                have_lo = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
+                                 (long)&lo_st, FP_AT_SYMLINK_NOFOLLOW) == 0;
+            if ((have_up || have_lo) &&
+                fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                       (long)&src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                int src_dir = FP_S_ISDIR(src_st.st_mode) != 0;
+                int dst_dir = have_up ? FP_S_ISDIR(up_st.st_mode) != 0
+                                      : FP_S_ISDIR(lo_st.st_mode) != 0;
+                if (!src_dir && dst_dir) { res = -FP_EISDIR; break; }
+                if (src_dir && !dst_dir) { res = -FP_ENOTDIR; break; }
+                if (src_dir && dst_dir) {
+                    int nonempty = 0;
+                    if (have_up) {
+                        long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
+                                          FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                        if (dfd >= 0) {
+                            /* Scratch buffers, not stack: these arrays
+                             * inflated every dispatch frame by ~4.5 KiB. */
+                            char *dbuf = s->ov_data;
+                            long rn;
+                            while (!nonempty &&
+                                   (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
+                                                (long)FP_PATH_MAX)) > 0) {
+                                for (long off = 0;
+                                     off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
+                                    struct fp_linux_dirent64 *de =
+                                        (struct fp_linux_dirent64 *)(dbuf + off);
+                                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                                        off + (long)de->d_reclen > rn)
+                                        break;
+                                    const char *nm = de->d_name;
+                                    if (fp_strcmp(nm, ".") != 0 && fp_strcmp(nm, "..") != 0 &&
+                                        fp_strcmp(nm, ".fp-wh") != 0 &&
+                                        fp_strcmp(nm, ".fp-cu") != 0) {
+                                        nonempty = 1;
+                                        break;
+                                    }
+                                    off += (long)de->d_reclen;
+                                }
+                            }
+                            fp_sc1(FP_NR_close, dfd);
+                        }
+                    }
+                    if (!nonempty && have_lo) {
+                        /* Lower children still visible through the merged
+                         * destination (not whiteouted) block the rename. */
+                        if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
+                                        g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX) {
+                            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->scratch,
+                                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+                            if (dfd >= 0) {
+                                char *dbuf = s->ov_data;
+                                char *child = s->xguest1;  /* fp_overlay_gone uses ov_tmp1/ov_tmp2 internally */
+                                long rn;
+                                while (!nonempty &&
+                                       (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
+                                                    (long)FP_PATH_MAX)) > 0) {
+                                    for (long off = 0;
+                                         off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
+                                        struct fp_linux_dirent64 *de =
+                                            (struct fp_linux_dirent64 *)(dbuf + off);
+                                        if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                                            off + (long)de->d_reclen > rn)
+                                            break;
+                                        const char *nm = de->d_name;
+                                        if (fp_strcmp(nm, ".") != 0 &&
+                                            fp_strcmp(nm, "..") != 0 &&
+                                            fp_snprintf(child, FP_PATH_MAX, "%s/%s",
+                                                        s->guest2, nm) < FP_PATH_MAX &&
+                                            !fp_overlay_gone(child)) {
+                                            nonempty = 1;
+                                            break;
+                                        }
+                                        off += (long)de->d_reclen;
+                                    }
+                                }
+                                fp_sc1(FP_NR_close, dfd);
+                            }
+                        }
+                    }
+                    if (nonempty) { res = -FP_ENOTEMPTY; break; }
+                }
+            }
+        }
+        /* A plain rename over a -L symlink removes the only name keeping a
+         * local l2s backing alive; read the victim's target before the host
+         * rename replaces it so the backing can be GC'd on success (EXCHANGE
+         * leaves the old destination symlink in place, so it is exempt). */
+        int l2s_dst_rel = 0;
+        if (g_cfg->link2symlink && (rflags & 2U) == 0) {
+            long tn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host2,
+                             (long)s->ov_tmp1, FP_PATH_MAX - 1);
+            if (tn > 0) {
+                s->ov_tmp1[tn] = '\0';
+                if (l2s_local_base(s->ov_tmp1)) {
+                    /* Survive the overlay post-step, which reuses ov_tmp1. */
+                    fp_strcpy(s->xhost1, s->ov_tmp1);
+                    l2s_dst_rel = 1;
+                }
+            }
+        }
+        if (nr == FP_NR_renameat2) {
+            res = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1,
+                         FP_AT_FDCWD, (long)s->host2, a4);
+            /* Plain renameat2(flags=0) is exactly renameat(2); never emulate
+             * NOREPLACE/EXCHANGE/WHITEOUT with a non-atomic or overwriting call. */
+            if (res == -FP_ENOSYS && a4 == 0)
+                res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
+                             FP_AT_FDCWD, (long)s->host2);
+        } else {
+            res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2);
+        }
+        res = dac_rename_override(nr, a4, s, res);
+        if (res == 0) {
+            fp_dircache_invalidate();
+            if (g_cfg->overlay_lower[0]) {
+                (void)fp_overlay_clear_whiteout(s->guest2);
+                /* Destination dir: children of the old lower destination
+                 * must stay hidden under the moved-in tree.  When
+                 * lower/<dst> is a directory, mark dst opaque instead of
+                 * clearing; otherwise drop stale markers.  EXCHANGE
+                 * applies the same rule to the source side. */
+                {
+                    struct fp_stat rst;
+                    char *lop = s->ov_tmp1;
+                    int dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                         (long)&rst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                  (rst.st_mode & 0170000U) == 0040000U;
+                    int lo_dst_dir = 0;
+                    if (dst_dir &&
+                        fp_snprintf(lop, FP_PATH_MAX, "%s%s",
+                                    g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX)
+                        lo_dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                            (long)lop, (long)&rst,
+                                            FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                     ((rst.st_mode & 0170000U) == 0040000U ||
+                                      (rst.st_mode & 0170000U) == 0120000U);
+                    if (lo_dst_dir)
+                        (void)fp_overlay_mark_opaque(s->guest2);
+                    else
+                        (void)fp_overlay_clear_opaque(s->guest2);
+                    if (rflags & 2U) {
+                        int src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                             (long)s->host1, (long)&rst,
+                                             FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                      (rst.st_mode & 0170000U) == 0040000U;
+                        int lo_src_dir = 0;
+                        if (src_dir &&
+                            fp_snprintf(lop, FP_PATH_MAX, "%s%s",
+                                        g_cfg->overlay_lower,
+                                        s->guest1) < FP_PATH_MAX)
+                            lo_src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                                (long)lop, (long)&rst,
+                                                FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                         ((rst.st_mode & 0170000U) == 0040000U ||
+                                          (rst.st_mode & 0170000U) == 0120000U);
+                        if (lo_src_dir)
+                            (void)fp_overlay_mark_opaque(s->guest1);
+                        else
+                            (void)fp_overlay_clear_opaque(s->guest1);
+                    }
+                }
+                /* EXCHANGE leaves a real object at the source path (the
+                 * destination's old one); whiteouting it would hide the
+                 * swapped-in file.  Plain rename must whiteout the source. */
+                if ((rflags & 2U) == 0 && fp_strcmp(s->guest1, s->guest2) != 0)
+                    (void)fp_overlay_whiteout(s->guest1);
+            }
+        }
+        if (res == 0 && l2s_dst_rel)
+            l2s_gc_for_target(s, s->host2, s->xhost1);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_linkat(long a0, long a1, long a2, long a3,
+                                                    long a4, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
+         * fd: the old path is a bare fd, so translate only the new path. */
+        int linkat_empty = 0;
+        if ((a4 & FP_AT_EMPTY_PATH) && a1) {
+            long ee = guest_path_empty((const char *)a1);
+            if (ee < 0) { res = (int)ee; break; }
+            linkat_empty = ee != 0;
+        }
+        if (linkat_empty) {
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s, 1);
+                if (ov < 0) { res = ov; break; }
+                if (ov >= 1 && fp_overlay_tmp_fd() >= 0) {
+                    /* Detached temp: the source has no host name to hardlink
+                     * (and linkat AT_EMPTY_PATH on an unlinked inode needs
+                     * CAP_DAC_READ_SEARCH on kernels < 6.9).  Materialize its
+                     * content at the translated upper destination, then run
+                     * the same cache/whiteout epilogue as a path link. */
+                    int tfd = fp_overlay_tmp_fd();
+                    int ov_saved_e2 = fp_overlay_mode();
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
+                    int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
+                    if (rc2 < 0) { res = rc2; break; }
+                    long ro2 = ro_deny(s->guest2);
+                    if (ro2) { res = ro2; break; }
+                    res = fp_overlay_link_fd(tfd, s->host2, s);
+                    if (res == 0) {
+                        fp_dircache_invalidate();
+                        if (g_cfg->overlay_lower[0])
+                            (void)fp_overlay_clear_whiteout(s->guest2);
+                    }
+                    break;
+                }
+                if (ov >= 1) {
+                    /* Link the upper copy, never the lower inode.  The
+                     * destination translate clobbers host1, so park the
+                     * source path in xhost1 across it (same pattern as
+                     * the path-form branch below). */
+                    fp_strcpy(s->xhost1, s->host1);
+                    fp_strcpy(s->xguest1, s->guest1);
+                    int ov_saved_e2 = fp_overlay_mode();
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
+                    int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
+                    if (rc2 < 0) { res = rc2; break; }
+                    long ro2 = ro_deny(s->guest2);
+                    if (ro2) { res = ro2; break; }
+                    fp_strcpy(s->host1, s->xhost1);
+                    fp_strcpy(s->guest1, s->xguest1);
+                    res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1,
+                                 FP_AT_FDCWD, (long)s->host2,
+                                 a4 & FP_AT_SYMLINK_FOLLOW);
+                    res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1,
+                                            a4 & FP_AT_SYMLINK_FOLLOW);
+                    if ((res == -FP_EACCES || res == -FP_EPERM) &&
+                        g_cfg->link2symlink && !fp_guest_is_ro_bind(s->guest1)) {
+                        /* Same .fp.l2s.* conversion as the path-form
+                         * branch: a plain symlink to the source guest
+                         * path would stat as a symlink, not as the shared
+                         * regular file hardlink semantics require. */
+                        struct fp_stat st_old, st_dst;
+                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                                   (long)&st_dst, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                            res = -FP_EEXIST;
+                        } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                                          (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                                   FP_S_ISREG(st_old.st_mode)) {
+                            if (dac_l2s_convert(s) == 0) res = 0;
+                        }
+                    }
+                    if (res == 0) {
+                        fp_dircache_invalidate();
+                        if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+                    }
+                    break;
+                }
+            }
+            int ov_saved_e = fp_overlay_mode();
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
+            int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e);
+            if (rc < 0) { res = rc; break; }
+            long ro = ro_deny(s->guest2);
+            if (ro) { res = ro; break; }
+            res = fp_sc5(FP_NR_linkat, a0, a1, FP_AT_FDCWD, (long)s->host2, a4);
+            res = dac_link_override(s, res, a0, a1, a4);
+            if ((res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EPERM) &&
+                g_cfg->overlay_lower[0]) {
+                /* Unlinked/O_TMPFILE regular descriptors cannot be linked
+                 * with AT_EMPTY_PATH without CAP_DAC_READ_SEARCH on kernels
+                 * < 6.9; materialize the content into upper instead. */
+                struct fp_stat st_src;
+                if (fp_sc2(FP_NR_fstat, a0, (long)&st_src) == 0 &&
+                    FP_S_ISREG(st_src.st_mode) && st_src.st_nlink == 0)
+                    res = fp_overlay_link_fd((int)a0, s->host2, s);
+            }
+            if (res == 0) {
+                fp_dircache_invalidate();
+                if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+            }
+            break;
+        }
+        int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
+        /* Source: copy it up first (mode 1) so a lower-only object links
+         * from its upper copy, never from the lower tree.  Destination:
+         * mode 10 (creation destination: upper parents materialised,
+         * whiteout-only names allowed, lower-only names -EEXIST). */
+        int ov_saved_src = fp_overlay_mode();
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_MUTATE);
+        int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
+        if (rc < 0) { res = rc; break; }
+        long ro_src = ro_deny(s->guest1);
+        if (ro_src) { res = ro_src; break; }
+        fp_strcpy(s->xhost1, s->host1);
+        fp_strcpy(s->xguest1, s->guest1);
+        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
+        if (rc < 0) { res = rc; break; }
+        fp_strcpy(s->host1, s->xhost1);
+        fp_strcpy(s->guest1, s->xguest1);
+        long ro = ro_deny(s->guest2);
+        if (ro) { res = ro; break; }
+        /* Native linkat resolves the source first: a missing source is
+         * -ENOENT even when the host fs (or a foreign filter above the
+         * loader) would deny the link itself with EPERM/EACCES.  Plain
+         * translate maps a missing leaf without error (overlay mode-1
+         * translate already ENOENTs on whiteouts), so check the source
+         * explicitly before the host call. */
+        {
+            struct fp_stat st_src;
+            long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                             (long)&st_src, follow ? 0 : FP_AT_SYMLINK_NOFOLLOW);
+            if (sr != 0) { res = (int)sr; break; }
+        }
+        res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
+        res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1, a4);
+        if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
+            /* Android app storage refuses hardlinks across its FUSE/SELinux
+             * boundary; package managers then report a cryptic EACCES. */
+            static int hinted = 0;
+            if (!__atomic_exchange_n(&hinted, 1, __ATOMIC_RELAXED)) {
+                static const char hint[] =
+                    "fastproot: warning: hardlink failed with EACCES/EPERM on this "
+                    "filesystem; hardlink emulation is disabled (--no-link2symlink); "
+                    "re-enable with -L/--link2symlink\n";
+                fp_sc3(FP_NR_write, 2, (long)hint, sizeof(hint) - 1);
+            }
+        }
+        if ((res == -FP_EACCES || res == -FP_EPERM) && g_cfg->link2symlink &&
+            !fp_guest_is_ro_bind(s->guest1)) {
+            struct fp_stat st_old, st_new;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
+                       (long)&st_new, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                res = -FP_EEXIST;
+                break;
+            }
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                       (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0) {
+                if (FP_S_ISLNK(st_old.st_mode)) {
+                    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                                    (long)s->scratch, FP_PATH_MAX - 1);
+                    if (n > 0) {
+                        s->scratch[n] = '\0';
+                        if (l2s_local_base(s->scratch)) {
+                            const char *gsl = fp_strrchr(s->guest1, '/');
+                            const char *dgsl = fp_strrchr(s->guest2, '/');
+                            int same_dir = gsl && dgsl &&
+                                (size_t)(gsl - s->guest1) ==
+                                    (size_t)(dgsl - s->guest2) &&
+                                fp_memcmp(s->guest1, s->guest2,
+                                          (size_t)(gsl - s->guest1)) == 0;
+                            if (same_dir) {
+                                res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
+                                             FP_AT_FDCWD, (long)s->host2);
+                            } else {
+                                const char *hsl = fp_strrchr(s->host1, '/');
+                                const char *base = s->scratch + 2;
+                                size_t blen = fp_strlen(base);
+                                res = -FP_EPERM;
+                                if (hsl && gsl) {
+                                    size_t hdlen = (size_t)(hsl - s->host1);
+                                    size_t gdlen = (size_t)(gsl - s->guest1);
+                                    if (hdlen + 1 + blen + 2 < FP_PATH_MAX &&
+                                        gdlen + 1 + blen < FP_PATH_MAX) {
+                                        /* Marker pins the local backing while
+                                         * this cross-dir link references it. */
+                                        fp_memcpy(s->xhost1, s->host1, hdlen);
+                                        s->xhost1[hdlen] = '/';
+                                        fp_memcpy(s->xhost1 + hdlen + 1, base, blen);
+                                        s->xhost1[hdlen + 1 + blen] = '.';
+                                        s->xhost1[hdlen + 1 + blen + 1] = 'x';
+                                        s->xhost1[hdlen + 1 + blen + 2] = '\0';
+                                        long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                                                          (long)s->xhost1,
+                                                          FP_O_WRONLY | FP_O_CREAT | FP_O_CLOEXEC,
+                                                          0600);
+                                        if (mfd >= 0) {
+                                            (void)fp_sc1(FP_NR_close, mfd);
+                                            if (gdlen == 0) {
+                                                s->xguest1[0] = '/';
+                                                fp_memcpy(s->xguest1 + 1, base, blen + 1);
+                                            } else {
+                                                fp_memcpy(s->xguest1, s->guest1, gdlen);
+                                                s->xguest1[gdlen] = '/';
+                                                fp_memcpy(s->xguest1 + gdlen + 1, base,
+                                                          blen + 1);
+                                            }
+                                            res = fp_sc3(FP_NR_symlinkat,
+                                                         (long)s->xguest1,
+                                                         FP_AT_FDCWD,
+                                                         (long)s->host2);
+                                        } else {
+                                            res = mfd;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
+                                         FP_AT_FDCWD, (long)s->host2);
+                        }
+                    } else {
+                        res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
+                    }
+                } else if (FP_S_ISREG(st_old.st_mode)) {
+                    if (dac_l2s_convert(s) == 0) res = 0;
+                } else {
+                    res = -FP_EPERM;
+                }
+            }
+        }
+        if (res == 0) {
+            fp_dircache_invalidate();
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_recvmmsg(long a0, long a1, long a2, long a3,
+                                                      long a4, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        struct fp_mmsghdr *arr = (struct fp_mmsghdr *)a1;
+        uint32_t vlen = (uint32_t)a2;
+        /* The timeout is copied and validated up front: the kernel faults
+         * a bad timespec pointer with -EFAULT before any receive. */
+        int have_deadline = 0;
+        uint64_t deadline_ns = 0;
+        if (a4) {
+            struct fp_timespec ts, now;
+            if (copy_from_guest(&ts, (const void *)a4, sizeof(ts)) < 0) {
+                res = -FP_EFAULT;
+                break;
+            }
+            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
+                res = -FP_EINVAL;
+                break;
+            }
+            if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now, 0) < 0) {
+                res = -FP_EINVAL;
+                break;
+            }
+            uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL +
+                              (uint64_t)now.tv_nsec;
+            uint64_t rel_ns = ts.tv_sec > 10000000000L
+                ? UINT64_MAX
+                : (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            deadline_ns = (UINT64_MAX - now_ns < rel_ns) ? UINT64_MAX
+                                                         : now_ns + rel_ns;
+            have_deadline = 1;
+        }
+        /* O_NONBLOCK sockets never wait: a ppoll here would block a
+         * nonblocking caller (and hang forever with a NULL timeout). */
+        int sock_nonblock = 0;
+        {
+            long fl2 = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
+            if (fl2 >= 0 && (fl2 & FP_O_NONBLOCK)) sock_nonblock = 1;
+        }
+        res = 0;
+        for (uint32_t i = 0; i < vlen; i++) {
+            struct fp_msghdr lh;
+            if (copy_from_guest(&lh, &arr[i].msg_hdr, sizeof(lh)) < 0) {
+                res = i ? (long)i : -FP_EFAULT;
+                break;
+            }
+            /* MSG_WAITFORONE: only the first receive blocks, later ones are
+             * nonblocking.  Without it every element blocks (bounded by the
+             * deadline when a timeout was given). */
+            long fl = a3 & ~(long)FP_MSG_WAITFORONE;
+            if (i > 0 && (a3 & FP_MSG_WAITFORONE)) fl |= FP_MSG_DONTWAIT;
+            int dontwait_eff = (fl & FP_MSG_DONTWAIT) || sock_nonblock;
+            long r;
+            if (!dontwait_eff && have_deadline) {
+                /* Try a ready datagram first (a {0,0} timeout must still
+                 * drain what is already queued), then wait out the
+                 * remaining budget; expiry returns the count so far.
+                 * A ppoll wakeup that finds no datagram (spurious, or a
+                 * racing consumer took it) loops back into ppoll with
+                 * the recomputed budget instead of failing EAGAIN. */
+                int done = 0;
+                r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
+                while (r == -FP_EAGAIN && !done) {
+                    struct { int fd; short events; short revents; } pfd;
+                    struct fp_timespec now;
+                    if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now, 0) < 0) {
+                        res = i ? (long)i : -FP_EAGAIN;
+                        done = 1;
+                        break;
+                    }
+                    uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL +
+                                      (uint64_t)now.tv_nsec;
+                    if (now_ns >= deadline_ns) {
+                        res = (long)i;
+                        done = 1;
+                        break;
+                    }
+                    /* arm64 has no poll(2); ppoll(73) with the remaining
+                     * budget as a relative timespec is the deadline wait. */
+                    struct fp_timespec rem;
+                    uint64_t rem_ns = deadline_ns - now_ns;
+                    rem.tv_sec = (long)(rem_ns / 1000000000ULL);
+                    rem.tv_nsec = (long)(rem_ns % 1000000000ULL);
+                    pfd.fd = (int)a0;
+                    pfd.events = 1;   /* POLLIN */
+                    pfd.revents = 0;
+                    long pr = fp_sc5(FP_NR_ppoll, (long)&pfd, 1, (long)&rem, 0, 0);
+                    if (pr == 0) { res = (long)i; done = 1; break; }
+                    if (pr < 0) {
+                        /* recvmmsg with a timeout is not restarted by signals (signal(7)): report -EINTR (or partial count) instead of swallowing it and sleeping to the deadline. */
+                        res = i ? (long)i : pr;
+                        done = 1;
+                        break;
+                    }
+                    r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
+                }
+                if (done) break;
+                if (r < 0) { res = i ? (long)i : r; break; }
+            } else {
+                r = sock_recvmsg_one(a0, (long)&lh, fl, s, 1);
+                if (r < 0) { res = i ? (long)i : r; break; }
+            }
+            struct fp_mmsghdr tmp;
+            fp_memset(&tmp, 0, sizeof(tmp));
+            fp_memcpy(&tmp.msg_hdr, &lh, sizeof(lh));
+            tmp.msg_len = (unsigned int)r;
+            if (copy_to_guest(&arr[i], &tmp, sizeof(tmp)) < 0) {
+                res = i ? (long)i : -FP_EFAULT;
+                break;
+            }
+            res = (long)i + 1;
+        }
+        /* Kernel writes the remaining timeout back to the user timespec
+         * (0 on expiry) when the call returns a non-negative count. */
+        if (have_deadline && res >= 0) {
+            struct fp_timespec now2, rem2;
+            if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now2, 0) == 0) {
+                uint64_t now_ns = (uint64_t)now2.tv_sec * 1000000000ULL +
+                                  (uint64_t)now2.tv_nsec;
+                uint64_t rem_ns = now_ns >= deadline_ns
+                    ? 0 : deadline_ns - now_ns;
+                rem2.tv_sec = (long)(rem_ns / 1000000000ULL);
+                rem2.tv_nsec = (long)(rem_ns % 1000000000ULL);
+                if (copy_to_guest((void *)a4, &rem2, sizeof(rem2)) < 0)
+                    res = -FP_EFAULT;
+            }
+        }
+        break;
+    } while (0);
+    return res;
+}
+
 static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                             struct fp_ucontext *uc) {
     if (nr == FP_NR_exit || nr == FP_NR_exit_group) {
@@ -2061,44 +2436,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (!fp_have(FP_FEAT_ROBUST_LIST)) return -FP_ENOSYS;
         return fp_sc3(nr, a0, a1, a2);
     case FP_NR_clone3: {
-        /* Basic clone3 -> clone translation for the plain shapes glibc
-         * and Go actually use: no pidfd, no set_tid array, no cgroup.
-         * Anything richer stays fail-closed ENOSYS.  The translated
-         * arguments fall through into the clone case below, whose
-         * ucontext/thread-frame handling a native forward cannot do.
-         * clone_args layout (kernel UAPI): flags, pidfd, child_tid,
-         * parent_tid, exit_signal, stack, stack_size, tls, set_tid,
-         * set_tid_size, cgroup -- 64 bytes through tls (VER0 minimum). */
-        unsigned long ca[11];
-        for (int i = 0; i < 11; i++) ca[i] = 0;
-        long cpy = a1 < 88 ? a1 : 88;
-        if (cpy < 64) return -FP_EINVAL;
-        if (copy_from_guest(ca, (void *)a0, (size_t)cpy) < 0)
-            return -FP_EFAULT;
-        /* flags low byte carries exit_signal only in legacy clone;
-         * clone3 keeps it separate (ca[4]).  CLONE_PIDFD (0x1000) with
-         * ca[1] == 0 must not leak into the legacy parent_tid slot,
-         * and bits >= 32 (CLEAR_SIGHAND, INTO_CGROUP) are not
-         * translatable.  exit_signal must fit the legacy signal byte
-         * and the kernel's <= 64 bound. */
-        if (ca[0] & (0xffULL | 0x1000ULL | (~0ULL << 32)))
-            return -FP_EINVAL;
-        if ((ca[4] & ~0xffULL) || ca[4] > 64) return -FP_EINVAL;
-        if (ca[1] || ca[8] || ca[9] || ca[10])
-            return -FP_ENOSYS; /* pidfd / set_tid / cgroup: unsupported */
-        {
-            unsigned long top = ca[5];
-            if (ca[5] && ca[6]) {
-                top = ca[5] + ca[6];
-                if (top < ca[5]) return -FP_EINVAL;
-            }
-            a0 = (long)(ca[0] | (ca[4] & 0xffUL));
-            a1 = (long)top;
-            a2 = (long)ca[3];
-            a3 = (long)ca[7];
-            a4 = (long)ca[2];
-        }
-        goto clone_dispatch;
+        return handle_clone3(a0, a1, a2, a3, a4, uc);
     }
     /* Namespace/mount, handle and uring mediation is not implemented: fail
      * closed instead of forwarding them to the host.  fanotify_mark is also
@@ -2745,227 +3083,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (fs) trap_scratch_put(fs, fprev, fowned);
         break;
     }
-clone_dispatch:;
-    case FP_NR_clone: {
-        long cflags = a0;
-        uint64_t orig_child_stack = (uint64_t)a1;
-        int is_vfork = ((cflags & (FP_CLONE_VM | FP_CLONE_VFORK)) == (FP_CLONE_VM | FP_CLONE_VFORK)) &&
-                       !(cflags & FP_CLONE_THREAD);
-        int mt = is_vfork ? process_has_other_threads() : 0;
-        FpScratch *vs = NULL, *vs_prev = NULL;
-        if (is_vfork) {
-            vs = fp_scratch_acquire_save(&vs_prev);
-            if (vs) fp_overlay_bind_scratch(NULL);
-        }
-        int alt_ok = is_vfork && vs && uc &&
-                     !(uc->uc_stack.ss_flags & FP_SS_DISABLE) &&
-                     uc->uc_stack.ss_sp != NULL &&
-                     uc->uc_stack.ss_size >= FP_ALTSTACK_FRAME_MIN;
-        /* A vfork child resumes on the caller's stack, below the frozen
-         * parent's frame. That is only safe when the parent's kernel frame
-         * sits on an alternate stack big enough for our handler; without one
-         * (SS_DISABLE, < 16 KiB, or no scratch slot) the child would clobber
-         * the parent's resume state. Explicit-stack vfork (glibc posix_spawn)
-         * keeps its shared-mm semantics by cloning with a NULL stack and
-         * restoring the requested child SP in the child ucontext before
-         * rt_sigreturn; other explicit-stack clones are demoted to a private-mm
-         * fork-like clone with the same child-SP restoration. */
-        int share_vfork = alt_ok && a1 != 0 && !(cflags & FP_CLONE_THREAD);
-        if ((is_vfork && (!alt_ok || mt)) ||
-            (a1 != 0 && !(cflags & FP_CLONE_THREAD) && !share_vfork)) {
-            cflags &= ~(long)(FP_CLONE_VM | FP_CLONE_VFORK);
-            a1 = 0;
-            if (vs) fp_scratch_release_restore(vs, vs_prev);
-            vs = NULL;
-            is_vfork = 0;
-        }
-        int is_clone_vm = (cflags & FP_CLONE_VM) != 0;
-        void *saved_sp = NULL;
-        size_t saved_size = 0;
-        int saved_flags = 0;
-        uint64_t saved_uc_sp = 0;
-        if (is_vfork) {
-            __atomic_add_fetch(&g_vfork_active, 1U, __ATOMIC_SEQ_CST);
-            vfork_snapshot(vs);
-            saved_uc_sp = uc ? uc->sp : 0;
-            if (share_vfork) a1 = 0;
-            /* aarch64 rt_sigreturn re-installs uc_stack, so point it at a
-             * child-private altstack before the vfork child returns.
-             * Otherwise the child's later SIGSYS frames overwrite the
-             * blocked parent's sigframe on the shared gsignal stack and
-             * the parent resumes at the child's pc. The parent restores
-             * uc_stack once clone returns (after the child execs). */
-            saved_sp = uc->uc_stack.ss_sp;
-            saved_flags = uc->uc_stack.ss_flags;
-            saved_size = uc->uc_stack.ss_size;
-            uc->uc_stack.ss_sp = vs->stack_pad;
-            uc->uc_stack.ss_flags = 0;
-            uc->uc_stack.ss_size = sizeof(vs->stack_pad);
-        }
-        /* Shared-VM child (CLONE_THREAD or raw CLONE_VM): the child must not
-         * resume on the parent's handler stack (shared mm, concurrent use).
-         * Prebuild a copy of the signal frame on a private mapping and call
-         * clone through the gate's child-start entry: the child loads the
-         * continuation from that private stack, switches SP, and rt_sigreturns
-         * straight into the guest with x0=0, SP=orig_child_stack and its own
-         * altstack (asp).  This also keeps every thread's SIGSYS frame off the
-         * parent's altstack on kernels that inherit the altstack across
-         * clone(CLONE_THREAD). */
-        if ((cflags & FP_CLONE_SETTLS) && g_cfg->overlay_lower[0])
-            fp_overlay_invalidate_tls_key((uint64_t)a3);
-        if (is_clone_vm && !is_vfork) {
-            if (!uc) return -FP_ENOSYS;
-            int alt_slot = -1;
-            unsigned char *asp = thr_altstack_claim(&alt_slot);
-            if (!asp) {
-                /* Every pooled slot is owned by a live thread (or its mmap
-                 * failed): fall back to an unpooled mapping. */
-                long m = fp_sc6(FP_NR_mmap, 0, FP_RUNTIME_ALTSTACK_SIZE,
-                                FP_PROT_READ | FP_PROT_WRITE,
-                                FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
-                if (m <= 0) return (int)(m == 0 ? -FP_ENOMEM : m);
-                asp = (unsigned char *)m;
-                alt_slot = -1;
-            }
-            /* Keep the copied frame 8 KiB above the mapping base: the child
-             * runs with SP=fbuf, so even an unexpected signal frame (4688
-             * bytes) still lands inside the mapping instead of below it. */
-            char *fbuf = (char *)asp + 8192;
-            /* Copy the whole arm64 rt_sigframe: siginfo (128) + ucontext
-             * including its 16-byte aligned 4096-byte __reserved area
-             * (464 + 4096).  The kernel packs the fpsimd/sve/esr contexts
-             * into __reserved; a truncated copy loses sve_context (VL=16
-             * needs 1112 bytes after fpsimd_context) and rt_sigreturn kills
-             * the child on SVE hardware. */
-            fp_memcpy(fbuf, (const char *)uc - 128, 128 + 464 + 4096);
-            /* SVE VL > 512 / SME extension state lives in extra_context
-             * records inside __reserved whose datap points past the frame
-             * (on the parent's stack).  Relocate that data behind the copy
-             * so the child's rt_sigreturn never reads the parent's stack. */
-            {
-                char *resv = fbuf + 128 + 464;
-                char *xend = resv + 4096;
-                size_t avail = (size_t)((char *)asp + FP_RUNTIME_ALTSTACK_SIZE - xend);
-                if (fp_relocate_extra_context(resv, 4096, xend, avail) < 0) {
-                    if (alt_slot >= 0)
-                        thr_altstack_abort(alt_slot);
-                    else
-                        (void)fp_sc2(FP_NR_munmap, (long)asp,
-                                     FP_RUNTIME_ALTSTACK_SIZE);
-                    return -FP_ENOMEM;
-                }
-            }
-            struct fp_ucontext *cuc = (struct fp_ucontext *)(fbuf + 128);
-            cuc->regs[0] = 0;
-            if (orig_child_stack != 0) cuc->sp = orig_child_stack;
-            cuc->uc_stack.ss_sp = (void *)asp;
-            cuc->uc_stack.ss_flags = 0;
-            cuc->uc_stack.ss_size = FP_RUNTIME_ALTSTACK_SIZE;
-            uintptr_t *top = (uintptr_t *)(asp + FP_RUNTIME_ALTSTACK_SIZE - 16);
-            top[0] = (uintptr_t)fp_clone_child_resume;
-            top[1] = (uintptr_t)fbuf;
-            long (*cg)(long, long, long, long, long, long, long) =
-                (void *)(FP_GATE_ADDR + FP_GATE_CLONE_OFF);
-            /* Block maskable signals (except SIGSYS) across clone: the child
-             * reaches rt_sigreturn on its private stack before any handler
-             * can run, and rt_sigreturn atomically restores cuc->uc_sigmask,
-             * uc_stack and orig_child_stack. */
-            uint64_t bset = ~(1ULL << (FP_SIGSYS - 1));
-            uint64_t oset = 0;
-            long smr = fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_BLOCK,
-                              (long)&bset, (long)&oset, 8);
-            long r = cg(cflags, (long)top, a2, a3, a4, 0, FP_NR_clone);
-            if (smr == 0)
-                (void)fp_sc4(FP_NR_rt_sigprocmask, FP_SIG_SETMASK,
-                             (long)&oset, 0, 8);
-            if (r > 0) {
-                /* CLONE_THREAD: the child joins our thread group (tgid ==
-                 * g_proc_pid); raw CLONE_VM without CLONE_THREAD starts its
-                 * own group whose tgid is the child's pid r. */
-                long child_tgid = (cflags & FP_CLONE_THREAD) ? (long)fp_sc0(FP_NR_getpid) : r;
-                if (alt_slot < 0)
-                    thr_altstack_track_unpooled(asp, r, child_tgid);
-                else
-                    thr_altstack_commit(alt_slot, r, child_tgid);
-            } else {
-                if (alt_slot >= 0)
-                    thr_altstack_abort(alt_slot);
-                else
-                    (void)fp_sc2(FP_NR_munmap, (long)asp,
-                                 FP_RUNTIME_ALTSTACK_SIZE);
-            }
-            return (int)r;
-        }
-        uint64_t child_sp = (orig_child_stack != 0 && !(cflags & FP_CLONE_THREAD))
-                                ? orig_child_stack : 0;
-        long r = fp_sc5(FP_NR_clone, cflags, a1, a2, a3, a4);
-        if (r == 0) {
-            /* The kernel normally switches an explicit-stack clone child to
-             * child_stack before returning from the syscall.  In the demoted
-             * and shared-vfork-with-NULL-stack paths, restore the requested
-             * child SP in the child's ucontext before rt_sigreturn.  This
-             * keeps libc clone/posix_spawn wrappers (which read fn/arg from
-             * the child stack) working while preserving CLONE_VM error-field
-             * sharing for explicit-stack vfork. */
-            if (uc && child_sp != 0)
-                uc->sp = child_sp;
-            if (is_vfork) {
-                /* vfork shares the parent's mm, so this call chain runs on
-                 * the parent's frozen handler/dispatch frames.  Unwinding
-                 * through them or calling any helper that spills to the
-                 * stack would clobber the parent's saved registers and return
-                 * address.  Resume the guest straight from the saved
-                 * sigframe (uc_stack already points at vs->stack_pad). */
-                uc->regs[0] = 0;
-                /* rt_sigreturn reads the frame from the current SP: arm64
-                 * rt_sigframe is { struct siginfo info; struct ucontext uc; }
-                 * with a 128-byte siginfo, so the frame starts 128 bytes
-                 * before uc. */
-                uintptr_t fsp = (uintptr_t)uc - 128;
-                __asm__ __volatile__("mov sp, %0\n\tbr %1" ::
-                                     "r"(fsp),
-                                     "r"(fp_rt_sigreturn_trampoline) : "memory");
-            }
-            runtime_altstack_install(g_runtime_altstack,
-                                     sizeof(g_runtime_altstack));
-            if (!(cflags & FP_CLONE_VM)) {
-                g_proc_pid = (int)fp_sc0(FP_NR_getpid);
-                __atomic_store_n(&g_vfork_active, 0U, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_brk_word, 0ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_sigact_word, 0ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_vdir_word, 0ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_ro_lock, 0ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_ro_global_lock, 0ULL, __ATOMIC_RELEASE);
-                ro_global_after_fork();
-                {
-                    int inherited = __atomic_exchange_n(&g_safecopy_fd, -1,
-                                                        __ATOMIC_RELEASE);
-                    if (inherited >= 0) fp_sc1(FP_NR_close, inherited);
-                }
-                __atomic_store_n(&g_safecopy_word, 0ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dac_word, 0ULL, __ATOMIC_RELEASE);
-                fp_memset(g_dac_slots, 0, sizeof(g_dac_slots));
-                fp_locks_reset_after_fork();
-                vdir_after_fork();
-                if (!is_vfork && g_cfg->overlay_lower[0])
-                    fp_overlay_after_fork();
-                fp_scratch_reset_all();
-                thr_altstack_after_fork();
-            }
-        } else {
-            if (is_vfork) {
-                uc->uc_stack.ss_sp = saved_sp;
-                uc->uc_stack.ss_flags = saved_flags;
-                uc->uc_stack.ss_size = saved_size;
-                if (uc) uc->sp = saved_uc_sp;
-                vfork_restore(vs);
-                __atomic_sub_fetch(&g_vfork_active, 1U, __ATOMIC_SEQ_CST);
-            }
-            if (vs)
-                fp_scratch_release_restore(vs, vs_prev);
-        }
-        return r;
-    }
+    case FP_NR_clone:
+        return handle_clone(a0, a1, a2, a3, a4, uc);
 
     case FP_NR_execve: {
         /* A tight-altstack dispatch blocked maskable signals; a successful
@@ -3047,491 +3166,21 @@ clone_dispatch:;
         break;
     }
     case FP_NR_openat: {
-        const char *upath = (const char *)a1;
-        int fl = (int)a2;
-        if (!upath) { res = -FP_EFAULT; break; }
-        /* build_open_flags(): O_TMPFILE with O_RDONLY is EINVAL before
-         * any lookup (even against a non-directory dirfd). */
-        if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE &&
-            (fl & FP_O_ACCMODE) == FP_O_RDONLY) {
-            res = -FP_EINVAL;
-            break;
-        }
-        const char *supath = NULL;
-        {
-            long sgr = stage_guest_path(upath, s, &supath);
-            if (sgr) { res = sgr; break; }
-        }
-        long fake = fake_proc_open(supath, fl, s);
-        if (fake >= 0) { res = fake; break; }
-        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
-            if (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
-                res = -FP_EROFS;
-                break;
-            }
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path, a2, a3);
-            break;
-        }
-        if (!(fl & (FP_O_PATH | FP_O_NOFOLLOW | FP_O_CREAT)) &&
-            ((fl & FP_O_TMPFILE) != FP_O_TMPFILE)) {
-            int pfd = -1, pslot = -1;
-            const char *bname = NULL;
-            if (fp_translate_clean_fd((int)a0, upath, s->host1, s->guest1,
-                                      &pfd, &pslot, &bname, s)) {
-                long deny = ro_deny_open(s->guest1, (int)fl);
-                if (deny) { fp_fdcache_release(pslot); res = deny; break; }
-                if (pfd > 0 && bname) {
-                    res = fp_sc4(FP_NR_openat, pfd, (long)bname, (long)(fl | FP_O_NOFOLLOW), a3);
-                    fp_fdcache_release(pslot);
-                    if (res == -FP_EBADF ||
-                        (res == -FP_ENOTDIR && !(fl & FP_O_DIRECTORY))) {
-                        fp_dircache_drop_fd(s->guest2);
-                        res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
-                    }
-                } else {
-                    res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1, (long)(fl | FP_O_NOFOLLOW), a3);
-                }
-                if (res == -FP_EACCES)
-                    res = dac_open_override(s->host1, s->guest1,
-                                            (int)a2 | FP_O_NOFOLLOW, a3, NULL,
-                                            res, s);
-                if (res != -FP_ELOOP && !(res == -FP_ENOTDIR && (fl & FP_O_DIRECTORY))) {
-                    res = open_tail(res, (int)a2, a3, 0, s);
-                    break;
-                }
-            }
-        }
-        int follow = !((a2 & FP_O_NOFOLLOW) || ((a2 & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        int rc = fp_translate_path_ex((int)a0, upath, follow,
-                                      s->host1, s->guest1, &special,
-                                      FP_XLATE_FD_REOPEN, s);
-        if (rc < 0) { res = rc; break; }
-        long fake2 = fake_proc_open(s->guest1, (int)a2, s);
-        if (fake2 >= 0) { res = fake2; break; }
-        long ro = ro_deny_open(s->guest1, (int)a2);
-        if (ro) { res = ro; break; }
-        res = open_epilogue((int)a2, a3, special, s, NULL);
+        res = handle_openat(a0, a1, a2, a3, s);
         break;
     }
     case FP_NR_openat2: {
-        const char *upath = (const char *)a1;
-        const struct fp_open_how *how_user = (const struct fp_open_how *)a2;
-        struct fp_open_how how_copy;
-        const struct fp_open_how *how = &how_copy;
-        if (a3 < (long)sizeof(how_copy)) { res = -FP_EINVAL; break; }
-        if (!how_user || copy_from_guest(&how_copy, how_user, sizeof(how_copy)) != 0) {
-            res = -FP_EFAULT;
-            break;
-        }
-        if (!upath) { res = -FP_EFAULT; break; }
-        /* openat2 rejects values openat(2) would truncate or ignore: keep the
-         * same validation on the openat fallback path. */
-        if ((how->flags >> 32) != 0) { res = -FP_EINVAL; break; }
-        if (how->mode && !(how->flags & FP_O_CREAT) &&
-            (how->flags & FP_O_TMPFILE) != FP_O_TMPFILE) {
-            res = -FP_EINVAL;
-            break;
-        }
-        if (how->mode & ~07777ULL) { res = -FP_EINVAL; break; }
-        uint64_t resf = how->resolve;
-        if (resf & ~(uint64_t)FP_RESOLVE_VALID) { res = -FP_EINVAL; break; }
-        if ((resf & FP_RESOLVE_BENEATH) && (resf & FP_RESOLVE_IN_ROOT)) {
-            res = -FP_EINVAL;
-            break;
-        }
-        const char *supath = NULL;
-        {
-            long sgr = stage_guest_path(upath, s, &supath);
-            if (sgr) { res = sgr; break; }
-        }
-        if ((resf & (FP_RESOLVE_NO_MAGICLINKS | FP_RESOLVE_NO_SYMLINKS)) &&
-            fp_path_has_magiclink(supath)) {
-            res = -FP_ELOOP;
-            break;
-        }
-        unsigned xflags = FP_XLATE_FD_REOPEN;
-        if (resf & FP_RESOLVE_NO_SYMLINKS) xflags |= FP_XLATE_NO_SYMLINKS;
-        if (resf & FP_RESOLVE_NO_XDEV) xflags |= FP_XLATE_NO_XDEV;
-        if (resf & FP_RESOLVE_IN_ROOT) xflags |= FP_XLATE_IN_ROOT;
-        if (resf & FP_RESOLVE_NO_MAGICLINKS) xflags |= FP_XLATE_NO_MAGICLINKS;
-        int scope = (resf & (FP_RESOLVE_BENEATH | FP_RESOLVE_IN_ROOT)) != 0;
-        const char *path = upath;
-        int target_dfd = (int)a0;
-        if (scope) {
-            int gr = guest_dirfd_guest((int)a0, s->xhost1, FP_PATH_MAX, s);
-            if (gr < 0) { res = gr; break; }
-            int cr = open2_compose(s->xhost1, supath, (resf & FP_RESOLVE_IN_ROOT) != 0,
-                                   s->xguest1, FP_PATH_MAX);
-            if (cr < 0) { res = cr; break; }
-            path = s->xguest1;
-            target_dfd = FP_AT_FDCWD;
-        }
-        int fl = (int)how->flags;
-        int follow = !((fl & FP_O_NOFOLLOW) || ((fl & (FP_O_CREAT | FP_O_EXCL)) == (FP_O_CREAT | FP_O_EXCL)));
-        /* The lookup pass exists to pin overlay reads before any copy-up
-         * and to let EXDEV precede fake-proc synthesis.  Outside overlay
-         * and outside /proc the main walker enforces NO_XDEV itself via
-         * xflags, so a second full translation is skipped there. */
-        if ((resf & FP_RESOLVE_NO_XDEV) &&
-            (g_cfg->overlay_lower[0] || fp_strcmp(path, "/proc") == 0 ||
-             fp_strncmp(path, "/proc/", 6) == 0)) {
-            /* Lookup-only EXDEV verdict pass: pin the overlay to read
-             * mode so it cannot create or copy-up before the RO check
-             * below has run, and run before fake_proc_open (a synthetic
-             * /proc file still crosses a bind and has to fail EXDEV). */
-            int ov_saved = fp_overlay_mode();
-            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_READ);
-            int special_chk = FP_SPECIAL_NONE;
-            int chk = fp_translate_path_scoped_ex(target_dfd, path, follow,
-                                                  s->host1, s->guest1, &special_chk,
-                                                  xflags, s, scope ? s->xhost1 : NULL);
-            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved);
-            if (chk == -FP_EXDEV) { res = -FP_EXDEV; break; }
-        }
-        long fake = fake_proc_open(scope ? path : supath, (int)how->flags, s);
-        if (fake >= 0) { res = fake; break; }
-        if (g_cfg->preload_path[0] && fp_strcmp(scope ? path : supath, FP_PRELOAD_GUEST_PATH) == 0) {
-            if (how->flags & (FP_O_WRONLY | FP_O_RDWR | FP_O_CREAT | FP_O_TRUNC | FP_O_APPEND)) {
-                res = -FP_EROFS;
-                break;
-            }
-            res = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_cfg->preload_path,
-                         (long)how->flags, (long)how->mode);
-            break;
-        }
-        int rc = fp_translate_path_scoped_ex(target_dfd, path, follow,
-                                             s->host1, s->guest1, &special,
-                                             xflags, s, scope ? s->xhost1 : NULL);
-        if (rc < 0) { res = rc; break; }
-        if (scope && !guest_path_within(s->xhost1, s->guest1)) {
-            res = -FP_EXDEV;
-            break;
-        }
-        long fake2 = fake_proc_open(s->guest1, (int)how->flags, s);
-        if (fake2 >= 0) { res = fake2; break; }
-        long ro = ro_deny_open(s->guest1, (int)how->flags);
-        if (ro) { res = ro; break; }
-        struct fp_open_how host_how = *how;
-        /* Paths are already scoped/translated.  CACHED is still forwarded to
-         * the final host openat2 when available, so a cached-only caller keeps
-         * its non-blocking semantics; other resolve bits are implemented by
-         * the walker above and must not be re-applied to the translated path. */
-        host_how.resolve = how->resolve & FP_RESOLVE_CACHED;
-        res = open_epilogue((int)how->flags, (long)how->mode, special, s,
-                            fp_have(FP_FEAT_OPENAT2) ? &host_how : NULL);
+        res = handle_openat2(a0, a1, a2, a3, s);
         break;
     }
 
     case FP_NR_newfstatat: {
-        const char *upath = (const char *)a1;
-        const char *supath = NULL;
-        {
-            long sgr = stage_guest_path(upath, s, &supath);
-            if (sgr) { res = sgr; break; }
-        }
-        if (a2 && fake_proc_meta(supath)) {
-            struct fp_stat tmp;
-            fake_proc_fill_stat(supath, &tmp);
-            res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-            break;
-        }
-        /* Native branches stat straight into the guest buffer (the kernel
-         * answers EFAULT itself) and patch uid/gid/nlink in place;
-         * branches needing a whole-struct swap (link2symlink NOFOLLOW
-         * target, cached stat, synthetic fills) keep the local buffer
-         * and the single copy_to_guest publish. */
-        int l2s_empty_fd = 0;
-        struct fp_stat lst;
-        struct fp_stat *sp = &lst;
-        int l2s_empty = (a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0';
-        int direct = a2 && !(g_cfg->link2symlink &&
-                             ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty));
-        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
-            res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)g_cfg->preload_path, (long)&lst, a3);
-        } else if ((a3 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
-            l2s_empty_fd = 1;
-            fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
-            res = fp_sc4(FP_NR_newfstatat, a0, a1,
-                         (long)(direct ? (struct fp_stat *)a2 : &lst), a3);
-            if (direct && res == 0) sp = (struct fp_stat *)a2;
-        } else {
-            int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
-            /* The cleaner stats with lstat; only a NOFOLLOW request may
-             * publish those bytes directly into the guest buffer. */
-            int stat_direct = direct && (a3 & FP_AT_SYMLINK_NOFOLLOW);
-            struct fp_stat cached_st;
-            int cached_ok = 0;
-            int cached_rc = 0;
-            int rc = fp_translate_path_stat((int)a0, upath, follow,
-                                            s->host1, s->guest1, &special,
-                                            stat_direct ? (struct fp_stat *)a2
-                                                        : (a2 ? &cached_st : NULL),
-                                            &cached_ok, &cached_rc, s);
-            if (rc < 0) { res = rc; break; }
-            if (a2 && fake_proc_meta(s->guest1)) {
-                struct fp_stat tmp;
-                fake_proc_fill_stat(s->guest1, &tmp);
-                res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-                break;
-            }
-            if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD && a2) {
-                struct fp_stat tmp;
-                if (fill_special_link_stat(special, &tmp, s->scratch, FP_PATH_MAX) == 0) {
-                    res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-                    break;
-                }
-            }
-            int resolv_hit = g_cfg->resolv_override &&
-                             fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
-                             android_compat_host_override(s->guest1, s->host2);
-            if (direct && special == FP_SPECIAL_NONE && !cached_ok && !resolv_hit)
-                sp = (struct fp_stat *)a2;
-            if (resolv_hit) {
-                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&lst, a3);
-            } else if (cached_ok) {
-                if (stat_direct && special == FP_SPECIAL_NONE) {
-                    /* try_fast_clean already statted straight into the
-                     * guest buffer (kernel copy-out, -EFAULT safe);
-                     * resolv_hit is excluded by the else-if chain. */
-                    sp = (struct fp_stat *)a2;
-                } else {
-                    fp_memcpy(&lst, &cached_st, sizeof(lst));
-                }
-                res = cached_rc;
-            } else {
-                res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)sp, a3);
-            }
-            if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
-                if (android_compat_host_override(s->guest1, s->host2)) {
-                    res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)sp, a3);
-                } else if (fp_is_virtual_bind_parent(s->guest1)) {
-                    if (a2) {
-                        struct fp_stat tmp;
-                        fill_virtual_dir_stat(&tmp);
-                        res = copy_to_guest((void *)a2, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-                    } else {
-                        res = -FP_EFAULT;   /* kernel copy-out to NULL */
-                    }
-                    break;
-                }
-            }
-        }
-        if (res == 0) {
-            if (g_cfg->link2symlink &&
-                ((a3 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
-                FP_S_ISLNK(sp->st_mode) && special == FP_SPECIAL_NONE) {
-                /* AT_EMPTY_PATH: /proc/self/fd/N readlink yields the
-                 * symlink's own pathname, never its .fp.l2s.* target text;
-                 * readlinkat(fd, "") yields the target text itself. */
-                long n = l2s_empty_fd
-                    ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
-                             (long)s->scratch, FP_PATH_MAX - 1)
-                    : fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                             (long)s->scratch, FP_PATH_MAX - 1);
-                if (n > 0) {
-                    s->scratch[n] = '\0';
-                    const char *link_host = s->host1;
-                    int can_resolve = 1;
-                    if (l2s_empty_fd) {
-                        can_resolve = 0;
-                        long hn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
-                                         (long)s->host1, (long)s->xhost1,
-                                         FP_PATH_MAX - 1);
-                        if (hn > 0) {
-                            s->xhost1[hn] = '\0';
-                            link_host = s->xhost1;
-                            can_resolve = 1;
-                        }
-                    }
-                    if (can_resolve &&
-                        fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                        l2s_resolve_target(link_host, s->scratch, s->host2) == 0) {
-                        struct fp_stat tgt;
-                        long rr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                                         (long)&tgt, 0);
-                        if (rr == 0) {
-                            fp_memcpy(sp, &tgt, sizeof(*sp));
-                            if (sp->st_nlink == 1) sp->st_nlink = 2;
-                        }
-                    }
-                }
-            } else if (g_cfg->link2symlink && s->l2s_hit &&
-                       sp->st_nlink == 1 && FP_S_ISREG(sp->st_mode) &&
-                       special == FP_SPECIAL_NONE) {
-                /* A followed stat through a link2symlink backing file must look
-                 * like a real hardlink: shadow's useradd checks
-                 * stat(lock).st_nlink == 2 and aborts("lock file already used")
-                 * otherwise, which breaks every dpkg maintainer script that
-                 * creates a system user. */
-                sp->st_nlink = 2;
-            }
-            if (FP_S_ISDIR(sp->st_mode) && special == FP_SPECIAL_NONE) {
-                if (!l2s_empty_fd) {
-                    if (overlay_dir_nlink_fix(s->guest1)) sp->st_nlink = 1;
-                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
-                           overlay_dir_nlink_fix(s->guest1)) {
-                    sp->st_nlink = 1;
-                }
-            }
-            sp->st_uid = guest_owner_uid(sp->st_uid);
-            sp->st_gid = guest_owner_gid(sp->st_gid);
-            if (!a2)
-                res = -FP_EFAULT;   /* kernel copy-out to NULL */
-            else if (sp == &lst && copy_to_guest((void *)a2, &lst, sizeof(lst)) < 0)
-                res = -FP_EFAULT;
-        }
+        res = handle_newfstatat(a0, a1, a2, a3, s);
         break;
     }
 
     case FP_NR_statx: {
-        const char *upath = (const char *)a1;
-        const char *supath = NULL;
-        {
-            long sgr = stage_guest_path(upath, s, &supath);
-            if (sgr) { res = sgr; break; }
-        }
-        /* Native branches statx straight into the guest buffer and patch
-         * uid/gid/nlink in place; swap/synthetic branches keep the local
-         * buffer + single copy_to_guest (see newfstatat). */
-        int l2s_empty_fd = 0;
-        struct fp_statx lstx;
-        struct fp_statx *spx = &lstx;
-        int l2s_empty = (a2 & FP_AT_EMPTY_PATH) && supath[0] == '\0';
-        int direct = a4 && fp_have(FP_FEAT_STATX) &&
-                     !(g_cfg->link2symlink &&
-                       ((a2 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty));
-        if (supath && g_cfg->preload_path[0] && fp_strcmp(supath, FP_PRELOAD_GUEST_PATH) == 0) {
-            res = host_statx(FP_AT_FDCWD, g_cfg->preload_path, (int)a2,
-                             (uint32_t)a3, &lstx);
-        } else if ((a2 & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
-            l2s_empty_fd = 1;
-            fp_snprintf(s->host1, FP_PATH_MAX, "/proc/self/fd/%d", (int)a0);
-            res = direct ? host_statx_guest((int)a0, (const char *)a1, (int)a2,
-                                            (uint32_t)a3, (struct fp_statx *)a4)
-                         : host_statx((int)a0, (const char *)a1, (int)a2,
-                                      (uint32_t)a3, &lstx);
-            if (direct && res == 0) spx = (struct fp_statx *)a4;
-        } else {
-            int follow = !(a2 & FP_AT_SYMLINK_NOFOLLOW);
-            int rc = fp_translate_path((int)a0, upath, follow,
-                                       s->host1, s->guest1, &special, s);
-            if (rc < 0) { res = rc; break; }
-            if (a4 && fake_proc_meta(s->guest1)) {
-                struct fp_statx tmp;
-                fake_proc_fill_statx(s->guest1, &tmp);
-                res = copy_to_guest((void *)a4, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-                break;
-            }
-            if (special != FP_SPECIAL_NONE && special != FP_SPECIAL_PROC_FD && a4) {
-                struct fp_stat lst;
-                if (fill_special_link_stat(special, &lst, s->scratch, FP_PATH_MAX) == 0) {
-                    struct fp_statx stx_s;
-                    fp_memset(&stx_s, 0, sizeof(stx_s));
-                    stx_s.stx_mask = 0x31f;
-                    stx_s.stx_blksize = (uint32_t)lst.st_blksize;
-                    stx_s.stx_nlink = (uint32_t)lst.st_nlink;
-                    stx_s.stx_uid = lst.st_uid;
-                    stx_s.stx_gid = lst.st_gid;
-                    stx_s.stx_mode = (uint16_t)lst.st_mode;
-                    stx_s.stx_ino = lst.st_ino;
-                    stx_s.stx_size = (uint64_t)lst.st_size;
-                    res = copy_to_guest((void *)a4, &stx_s, sizeof(stx_s)) == 0 ? 0 : -FP_EFAULT;
-                    break;
-                }
-            }
-            int resolv_hit = g_cfg->resolv_override &&
-                             fp_strcmp(s->guest1, "/etc/resolv.conf") == 0 &&
-                             android_compat_host_override(s->guest1, s->host2);
-            if (direct && special == FP_SPECIAL_NONE && !resolv_hit)
-                spx = (struct fp_statx *)a4;
-            if (resolv_hit) {
-                res = host_statx(FP_AT_FDCWD, s->host2, (int)a2,
-                                 (uint32_t)a3, &lstx);
-            } else {
-                res = spx == (struct fp_statx *)a4
-                          ? host_statx_guest(FP_AT_FDCWD, s->host1, (int)a2,
-                                             (uint32_t)a3, spx)
-                          : host_statx(FP_AT_FDCWD, s->host1, (int)a2,
-                                       (uint32_t)a3, spx);
-            }
-            if (res < 0 && (res == -FP_ENOENT || res == -FP_EACCES)) {
-                if (android_compat_host_override(s->guest1, s->host2)) {
-                    res = spx == (struct fp_statx *)a4
-                              ? host_statx_guest(FP_AT_FDCWD, s->host2, (int)a2,
-                                                 (uint32_t)a3, spx)
-                              : host_statx(FP_AT_FDCWD, s->host2, (int)a2,
-                                           (uint32_t)a3, spx);
-                } else if (fp_is_virtual_bind_parent(s->guest1)) {
-                    if (!a4) { res = -FP_EFAULT; break; }
-                    struct fp_statx tmp;
-                    fp_memset(&tmp, 0, sizeof(tmp));
-                    tmp.stx_mask = 0x1f;   /* TYPE|MODE|NLINK|UID|GID */
-                    tmp.stx_blksize = (uint32_t)g_page_size;
-                    tmp.stx_nlink = 2;
-                    tmp.stx_mode = FP_S_IFDIR | 0755;
-                    tmp.stx_uid = guest_owner_uid(g_cfg->real_uid);
-                    tmp.stx_gid = guest_owner_gid(g_cfg->real_gid);
-                    res = copy_to_guest((void *)a4, &tmp, sizeof(tmp)) == 0 ? 0 : -FP_EFAULT;
-                    break;
-                }
-            }
-        }
-        if (res == 0) {
-            if (g_cfg->link2symlink &&
-                ((a2 & FP_AT_SYMLINK_NOFOLLOW) || l2s_empty_fd) &&
-                FP_S_ISLNK(spx->stx_mode) && special == FP_SPECIAL_NONE) {
-                long n = l2s_empty_fd
-                    ? fp_sc4(FP_NR_readlinkat, (int)a0, (long)"",
-                             (long)s->scratch, FP_PATH_MAX - 1)
-                    : fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                             (long)s->scratch, FP_PATH_MAX - 1);
-                if (n > 0) {
-                    s->scratch[n] = '\0';
-                    const char *link_host = s->host1;
-                    int can_resolve = 1;
-                    if (l2s_empty_fd) {
-                        can_resolve = 0;
-                        long hn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
-                                         (long)s->host1, (long)s->xhost1,
-                                         FP_PATH_MAX - 1);
-                        if (hn > 0) {
-                            s->xhost1[hn] = '\0';
-                            link_host = s->xhost1;
-                            can_resolve = 1;
-                        }
-                    }
-                    if (can_resolve &&
-                        fp_strstr(s->scratch, "/.fp.l2s.") != NULL &&
-                        l2s_resolve_target(link_host, s->scratch, s->host2) == 0) {
-                        struct fp_statx tgtx;
-                        long rr = host_statx(FP_AT_FDCWD, s->host2, 0,
-                                             (uint32_t)a3, &tgtx);
-                        if (rr == 0) {
-                            fp_memcpy(spx, &tgtx, sizeof(*spx));
-                            if (spx->stx_nlink == 1) spx->stx_nlink = 2;
-                        }
-                    }
-                }
-            } else if (g_cfg->link2symlink && s->l2s_hit &&
-                       spx->stx_nlink == 1 && FP_S_ISREG(spx->stx_mode) &&
-                       special == FP_SPECIAL_NONE) {
-                spx->stx_nlink = 2;
-            }
-            if (FP_S_ISDIR(spx->stx_mode) && special == FP_SPECIAL_NONE) {
-                if (!l2s_empty_fd) {
-                    if (overlay_dir_nlink_fix(s->guest1)) spx->stx_nlink = 1;
-                } else if (fp_vdir_guest((int)a0, s->guest1, FP_PATH_MAX) &&
-                           overlay_dir_nlink_fix(s->guest1)) {
-                    spx->stx_nlink = 1;
-                }
-            }
-            spx->stx_uid = guest_owner_uid(spx->stx_uid);
-            spx->stx_gid = guest_owner_gid(spx->stx_gid);
-            if (!a4)
-                res = -FP_EFAULT;   /* kernel copy-out to NULL */
-            else if (spx == &lstx && copy_to_guest((void *)a4, &lstx, sizeof(lstx)) < 0)
-                res = -FP_EFAULT;
-        }
+        res = handle_statx(a0, a1, a2, a3, a4, s);
         break;
     }
 
@@ -3755,429 +3404,7 @@ clone_dispatch:;
 
     case FP_NR_renameat:
     case FP_NR_renameat2: {
-        uint32_t rflags = (nr == FP_NR_renameat2) ? (uint32_t)a4 : 0;
-        /* Kernel do_renameat2 validates flags before any lookup:
-         * unknown bits, and EXCHANGE combined with NOREPLACE or
-         * WHITEOUT, are EINVAL. */
-        if (nr == FP_NR_renameat2 &&
-            ((rflags & ~7U) != 0 || ((rflags & 2U) != 0 && (rflags & 5U) != 0))) {
-            res = -FP_EINVAL;
-            break;
-        }
-        if ((rflags & 4U) != 0) {
-            /* Pre-6.0 kernels EPERM whiteout creation without
-             * CAP_MKNOD before parent resolution; 6.0+ exempt the
-             * internal whiteout mknod from the capability check and
-             * the host kernel decides.  capget is not in the syscall
-             * registry and traps under guest seccomp, so read CapEff
-             * from /proc/self/status. */
-            long urc = fp_sc6(FP_NR_uname, (long)s->scratch, 0, 0, 0, 0, 0);
-            int major = 99;
-            if (urc == 0) {
-                const char *rel = s->scratch + 130; /* utsname.release */
-                major = 0;
-                while (*rel >= '0' && *rel <= '9') {
-                    major = major * 10 + (*rel - '0');
-                    rel++;
-                }
-            }
-            if (major < 6) {
-                unsigned long long eff = 0;
-                long ofd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
-                                  (long)"/proc/self/status", FP_O_RDONLY, 0);
-                if (ofd >= 0) {
-                    long total = 0;
-                    const char *p = NULL;
-                    while (total < FP_PATH_MAX - 1) {
-                        long chunk = fp_sc3(FP_NR_read, ofd,
-                                            (long)(s->scratch + total),
-                                            FP_PATH_MAX - 1 - total);
-                        if (chunk <= 0) break;
-                        total += chunk;
-                        s->scratch[total] = '\0';
-                        p = fp_strstr(s->scratch, "CapEff:");
-                        if (p) break;
-                    }
-                    fp_sc1(FP_NR_close, ofd);
-                    if (p) {
-                        p += 7;
-                        while (*p == ' ' || *p == '\t') p++;
-                        while ((*p >= '0' && *p <= '9') ||
-                               (*p >= 'a' && *p <= 'f') ||
-                               (*p >= 'A' && *p <= 'F')) {
-                            unsigned d = (*p <= '9') ? (unsigned)(*p - '0')
-                                                     : (unsigned)((*p | 32) - 'a' + 10);
-                            eff = (eff << 4) | d;
-                            p++;
-                        }
-                    }
-                }
-                if (!(eff & (1ULL << 27))) { res = -FP_EPERM; break; }
-            }
-        }
-        {
-            /* Kernel order: getname(oldname) then getname(newname), both
-             * copy the user string before any parent (dirfd) lookup.  Check
-             * the old pointer first so renameat(AT_FDCWD, NULL, -1, "b")
-             * answers EFAULT like Linux, not ENOTDIR from newdirfd. */
-            char oc0 = 0;
-            if (copy_from_guest(&oc0, (void *)a1, 1) != 0) {
-                res = -FP_EFAULT;
-                break;
-            }
-            /* Kernel resolves both parents (filename_parent) before
-             * looking up the source: a non-directory newdirfd answers
-             * ENOTDIR even when the source is missing.  An absolute
-             * newpath ignores newdirfd entirely (renameat(AT_FDCWD,
-             * "/a", -1, "/b") must succeed), so validate it only for a
-             * relative newpath; an O_PATH symlink fd is not a directory
-             * parent and must not be followed. */
-            char nc0 = 0;
-            if (copy_from_guest(&nc0, (void *)a3, 1) != 0) {
-                res = -FP_EFAULT;
-                break;
-            }
-            if (oc0 == '\0' || nc0 == '\0') {
-                res = -FP_ENOENT;
-                break;
-            }
-            if (nc0 != '/' && (int)a2 != FP_AT_FDCWD) {
-                struct fp_stat pst;
-                long prc = fp_sc2(FP_NR_fstat, a2, (long)&pst);
-                if (prc != 0) { res = prc; break; }
-                if (!FP_S_ISDIR(pst.st_mode)) { res = -FP_ENOTDIR; break; }
-            }
-        }
-        if (g_cfg->overlay_lower[0] && (rflags & 4U) == 0) {
-            /* Fail-before-copy-up verdicts in read mode: the mode-8
-             * source translation below copies the lower tree up, so
-             * mountpoint/missing/RO/conflict answers the kernel would
-             * give anyway are taken here first, against the merged
-             * view, without mutating upper.  The post-translation
-             * checks below re-run identically on the mode-8/11 paths. */
-            int ov_saved_pre = fp_overlay_mode();
-            fp_overlay_set_write(FP_OV_MODE_READ);
-            int pre_err = 0;
-            struct fp_stat pre_src_st, pre_dst_st;
-            int have_src = 0, have_dst = 0;
-            int prc_pre = fp_translate_path((int)a0, (const char *)a1, 0,
-                                            s->host1, s->guest1, NULL, s);
-            if (prc_pre == 0 && fp_is_mountpoint(s->guest1))
-                pre_err = -FP_EBUSY;
-            if (!pre_err && prc_pre == 0) {
-                /* Park the source paths: the destination translate below
-                 * borrows host1/guest1 as walker cursors and would
-                 * clobber them before the source stat. */
-                fp_strcpy(s->xhost1, s->host1);
-                fp_strcpy(s->xguest1, s->guest1);
-                int prc_pre2 = fp_translate_path((int)a2, (const char *)a3, 0,
-                                                 s->host2, s->guest2, NULL, s);
-                if (prc_pre2 == 0 && fp_is_mountpoint(s->guest2))
-                    pre_err = -FP_EBUSY;
-                if (!pre_err && prc_pre2 == 0) {
-                    if (fp_overlay_gone(s->xguest1)) {
-                        pre_err = -FP_ENOENT;
-                    } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->xhost1,
-                                      (long)&pre_src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                        have_src = 1;
-                    } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                           g_cfg->overlay_lower, s->xguest1) < FP_PATH_MAX &&
-                               fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
-                                      (long)&pre_src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                        have_src = 1;
-                    } else {
-                        pre_err = -FP_ENOENT;
-                    }
-                    if (!pre_err) {
-                        long ro_pre = ro_deny(s->xguest1);
-                        if (!ro_pre) ro_pre = ro_deny(s->guest2);
-                        if (ro_pre) pre_err = (int)ro_pre;
-                    }
-                    if (!pre_err && !fp_overlay_gone(s->guest2)) {
-                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                                   (long)&pre_dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                            have_dst = 1;
-                        } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                               g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX &&
-                                   fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
-                                          (long)&pre_dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                            have_dst = 1;
-                        }
-                    }
-                    if (!pre_err && (rflags & 1U) && have_dst) pre_err = -FP_EEXIST;
-                    if (!pre_err && (rflags & 2U) && have_src && !have_dst) pre_err = -FP_ENOENT;
-                    if (!pre_err && have_src && have_dst && (rflags & 3U) == 0 &&
-                        fp_strcmp(s->xguest1, s->guest2) != 0) {
-                        int src_dir = FP_S_ISDIR(pre_src_st.st_mode) != 0;
-                        int dst_dir = FP_S_ISDIR(pre_dst_st.st_mode) != 0;
-                        if (!src_dir && dst_dir) pre_err = -FP_EISDIR;
-                        else if (src_dir && !dst_dir) pre_err = -FP_ENOTDIR;
-                        else if (src_dir && dst_dir &&
-                                 fp_overlay_dir_has_visible_children(s->guest2, s))
-                            pre_err = -FP_ENOTEMPTY;
-                    }
-                }
-            }
-            fp_overlay_set_write(ov_saved_pre);
-            if (pre_err) { res = pre_err; break; }
-        }
-        /* Overlay rename source must be copied up first (mode 8): a
-         * read-mode translation would hand the kernel the lower path and
-         * rename (or fail on) the lower object instead of the upper copy. */
-        int ov_saved_src = fp_overlay_mode();
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_RENAME);
-        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
-        if (rc < 0) { res = rc; break; }
-        if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
-        fp_strcpy(s->xhost1, s->host1);
-        fp_strcpy(s->xguest1, s->guest1);
-        /* EXCHANGE needs the destination copied up too (mode 8); plain
-         * replacement uses mode 11 so the victim is never copied up. */
-        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write((rflags & 2U) ? FP_OV_MODE_RENAME : FP_OV_MODE_RENAME_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
-        if (rc < 0) { res = rc; break; }
-        if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
-        fp_strcpy(s->host1, s->xhost1);
-        fp_strcpy(s->guest1, s->xguest1);
-        if ((rflags & 4U) == 0) {
-            /* Kernel order (do_renameat2): both parents are resolved by
-             * the translates above, then the source is looked up
-             * (ENOENT if missing) before NOREPLACE destination
-             * existence is tested below.  WHITEOUT renames skip these
-             * pre-checks so the host kernel decides (its whiteout
-             * creation can answer EPERM after the lookups). */
-            if (g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1)) { res = -FP_ENOENT; break; }
-            {
-                struct fp_stat sst;
-                long r1 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                                 (long)&sst, FP_AT_SYMLINK_NOFOLLOW);
-                if (r1 != 0) {
-                    long r2 = -FP_ENOENT;
-                    int lo_ok = 0;
-                    if (g_cfg->overlay_lower[0] &&
-                        fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                    g_cfg->overlay_lower, s->guest1) < FP_PATH_MAX) {
-                        r2 = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                    (long)s->scratch, (long)&sst,
-                                    FP_AT_SYMLINK_NOFOLLOW);
-                        lo_ok = (r2 == 0);
-                    }
-                    if (!lo_ok) {
-                        res = (r1 == -FP_ENOENT && g_cfg->overlay_lower[0]) ? r2 : r1;
-                        break;
-                    }
-                }
-            }
-        }
-        long ro = ro_deny(s->guest1);
-        if (!ro) ro = ro_deny(s->guest2);
-        if (ro) { res = ro; break; }
-        if (g_cfg->overlay_lower[0] && (rflags & 3U)) {
-            /* NOREPLACE/EXCHANGE act on the merged view: a whiteout-only or
-             * lower-only destination is not the host upper path the kernel
-             * renameat2 would see, so decide visibility here. */
-            int dst_visible = 0;
-            if (!fp_overlay_gone(s->guest2)) {
-                struct fp_stat dst_st;
-                if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                           (long)&dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                    dst_visible = 1;
-                } else if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                       g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX &&
-                           fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
-                                  (long)&dst_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                    dst_visible = 1;
-                }
-            }
-            if ((rflags & 1U) && dst_visible) { res = -FP_EEXIST; break; }
-            if ((rflags & 2U) && !dst_visible) { res = -FP_ENOENT; break; }
-        }
-        if (g_cfg->overlay_lower[0] && (rflags & 3U) == 0 &&
-            fp_strcmp(s->guest1, s->guest2) != 0 &&
-            !fp_overlay_gone(s->guest2)) {
-            /* (Self-rename excluded: rename(dir, dir) is a no-op success
-             * natively, even for a non-empty directory.) */
-            /* Plain rename onto a lower-only (or mixed) destination: mode
-             * 11 hands the kernel the upper path, which is missing there,
-             * so type/emptiness conflicts against the lower object would
-             * never be reported.  Check them against the merged view. */
-            struct fp_stat src_st, up_st, lo_st;
-            int have_up = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                                 (long)&up_st, FP_AT_SYMLINK_NOFOLLOW) == 0;
-            int have_lo = 0;
-            if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                            g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX)
-                have_lo = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
-                                 (long)&lo_st, FP_AT_SYMLINK_NOFOLLOW) == 0;
-            if ((have_up || have_lo) &&
-                fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                       (long)&src_st, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                int src_dir = FP_S_ISDIR(src_st.st_mode) != 0;
-                int dst_dir = have_up ? FP_S_ISDIR(up_st.st_mode) != 0
-                                      : FP_S_ISDIR(lo_st.st_mode) != 0;
-                if (!src_dir && dst_dir) { res = -FP_EISDIR; break; }
-                if (src_dir && !dst_dir) { res = -FP_ENOTDIR; break; }
-                if (src_dir && dst_dir) {
-                    int nonempty = 0;
-                    if (have_up) {
-                        long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
-                                          FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-                        if (dfd >= 0) {
-                            /* Scratch buffers, not stack: these arrays
-                             * inflated every dispatch frame by ~4.5 KiB. */
-                            char *dbuf = s->ov_data;
-                            long rn;
-                            while (!nonempty &&
-                                   (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
-                                                (long)FP_PATH_MAX)) > 0) {
-                                for (long off = 0;
-                                     off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
-                                    struct fp_linux_dirent64 *de =
-                                        (struct fp_linux_dirent64 *)(dbuf + off);
-                                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                                        off + (long)de->d_reclen > rn)
-                                        break;
-                                    const char *nm = de->d_name;
-                                    if (fp_strcmp(nm, ".") != 0 && fp_strcmp(nm, "..") != 0 &&
-                                        fp_strcmp(nm, ".fp-wh") != 0 &&
-                                        fp_strcmp(nm, ".fp-cu") != 0) {
-                                        nonempty = 1;
-                                        break;
-                                    }
-                                    off += (long)de->d_reclen;
-                                }
-                            }
-                            fp_sc1(FP_NR_close, dfd);
-                        }
-                    }
-                    if (!nonempty && have_lo) {
-                        /* Lower children still visible through the merged
-                         * destination (not whiteouted) block the rename. */
-                        if (fp_snprintf(s->scratch, FP_PATH_MAX, "%s%s",
-                                        g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX) {
-                            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->scratch,
-                                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-                            if (dfd >= 0) {
-                                char *dbuf = s->ov_data;
-                                char *child = s->xguest1;  /* fp_overlay_gone uses ov_tmp1/ov_tmp2 internally */
-                                long rn;
-                                while (!nonempty &&
-                                       (rn = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
-                                                    (long)FP_PATH_MAX)) > 0) {
-                                    for (long off = 0;
-                                         off + (long)sizeof(struct fp_linux_dirent64) <= rn;) {
-                                        struct fp_linux_dirent64 *de =
-                                            (struct fp_linux_dirent64 *)(dbuf + off);
-                                        if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                                            off + (long)de->d_reclen > rn)
-                                            break;
-                                        const char *nm = de->d_name;
-                                        if (fp_strcmp(nm, ".") != 0 &&
-                                            fp_strcmp(nm, "..") != 0 &&
-                                            fp_snprintf(child, FP_PATH_MAX, "%s/%s",
-                                                        s->guest2, nm) < FP_PATH_MAX &&
-                                            !fp_overlay_gone(child)) {
-                                            nonempty = 1;
-                                            break;
-                                        }
-                                        off += (long)de->d_reclen;
-                                    }
-                                }
-                                fp_sc1(FP_NR_close, dfd);
-                            }
-                        }
-                    }
-                    if (nonempty) { res = -FP_ENOTEMPTY; break; }
-                }
-            }
-        }
-        /* A plain rename over a -L symlink removes the only name keeping a
-         * local l2s backing alive; read the victim's target before the host
-         * rename replaces it so the backing can be GC'd on success (EXCHANGE
-         * leaves the old destination symlink in place, so it is exempt). */
-        int l2s_dst_rel = 0;
-        if (g_cfg->link2symlink && (rflags & 2U) == 0) {
-            long tn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host2,
-                             (long)s->ov_tmp1, FP_PATH_MAX - 1);
-            if (tn > 0) {
-                s->ov_tmp1[tn] = '\0';
-                if (l2s_local_base(s->ov_tmp1)) {
-                    /* Survive the overlay post-step, which reuses ov_tmp1. */
-                    fp_strcpy(s->xhost1, s->ov_tmp1);
-                    l2s_dst_rel = 1;
-                }
-            }
-        }
-        if (nr == FP_NR_renameat2) {
-            res = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1,
-                         FP_AT_FDCWD, (long)s->host2, a4);
-            /* Plain renameat2(flags=0) is exactly renameat(2); never emulate
-             * NOREPLACE/EXCHANGE/WHITEOUT with a non-atomic or overwriting call. */
-            if (res == -FP_ENOSYS && a4 == 0)
-                res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
-                             FP_AT_FDCWD, (long)s->host2);
-        } else {
-            res = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2);
-        }
-        res = dac_rename_override(nr, a4, s, res);
-        if (res == 0) {
-            fp_dircache_invalidate();
-            if (g_cfg->overlay_lower[0]) {
-                (void)fp_overlay_clear_whiteout(s->guest2);
-                /* Destination dir: children of the old lower destination
-                 * must stay hidden under the moved-in tree.  When
-                 * lower/<dst> is a directory, mark dst opaque instead of
-                 * clearing; otherwise drop stale markers.  EXCHANGE
-                 * applies the same rule to the source side. */
-                {
-                    struct fp_stat rst;
-                    char *lop = s->ov_tmp1;
-                    int dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                                         (long)&rst, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                  (rst.st_mode & 0170000U) == 0040000U;
-                    int lo_dst_dir = 0;
-                    if (dst_dir &&
-                        fp_snprintf(lop, FP_PATH_MAX, "%s%s",
-                                    g_cfg->overlay_lower, s->guest2) < FP_PATH_MAX)
-                        lo_dst_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                            (long)lop, (long)&rst,
-                                            FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                     ((rst.st_mode & 0170000U) == 0040000U ||
-                                      (rst.st_mode & 0170000U) == 0120000U);
-                    if (lo_dst_dir)
-                        (void)fp_overlay_mark_opaque(s->guest2);
-                    else
-                        (void)fp_overlay_clear_opaque(s->guest2);
-                    if (rflags & 2U) {
-                        int src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                             (long)s->host1, (long)&rst,
-                                             FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                      (rst.st_mode & 0170000U) == 0040000U;
-                        int lo_src_dir = 0;
-                        if (src_dir &&
-                            fp_snprintf(lop, FP_PATH_MAX, "%s%s",
-                                        g_cfg->overlay_lower,
-                                        s->guest1) < FP_PATH_MAX)
-                            lo_src_dir = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
-                                                (long)lop, (long)&rst,
-                                                FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                         ((rst.st_mode & 0170000U) == 0040000U ||
-                                          (rst.st_mode & 0170000U) == 0120000U);
-                        if (lo_src_dir)
-                            (void)fp_overlay_mark_opaque(s->guest1);
-                        else
-                            (void)fp_overlay_clear_opaque(s->guest1);
-                    }
-                }
-                /* EXCHANGE leaves a real object at the source path (the
-                 * destination's old one); whiteouting it would hide the
-                 * swapped-in file.  Plain rename must whiteout the source. */
-                if ((rflags & 2U) == 0 && fp_strcmp(s->guest1, s->guest2) != 0)
-                    (void)fp_overlay_whiteout(s->guest1);
-            }
-        }
-        if (res == 0 && l2s_dst_rel)
-            l2s_gc_for_target(s, s->host2, s->xhost1);
+        res = handle_renameat(nr, a0, a1, a2, a3, a4, s);
         break;
     }
 
@@ -4193,243 +3420,7 @@ clone_dispatch:;
     }
 
     case FP_NR_linkat: {
-        /* linkat(fd, "", AT_FDCWD, newpath, AT_EMPTY_PATH) names an O_TMPFILE
-         * fd: the old path is a bare fd, so translate only the new path. */
-        int linkat_empty = 0;
-        if ((a4 & FP_AT_EMPTY_PATH) && a1) {
-            long ee = guest_path_empty((const char *)a1);
-            if (ee < 0) { res = (int)ee; break; }
-            linkat_empty = ee != 0;
-        }
-        if (linkat_empty) {
-            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-            {
-                int ov = fd_overlay_upper_path(a0, s, 1);
-                if (ov < 0) { res = ov; break; }
-                if (ov >= 1 && fp_overlay_tmp_fd() >= 0) {
-                    /* Detached temp: the source has no host name to hardlink
-                     * (and linkat AT_EMPTY_PATH on an unlinked inode needs
-                     * CAP_DAC_READ_SEARCH on kernels < 6.9).  Materialize its
-                     * content at the translated upper destination, then run
-                     * the same cache/whiteout epilogue as a path link. */
-                    int tfd = fp_overlay_tmp_fd();
-                    int ov_saved_e2 = fp_overlay_mode();
-                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
-                    int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
-                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
-                    if (rc2 < 0) { res = rc2; break; }
-                    long ro2 = ro_deny(s->guest2);
-                    if (ro2) { res = ro2; break; }
-                    res = fp_overlay_link_fd(tfd, s->host2, s);
-                    if (res == 0) {
-                        fp_dircache_invalidate();
-                        if (g_cfg->overlay_lower[0])
-                            (void)fp_overlay_clear_whiteout(s->guest2);
-                    }
-                    break;
-                }
-                if (ov >= 1) {
-                    /* Link the upper copy, never the lower inode.  The
-                     * destination translate clobbers host1, so park the
-                     * source path in xhost1 across it (same pattern as
-                     * the path-form branch below). */
-                    fp_strcpy(s->xhost1, s->host1);
-                    fp_strcpy(s->xguest1, s->guest1);
-                    int ov_saved_e2 = fp_overlay_mode();
-                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
-                    int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
-                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
-                    if (rc2 < 0) { res = rc2; break; }
-                    long ro2 = ro_deny(s->guest2);
-                    if (ro2) { res = ro2; break; }
-                    fp_strcpy(s->host1, s->xhost1);
-                    fp_strcpy(s->guest1, s->xguest1);
-                    res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1,
-                                 FP_AT_FDCWD, (long)s->host2,
-                                 a4 & FP_AT_SYMLINK_FOLLOW);
-                    res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1,
-                                            a4 & FP_AT_SYMLINK_FOLLOW);
-                    if ((res == -FP_EACCES || res == -FP_EPERM) &&
-                        g_cfg->link2symlink && !fp_guest_is_ro_bind(s->guest1)) {
-                        /* Same .fp.l2s.* conversion as the path-form
-                         * branch: a plain symlink to the source guest
-                         * path would stat as a symlink, not as the shared
-                         * regular file hardlink semantics require. */
-                        struct fp_stat st_old, st_dst;
-                        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                                   (long)&st_dst, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                            res = -FP_EEXIST;
-                        } else if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                                          (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                                   FP_S_ISREG(st_old.st_mode)) {
-                            if (dac_l2s_convert(s) == 0) res = 0;
-                        }
-                    }
-                    if (res == 0) {
-                        fp_dircache_invalidate();
-                        if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
-                    }
-                    break;
-                }
-            }
-            int ov_saved_e = fp_overlay_mode();
-            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
-            int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
-            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e);
-            if (rc < 0) { res = rc; break; }
-            long ro = ro_deny(s->guest2);
-            if (ro) { res = ro; break; }
-            res = fp_sc5(FP_NR_linkat, a0, a1, FP_AT_FDCWD, (long)s->host2, a4);
-            res = dac_link_override(s, res, a0, a1, a4);
-            if ((res == -FP_ENOENT || res == -FP_EACCES || res == -FP_EPERM) &&
-                g_cfg->overlay_lower[0]) {
-                /* Unlinked/O_TMPFILE regular descriptors cannot be linked
-                 * with AT_EMPTY_PATH without CAP_DAC_READ_SEARCH on kernels
-                 * < 6.9; materialize the content into upper instead. */
-                struct fp_stat st_src;
-                if (fp_sc2(FP_NR_fstat, a0, (long)&st_src) == 0 &&
-                    FP_S_ISREG(st_src.st_mode) && st_src.st_nlink == 0)
-                    res = fp_overlay_link_fd((int)a0, s->host2, s);
-            }
-            if (res == 0) {
-                fp_dircache_invalidate();
-                if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
-            }
-            break;
-        }
-        int follow = (a4 & FP_AT_SYMLINK_FOLLOW) != 0;
-        /* Source: copy it up first (mode 1) so a lower-only object links
-         * from its upper copy, never from the lower tree.  Destination:
-         * mode 10 (creation destination: upper parents materialised,
-         * whiteout-only names allowed, lower-only names -EEXIST). */
-        int ov_saved_src = fp_overlay_mode();
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_MUTATE);
-        int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
-        if (rc < 0) { res = rc; break; }
-        long ro_src = ro_deny(s->guest1);
-        if (ro_src) { res = ro_src; break; }
-        fp_strcpy(s->xhost1, s->host1);
-        fp_strcpy(s->xguest1, s->guest1);
-        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
-        if (rc < 0) { res = rc; break; }
-        fp_strcpy(s->host1, s->xhost1);
-        fp_strcpy(s->guest1, s->xguest1);
-        long ro = ro_deny(s->guest2);
-        if (ro) { res = ro; break; }
-        /* Native linkat resolves the source first: a missing source is
-         * -ENOENT even when the host fs (or a foreign filter above the
-         * loader) would deny the link itself with EPERM/EACCES.  Plain
-         * translate maps a missing leaf without error (overlay mode-1
-         * translate already ENOENTs on whiteouts), so check the source
-         * explicitly before the host call. */
-        {
-            struct fp_stat st_src;
-            long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                             (long)&st_src, follow ? 0 : FP_AT_SYMLINK_NOFOLLOW);
-            if (sr != 0) { res = (int)sr; break; }
-        }
-        res = fp_sc5(FP_NR_linkat, FP_AT_FDCWD, (long)s->host1, FP_AT_FDCWD, (long)s->host2, a4);
-        res = dac_link_override(s, res, FP_AT_FDCWD, (long)s->host1, a4);
-        if ((res == -FP_EACCES || res == -FP_EPERM) && !g_cfg->link2symlink) {
-            /* Android app storage refuses hardlinks across its FUSE/SELinux
-             * boundary; package managers then report a cryptic EACCES. */
-            static int hinted = 0;
-            if (!__atomic_exchange_n(&hinted, 1, __ATOMIC_RELAXED)) {
-                static const char hint[] =
-                    "fastproot: warning: hardlink failed with EACCES/EPERM on this "
-                    "filesystem; hardlink emulation is disabled (--no-link2symlink); "
-                    "re-enable with -L/--link2symlink\n";
-                fp_sc3(FP_NR_write, 2, (long)hint, sizeof(hint) - 1);
-            }
-        }
-        if ((res == -FP_EACCES || res == -FP_EPERM) && g_cfg->link2symlink &&
-            !fp_guest_is_ro_bind(s->guest1)) {
-            struct fp_stat st_old, st_new;
-            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2,
-                       (long)&st_new, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                res = -FP_EEXIST;
-                break;
-            }
-            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                       (long)&st_old, FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                if (FP_S_ISLNK(st_old.st_mode)) {
-                    long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                                    (long)s->scratch, FP_PATH_MAX - 1);
-                    if (n > 0) {
-                        s->scratch[n] = '\0';
-                        if (l2s_local_base(s->scratch)) {
-                            const char *gsl = fp_strrchr(s->guest1, '/');
-                            const char *dgsl = fp_strrchr(s->guest2, '/');
-                            int same_dir = gsl && dgsl &&
-                                (size_t)(gsl - s->guest1) ==
-                                    (size_t)(dgsl - s->guest2) &&
-                                fp_memcmp(s->guest1, s->guest2,
-                                          (size_t)(gsl - s->guest1)) == 0;
-                            if (same_dir) {
-                                res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
-                                             FP_AT_FDCWD, (long)s->host2);
-                            } else {
-                                const char *hsl = fp_strrchr(s->host1, '/');
-                                const char *base = s->scratch + 2;
-                                size_t blen = fp_strlen(base);
-                                res = -FP_EPERM;
-                                if (hsl && gsl) {
-                                    size_t hdlen = (size_t)(hsl - s->host1);
-                                    size_t gdlen = (size_t)(gsl - s->guest1);
-                                    if (hdlen + 1 + blen + 2 < FP_PATH_MAX &&
-                                        gdlen + 1 + blen < FP_PATH_MAX) {
-                                        /* Marker pins the local backing while
-                                         * this cross-dir link references it. */
-                                        fp_memcpy(s->xhost1, s->host1, hdlen);
-                                        s->xhost1[hdlen] = '/';
-                                        fp_memcpy(s->xhost1 + hdlen + 1, base, blen);
-                                        s->xhost1[hdlen + 1 + blen] = '.';
-                                        s->xhost1[hdlen + 1 + blen + 1] = 'x';
-                                        s->xhost1[hdlen + 1 + blen + 2] = '\0';
-                                        long mfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
-                                                          (long)s->xhost1,
-                                                          FP_O_WRONLY | FP_O_CREAT | FP_O_CLOEXEC,
-                                                          0600);
-                                        if (mfd >= 0) {
-                                            (void)fp_sc1(FP_NR_close, mfd);
-                                            if (gdlen == 0) {
-                                                s->xguest1[0] = '/';
-                                                fp_memcpy(s->xguest1 + 1, base, blen + 1);
-                                            } else {
-                                                fp_memcpy(s->xguest1, s->guest1, gdlen);
-                                                s->xguest1[gdlen] = '/';
-                                                fp_memcpy(s->xguest1 + gdlen + 1, base,
-                                                          blen + 1);
-                                            }
-                                            res = fp_sc3(FP_NR_symlinkat,
-                                                         (long)s->xguest1,
-                                                         FP_AT_FDCWD,
-                                                         (long)s->host2);
-                                        } else {
-                                            res = mfd;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            res = fp_sc3(FP_NR_symlinkat, (long)s->scratch,
-                                         FP_AT_FDCWD, (long)s->host2);
-                        }
-                    } else {
-                        res = fp_sc3(FP_NR_symlinkat, (long)s->guest1, FP_AT_FDCWD, (long)s->host2);
-                    }
-                } else if (FP_S_ISREG(st_old.st_mode)) {
-                    if (dac_l2s_convert(s) == 0) res = 0;
-                } else {
-                    res = -FP_EPERM;
-                }
-            }
-        }
-        if (res == 0) {
-            fp_dircache_invalidate();
-            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest2);
-        }
+        res = handle_linkat(a0, a1, a2, a3, a4, s);
         break;
     }
 
@@ -4933,130 +3924,7 @@ clone_dispatch:;
     }
 
     case FP_NR_recvmmsg: {
-        struct fp_mmsghdr *arr = (struct fp_mmsghdr *)a1;
-        uint32_t vlen = (uint32_t)a2;
-        /* The timeout is copied and validated up front: the kernel faults
-         * a bad timespec pointer with -EFAULT before any receive. */
-        int have_deadline = 0;
-        uint64_t deadline_ns = 0;
-        if (a4) {
-            struct fp_timespec ts, now;
-            if (copy_from_guest(&ts, (const void *)a4, sizeof(ts)) < 0) {
-                res = -FP_EFAULT;
-                break;
-            }
-            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
-                res = -FP_EINVAL;
-                break;
-            }
-            if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now, 0) < 0) {
-                res = -FP_EINVAL;
-                break;
-            }
-            uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL +
-                              (uint64_t)now.tv_nsec;
-            uint64_t rel_ns = ts.tv_sec > 10000000000L
-                ? UINT64_MAX
-                : (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-            deadline_ns = (UINT64_MAX - now_ns < rel_ns) ? UINT64_MAX
-                                                         : now_ns + rel_ns;
-            have_deadline = 1;
-        }
-        /* O_NONBLOCK sockets never wait: a ppoll here would block a
-         * nonblocking caller (and hang forever with a NULL timeout). */
-        int sock_nonblock = 0;
-        {
-            long fl2 = fp_sc3(FP_NR_fcntl, a0, FP_F_GETFL, 0);
-            if (fl2 >= 0 && (fl2 & FP_O_NONBLOCK)) sock_nonblock = 1;
-        }
-        res = 0;
-        for (uint32_t i = 0; i < vlen; i++) {
-            struct fp_msghdr lh;
-            if (copy_from_guest(&lh, &arr[i].msg_hdr, sizeof(lh)) < 0) {
-                res = i ? (long)i : -FP_EFAULT;
-                break;
-            }
-            /* MSG_WAITFORONE: only the first receive blocks, later ones are
-             * nonblocking.  Without it every element blocks (bounded by the
-             * deadline when a timeout was given). */
-            long fl = a3 & ~(long)FP_MSG_WAITFORONE;
-            if (i > 0 && (a3 & FP_MSG_WAITFORONE)) fl |= FP_MSG_DONTWAIT;
-            int dontwait_eff = (fl & FP_MSG_DONTWAIT) || sock_nonblock;
-            long r;
-            if (!dontwait_eff && have_deadline) {
-                /* Try a ready datagram first (a {0,0} timeout must still
-                 * drain what is already queued), then wait out the
-                 * remaining budget; expiry returns the count so far.
-                 * A ppoll wakeup that finds no datagram (spurious, or a
-                 * racing consumer took it) loops back into ppoll with
-                 * the recomputed budget instead of failing EAGAIN. */
-                int done = 0;
-                r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
-                while (r == -FP_EAGAIN && !done) {
-                    struct { int fd; short events; short revents; } pfd;
-                    struct fp_timespec now;
-                    if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now, 0) < 0) {
-                        res = i ? (long)i : -FP_EAGAIN;
-                        done = 1;
-                        break;
-                    }
-                    uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL +
-                                      (uint64_t)now.tv_nsec;
-                    if (now_ns >= deadline_ns) {
-                        res = (long)i;
-                        done = 1;
-                        break;
-                    }
-                    /* arm64 has no poll(2); ppoll(73) with the remaining
-                     * budget as a relative timespec is the deadline wait. */
-                    struct fp_timespec rem;
-                    uint64_t rem_ns = deadline_ns - now_ns;
-                    rem.tv_sec = (long)(rem_ns / 1000000000ULL);
-                    rem.tv_nsec = (long)(rem_ns % 1000000000ULL);
-                    pfd.fd = (int)a0;
-                    pfd.events = 1;   /* POLLIN */
-                    pfd.revents = 0;
-                    long pr = fp_sc5(FP_NR_ppoll, (long)&pfd, 1, (long)&rem, 0, 0);
-                    if (pr == 0) { res = (long)i; done = 1; break; }
-                    if (pr < 0) {
-                        /* recvmmsg with a timeout is not restarted by signals (signal(7)): report -EINTR (or partial count) instead of swallowing it and sleeping to the deadline. */
-                        res = i ? (long)i : pr;
-                        done = 1;
-                        break;
-                    }
-                    r = sock_recvmsg_one(a0, (long)&lh, fl | FP_MSG_DONTWAIT, s, 1);
-                }
-                if (done) break;
-                if (r < 0) { res = i ? (long)i : r; break; }
-            } else {
-                r = sock_recvmsg_one(a0, (long)&lh, fl, s, 1);
-                if (r < 0) { res = i ? (long)i : r; break; }
-            }
-            struct fp_mmsghdr tmp;
-            fp_memset(&tmp, 0, sizeof(tmp));
-            fp_memcpy(&tmp.msg_hdr, &lh, sizeof(lh));
-            tmp.msg_len = (unsigned int)r;
-            if (copy_to_guest(&arr[i], &tmp, sizeof(tmp)) < 0) {
-                res = i ? (long)i : -FP_EFAULT;
-                break;
-            }
-            res = (long)i + 1;
-        }
-        /* Kernel writes the remaining timeout back to the user timespec
-         * (0 on expiry) when the call returns a non-negative count. */
-        if (have_deadline && res >= 0) {
-            struct fp_timespec now2, rem2;
-            if (fp_sc3(FP_NR_clock_gettime, 1, (long)&now2, 0) == 0) {
-                uint64_t now_ns = (uint64_t)now2.tv_sec * 1000000000ULL +
-                                  (uint64_t)now2.tv_nsec;
-                uint64_t rem_ns = now_ns >= deadline_ns
-                    ? 0 : deadline_ns - now_ns;
-                rem2.tv_sec = (long)(rem_ns / 1000000000ULL);
-                rem2.tv_nsec = (long)(rem_ns % 1000000000ULL);
-                if (copy_to_guest((void *)a4, &rem2, sizeof(rem2)) < 0)
-                    res = -FP_EFAULT;
-            }
-        }
+        res = handle_recvmmsg(a0, a1, a2, a3, a4, s);
         break;
     }
 

@@ -352,8 +352,24 @@ this table before merge.
   guest-range validation, the safecopy fd cache, and staged guest-path
   helpers; `src/l2s.c` owns the link2symlink fd verdict cache, conversion,
   and backing-file GC; `src/dac.c` owns fake-id0 DAC-override eligibility,
-  widening/restore slots, and EACCES retry wrappers. Cross-file declarations:
+  widening/restore slots, and EACCES retry wrappers; `src/clone.c` owns
+  clone3 translation, CLONE_VFORK snapshot/restore (`vfork_snapshot`/
+  `vfork_restore`, `g_sigsys_kill_active`), and the per-thread shared-VM
+  altstack pool (`g_thr_alts`/`g_unpooled_alts`, `thr_altstack_*`);
+  `src/dents.c` owns `getdents64` filtering (`read_dents_filtered`),
+  synthetic dirent emission (`emit_dirent_to_guest`), overlay merge
+  (`overlay_merge_dirents`), vdir re-probe (`vdir_reprobe`), the `/dev`
+  whitelist, and `handle_getdents64`. Cross-file declarations:
   `include/fp_trap_internal.h`.
+- `src/trap.c` case helpers (Wave 4 R3b): the large slow-switch bodies for
+  `openat`, `openat2`, `newfstatat`, `statx`, `renameat`/`renameat2`,
+  `linkat`, and `recvmmsg` live in `static __attribute__((noinline))`
+  helpers (`handle_openat`, `handle_openat2`, `handle_newfstatat`,
+  `handle_statx`, `handle_renameat`, `handle_linkat`, `handle_recvmmsg`)
+  defined before `dispatch_syscall_inner`; the root switch in `trap.c`
+  keeps every `FP_NR_*` case label and break/return semantics. The
+  pre-scratch `newfstatat`/`statx` fast paths stay inline (not identical
+  to the slow cases).
 - `Makefile`: `LOADER_CFLAGS` carries `-Wframe-larger-than=2048` (build
   error over budget; large buffers live in `FpScratch`).
 - `src/svc_patch.c`: cache header layout size.
