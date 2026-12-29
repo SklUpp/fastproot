@@ -1585,9 +1585,37 @@ int main(int argc, char **argv) {
                 }
                 int hfd = open(src_path, O_RDONLY);
                 if (hfd >= 0) {
-                    static char rbuf[1024];
-                    ssize_t rn = read(hfd, rbuf, sizeof(rbuf));
-                    if (rn > 0) { (void)write(rfd, rbuf, (size_t)rn); copied = 1; }
+                    /* Stream the host resolver config up to 16 KiB instead of
+                     * truncating at one 1 KiB read; retry EINTR on both read
+                     * and write so a signal cannot drop nameserver entries. */
+                    static char rbuf[4096];
+                    const size_t max_bytes = 16U * 1024U;
+                    size_t total = 0;
+                    while (total < max_bytes) {
+                        size_t want = sizeof(rbuf);
+                        if (want > max_bytes - total) want = max_bytes - total;
+                        ssize_t rn = read(hfd, rbuf, want);
+                        if (rn < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        if (rn == 0) break;
+                        copied = 1;
+                        size_t off = 0, len = (size_t)rn;
+                        int werr = 0;
+                        while (off < len) {
+                            ssize_t wn = write(rfd, rbuf + off, len - off);
+                            if (wn < 0) {
+                                if (errno == EINTR) continue;
+                                werr = 1;
+                                break;
+                            }
+                            if (wn == 0) { werr = 1; break; }
+                            off += (size_t)wn;
+                        }
+                        total += len;
+                        if (werr) break;
+                    }
                     close(hfd);
                 }
             }
