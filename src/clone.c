@@ -359,9 +359,13 @@ static long clone3_tail_ok(long uargs, long size) {
     while (off < end) {
         unsigned long rem = end - off;
         size_t chunk = rem > FP_PATH_MAX ? FP_PATH_MAX : (size_t)rem;
-        if (copy_from_guest(s->scratch2,
-                            (void *)((const char *)uargs + off),
-                            chunk) < 0) {
+        long cr;
+        do {
+            cr = copy_from_guest(s->scratch2,
+                                 (void *)((const char *)uargs + off),
+                                 chunk);
+        } while (cr == -FP_EINTR);
+        if (cr < 0) {
             r = -FP_EFAULT;
             break;
         }
