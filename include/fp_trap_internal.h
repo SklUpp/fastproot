@@ -1,5 +1,6 @@
 /* Cross-file declarations for the modules split out of trap.c (Wave 4):
- * scratch.c, vdir.c, sock_unix.c, fake_proc.c, ro_bind.c, cred.c.
+ * scratch.c, vdir.c, sock_unix.c, fake_proc.c, ro_bind.c, cred.c,
+ * guest_mem.c, l2s.c, dac.c.
  * Behavior-preserving split: only linkage changed, no semantics. */
 #ifndef FP_TRAP_INTERNAL_H
 #define FP_TRAP_INTERNAL_H
@@ -79,9 +80,64 @@ long fake_setgroups(void);
 long fake_fchown(long fd);
 
 /* trap.c helpers used by the split modules */
+int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s);
+
+/* guest_mem.c */
+extern volatile int g_safecopy_fd;
+extern volatile uint64_t g_safecopy_word;
 long copy_to_guest(void *dst, const void *src, size_t len);
 long copy_from_guest(void *dst, const void *src, size_t len);
-int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s);
+void safecopy_fd_replaced(long fd);
+long stage_guest_path(const char *upath, FpScratch *s, const char **out);
+long guest_path_empty(const char *upath);
+
+/* l2s.c */
+#define FP_L2S_FD_MAX 4096
+#define FP_L2S_FD_WORDS (FP_L2S_FD_MAX / 64)
+extern uint64_t g_l2s_fd_known[FP_L2S_FD_WORDS];
+extern uint64_t g_l2s_fd_is[FP_L2S_FD_WORDS];
+extern uint64_t g_l2s_fd_dev[FP_L2S_FD_MAX];
+extern uint64_t g_l2s_fd_ino[FP_L2S_FD_MAX];
+void l2s_fd_clear(long fd);
+void l2s_fd_clear_range(uint32_t first, uint32_t last);
+void l2s_fd_clear_all(void);
+int l2s_resolve_target(const char *link_host, const char *target,
+                       char *out_host);
+int l2s_convert_and_link(FpScratch *s);
+int l2s_local_base(const char *target);
+void l2s_gc_for_target(FpScratch *s, const char *link_host,
+                       const char *target);
+void l2s_gc_after_unlink(FpScratch *s);
+int l2s_rmdir_removable(const char *name);
+
+/* dac.c */
+#define FP_DAC_SLOTS 64
+struct fp_dac_slot {
+    uint64_t dev;
+    uint64_t ino;
+    uint32_t orig;
+    uint32_t refs;
+    uint32_t used;
+};
+extern struct fp_dac_slot g_dac_slots[FP_DAC_SLOTS];
+extern volatile uint64_t g_dac_word;
+int dac_override_eligible(const char *host, const char *guest);
+int dac_parent_widen(const char *host, char *parent, size_t cap,
+                     uint32_t *orig, uint64_t *dev_out, uint64_t *ino_out);
+void dac_parent_restore_w(const char *parent, uint32_t orig, int w,
+                          uint64_t dev, uint64_t ino);
+long dac_open_override(const char *host, const char *guest, int fl,
+                       long mode, const struct fp_open_how *open2,
+                       long res, FpScratch *s);
+long dac_rename_override(long nr, long a4, FpScratch *s, long res);
+long dac_unlink_override(FpScratch *s, long res, long flags);
+long dac_mkdir_override(FpScratch *s, long res, long mode);
+long dac_symlink_override(long target, FpScratch *s, long res);
+long dac_mknod_override(FpScratch *s, long res, long mode, long dev);
+long dac_link_override(FpScratch *s, long res, long src_fd,
+                       long src_path, long flags);
+long dac_l2s_convert(FpScratch *s);
+int guest_xattr_is_security_capability(long uname);
 
 /* Shared vdir constants/globals (defined in vdir.c) */
 #define FP_DIRFD_SAFE_SZ 4096
@@ -105,13 +161,6 @@ extern uintptr_t fp_guest_auxv_addr;
 extern uint32_t fp_guest_argc;
 extern uint32_t fp_guest_envc;
 extern uint32_t fp_guest_auxv_words;
-
-/* Fake-id0 DAC override helpers shared with sock_unix.c (trap.c). */
-int dac_override_eligible(const char *host, const char *guest);
-int dac_parent_widen(const char *host, char *parent, size_t cap,
-                     uint32_t *orig, uint64_t *dev_out, uint64_t *ino_out);
-void dac_parent_restore_w(const char *parent, uint32_t orig, int w,
-                          uint64_t dev, uint64_t ino);
 
 /* Directory-fd identity slot type (defined in vdir.c) */
 #define FP_MAX_VDIRS 64
