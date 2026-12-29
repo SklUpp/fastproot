@@ -228,9 +228,23 @@ cat > sc.c << "EOF"
 #include <stddef.h>
 #include <unistd.h>
 #include <sys/prctl.h>
-#include <linux/seccomp.h>
-#include <linux/filter.h>
-#include <linux/audit.h>
+#include <stddef.h>
+#include <stdint.h>
+/* self-contained seccomp UAPI (musl toolsets may lack linux/*.h) */
+struct sock_filter { uint16_t code; uint8_t jt, jf; uint32_t k; };
+struct sock_fprog { unsigned short len; struct sock_filter *filter; };
+struct seccomp_data { int nr; uint32_t arch; };
+#define SECCOMP_MODE_FILTER 2
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#define AUDIT_ARCH_AARCH64 0xC00000B7U
+#define BPF_LD 0x00
+#define BPF_JMP 0x05
+#define BPF_RET 0x06
+#define BPF_W 0x00
+#define BPF_ABS 0x20
+#define BPF_JEQ 0x10
+#define BPF_K 0x00
 #include <errno.h>
 #include <sys/wait.h>
 static int install_n(int n){
@@ -301,8 +315,10 @@ env = dict(os.environ)
 for i in range(400): env["FPV%d" % i] = "v" * 200
 out2 = subprocess.run([sys.executable, "-c", "import os; print(len([k for k in os.environ if k.startswith(\"FPV\")]))"], capture_output=True, text=True, env=env)
 assert out2.stdout.strip() == "400", out2.stdout
+import resource
+resource.setrlimit(resource.RLIMIT_STACK, (8*1024*1024, 8*1024*1024))
 big = dict(os.environ); total = 0; i = 0
-while total < 3*1024*1024:
+while total < 4*1024*1024:
     big["BIGE%d" % i] = "v" * 1000; total += 1000; i += 1
 try:
     os.execve(sys.executable, [sys.executable, "-c", "print(1)"], big)
