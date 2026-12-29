@@ -40,6 +40,8 @@ typedef struct {
     char upath[FP_PATH_MAX];
     /* Synthetic dirent staging (<=512B); published via copy_to_guest, never direct. */
     char dent_stage[512];
+    /* Overlay translation mode carried by slotless threads' dispatch scratch. */
+    int ov_mode;
 } FpScratch;
 _Static_assert(offsetof(FpScratch, stack_pad) % 16 == 0,
                "stack_pad (altstack ss_sp) must be 16-byte aligned");
@@ -87,6 +89,11 @@ int fp_features_format(char *buf, size_t size);
 /* Scratch slot pool (async-signal-safe, zero heap locks) */
 int fp_scratch_init(void);
 FpScratch *fp_scratch_acquire(void);
+/* Slotless overlay thread binding: the active FpScratch itself records its
+ * thread key so >FP_OV_THREAD_SLOTS live threads still get per-thread mode. */
+void fp_scratch_bind_key(FpScratch *s, uint64_t key);
+void fp_scratch_unbind_key(uint64_t key);
+FpScratch *fp_scratch_find_bound(uint64_t key);
 /* Pool slot backing this thread's dispatch stack, or NULL on an external stack
  * or nested re-entry.  A successful claim marks data_busy; pair with
  * fp_scratch_unbusy() on the same thread. */
