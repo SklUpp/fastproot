@@ -43,6 +43,11 @@ static struct {
     uint32_t mapped;
     uint32_t data_busy; /* slot data borrowed by dispatch_syscall_inner */
 } g_scratch_state[FP_SCRATCH_SLOTS];
+/* Slotless overlay-thread bindings (key 0 = unbound); newest seq wins while a
+ * nested acquire briefly leaves its predecessor bound. */
+static uint64_t g_scratch_bind_key[FP_SCRATCH_SLOTS];
+static uint64_t g_scratch_bind_seq[FP_SCRATCH_SLOTS];
+static uint64_t g_scratch_bind_ctr;
 static size_t g_scratch_slotbytes;
 static int g_scratch_guarded;
 /* Runtime slot count degrades 1024 -> 256 -> 64 on ENOMEM (tight RLIMIT_AS);
@@ -128,6 +133,57 @@ void fp_scratch_unbusy(FpScratch *s) {
 _Static_assert((FP_SCRATCH_SLOTS & (FP_SCRATCH_SLOTS - 1)) == 0,
                "scratch slot count must be a power of two");
 
+static long scratch_index(const FpScratch *s) {
+    if (!s || !g_scratch_pool) return -1;
+    long idx = (long)(((const char *)s - (const char *)g_scratch_pool) /
+                      (long)g_scratch_stride);
+    return idx >= 0 && (size_t)idx < g_scratch_max_slots ? idx : -1;
+}
+
+static int scratch_slot_mapped(size_t i) {
+    return !g_scratch_guarded ||
+           __atomic_load_n(&g_scratch_state[i].mapped, __ATOMIC_ACQUIRE);
+}
+
+void fp_scratch_bind_key(FpScratch *s, uint64_t key) {
+    long idx = scratch_index(s);
+    if (idx < 0) return;
+    __atomic_store_n(&g_scratch_bind_key[idx], key, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scratch_bind_seq[idx],
+                     __atomic_add_fetch(&g_scratch_bind_ctr, 1ULL,
+                                        __ATOMIC_RELAXED),
+                     __ATOMIC_RELAXED);
+}
+
+void fp_scratch_unbind_key(uint64_t key) {
+    for (size_t i = 0; i < g_scratch_max_slots; i++) {
+        if (!__atomic_load_n(&g_scratch_state[i].in_use, __ATOMIC_ACQUIRE) ||
+            !scratch_slot_mapped(i))
+            continue;
+        if (__atomic_load_n(&g_scratch_bind_key[i], __ATOMIC_ACQUIRE) == key)
+            __atomic_store_n(&g_scratch_bind_key[i], 0, __ATOMIC_RELEASE);
+    }
+}
+
+FpScratch *fp_scratch_find_bound(uint64_t key) {
+    if (!key || !g_scratch_pool) return NULL;
+    size_t best = (size_t)-1;
+    uint64_t best_seq = 0;
+    for (size_t i = 0; i < g_scratch_max_slots; i++) {
+        if (!__atomic_load_n(&g_scratch_state[i].in_use, __ATOMIC_ACQUIRE) ||
+            !scratch_slot_mapped(i))
+            continue;
+        if (__atomic_load_n(&g_scratch_bind_key[i], __ATOMIC_ACQUIRE) != key)
+            continue;
+        uint64_t seq = __atomic_load_n(&g_scratch_bind_seq[i], __ATOMIC_RELAXED);
+        if (best == (size_t)-1 || seq > best_seq) {
+            best = i;
+            best_seq = seq;
+        }
+    }
+    return best == (size_t)-1 ? NULL : scratch_slot((int)best);
+}
+
 FpScratch *fp_scratch_acquire(void) {
     if (!g_scratch_pool) return NULL;
     /* Start each thread at its own slot (TTAS), folding all token bytes since TLS
@@ -160,6 +216,9 @@ FpScratch *fp_scratch_acquire(void) {
                     __atomic_store_n(&g_scratch_state[i].mapped, 1U, __ATOMIC_RELEASE);
                 }
                 FpScratch *slot = scratch_slot(i);
+                slot->ov_mode = 0;
+                __atomic_store_n(&g_scratch_bind_key[i], 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_scratch_bind_seq[i], 0, __ATOMIC_RELAXED);
                 /* Default owner holds the data; only fp_svc_dispatch marks
              * its stack slot unbusy so fp_scratch_from_sp() can reuse it. */
                 __atomic_store_n(&g_scratch_state[i].data_busy, 1U, __ATOMIC_RELEASE);
@@ -178,6 +237,7 @@ void fp_scratch_release(FpScratch *s) {
         long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                           (long)g_scratch_stride);
         if (idx >= 0 && (size_t)idx < g_scratch_max_slots) {
+            __atomic_store_n(&g_scratch_bind_key[idx], 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_scratch_state[idx].data_busy, 0U,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
@@ -194,6 +254,13 @@ FpScratch *fp_scratch_acquire_save(FpScratch **prev_out) {
 }
 
 void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
+    /* Retire the release slot's binding before restoring its predecessor. */
+    if (s) {
+        long idx = (long)(((char *)s - (char *)g_scratch_pool) /
+                          (long)g_scratch_stride);
+        if (idx >= 0 && (size_t)idx < g_scratch_max_slots)
+            __atomic_store_n(&g_scratch_bind_key[idx], 0, __ATOMIC_RELEASE);
+    }
     /* Rebind first: a signal must not see the still-bound slot after release. */
     fp_overlay_bind_scratch(prev);
     if (s) {
@@ -271,7 +338,10 @@ void tid_lock_release(volatile uint64_t *word) {
 void fp_scratch_reset_all(void) {
     if (!g_scratch_pool) return;
     for (size_t i = 0; i < g_scratch_max_slots; i++) {
+        __atomic_store_n(&g_scratch_bind_key[i], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_scratch_bind_seq[i], 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_scratch_state[i].data_busy, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&g_scratch_state[i].in_use, 0U, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&g_scratch_bind_ctr, 0, __ATOMIC_RELAXED);
 }

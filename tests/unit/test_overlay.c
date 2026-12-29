@@ -36,6 +36,44 @@ int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
 /* Four scratch slots cover the deepest nested guard chain. */
 static FpScratch scratch_pool[4];
 static int scratch_used[4];
+static uint64_t scratch_bind_key[4];
+static uint64_t scratch_bind_seq[4];
+static uint64_t scratch_bind_ctr;
+static int scratch_pool_idx(const FpScratch *s)
+{
+    for (int i = 0; i < 4; i++)
+        if (&scratch_pool[i] == s)
+            return i;
+    return -1;
+}
+void fp_scratch_bind_key(FpScratch *s, uint64_t key)
+{
+    int i = scratch_pool_idx(s);
+    if (i < 0)
+        return;
+    scratch_bind_key[i] = key;
+    scratch_bind_seq[i] = ++scratch_bind_ctr;
+}
+void fp_scratch_unbind_key(uint64_t key)
+{
+    for (int i = 0; i < 4; i++)
+        if (scratch_bind_key[i] == key)
+            scratch_bind_key[i] = 0;
+}
+FpScratch *fp_scratch_find_bound(uint64_t key)
+{
+    FpScratch *best = NULL;
+    uint64_t best_seq = 0;
+    for (int i = 0; i < 4; i++) {
+        if (scratch_bind_key[i] != key)
+            continue;
+        if (!best || scratch_bind_seq[i] > best_seq) {
+            best = &scratch_pool[i];
+            best_seq = scratch_bind_seq[i];
+        }
+    }
+    return best;
+}
 FpScratch *fp_scratch_acquire_save(FpScratch **prev_out)
 {
     if (prev_out)
@@ -43,6 +81,8 @@ FpScratch *fp_scratch_acquire_save(FpScratch **prev_out)
     for (int i = 0; i < 4; i++) {
         if (!scratch_used[i]) {
             scratch_used[i] = 1;
+            scratch_pool[i].ov_mode = 0;
+            scratch_bind_key[i] = 0;
             return &scratch_pool[i];
         }
     }
@@ -52,8 +92,10 @@ void fp_scratch_release_restore(FpScratch *s, FpScratch *prev)
 {
     (void)prev;
     for (int i = 0; i < 4; i++) {
-        if (&scratch_pool[i] == s)
+        if (&scratch_pool[i] == s) {
             scratch_used[i] = 0;
+            scratch_bind_key[i] = 0;
+        }
     }
 }
 
@@ -373,8 +415,10 @@ static void setup(void)
     nodes_clear();
     memset(scratch_used, 0, sizeof(scratch_used));
     memset(scratch_pool, 0, sizeof(scratch_pool));
+    memset(scratch_bind_key, 0, sizeof(scratch_bind_key));
+    memset(scratch_bind_seq, 0, sizeof(scratch_bind_seq));
+    scratch_bind_ctr = 0;
     fp_overlay_after_fork();
-    g_ov_mode_fallback = 0;
     gate_renameat2_ret = -FP_ENOSYS;
     gate_linkat_ret = -FP_ENOSYS;
     gate_tgkill_self = 0;
@@ -747,19 +791,59 @@ static void t_tls_key_invalidate(void)
     for (int i = 0; i < FP_OV_THREAD_SLOTS; i++)
         EXPECT(g_ov_threads[i].owner == 0 && g_ov_threads[i].key == 0);
 
-    /* In-progress own claim falls back instead of stealing its slot. */
+    /* In-progress own claim uses slotless scratch mode instead of stealing. */
     fp_overlay_after_fork();
     uint64_t my_key = ov_thread_key();
     uint64_t my_owner = ((uint64_t)GATE_PID << 32) | 7777ULL;
     uint64_t h = my_key ^ (my_key >> 32) ^ (my_key >> 16);
     size_t hidx = (size_t)(h & (FP_OV_THREAD_SLOTS - 1));
     g_ov_threads[hidx].owner = my_owner | FP_OV_OWNER_INIT;
+    fp_overlay_bind_scratch(&scratch_pool[3]);
     fp_overlay_set_write(9);
-    EXPECT(g_ov_mode_fallback == 9);
+    EXPECT(scratch_pool[3].ov_mode == 9);
     EXPECT(fp_overlay_mode() == 9);
     EXPECT(g_ov_threads[hidx].owner == (my_owner | FP_OV_OWNER_INIT));
+    fp_overlay_bind_scratch(NULL);
     fp_overlay_after_fork();
-    g_ov_mode_fallback = 0;
+    ENDCASE();
+}
+
+/* ---- B2. slot exhaustion: mode lives in dispatch scratch, never shared ---- */
+static void t_slot_exhaustion_mode(void)
+{
+    CASE("slot-exhaustion-mode");
+    setup();
+    fp_strcpy(test_cfg.overlay_lower, "/l");
+    gate_tgkill_other = 0; /* every occupier looks live: no slot reclaim */
+
+    for (int i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        g_ov_threads[i].key = 0x5000ULL + (uint64_t)i;
+        g_ov_threads[i].owner =
+            ((uint64_t)GATE_PID << 32) | (uint64_t)(1000 + i);
+    }
+    int idx = -1;
+    EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
+
+    fp_overlay_bind_scratch(&scratch_pool[0]);
+    EXPECT(fp_overlay_bound_scratch() == &scratch_pool[0]);
+    fp_overlay_set_write(FP_OV_MODE_LOOKUP);
+    EXPECT(scratch_pool[0].ov_mode == FP_OV_MODE_LOOKUP);
+    EXPECT(fp_overlay_mode() == FP_OV_MODE_LOOKUP);
+    EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
+
+    /* Second scratch mode must not alias the first (no shared fallback word). */
+    fp_overlay_bind_scratch(&scratch_pool[1]);
+    fp_overlay_set_write(FP_OV_MODE_RENAME);
+    EXPECT(scratch_pool[1].ov_mode == FP_OV_MODE_RENAME);
+    EXPECT(scratch_pool[0].ov_mode == FP_OV_MODE_LOOKUP);
+    EXPECT(fp_overlay_mode() == FP_OV_MODE_RENAME);
+
+    fp_overlay_bind_scratch(NULL);
+    EXPECT(fp_overlay_bound_scratch() == NULL);
+    fp_overlay_set_write(FP_OV_MODE_MUTATE);
+    EXPECT(fp_overlay_mode() == FP_OV_MODE_READ);
+
+    fp_overlay_after_fork();
     ENDCASE();
 }
 
@@ -1167,6 +1251,7 @@ int main(void)
     t_owner_and_slots();
     t_owner_pack_dead();
     t_tls_key_invalidate();
+    t_slot_exhaustion_mode();
     t_markers();
     t_map_modes();
     SUMMARY("overlay");
