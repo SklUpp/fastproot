@@ -196,8 +196,8 @@ static void t_bpf_budget(void)
                    (6 + 1 + 1 + 5 + 8) + 2 + 2 * n_traced + 1 + 7;
     EXPECT(n_traced == 109);
     EXPECT(max_jt == 217);
-    /* Phase 4.5 plan invariant (Phase 0 target): keep max_jt well below the
-     * 8-bit field limit; orientir <= 225, hard ceiling 235. */
+    /* Phase 4.5 plan invariant: max_jt guideline <= 225, hard ceiling 235
+     * (current 217 leaves room for 9 more traced rows: 2*118-1 = 235). */
     EXPECT(max_jt <= 235);
     EXPECT(max_jt <= 255);
     EXPECT(prog_len <= 512);
