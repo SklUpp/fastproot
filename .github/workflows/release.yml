@@ -819,7 +819,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/qemu-kernels
-          key: qemu-kernels-arm64-4.4.302-4k-no-xmem-6.12.1-16k-v2
+          key: qemu-kernels-arm64-4.4.302-4k-no-xmem-6.12.1-16k-v3
 
       - name: Build QEMU test kernels
         if: steps.kernel-cache.outputs.cache-hit != 'true'
@@ -833,6 +833,13 @@ jobs:
             https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
           tar -C "$RUNNER_TEMP/kernel-src" -xf "$RUNNER_TEMP/kernel-src/linux-4.4.302.tar.xz"
           K44="$RUNNER_TEMP/kernel-src/linux-4.4.302"
+          # binutils >= 2.41 (Ubuntu 24.04) rejects the legacy
+          # `.section "...", #alloc, #execinstr` flag spelling in
+          # arch/arm64/mm/proc.S ("junk at end of line ... '#'").
+          # The quoted "ax" form is identical (alloc + execinstr).
+          sed -i 's/\.section ".text.init", #alloc, #execinstr/.section ".text.init", "ax"/' \
+            "$K44/arch/arm64/mm/proc.S"
+          grep -q '.section ".text.init", "ax"' "$K44/arch/arm64/mm/proc.S"
           make -C "$K44" ARCH=arm64 defconfig
           "$K44/scripts/config" --file "$K44/.config" \
             --disable CROSS_MEMORY_ATTACH \
