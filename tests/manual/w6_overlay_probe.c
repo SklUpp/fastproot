@@ -33,6 +33,7 @@ extern int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s)
 
 static FpConfig test_cfg;
 FpConfig *g_cfg = &test_cfg;
+FpProcState g_state;
 fp_gate_t g_fp_gate;
 
 int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
