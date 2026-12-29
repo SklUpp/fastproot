@@ -4422,6 +4422,47 @@ expect_rc "guest ERRNO filter proxied, open works" 0 \
 [ "$mrc" -eq 159 ] || fail "C1 monotonic has_trap: rc=$mrc want=159 (SIGSYS death)"
 ok "C1 monotonic guest seccomp has_trap"
 
+# C2: auxv AT_UID/EUID/GID/EGID must publish the live g_state ids
+# restored from __FP_IDS, not the static launch targets.  Probe:
+# setresgid+setresuid (in that order) then execve self; phase 2 walks
+# the stack auxv and requires 100/200/400/500.
+cat > "$TD/neg_auxv.c" <<EOF
+$PRELUDE
+static int seq2(const char*a,const char*b){ int i=0; while(a[i]&&a[i]==b[i]) i++; return a[i]==b[i]; }
+__attribute__((naked)) void _start(void){ __asm__ volatile("mov x0, sp\n\tb _start_c\n"); }
+void _start_c(long *sp){
+ long argc=sp[0]; char **argv=(char**)(sp+1);
+ char **envp=argv+argc+1;
+ int phase2=0;
+ for(int i=0;envp[i];i++) if(seq2(envp[i],"PHASE2=1")) phase2=1;
+ if(phase2){
+   char **e=envp; while(*e) e++;
+   unsigned long *aux=(unsigned long*)(e+1);
+   unsigned long uid=~0UL,euid=~0UL,gid=~0UL,egid=~0UL;
+   for(int i=0;aux[2*i]!=0;i++){
+     if(aux[2*i]==11) uid=aux[2*i+1];
+     else if(aux[2*i]==12) euid=aux[2*i+1];
+     else if(aux[2*i]==13) gid=aux[2*i+1];
+     else if(aux[2*i]==14) egid=aux[2*i+1];
+   }
+   if(uid!=100) ex(81);
+   if(euid!=200) ex(82);
+   if(gid!=400) ex(83);
+   if(egid!=500) ex(84);
+   ex(0);
+ }
+ if(sc6(149,400,500,600,0,0,0)!=0) ex(72);
+ if(sc6(147,100,200,300,0,0,0)!=0) ex(71);
+ char *nenv[2]; nenv[0]="PHASE2=1"; nenv[1]=0;
+ sc6(221,(long)"/neg_auxv",(long)argv,(long)nenv,0,0,0);
+ ex(73);
+}
+EOF
+build_probe neg_auxv "$TD/neg_auxv.c"
+cp "$TD/neg_auxv" "$ROOT/neg_auxv"
+expect_rc "C2 auxv AT_UID/EUID/GID/EGID from g_state" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_auxv
+
 # W6.5/ADR 0011: preload mmap fallback under a guest seccomp filter that
 # returns EACCES for file-backed PROT_EXEC mmap (EOF tail, MAP_FIXED,
 # MAP_SHARED honesty).  Prefer the Alpine musl libc (host clang can cross

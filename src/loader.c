@@ -2284,11 +2284,20 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         case AT_ENTRY:  item.a_un.a_val = main_elf.entry; seen_entry = 1; break;
         case AT_BASE:   item.a_un.a_val = interp_base; seen_base = 1; break;
         case AT_EXECFN: item.a_un.a_val = (uint64_t)(uintptr_t)execfn_ptr; seen_execfn = 1; break;
-        case AT_UID: case AT_EUID:
-            if (g_cfg->fake_id0) item.a_un.a_val = g_cfg->target_uid;
+        /* C2: publish the live per-slot ids restored from __FP_IDS
+         * (init_proc_state), not the static launch targets -- after
+         * setresuid/setgid + execve the auxv must match getresuid. */
+        case AT_UID:
+            if (g_cfg->fake_id0) item.a_un.a_val = g_state.uid;
             break;
-        case AT_GID: case AT_EGID:
-            if (g_cfg->fake_id0) item.a_un.a_val = g_cfg->target_gid;
+        case AT_EUID:
+            if (g_cfg->fake_id0) item.a_un.a_val = g_state.euid;
+            break;
+        case AT_GID:
+            if (g_cfg->fake_id0) item.a_un.a_val = g_state.gid;
+            break;
+        case AT_EGID:
+            if (g_cfg->fake_id0) item.a_un.a_val = g_state.egid;
             break;
         case AT_SECURE:
             item.a_un.a_val = 0;
