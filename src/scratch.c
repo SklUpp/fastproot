@@ -59,6 +59,8 @@ static int g_scratch_guarded;
  * the full reservation is refused with ENOMEM (tight RLIMIT_AS), like
  * emulate_brk.  Always one of the candidate powers of two. */
 static size_t g_scratch_max_slots = FP_SCRATCH_SLOTS;
+_Static_assert(FP_SCRATCH_SLOTS >= 256,
+               "scratch degrade candidates must fit the state array");
 
 int fp_scratch_init(void) {
     size_t page = g_page_size ? (size_t)g_page_size : 4096U;
