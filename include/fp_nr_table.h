@@ -145,7 +145,7 @@ typedef struct {
     X(FP_NR_sendmmsg, "sendmmsg", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)      \
     X(FP_NR_recvmmsg, "recvmmsg", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)      \
     X(FP_NR_socket, "socket", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)        \
-    X(FP_NR_recvfrom, "recvfrom", FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)    \
+    X(FP_NR_recvfrom, "recvfrom", FP_TIER_SVC, 0)                          \
     X(FP_NR_getsockname, "getsockname",                                      \
       FP_TIER_BPF_TRACED | FP_TIER_SVC, 0)                                \
     X(FP_NR_getpeername, "getpeername",                                      \
