@@ -36,6 +36,8 @@ extern unsigned long pthread_create(unsigned long *tid, const void *attr,
 extern int pthread_join(unsigned long tid, void **ret);
 extern void _exit(int code) __attribute__((noreturn));
 
+extern int *__errno_location(void);
+#define ERRNO (*__errno_location())
 extern int __libc_start_main(int (*main)(int, char **, char **), int argc,
                              char **argv, void (*init)(void),
                              void (*fini)(void), void (*ldso)(void));
@@ -182,34 +184,52 @@ static void write_one(int fd, char c) {
 #define MT_THREADS 8
 #define MT_ITERS   120
 static int g_mt_fail;
+static int g_mt_errno;
 static int g_mt_shared_id;
+
+/* First failure wins: later workers must not overwrite the originating step
+ * or its errno while successful workers drain their in-flight iterations.
+ * __atomic_compare_exchange goes through the compiler's atomic expansion;
+ * the guest -nostdlib builds link it without libgcc outline helpers. */
+static void mt_fail_at(int step, int e) {
+    int cur = 0;
+    if (__atomic_compare_exchange_n(&g_mt_fail, &cur, step, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        g_mt_errno = e;
+}
 
 static void *mt_worker(void *arg) {
     long tid = (long)arg;
     for (int i = 0; i < MT_ITERS; i++) {
+        ERRNO = 0;
         int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
-        if (id < 0) { g_mt_fail = 1; return 0; }
+        if (id < 0) { mt_fail_at(1, ERRNO); return 0; }
+        ERRNO = 0;
         char *p = (char *)shmat(id, 0, 0);
-        if (p == (char *)-1) { g_mt_fail = 2; return 0; }
+        if (p == (char *)-1) { mt_fail_at(2, ERRNO); return 0; }
         p[0] = (char)(tid + i + 1);
         p[4095] = (char)(tid ^ i);
         if (p[0] != (char)(tid + i + 1) || p[4095] != (char)(tid ^ i)) {
-            g_mt_fail = 3;
+            mt_fail_at(3, 0);
             return 0;
         }
-        if (shmdt(p) != 0) { g_mt_fail = 4; return 0; }
-        if (shmctl(id, IPC_RMID, 0) != 0) { g_mt_fail = 5; return 0; }
+        ERRNO = 0;
+        if (shmdt(p) != 0) { mt_fail_at(4, ERRNO); return 0; }
+        ERRNO = 0;
+        if (shmctl(id, IPC_RMID, 0) != 0) { mt_fail_at(5, ERRNO); return 0; }
 
+        ERRNO = 0;
         char *q = (char *)shmat(g_mt_shared_id, 0, 0);
-        if (q == (char *)-1) { g_mt_fail = 6; return 0; }
+        if (q == (char *)-1) { mt_fail_at(6, ERRNO); return 0; }
         long off = 512 + tid * 16;
         q[off] = (char)(tid + 1);
         q[off + 8] = (char)(i + 3);
         if (q[off] != (char)(tid + 1) || q[off + 8] != (char)(i + 3)) {
-            g_mt_fail = 7;
+            mt_fail_at(7, 0);
             return 0;
         }
-        if (shmdt(q) != 0) { g_mt_fail = 8; return 0; }
+        ERRNO = 0;
+        if (shmdt(q) != 0) { mt_fail_at(8, ERRNO); return 0; }
     }
     return 0;
 }
@@ -228,6 +248,8 @@ static void run_mt(void) {
     if (g_mt_fail) {
         out_str("FAIL w6-shm mt worker step ");
         out_num(g_mt_fail);
+        out_str(" errno ");
+        out_num(g_mt_errno);
         out_str("\n");
         _exit(1);
     }
