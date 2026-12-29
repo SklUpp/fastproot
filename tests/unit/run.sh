@@ -139,6 +139,64 @@ registry_shell() {
 }
 registry_shell
 
+# Freestanding artifact invariants: bin/fastproot-loader must have no dynamic
+# undefined symbols or NEEDED libraries; bin/libfp_preload.so may reference
+# only the weak hooks declared in include/fp_preload_internal.h
+# (__errno_location, malloc, __chk_fail) plus `environ` (src/preload.c).
+# FP/NEON: both are compiled with -mgeneral-regs-only; when readelf -n emits
+# AArch64 GNU property notes we reject any FP/SIMD/NEON feature bit.  The
+# current toolchain emits no property note section for these binaries, so the
+# compiler flag remains the enforcement point for that part.
+freestanding_check() {
+    loader=$ROOT/bin/fastproot-loader
+    preload=$ROOT/bin/libfp_preload.so
+    if [ ! -f "$loader" ] || [ ! -f "$preload" ]; then
+        echo "  SKIP freestanding-artifacts: run 'make all' first (bin/fastproot-loader or bin/libfp_preload.so missing)"
+        return
+    fi
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "  SKIP freestanding-artifacts: readelf not found"
+        return
+    fi
+    bad=0
+    loader_und=$(readelf -Ws -W "$loader" | awk '$7 == "UND" && $1 != "0:" { print $8 }')
+    if [ -n "$loader_und" ]; then
+        echo "  FAIL freestanding: fastproot-loader has undefined symbols:"
+        printf '%s\n' "$loader_und" | sed 's/^/    /'
+        bad=1
+    fi
+    if readelf -d -W "$loader" 2>/dev/null | grep -q '(NEEDED)'; then
+        echo "  FAIL freestanding: fastproot-loader has DT_NEEDED entries"
+        bad=1
+    fi
+    expected_preload='__chk_fail
+__errno_location
+environ
+malloc'
+    preload_und=$(readelf --dyn-syms -W "$preload" |
+        awk '$7 == "UND" && $1 != "0:" { print $8 }' | sort -u)
+    if [ "$preload_und" != "$expected_preload" ]; then
+        echo "  FAIL freestanding: libfp_preload.so undefined symbol allowlist mismatch"
+        echo "    expected: $(printf '%s' "$expected_preload" | tr '\n' ' ')"
+        echo "    actual:   $(printf '%s' "$preload_und" | tr '\n' ' ')"
+        bad=1
+    fi
+    for f in "$loader" "$preload"; do
+        notes=$(readelf -n -W "$f" 2>/dev/null || true)
+        if printf '%s\n' "$notes" | grep -Eqi 'AArch64 feature.*(FP|SIMD|NEON)'; then
+            echo "  FAIL freestanding: $(basename "$f") has an FP/NEON AArch64 property note"
+            bad=1
+        fi
+    done
+    if [ "$bad" -ne 0 ]; then
+        echo "=== freestanding-artifacts: FAIL ==="
+        fail=1
+    else
+        echo "=== freestanding-artifacts: PASS (loader und=none, preload und=__chk_fail __errno_location environ malloc; no FP/NEON AArch64 feature note) ==="
+    fi
+}
+freestanding_check
+
 if [ "$fail" -eq 0 ]; then
     echo "UNIT SUMMARY: all test binaries passed"
 else
