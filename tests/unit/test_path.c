@@ -36,6 +36,8 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
     return base_gate(a0, a1, a2, a3, a4, a5, nr);
 }
 
+static volatile uint32_t test_epoch_word = 1;
+
 static void preset(void)
 {
     if (!base_gate) {
@@ -43,6 +45,12 @@ static void preset(void)
         g_fp_gate = unit_gate;
     }
     stubs_reset_cfg();
+    /* The unit gate has no syscall model for the runtime epoch file: model a
+     * successful MAP_SHARED epoch mapping so the shared-mode cache tests
+     * exercise the normal SHM path.  Local-mode fallback is covered by
+     * t_dir_epoch_local. */
+    g_dir_epoch_shm = &test_epoch_word;
+    g_dir_epoch_state = 2;
     fp_dircache_invalidate();
     stub_fd_alias(3, "/r/sub"); /* caller-held dirfd for relative tests */
     stub_fd_alias(4, "/r/t");   /* caller-held non-directory dirfd */
@@ -955,6 +963,149 @@ static void t_copy_scratch_scope(void)
     ENDCASE();
 }
 
+struct open_log_ent {
+    int dirfd;
+    char path[128];
+};
+static struct open_log_ent olog[32];
+static int olog_n;
+static fp_gate_t olog_base;
+
+static long olog_gate(long a0, long a1, long a2, long a3, long a4, long a5,
+                      long nr)
+{
+    if (nr == FP_NR_openat && olog_n < 32) {
+        olog[olog_n].dirfd = (int)a0;
+        snprintf(olog[olog_n].path, sizeof(olog[olog_n].path), "%s",
+                 (const char *)a1);
+        olog_n++;
+    }
+    return olog_base(a0, a1, a2, a3, a4, a5, nr);
+}
+
+static void t_dir_open_base(void)
+{
+    CASE("dir-open-base");
+    preset();
+    olog_n = 0;
+    olog_base = g_fp_gate;
+    g_fp_gate = olog_gate;
+
+    /* Rootfs base is opened once at AT_FDCWD, then only the tail is walked. */
+    long fd = verified_dir_open("/r/a/b");
+    EXPECT(fd >= 0);
+    if (fd >= 0) fp_sc1(FP_NR_close, fd);
+    EXPECT(olog_n == 3);
+    if (olog_n >= 3) {
+        EXPECT(olog[0].dirfd == FP_AT_FDCWD);
+        EXPECT_STREQ(olog[0].path, "/r");
+        EXPECT_STREQ(olog[1].path, "a");
+        EXPECT_STREQ(olog[2].path, "b");
+    }
+
+    /* Longest matching bind host wins over the rootfs base. */
+    g_cfg->nbinds = 1;
+    fp_strcpy(g_cfg->binds[0].host, "/r/a");
+    g_cfg->binds[0].hlen = 4;
+    fp_strcpy(g_cfg->binds[0].guest, "/x");
+    g_cfg->binds[0].glen = 2;
+    olog_n = 0;
+    fd = verified_dir_open("/r/a/b");
+    EXPECT(fd >= 0);
+    if (fd >= 0) fp_sc1(FP_NR_close, fd);
+    EXPECT(olog_n == 2);
+    if (olog_n >= 2) {
+        EXPECT(olog[0].dirfd == FP_AT_FDCWD);
+        EXPECT_STREQ(olog[0].path, "/r/a");
+        EXPECT_STREQ(olog[1].path, "b");
+    }
+
+    /* Component boundary: /r/a must not match /r/a2. */
+    olog_n = 0;
+    fd = verified_dir_open("/r/a2/b");
+    EXPECT(fd < 0);
+    EXPECT(olog_n >= 1);
+    if (olog_n >= 1) {
+        EXPECT(olog[0].dirfd == FP_AT_FDCWD);
+        EXPECT_STREQ(olog[0].path, "/r");
+    }
+
+    /* File bind base fails O_DIRECTORY and the next candidate is tried. */
+    fp_strcpy(g_cfg->binds[0].host, "/r/t");
+    g_cfg->binds[0].hlen = 4;
+    olog_n = 0;
+    fd = verified_dir_open("/r/t");
+    EXPECT(fd < 0);
+    EXPECT(olog_n >= 2);
+    if (olog_n >= 2) {
+        EXPECT_STREQ(olog[0].path, "/r/t");
+        EXPECT_STREQ(olog[1].path, "/r");
+    }
+
+    /* Defensive tail rejection: "." and ".." are refused (normalized host
+     * paths never contain them). */
+    olog_n = 0;
+    EXPECT(verified_dir_open("/r/./a") == -FP_EINVAL);
+    EXPECT(olog_n == 1);
+    olog_n = 0;
+    EXPECT(verified_dir_open("/r/a/../b") == -FP_EINVAL);
+    EXPECT(olog_n == 2);
+
+    /* Multiple separators are skipped as before. */
+    fd = verified_dir_open("/r//a");
+    EXPECT(fd >= 0);
+    if (fd >= 0) fp_sc1(FP_NR_close, fd);
+
+    g_fp_gate = olog_base;
+    postset();
+    ENDCASE();
+}
+
+static void t_dir_epoch_local(void)
+{
+    CASE("dir-epoch-local");
+    preset();
+    char host[FP_PATH_MAX];
+    /* Force the local fallback epoch (runtime mapping unavailable). */
+    g_dir_epoch_shm = NULL;
+    g_dir_epoch_state = 3;
+    dircache_store("/a", 2, "/r/a");
+    EXPECT(dircache_lookup("/a", 2, host) == 0);
+
+    /* The store was a no-op: no entry appears when shared mode returns. */
+    g_dir_epoch_shm = &test_epoch_word;
+    g_dir_epoch_state = 2;
+    EXPECT(dircache_lookup("/a", 2, host) == 0);
+    dircache_store("/a", 2, "/r/a");
+    EXPECT(dircache_lookup("/a", 2, host) == 1);
+    EXPECT_STREQ(host, "/r/a");
+
+    /* Local mode: pins are disabled; the caller keeps ownership of the
+     * borrowed verified fd (it must stay open). */
+    g_dir_epoch_shm = NULL;
+    g_dir_epoch_state = 3;
+    int pslot = -5;
+    EXPECT(fdcache_pin("/a", 2, "/r/a", 3, &pslot) == -1);
+    EXPECT(pslot == -1);
+    struct fp_stat st;
+    EXPECT(fp_sc2(FP_NR_fstat, 3, (long)&st) == 0);
+
+    /* Translation stays correct through the non-pinned path. */
+    char h[FP_PATH_MAX], g[FP_PATH_MAX];
+    int pfd = -2;
+    const char *base = "sentinel";
+    int rc = fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd, &pslot,
+                                   &base, ts);
+    EXPECT(rc == 1);
+    EXPECT_STREQ(h, "/r/a/x");
+    EXPECT_STREQ(g, "/a/x");
+    EXPECT(pfd == -1);
+    EXPECT(pslot == -1);
+    EXPECT(base == NULL);
+    postset();
+    ENDCASE();
+}
+
 int main(void)
 {
     stubs_reset_cfg();
@@ -974,6 +1125,8 @@ int main(void)
     t_dirfd();
     t_l2s();
     t_clean_fd();
+    t_dir_open_base();
+    t_dir_epoch_local();
     t_bind_helpers();
     t_compat_shm();
     t_compat_dev_whitelist();

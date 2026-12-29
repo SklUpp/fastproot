@@ -132,6 +132,10 @@ printf '%s\n' "$out" |
 printf '%s\n' "$out" |
     grep -Eq '"cache":\{"hits":[0-9]+,"misses":[0-9]+,"evictions":[0-9]+,"files":[0-9]+,"limit":[1-9][0-9]*\}' ||
     fail "malformed svc cache metrics: $out"
+# Additive dir_epoch field: loader reports shm|local, launcher JSON mirrors it.
+printf '%s\n' "$out" |
+    grep -Eq '"dir_epoch":"(shm|local)"' ||
+    fail "probe JSON lacks dir_epoch field: $out"
 out_nol2s=$("$FP" --probe --no-link2symlink 2>"$TD/probe-nol2s.err") ||
     fail "probe --no-link2symlink rc=$?: $(cat "$TD/probe-nol2s.err")"
 case $out_nol2s in
@@ -191,6 +195,11 @@ direct=$(head -n 1 "$TD/file.out")
 bad=$(printf '%s\n' "$direct" | tr ' ' '\n' |
       grep -vE '^[a-z_][a-z0-9_]*=[01]$' || true)
 [ -z "$bad" ] || fail "FP_CFG_FILE feature table malformed: $bad"
+stats_line=$(sed -n '2p' "$TD/file.out")
+case $stats_line in
+*dir_epoch=shm* | *dir_epoch=local*) ;;
+*) fail "loader probe stats line lacks dir_epoch=: '$stats_line'" ;;
+esac
 names_probe=$(printf '%s\n' "$feats" | tr ' ' '\n' | cut -d= -f1 | sort)
 names_file=$(printf '%s\n' "$direct" | tr ' ' '\n' | cut -d= -f1 | sort)
 [ "$names_probe" = "$names_file" ] ||
@@ -242,4 +251,19 @@ else
     note "SKIP inherited __FP_PROBE launch test (no /bin/sh or /system/bin/sh)"
 fi
 
-echo "probe_test: PASS (probe JSON shape, svc metrics, $exp features, ABI mismatch rejection, file fallback)"
+# --- 6. --doctor reads dir_epoch from the loader probe ----------------------
+mkdir -p "$TD/droot/bin" "$TD/droot/etc"
+printf '#!/bin/sh\n' >"$TD/droot/bin/sh"
+chmod +x "$TD/droot/bin/sh"
+printf 'ID=probe\n' >"$TD/droot/etc/os-release"
+if "$FP" --doctor -r "$TD/droot" >"$TD/doctor.out" 2>"$TD/doctor.err"; then
+    grep -Eq '^dir-epoch: (shm|local)$' "$TD/doctor.out" ||
+        fail "doctor does not report real dir_epoch: $(cat "$TD/doctor.out")"
+    if grep -q 'unavailable (loader-private state)' "$TD/doctor.out"; then
+        fail "doctor still prints the dir_epoch stub"
+    fi
+else
+    fail "doctor failed on minimal rootfs: $(cat "$TD/doctor.err")"
+fi
+
+echo "probe_test: PASS (probe JSON shape, dir_epoch, svc metrics, $exp features, ABI mismatch rejection, file fallback, doctor)"

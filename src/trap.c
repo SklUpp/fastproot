@@ -2518,13 +2518,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         if (a0 >= (long)FP_FD_CACHE_MIN && !fp_in_vfork_child()) {
             uint32_t tok = fp_thread_token();
             int locked = tid_lock_acquire(&g_safecopy_word, tok);
+            int rlocked = tid_lock_acquire(&g_ro_global_lock, tok);
             r = fp_sc1(FP_NR_close, a0);
-            if (r == 0) safecopy_fd_replaced(a0);
+            if (r == 0) {
+                safecopy_fd_replaced(a0);
+                ro_rd_fd_replaced(a0);
+            }
+            if (rlocked) tid_lock_release(&g_ro_global_lock);
             if (locked) tid_lock_release(&g_safecopy_word);
         } else {
             r = fp_sc1(FP_NR_close, a0);
-            if (r == 0 && a0 >= (long)FP_FD_CACHE_MIN)
+            if (r == 0 && a0 >= (long)FP_FD_CACHE_MIN) {
                 safecopy_fd_replaced(a0);
+                ro_rd_fd_replaced(a0);
+            }
         }
         if (r == 0 && a0 >= 0 && a0 < 0x7fffffffL)
             guest_fd_forget((int)a0);
@@ -2558,17 +2565,23 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             vdir_clear_range(c_first, c_last);
         }
         int cache_lock = 0;
+        int ro_lock = 0;
         if (!(a2 & 4) && c_last >= FP_FD_CACHE_MIN) {
-            if (!in_vfork)
+            if (!in_vfork) {
                 cache_lock = tid_lock_acquire(&g_safecopy_word,
                                               fp_thread_token());
+                ro_lock = tid_lock_acquire(&g_ro_global_lock,
+                                           fp_thread_token());
+            }
             int cfd = __atomic_load_n(&g_safecopy_fd, __ATOMIC_RELAXED);
             if (cfd >= 0 && (uint32_t)cfd >= c_first &&
                 (uint32_t)cfd <= c_last)
                 __atomic_store_n(&g_safecopy_fd, -1, __ATOMIC_RELEASE);
+            ro_rd_fd_replaced_range((long)c_first, (long)c_last);
         }
         long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
         if (r == -FP_ENOSYS && (a2 & 2)) {
+            if (ro_lock) tid_lock_release(&g_ro_global_lock);
             if (cache_lock) tid_lock_release(&g_safecopy_word);
             return -FP_ENOSYS;  /* no CLOSE_RANGE_UNSHARE before 5.9 */
         }
@@ -2576,12 +2589,14 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             uint32_t first = (uint32_t)a0;
             uint32_t last = (uint32_t)a1;
             if (first > last) {
+                if (ro_lock) tid_lock_release(&g_ro_global_lock);
                 if (cache_lock) tid_lock_release(&g_safecopy_word);
                 return -FP_EINVAL;
             }
             long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/fd",
                               FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
             if (dfd < 0) {
+                if (ro_lock) tid_lock_release(&g_ro_global_lock);
                 if (cache_lock) tid_lock_release(&g_safecopy_word);
                 return -FP_ENOSYS;
             }
@@ -2620,9 +2635,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                 if (err) break;
             }
             fp_sc1(FP_NR_close, dfd);
+            if (ro_lock) tid_lock_release(&g_ro_global_lock);
             if (cache_lock) tid_lock_release(&g_safecopy_word);
             return err;
         }
+        if (ro_lock) tid_lock_release(&g_ro_global_lock);
         if (cache_lock) tid_lock_release(&g_safecopy_word);
         return r;
     }
@@ -2634,13 +2651,20 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             !fp_in_vfork_child()) {
             uint32_t tok = fp_thread_token();
             int locked = tid_lock_acquire(&g_safecopy_word, tok);
+            int rlocked = tid_lock_acquire(&g_ro_global_lock, tok);
             r = fp_sc3(nr, a0, a1, a2);
-            if (r >= 0) safecopy_fd_replaced(a1);
+            if (r >= 0) {
+                safecopy_fd_replaced(a1);
+                ro_rd_fd_replaced(a1);
+            }
+            if (rlocked) tid_lock_release(&g_ro_global_lock);
             if (locked) tid_lock_release(&g_safecopy_word);
         } else {
             r = (nr == FP_NR_dup) ? fp_sc1(nr, a0) : fp_sc3(nr, a0, a1, a2);
-            if (r >= 0 && nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN)
+            if (r >= 0 && nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN) {
                 safecopy_fd_replaced(a1);
+                ro_rd_fd_replaced(a1);
+            }
         }
         if (r >= 0) l2s_fd_clear(r);
         if (r >= 0 && !fp_in_vfork_child()) {
