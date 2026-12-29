@@ -28,6 +28,7 @@
 #include "fp_sys.h"
 #include "fp_nr_table.h"
 #include "fp_limits.h"
+#include "fp_overlay_enc.h"
 #ifndef FP_GIT_HASH
 #define FP_GIT_HASH "unknown"
 #endif
@@ -1827,50 +1828,6 @@ done:
  * are D, and an opaque upper dir makes every lower-only child D.
  * Marker paths mirror ov_marker_path() in src/overlay.c (the launcher
  * cannot link it): upper/.fp-wh/<percent-encoded guest path><suffix>. */
-/* Mirror of ov_enc_component in src/overlay.c (keep in sync): raw
- * non-ASCII bytes pass through, ASCII '.' stays %2E, components whose
- * encoding exceeds 240 bytes collapse to H.<16 lowercase hex FNV-1a64>. */
-static int ov_diff_enc(char *out, size_t cap, size_t *len, const char *s, size_t n)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    static const char hexlo[] = "0123456789abcdef";
-    size_t l = *len;
-    size_t elen = 0;
-    uint64_t h = 14695981039346656037ULL; /* FNV-1a 64 offset basis */
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        h ^= c;
-        h *= 1099511628211ULL;
-        int plain = c >= 0x80 || (c >= '0' && c <= '9') ||
-                    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                    c == '_' || c == '-';
-        elen += plain ? 1 : 3;
-    }
-    if (elen > 240) {
-        if (l + 18 >= cap) return 0;
-        out[l++] = 'H';
-        out[l++] = '.';
-        for (int shift = 60; shift >= 0; shift -= 4)
-            out[l++] = hexlo[(h >> shift) & 15];
-    } else {
-        if (l + elen >= cap) return 0;
-        for (size_t i = 0; i < n; i++) {
-            unsigned char c = (unsigned char)s[i];
-            int plain = c >= 0x80 || (c >= '0' && c <= '9') ||
-                        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                        c == '_' || c == '-';
-            if (plain) {
-                out[l++] = (char)c;
-            } else {
-                out[l++] = '%';
-                out[l++] = hex[c >> 4];
-                out[l++] = hex[c & 15];
-            }
-        }
-    }
-    *len = l;
-    return 1;
-}
 
 static int ov_diff_marker(const char *upper, const char *rel, const char *suffix)
 {
@@ -1889,7 +1846,7 @@ static int ov_diff_marker(const char *upper, const char *rel, const char *suffix
         int last = (*q == '\0');
         if (len + 1 >= sizeof(p)) return 0;
         p[len++] = '/';
-        if (!ov_diff_enc(p, sizeof(p), &len, s, (size_t)(e - s))) return 0;
+        if (!fp_ov_enc_component(p, sizeof(p), &len, s, (size_t)(e - s))) return 0;
         if (last) {
             size_t sl = strlen(suffix);
             if (len + sl >= sizeof(p)) return 0;

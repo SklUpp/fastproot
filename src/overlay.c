@@ -1,5 +1,6 @@
 /* Userspace lazy overlay support for --overlay=DIR. */
 #include "fp_runtime.h"
+#include "fp_overlay_enc.h"
 #include "fp_sys.h"
 
 /* Lazy --overlay: the upper tree starts empty.  Reads fall back to the lower
@@ -375,51 +376,11 @@ static int ov_stat(const char *p, struct fp_stat *st, int follow) {
  * a guest name that looks like a marker is encoded differently.  Components
  * whose encoded form exceeds 240 bytes are replaced by H.<FNV1a64 of the raw
  * component> (16 lowercase hex digits) to keep the marker path within
- * NAME_MAX with room for the .wh/.opaque suffix.  fastproot.c:ov_diff_enc()
- * mirrors this encoding for --diff. */
+ * NAME_MAX with room for the .wh/.opaque suffix.  The encoder is
+ * fp_overlay_enc.h, shared with fastproot.c --diff. */
 #define OV_WH_SUBDIR "/.fp-wh"
 #define OV_CU_SUBDIR "/.fp-cu"
-static int ov_enc_plain(unsigned char c) {
-    return c >= 0x80 || (c >= '0' && c <= '9') ||
-           (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           c == '_' || c == '-';
-}
 
-static int ov_enc_component(char *out, size_t cap, size_t *len,
-                            const char *s, size_t n) {
-    static const char hex[] = "0123456789ABCDEF";
-    static const char hexlo[] = "0123456789abcdef";
-    size_t l = *len;
-    size_t elen = 0;
-    uint64_t h = 14695981039346656037ULL; /* FNV-1a 64 offset basis */
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        h ^= c;
-        h *= 1099511628211ULL;
-        elen += ov_enc_plain(c) ? 1 : 3;
-    }
-    if (elen > 240) {
-        if (l + 18 >= cap) return 0;
-        out[l++] = 'H';
-        out[l++] = '.';
-        for (int shift = 60; shift >= 0; shift -= 4)
-            out[l++] = hexlo[(h >> shift) & 15];
-    } else {
-        if (l + elen >= cap) return 0;
-        for (size_t i = 0; i < n; i++) {
-            unsigned char c = (unsigned char)s[i];
-            if (ov_enc_plain(c)) {
-                out[l++] = (char)c;
-            } else {
-                out[l++] = '%';
-                out[l++] = hex[c >> 4];
-                out[l++] = hex[c & 15];
-            }
-        }
-    }
-    *len = l;
-    return 1;
-}
 
 static int ov_dir_path_n(const char *guest, size_t glen, char *out,
                          size_t cap, const char *suffix, const char *subdir) {
@@ -443,7 +404,7 @@ static int ov_dir_path_n(const char *guest, size_t glen, char *out,
         int last = (q >= end);
         if (len + 1 >= cap) return 0;
         out[len++] = '/';
-        if (!ov_enc_component(out, cap, &len, p, n)) return 0;
+        if (!fp_ov_enc_component(out, cap, &len, p, n)) return 0;
         if (last) {
             size_t sl = fp_strlen(suffix);
             if (len + sl >= cap) return 0;
