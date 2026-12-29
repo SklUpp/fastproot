@@ -3340,6 +3340,30 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return r;
     }
 
+    /* C3: zero-scratch fast paths in the pre-scratch switch.  accept
+     * with a NULL address and recvfrom with a NULL source address
+     * need no sockaddr translation, so they must not hold an
+     * FpScratch slot while blocking.  Mirrors the NULL branches of
+     * handle_accept/handle_recvfrom in sock_unix.c (including
+     * guest_fd_forget on the accepted fd); non-NULL falls through
+     * via break to the slow switch below. */
+    case FP_NR_accept:
+        if (!a1) {
+            long r = fp_sc3(nr, a0, 0, 0);
+            if (r >= 0) guest_fd_forget((int)r);
+            return r;
+        }
+        break;
+    case FP_NR_accept4:
+        if (!a1) {
+            long r = fp_sc4(nr, a0, 0, 0, a3);
+            if (r >= 0) guest_fd_forget((int)r);
+            return r;
+        }
+        break;
+    case FP_NR_recvfrom:
+        if (!a4) return fp_sc6(nr, a0, a1, a2, a3, 0, 0);
+        break;
 
     case FP_NR_newfstatat: {
         int dfd = (int)a0;
