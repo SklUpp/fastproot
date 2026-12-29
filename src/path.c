@@ -1228,6 +1228,7 @@ static int scope_magic_target(const char *target, const char *scope_base_guest,
                               unsigned flags) {
     if (!scope_base_guest || (flags & FP_XLATE_IN_ROOT)) return 0;
     size_t bl = fp_strlen(scope_base_guest);
+    while (bl > 1 && scope_base_guest[bl - 1] == '/') bl--;
     if (bl <= 1) return 0;
     if (path_is_prefix(scope_base_guest, bl, target, fp_strlen(target)))
         return 0;

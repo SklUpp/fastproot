@@ -871,6 +871,20 @@ static void t_proc_magic_scope(void)
     /* NO_MAGICLINKS still wins over the scope check. */
     EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
              host, guest, &special, FP_XLATE_NO_MAGICLINKS, ts, "/proc") == -FP_ELOOP);
+    /* Target exactly equal to the scope is allowed (also with a
+     * trailing-slash spelling of the scope). */
+    fp_cwd_set("/proc");
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
+             host, guest, &special, 0U, ts, "/proc") == 0);
+    EXPECT_STREQ(guest, "/proc");
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
+             host, guest, &special, 0U, ts, "/proc/") == 0);
+    /* Sibling-prefix target is outside the scope. */
+    fp_strcpy(g_state.guest_exe, "/procX/prog");
+    EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/exe", 1,
+             host, guest, &special, 0U, ts, "/proc") == -FP_EXDEV);
+    /* fd/N magic links share scope_magic_target; exercised at syscall
+     * level by compat_matrix open2b fd codes (54-56). */
     postset();
     ENDCASE();
 }
