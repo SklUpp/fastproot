@@ -194,7 +194,9 @@ static int g_mt_shared_id;
  * the ldaxr creates the exclusive reservation stlxr needs -- a bare
  * stlxr would always succeed and degrade to last-writer-wins. */
 static void mt_fail_at(int step, int e) {
-    int cur, status = 1;
+    int cur, status = 1, zero = 0;
+    register int step_r __asm__("x9") = step;
+    register int *addr_r __asm__("x10") = &g_mt_fail;
     __asm__ volatile(
         "1: ldaxr %w[cur], [%[addr]]\n\t"
         "cbnz %w[cur], 2f\n\t"
@@ -202,8 +204,9 @@ static void mt_fail_at(int step, int e) {
         "cbnz %w[st], 1b\n\t"
         "2:"
         : [st] "=r"(status), [cur] "=r"(cur)
-        : [step] "r"(step), [addr] "r"(&g_mt_fail)
+        : [step] "r"(step_r), [addr] "r"(addr_r), [zero] "r"(zero)
         : "memory");
+    (void)zero;
     if (status == 0)
         g_mt_errno = e;
 }
