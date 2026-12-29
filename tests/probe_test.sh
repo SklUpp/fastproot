@@ -39,6 +39,13 @@ else
 fi
 TD=$(mktemp -d "$TMPBASE/fp-probe.XXXXXX") || fail "mktemp"
 trap 'rm -rf "$TD"' EXIT
+PROBE_TMP="$TD/probe-tmp"
+mkdir -p "$PROBE_TMP" || fail "mkdir probe tmp"
+no_probe_rt_leftover() { # <label>
+    local left
+    left=$(ls -A "$PROBE_TMP" 2>/dev/null | grep '^\.fp-probe-rt-' || true)
+    [ -z "$left" ] || fail "$1 left probe runtime dir behind: $left"
+}
 
 ABI=$(sed -n 's/^#define[[:space:]][[:space:]]*FP_LAUNCH_ABI[[:space:]][[:space:]]*\([0-9][0-9]*\)U\{0,1\}.*/\1/p' \
     "$REPO/include/fp_config.h")
@@ -106,12 +113,13 @@ mk short_header short_header
 mk short_config short_config
 
 # --- 1. --probe: one-line JSON, legacy fields intact, new fields sane --------
-out=$("$FP" --probe 2>"$TD/probe.err")
+out=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe 2>"$TD/probe.err")
 rc=$?
 [ "$rc" -eq 0 ] || fail "probe rc=$rc: $(cat "$TD/probe.err")"
 case $out in
 *$'\n'*) fail "probe output is not a single line" ;;
 esac
+no_probe_rt_leftover "--probe"
 
 has() { case $out in *"$1"*) ;; *) fail "probe JSON missing $1: $out" ;; esac; }
 has '"ok":true'
@@ -132,8 +140,13 @@ printf '%s\n' "$out" |
 printf '%s\n' "$out" |
     grep -Eq '"cache":\{"hits":[0-9]+,"misses":[0-9]+,"evictions":[0-9]+,"files":[0-9]+,"limit":[1-9][0-9]*\}' ||
     fail "malformed svc cache metrics: $out"
-out_nol2s=$("$FP" --probe --no-link2symlink 2>"$TD/probe-nol2s.err") ||
+# Additive dir_epoch field: loader reports shm|local, launcher JSON mirrors it.
+printf '%s\n' "$out" |
+    grep -Eq '"dir_epoch":"(shm|local)"' ||
+    fail "probe JSON lacks dir_epoch field: $out"
+out_nol2s=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe --no-link2symlink 2>"$TD/probe-nol2s.err") ||
     fail "probe --no-link2symlink rc=$?: $(cat "$TD/probe-nol2s.err")"
+no_probe_rt_leftover "--probe --no-link2symlink"
 case $out_nol2s in
 *'"link2symlink":0'*) ;;
 *) fail "--no-link2symlink not reflected in probe JSON: $out_nol2s" ;;
@@ -191,6 +204,11 @@ direct=$(head -n 1 "$TD/file.out")
 bad=$(printf '%s\n' "$direct" | tr ' ' '\n' |
       grep -vE '^[a-z_][a-z0-9_]*=[01]$' || true)
 [ -z "$bad" ] || fail "FP_CFG_FILE feature table malformed: $bad"
+stats_line=$(sed -n '2p' "$TD/file.out")
+case $stats_line in
+*dir_epoch=shm* | *dir_epoch=local*) ;;
+*) fail "loader probe stats line lacks dir_epoch=: '$stats_line'" ;;
+esac
 names_probe=$(printf '%s\n' "$feats" | tr ' ' '\n' | cut -d= -f1 | sort)
 names_file=$(printf '%s\n' "$direct" | tr ' ' '\n' | cut -d= -f1 | sort)
 [ "$names_probe" = "$names_file" ] ||
@@ -242,4 +260,20 @@ else
     note "SKIP inherited __FP_PROBE launch test (no /bin/sh or /system/bin/sh)"
 fi
 
-echo "probe_test: PASS (probe JSON shape, svc metrics, $exp features, ABI mismatch rejection, file fallback)"
+# --- 6. --doctor reads dir_epoch from the loader probe ----------------------
+mkdir -p "$TD/droot/bin" "$TD/droot/etc"
+printf '#!/bin/sh\n' >"$TD/droot/bin/sh"
+chmod +x "$TD/droot/bin/sh"
+printf 'ID=probe\n' >"$TD/droot/etc/os-release"
+if FP_TMP_DIR="$PROBE_TMP" "$FP" --doctor -r "$TD/droot" >"$TD/doctor.out" 2>"$TD/doctor.err"; then
+    grep -Eq '^dir-epoch: (shm|local)$' "$TD/doctor.out" ||
+        fail "doctor does not report real dir_epoch: $(cat "$TD/doctor.out")"
+    if grep -q 'unavailable (loader-private state)' "$TD/doctor.out"; then
+        fail "doctor still prints the dir_epoch stub"
+    fi
+    no_probe_rt_leftover "--doctor"
+else
+    fail "doctor failed on minimal rootfs: $(cat "$TD/doctor.err")"
+fi
+
+echo "probe_test: PASS (probe JSON shape, dir_epoch, svc metrics, $exp features, ABI mismatch rejection, file fallback, doctor)"

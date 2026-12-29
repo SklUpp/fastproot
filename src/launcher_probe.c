@@ -71,6 +71,13 @@ static void probe_agg_stats_file(const char *path, unsigned *h, unsigned *m,
  * or executes a guest; the launcher-side temp config is unlinked before the
  * fork, so --probe leaves no artifact and touches no rootfs.  Returns 0 with
  * `feat` filled on success. */
+static void probe_rt_cleanup(const char *dir) {
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s/.fp-dir-epoch", dir) < (int)sizeof(p))
+        unlink(p);
+    rmdir(dir);
+}
+
 static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
                                   char *stats, size_t stats_sz) {
     feat[0] = '\0';
@@ -82,9 +89,32 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
              cfg->tmp_dir, (int)getpid());
     int cfd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (cfd < 0) return -1;
+
+    /* Give the probe child a throwaway runtime dir shaped like the launch
+     * path's rt_dir so dir_epoch reports the mode a real launch would use
+     * (shm when the mapping works, local otherwise).  Removed on every exit
+     * path, leaving no artifact. */
+    char probe_rt[PATH_MAX];
+    char saved_rt[PATH_MAX];
+    int have_rt = 0;
+    saved_rt[0] = '\0';
+    if (!cfg->rt_dir[0] &&
+        snprintf(probe_rt, sizeof(probe_rt), "%s/.fp-probe-rt-XXXXXX",
+                 cfg->tmp_dir) < (int)sizeof(probe_rt) &&
+        mkdtemp(probe_rt) != NULL) {
+        have_rt = 1;
+        snprintf(saved_rt, sizeof(saved_rt), "%s", cfg->rt_dir);
+        snprintf(cfg->rt_dir, sizeof(cfg->rt_dir), "%s", probe_rt);
+    }
     int wr = write_cfg_payload(cfd, cfg);
+    if (have_rt)
+        snprintf(cfg->rt_dir, sizeof(cfg->rt_dir), "%s", saved_rt);
     unlink(path); /* keep the fd; --probe must not leave files behind */
-    if (wr != 0) { close(cfd); return -1; }
+
+    int ret = -1;
+    int p[2] = { -1, -1 };
+    int cfd_open = 1;
+    if (wr != 0) goto out;
 
     char fd_env[32], abi_env[16];
     snprintf(fd_env, sizeof(fd_env), "%d", cfd);
@@ -94,13 +124,9 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
     setenv(FP_ABI_ENV, abi_env, 1);
     setenv(FP_PROBE_ENV, "1", 1);
 
-    int p[2];
-    if (pipe(p) != 0) { close(cfd); return -1; }
+    if (pipe(p) != 0) goto out;
     pid_t c = fork();
-    if (c < 0) {
-        close(p[0]); close(p[1]); close(cfd);
-        return -1;
-    }
+    if (c < 0) goto out;
     if (c == 0) {
         close(p[0]);
         if (dup2(p[1], STDOUT_FILENO) < 0) _exit(126);
@@ -115,6 +141,7 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
         _exit(127);
     }
     close(p[1]);
+    p[1] = -1;
 
     size_t n = 0;
     while (n + 1 < feat_sz) {
@@ -124,14 +151,13 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
     }
     feat[n] = '\0';
     close(p[0]);
+    p[0] = -1;
 
     int status = 0;
     while (waitpid(c, &status, 0) < 0) {
         if (errno != EINTR) break;
     }
-    close(cfd);
-    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0))
-        return -1;
+    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) goto out;
     while (n > 0 && (feat[n - 1] == '\n' || feat[n - 1] == ' '))
         feat[--n] = '\0';
     char *split = strchr(feat, '\n');
@@ -141,7 +167,14 @@ static int probe_measure_features(FpConfig *cfg, char *feat, size_t feat_sz,
         while (stats[0] && stats[strlen(stats) - 1] == ' ')
             stats[strlen(stats) - 1] = '\0';
     }
-    return n > 0 ? 0 : -1;
+    ret = n > 0 ? 0 : -1;
+
+out:
+    if (cfd_open) close(cfd);
+    if (p[0] >= 0) close(p[0]);
+    if (p[1] >= 0) close(p[1]);
+    if (have_rt) probe_rt_cleanup(probe_rt);
+    return ret;
 }
 
 /* Feature mask from the loader-measured "name=0/1 ..." table.  Token order
@@ -349,10 +382,25 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     } else {
         printf("feature-mask: unavailable (loader probe failed)\n");
     }
-    /* dir_epoch lives in the loader process (g_dir_epoch_state in path.c);
-     * the launcher cannot observe whether the runtime mapping is SHM or
-     * local, so report that instead of guessing. */
-    printf("dir-epoch: unavailable (loader-private state)\n");
+    /* dir_epoch mode comes from the loader probe's stats line; older
+     * loaders without the field keep the historical fallback text. */
+    {
+        const char *de = feat_ok ? strstr(stats, "dir_epoch=") : NULL;
+        const char *mode = NULL;
+        if (de) {
+            de += strlen("dir_epoch=");
+            if (strncmp(de, "shm", 3) == 0 &&
+                (de[3] == '\0' || de[3] == ' '))
+                mode = "shm";
+            else if (strncmp(de, "local", 5) == 0 &&
+                     (de[5] == '\0' || de[5] == ' '))
+                mode = "local";
+        }
+        if (mode)
+            printf("dir-epoch: %s\n", mode);
+        else
+            printf("dir-epoch: unavailable (loader-private state)\n");
+    }
     {
         int traced = 0;
         int max_jt = doctor_bpf_max_jt(cfg, &traced);
@@ -378,7 +426,20 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
                                          stats, sizeof(stats)) == 0;
     int seccomp_ok = feat_ok;
     unsigned svc_nrs = 0, cache_gen = 0;
-    if (feat_ok) sscanf(stats, "svc_nrs=%u cache_gen=%u", &svc_nrs, &cache_gen);
+    const char *dir_epoch = "unknown";
+    if (feat_ok) {
+        sscanf(stats, "svc_nrs=%u cache_gen=%u", &svc_nrs, &cache_gen);
+        const char *de = strstr(stats, "dir_epoch=");
+        if (de) {
+            de += strlen("dir_epoch=");
+            if (strncmp(de, "shm", 3) == 0 &&
+                (de[3] == '\0' || de[3] == ' '))
+                dir_epoch = "shm";
+            else if (strncmp(de, "local", 5) == 0 &&
+                     (de[5] == '\0' || de[5] == ' '))
+                dir_epoch = "local";
+        }
+    }
 
     int ok = gate_ok && seccomp_ok && cfg->loader_path[0] != '\0';
     unsigned chits = 0, cmisses = 0, cevict = 0, cfiles = 0;
@@ -428,7 +489,8 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
            "\"tiers\":{\"bpf\":1,\"preload\":%d,\"svc\":%d},"
            "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},"
            "\"cache\":{\"hits\":%u,\"misses\":%u,\"evictions\":%u,"
-           "\"files\":%u,\"limit\":%u},\"features\":\"%s\"}\n",
+           "\"files\":%u,\"limit\":%u},\"features\":\"%s\","
+           "\"dir_epoch\":\"%s\"}\n",
            ok ? "true" : "false",
            (unsigned)FP_LAUNCH_ABI,
            (unsigned long long)cfg->page_size,
@@ -442,6 +504,6 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
            cfg->svc_patch ? 1 : 0,
            svc_nrs, cache_gen,
            chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
-           esc_feats);
+           esc_feats, dir_epoch);
     return ok ? 0 : 1;
 }

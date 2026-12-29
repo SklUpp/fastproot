@@ -92,6 +92,114 @@ static uint64_t g_ro_file_sz;
 static int g_ro_sentinel;
 static long g_ro_rd_fd = -1;
 
+/* Cached descriptor for incremental registry reads.  It is moved above
+ * FP_FD_CACHE_MIN so guest low-fd operations cannot name it, and its
+ * (dev, ino) is re-verified before every pread64 so an untracked reuse of
+ * the number never feeds foreign bytes into the mirror.  When no high fd
+ * can be obtained (RLIMIT too small, dup failed), sync uses an ephemeral
+ * open/fstat/pread/close and never caches the low descriptor. */
+static uint64_t g_ro_rd_dev;
+static uint64_t g_ro_rd_ino;
+#define FP_RO_FILE_MAX_SZ ((uint64_t)FP_RO_GLOBAL_MAX * FP_RO_GLOBAL_REC * 4ULL)
+
+struct ro_rd_stat {
+    uint64_t dev, ino, sz;
+    int size_ok;
+};
+
+static int ro_rd_fstat(long fd, struct ro_rd_stat *out) {
+    struct fp_stat st;
+    if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0) return 0;
+    out->dev = (uint64_t)st.st_dev;
+    out->ino = (uint64_t)st.st_ino;
+    out->sz = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    out->size_ok = st.st_size >= 0 && out->sz <= FP_RO_FILE_MAX_SZ;
+    return 1;
+}
+
+/* Close an ephemeral low descriptor only if it still names the registry
+ * identity captured at open; a reused number belongs to the guest and must
+ * never be closed. */
+static void ro_rd_ephemeral_close(long fd, const struct ro_rd_stat *id) {
+    struct ro_rd_stat rst;
+    if (ro_rd_fstat(fd, &rst) && rst.dev == id->dev && rst.ino == id->ino)
+        fp_sc1(FP_NR_close, fd);
+}
+
+/* Open the canonical registry path and dup it to >= FP_FD_CACHE_MIN.  The
+ * low raw descriptor is closed immediately and never cached. */
+static long ro_rd_open(struct ro_rd_stat *id_out) {
+    if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ ||
+        fp_in_vfork_child())
+        return -1;
+    long raw = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (raw < 0) return -1;
+    long fd = fp_sc3(FP_NR_fcntl, raw, FP_F_DUPFD_CLOEXEC, FP_FD_CACHE_MIN);
+    fp_sc1(FP_NR_close, raw);
+    if (fd < FP_FD_CACHE_MIN) return -1;
+    if (!ro_rd_fstat(fd, id_out)) {
+        fp_sc1(FP_NR_close, fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Caller holds g_ro_global_lock (or is single-threaded). */
+static long ro_rd_acquire(int *ephemeral, struct ro_rd_stat *id_out) {
+    *ephemeral = 0;
+    long fd = __atomic_load_n(&g_ro_rd_fd, __ATOMIC_ACQUIRE);
+    uint64_t dev = g_ro_rd_dev, ino = g_ro_rd_ino;
+    if (fd >= 0) {
+        struct ro_rd_stat rst;
+        if (ro_rd_fstat(fd, &rst) && rst.dev == dev && rst.ino == ino) {
+            *id_out = rst;
+            return fd;
+        }
+        /* Identity lost (untracked close or reuse): drop the cache entry
+         * without closing - the guest owns that fd number now. */
+        __atomic_store_n(&g_ro_rd_fd, -1, __ATOMIC_RELEASE);
+        g_ro_rd_dev = 0;
+        g_ro_rd_ino = 0;
+    }
+    fd = ro_rd_open(id_out);
+    if (fd >= 0) {
+        g_ro_rd_dev = id_out->dev;
+        g_ro_rd_ino = id_out->ino;
+        __atomic_store_n(&g_ro_rd_fd, fd, __ATOMIC_RELEASE);
+        return fd;
+    }
+    /* Ephemeral low fd: capture dev/ino/size at open, never cache the
+     * number, and close it only after re-verifying the captured identity. */
+    *ephemeral = 1;
+    fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
+                FP_O_RDONLY | FP_O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (!ro_rd_fstat(fd, id_out)) {
+        /* Cannot establish identity: leak the number rather than close a
+         * descriptor that may already belong to the guest. */
+        return -1;
+    }
+    return fd;
+}
+
+void ro_rd_fd_replaced(long fd) {
+    if (fd >= 0 && __atomic_load_n(&g_ro_rd_fd, __ATOMIC_RELAXED) == fd) {
+        __atomic_store_n(&g_ro_rd_fd, -1, __ATOMIC_RELEASE);
+        g_ro_rd_dev = 0;
+        g_ro_rd_ino = 0;
+    }
+}
+
+void ro_rd_fd_replaced_range(long first, long last) {
+    long fd = __atomic_load_n(&g_ro_rd_fd, __ATOMIC_RELAXED);
+    if (fd >= 0 && fd >= first && fd <= last) {
+        __atomic_store_n(&g_ro_rd_fd, -1, __ATOMIC_RELEASE);
+        g_ro_rd_dev = 0;
+        g_ro_rd_ino = 0;
+    }
+}
+
 static uint32_t ro_global_hash(uint64_t dev, uint64_t ino) {
     uint64_t h = dev * 0x9E3779B97F4A7C15ULL ^
                  ino * 0xC2B2AE3D27D4EB4FULL;
@@ -156,8 +264,13 @@ void fp_ro_registry_init(void) {
     g_ro_file_on = 0;
     g_has_ro_binds = 0;
     if (g_ro_rd_fd >= 0) {
-        fp_sc1(FP_NR_close, g_ro_rd_fd);
+        struct ro_rd_stat rst;
+        if (ro_rd_fstat(g_ro_rd_fd, &rst) && rst.dev == g_ro_rd_dev &&
+            rst.ino == g_ro_rd_ino)
+            fp_sc1(FP_NR_close, g_ro_rd_fd);
         g_ro_rd_fd = -1;
+        g_ro_rd_dev = 0;
+        g_ro_rd_ino = 0;
     }
     if (g_cfg) {
         uint32_t nb = g_cfg->nbinds;
@@ -221,40 +334,56 @@ void ro_global_after_fork(void) {
 
 static void ro_global_sync(void) {
     if (!g_ro_file_on || !g_ro_seen) return;
-    long fd = g_ro_rd_fd;
-    if (fd < 0) {
-        fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
-                    FP_O_RDONLY | FP_O_CLOEXEC, 0);
-        if (fd < 0) return;
-        g_ro_rd_fd = fd;
+    int ephemeral = 0;
+    struct ro_rd_stat id;
+    long fd = ro_rd_acquire(&ephemeral, &id);
+    if (fd < 0) return;
+    struct ro_rd_stat rst;
+    if (!ro_rd_fstat(fd, &rst) || !rst.size_ok || !id.size_ok ||
+        rst.dev != id.dev || rst.ino != id.ino) {
+        if (ephemeral) ro_rd_ephemeral_close(fd, &id);
+        return;
     }
-    struct fp_stat st;
-    uint64_t sz = 0;
-    int st_ok = fp_sc2(FP_NR_fstat, fd, (long)&st) == 0;
-    if (!st_ok) {
-        /* The descriptor was closed/replaced behind our back (guest
-         * close_range or fd reuse): drop it and reopen once. */
-        fp_sc1(FP_NR_close, fd);
-        g_ro_rd_fd = -1;
-        fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)g_ro_file,
-                    FP_O_RDONLY | FP_O_CLOEXEC, 0);
-        if (fd < 0) return;
-        g_ro_rd_fd = fd;
-        st_ok = fp_sc2(FP_NR_fstat, fd, (long)&st) == 0;
-    }
-    if (st_ok)
-        fp_memcpy(&sz, (const char *)&st + 48, sizeof(sz));
+    uint64_t sz = rst.sz;
     if (sz < g_ro_scan_off) {
         /* Truncated/recreated by a peer: drop the stale mirror. */
         ro_global_seen_clear();
     }
     g_ro_file_sz = sz;
     char buf[512];
+    int reopens = 0;
     while (g_ro_scan_off < sz) {
         uint64_t remaining = sz - g_ro_scan_off;
         /* Slow peer mid-append: wait for a whole record instead of
          * re-reading a partial tail forever. */
         if (remaining < FP_RO_GLOBAL_REC) break;
+        /* Verify the descriptor before every pread64: a tracked guest
+         * close/dup3/close_range invalidates the cache and the identity
+         * check catches untracked fd-number reuse. */
+        if (!ro_rd_fstat(fd, &rst) || !rst.size_ok ||
+            rst.dev != id.dev || rst.ino != id.ino) {
+            if (ephemeral) {
+                /* Reused number may belong to the guest: close only if
+                 * re-verification still proves the captured identity. */
+                ro_rd_ephemeral_close(fd, &id);
+                return;
+            }
+            __atomic_store_n(&g_ro_rd_fd, -1, __ATOMIC_RELEASE);
+            g_ro_rd_dev = 0;
+            g_ro_rd_ino = 0;
+            if (++reopens > 2) return;
+            fd = ro_rd_acquire(&ephemeral, &id);
+            if (fd < 0) return;
+            if (!ro_rd_fstat(fd, &rst) || !rst.size_ok || !id.size_ok ||
+                rst.dev != id.dev || rst.ino != id.ino) {
+                if (ephemeral) ro_rd_ephemeral_close(fd, &id);
+                return;
+            }
+            if (rst.sz < g_ro_scan_off) ro_global_seen_clear();
+            g_ro_file_sz = rst.sz;
+            sz = rst.sz;
+            continue;
+        }
         uint64_t want = remaining;
         if (want > sizeof(buf)) want = sizeof(buf);
         long n = fp_sc4(FP_NR_pread64, fd, (long)buf, (long)want,
@@ -277,6 +406,7 @@ static void ro_global_sync(void) {
          * re-read the same offset forever. */
         if (recs == 0 || n < (long)want) break;
     }
+    if (ephemeral) ro_rd_ephemeral_close(fd, &id);
 }
 
 /* Caller holds g_ro_global_lock. */

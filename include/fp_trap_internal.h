@@ -101,6 +101,8 @@ extern volatile uint64_t g_safecopy_word;
 long copy_to_guest(void *dst, const void *src, size_t len);
 long copy_from_guest(void *dst, const void *src, size_t len);
 void safecopy_fd_replaced(long fd);
+void ro_rd_fd_replaced(long fd);
+void ro_rd_fd_replaced_range(long first, long last);
 long stage_guest_path(const char *upath, FpScratch *s, const char **out);
 long guest_path_empty(const char *upath);
 

@@ -216,8 +216,14 @@ static inline volatile uint32_t *dir_epoch_word(void) {
     return &g_dir_epoch;
 }
 
-static inline uint32_t dir_epoch_load(void) {
-    return __atomic_load_n(dir_epoch_word(), __ATOMIC_ACQUIRE);
+/* Cached directory entries and pinned dirfds rely on cross-process epoch
+ * invalidation; in the local fallback mode (!shared) those caches cannot see
+ * sibling mutations, so callers must disable them. */
+static inline int dir_epoch_is_shared(uint32_t *epoch_out) {
+    int shared = 0;
+    uint32_t epoch = fp_dir_epoch_snapshot(&shared);
+    if (epoch_out) *epoch_out = epoch;
+    return shared;
 }
 
 uint32_t fp_dir_epoch_snapshot(int *shared) {
@@ -947,9 +953,10 @@ static void ent_str_copy(char *out, const char *in, size_t max) {
 }
 
 static int dircache_lookup(const char *guest_dir, size_t n, char *host_out) {
+    uint32_t epoch;
+    if (!dir_epoch_is_shared(&epoch)) return 0;
     uint32_t h = fnv1a(guest_dir, n);
     uint32_t base = (h & (FP_DC_BUCKETS - 1)) * 2U;
-    uint32_t epoch = dir_epoch_load();
 
     for (uint32_t w = 0; w < 2; w++) {
         FpDirEntry *e = &g_dircache[base + w];
@@ -970,11 +977,12 @@ static int dircache_lookup(const char *guest_dir, size_t n, char *host_out) {
 
 static void dircache_store(const char *guest_dir, size_t n, const char *host_dir) {
     if (fp_in_vfork_child()) return;
+    uint32_t epoch;
+    if (!dir_epoch_is_shared(&epoch)) return;
     if (n >= FP_PATH_MAX || fp_strlen(host_dir) >= FP_PATH_MAX)
         return;
     uint32_t h = fnv1a(guest_dir, n);
     uint32_t base = (h & (FP_DC_BUCKETS - 1)) * 2U;
-    uint32_t epoch = dir_epoch_load();
     uint64_t now = read_ticks();
 
     uint32_t pick = base;
@@ -1026,10 +1034,66 @@ static void fdcache_reclaim_poisoned(FpFdEntry *e) {
  * FP_PATH_MAX scratch buffer. */
 static long verified_dir_open(const char *host_dir) {
     if (!host_dir || host_dir[0] != '/') return -FP_EINVAL;
-    long cur = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/",
-                      FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-    if (cur < 0) return cur;
-    const char *p = host_dir;
+    size_t hlen = fp_strlen(host_dir);
+    /* Anchor at the longest configured host base that is a component prefix
+     * of host_dir: rootfs (the overlay upper when overlay_lower is set), the
+     * overlay lower, and each bind host (a file bind fails O_DIRECTORY below
+     * and the next candidate is tried).  Opening the trusted base in one
+     * openat may follow symlinks inside the configured base itself (e.g.
+     * /data/data on Android); the guest-derived tail is still walked with
+     * O_NOFOLLOW plus a per-component S_ISDIR check. */
+    uint64_t tried[3] = { 0, 0, 0 };
+    uint32_t nbinds = 0;
+    if (g_cfg) {
+        nbinds = g_cfg->nbinds;
+        if (nbinds > FP_MAX_BINDS) nbinds = FP_MAX_BINDS;
+    }
+    uint32_t total = g_cfg ? 2U + nbinds : 0U;
+    long cur = -1;
+    const char *tail = host_dir;
+    for (uint32_t attempt = 0; attempt < total; attempt++) {
+        const char *best = NULL;
+        uint32_t best_len = 0;
+        uint32_t best_idx = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            if (tried[i >> 6] & (1ULL << (i & 63))) continue;
+            const char *cand;
+            if (i == 0) {
+                cand = g_cfg->rootfs;
+            } else if (i == 1) {
+                cand = g_cfg->overlay_lower;
+            } else {
+                cand = g_cfg->binds[i - 2].host;
+            }
+            if (!cand[0]) continue;
+            size_t clen = fp_strlen(cand);
+            if (clen > hlen) continue;
+            if (!path_is_prefix(cand, clen, host_dir, hlen)) continue;
+            if (clen > best_len) {
+                best_len = (uint32_t)clen;
+                best = cand;
+                best_idx = i;
+            }
+        }
+        if (!best) break;
+        tried[best_idx >> 6] |= 1ULL << (best_idx & 63);
+        long bfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)best,
+                          FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+        if (bfd >= 0) {
+            cur = bfd;
+            tail = host_dir + best_len;
+            break;
+        }
+    }
+    if (cur < 0) {
+        /* No candidate matched, or every matching candidate failed its
+         * O_DIRECTORY open: preserve the old walk from "/". */
+        cur = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/",
+                     FP_O_PATH | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+        if (cur < 0) return cur;
+        tail = host_dir;
+    }
+    const char *p = tail;
     while (*p == '/') p++;
     while (*p) {
         const char *q = p;
@@ -1039,11 +1103,19 @@ static long verified_dir_open(const char *host_dir) {
             fp_sc1(FP_NR_close, cur);
             return -FP_ENAMETOOLONG;
         }
+        /* Normalized host paths never carry these; reject defensively so a
+         * tail can never walk out of the anchored base. */
+        if ((clen == 1 && p[0] == '.') ||
+            (clen == 2 && p[0] == '.' && p[1] == '.')) {
+            fp_sc1(FP_NR_close, cur);
+            return -FP_EINVAL;
+        }
         char comp[256];
         fp_memcpy(comp, p, clen);
         comp[clen] = '\0';
         long nfd = fp_sc4(FP_NR_openat, cur, (long)comp,
-                          FP_O_PATH | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+                          FP_O_PATH | FP_O_NOFOLLOW | FP_O_DIRECTORY |
+                          FP_O_CLOEXEC, 0);
         if (nfd < 0) {
             fp_sc1(FP_NR_close, cur);
             return nfd;
@@ -1078,10 +1150,11 @@ static int fdcache_pin(const char *guest_dir, size_t n, const char *host_dir,
      * FP_FD_CACHE_SZ of them: equality with FP_FD_CACHE_MIN would make the
      * very first F_DUPFD_CLOEXEC fail with EMFILE. */
     if (!g_cfg || g_cfg->rlim_nofile < FP_FD_CACHE_MIN + FP_FD_CACHE_SZ || fp_in_vfork_child()) return -1;
+    uint32_t epoch;
+    if (!dir_epoch_is_shared(&epoch)) return -1;
     if (n == 0 || n >= FP_PATH_MAX) return -1;
     uint32_t h = fnv1a(guest_dir, n);
     uint32_t idx = h & (FP_FD_CACHE_SZ - 1);
-    uint32_t epoch = dir_epoch_load();
     FpFdEntry *e = &g_fdcache[idx];
 
     if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0)

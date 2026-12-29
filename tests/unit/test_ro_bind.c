@@ -180,7 +180,27 @@ static struct UnitFd *ufd_add(int fd, int ok, unsigned long dev,
     return NULL;
 }
 
-#define REG_FD 77
+/* ---- registry/guest fd model ----
+ * The raw registry open lands on a low fd (guest range) while the protected
+ * cached copy lives at >= FP_FD_CACHE_MIN: the gate models both ranges plus
+ * a guest file that can take over either number. */
+#define REG_LOW_MAX 2
+#define REG_HIGH_MAX 2
+static const int reg_low_fd[REG_LOW_MAX] = { 77, 78 };
+static const int reg_high_fd[REG_HIGH_MAX] = { FP_FD_CACHE_MIN,
+                                               FP_FD_CACHE_MIN + 1 };
+static int reg_low_used[REG_LOW_MAX];
+static int reg_high_used[REG_HIGH_MAX];
+static int guest_low_idx = -1;
+static int guest_high_idx = -1;
+static unsigned char guest_buf[4096];
+static size_t guest_len;
+static int reg_dup_fail;
+static int reg_close_calls;
+static int reg_close_guest;
+static int reg_pread_calls;
+static int reg_takeover_after;
+
 static unsigned char reg_buf[4096];
 static size_t reg_len;
 static long reg_size_override = -1;
@@ -194,6 +214,59 @@ static int is_registry_path(const char *p)
 
 static uint64_t reg_seen_backing[2 * 128];
 
+static int reg_fd_is_registry(int fd)
+{
+    for (int i = 0; i < REG_LOW_MAX; i++)
+        if (fd == reg_low_fd[i] && reg_low_used[i] && guest_low_idx != i)
+            return 1;
+    for (int i = 0; i < REG_HIGH_MAX; i++)
+        if (fd == reg_high_fd[i] && reg_high_used[i] && guest_high_idx != i)
+            return 1;
+    return 0;
+}
+
+static int reg_fd_is_guest(int fd)
+{
+    for (int i = 0; i < REG_LOW_MAX; i++)
+        if (fd == reg_low_fd[i] && guest_low_idx == i)
+            return 1;
+    for (int i = 0; i < REG_HIGH_MAX; i++)
+        if (fd == reg_high_fd[i] && guest_high_idx == i)
+            return 1;
+    return 0;
+}
+
+static int reg_fd_alloc_low(void)
+{
+    for (int i = 0; i < REG_LOW_MAX; i++) {
+        if (!reg_low_used[i] && guest_low_idx != i) {
+            reg_low_used[i] = 1;
+            return reg_low_fd[i];
+        }
+    }
+    return -FP_EMFILE;
+}
+
+static void guest_take_low(int idx)
+{
+    reg_low_used[idx] = 0;
+    guest_low_idx = idx;
+}
+
+static void guest_take_high(int idx)
+{
+    reg_high_used[idx] = 0;
+    guest_high_idx = idx;
+}
+
+static void guest_plant_record(uint64_t dev, uint64_t ino)
+{
+    uint64_t rec[2] = { dev, ino };
+    memset(guest_buf, 0, sizeof(guest_buf));
+    memcpy(guest_buf, rec, sizeof(rec));
+    guest_len = sizeof(rec);
+}
+
 static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
                       long nr)
 {
@@ -202,7 +275,15 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
     case FP_NR_fstat: {
         struct fp_stat st;
         memset(&st, 0, sizeof(st));
-        if (a0 == REG_FD) {
+        if (reg_fd_is_guest((int)a0)) {
+            st.st_dev = 9;
+            st.st_ino = 9;
+            st.st_mode = FP_S_IFREG | 0600;
+            st.st_size = (long)guest_len;
+            memcpy((void *)a1, &st, sizeof(st));
+            return 0;
+        }
+        if (reg_fd_is_registry((int)a0)) {
             st.st_dev = 1;
             st.st_ino = 2;
             st.st_mode = FP_S_IFREG | 0600;
@@ -225,6 +306,19 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         if (a1 == FP_F_GETFL) {
             struct UnitFd *f = ufd_find((int)a0);
             return f ? (long)f->fl : -FP_EBADF;
+        }
+        if (a1 == FP_F_DUPFD_CLOEXEC) {
+            if (!reg_fd_is_registry((int)a0))
+                return -FP_EBADF;
+            if (reg_dup_fail)
+                return -FP_EMFILE;
+            for (int i = 0; i < REG_HIGH_MAX; i++) {
+                if (!reg_high_used[i] && guest_high_idx != i) {
+                    reg_high_used[i] = 1;
+                    return reg_high_fd[i];
+                }
+            }
+            return -FP_EMFILE;
         }
         return -FP_EBADF;
     }
@@ -258,10 +352,10 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         if (a2 & FP_O_TRUNC)
             reg_len = 0;
         reg_opens++;
-        return REG_FD;
+        return reg_fd_alloc_low();
     }
     case FP_NR_write: {
-        if (a0 != REG_FD)
+        if (!reg_fd_is_registry((int)a0))
             return -FP_EBADF;
         size_t n = (size_t)a2;
         if (reg_len + n > sizeof(reg_buf))
@@ -272,19 +366,71 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         return (long)n;
     }
     case FP_NR_pread64: {
-        if (a0 != REG_FD)
+        reg_pread_calls++;
+        int was_registry = reg_fd_is_registry((int)a0);
+        const unsigned char *src = NULL;
+        size_t slen = 0;
+        if (reg_fd_is_guest((int)a0)) {
+            src = guest_buf;
+            slen = guest_len;
+        } else if (was_registry) {
+            src = reg_buf;
+            slen = reg_len;
+        } else {
             return -FP_EBADF;
+        }
         size_t off = (size_t)a3;
-        if (off >= reg_len)
+        if (off >= slen)
             return 0;
-        size_t n = reg_len - off;
+        size_t n = slen - off;
         if (n > (size_t)a2)
             n = (size_t)a2;
-        memcpy((void *)a1, reg_buf + off, n);
+        memcpy((void *)a1, src + off, n);
+        if (was_registry && reg_takeover_after > 0 &&
+            --reg_takeover_after == 0) {
+            /* Guest reuses this fd number mid-sync: the same number now
+             * serves a foreign file carrying attacker records. */
+            int fd = (int)a0;
+            for (int i = 0; i < REG_LOW_MAX; i++) {
+                if (fd == reg_low_fd[i] && reg_low_used[i]) {
+                    reg_low_used[i] = 0;
+                    guest_low_idx = i;
+                }
+            }
+            for (int i = 0; i < REG_HIGH_MAX; i++) {
+                if (fd == reg_high_fd[i] && reg_high_used[i]) {
+                    reg_high_used[i] = 0;
+                    guest_high_idx = i;
+                }
+            }
+            memset(guest_buf, 0, sizeof(guest_buf));
+            guest_len = 0;
+            for (uint64_t i = 0; i < 64; i++) {
+                uint64_t rec[2] = { 0x900000 + i, 0xa00000 + i };
+                memcpy(guest_buf + guest_len, rec, sizeof(rec));
+                guest_len += sizeof(rec);
+            }
+        }
         return (long)n;
     }
-    case FP_NR_close:
-        return a0 == REG_FD ? 0 : -FP_EBADF;
+    case FP_NR_close: {
+        int fd = (int)a0;
+        for (int i = 0; i < REG_LOW_MAX; i++) {
+            if (fd != reg_low_fd[i])
+                continue;
+            if (guest_low_idx == i) { reg_close_guest++; return 0; }
+            if (reg_low_used[i]) { reg_low_used[i] = 0; reg_close_calls++; return 0; }
+            return -FP_EBADF;
+        }
+        for (int i = 0; i < REG_HIGH_MAX; i++) {
+            if (fd != reg_high_fd[i])
+                continue;
+            if (guest_high_idx == i) { reg_close_guest++; return 0; }
+            if (reg_high_used[i]) { reg_high_used[i] = 0; reg_close_calls++; return 0; }
+            return -FP_EBADF;
+        }
+        return -FP_EBADF;
+    }
     case FP_NR_mmap:
         return (long)(uintptr_t)reg_seen_backing;
     default:
@@ -328,6 +474,16 @@ static void setup(void)
     reg_size_override = -1;
     reg_writes = 0;
     reg_opens = 0;
+    memset(reg_low_used, 0, sizeof(reg_low_used));
+    memset(reg_high_used, 0, sizeof(reg_high_used));
+    guest_low_idx = guest_high_idx = -1;
+    memset(guest_buf, 0, sizeof(guest_buf));
+    guest_len = 0;
+    reg_dup_fail = 0;
+    reg_close_calls = 0;
+    reg_close_guest = 0;
+    reg_pread_calls = 0;
+    reg_takeover_after = 0;
     memset(&scratch_store, 0, sizeof(scratch_store));
     memset(g_ro_ino, 0, sizeof(g_ro_ino));
     g_ro_ino_n = 0;
@@ -808,6 +964,151 @@ static void t_fd_overlay_upper(void)
     ENDCASE();
 }
 
+static void t_rd_fd_protection(void)
+{
+    CASE("rd-fd-protection");
+    /* (1) RLIMIT too small: never cache a low fd; ephemeral per sync. */
+    setup();
+    add_bind("/ro", "/ro", 1);
+    test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ - 1;
+    fp_ro_registry_init();
+    ro_global_add_stat(0xaa, 0xbb);
+    EXPECT(reg_len == 16);
+    EXPECT(g_ro_rd_fd == -1);
+    int opens0 = reg_opens;
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
+    EXPECT(g_ro_rd_fd == -1);
+    EXPECT(reg_opens == opens0 + 1);
+    EXPECT(reg_close_calls > 0);
+
+    /* Guest takes the low fd number used by ephemeral opens and plants a
+     * forged record: it must never enter the mirror. */
+    guest_take_low(0);
+    guest_plant_record(0x11, 0x22);
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    EXPECT(ro_global_has_stat(0x11, 0x22) == 0);
+    EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
+
+    /* (2) Cached high fd: dup to >= FP_FD_CACHE_MIN, verify identity. */
+    setup();
+    add_bind("/ro", "/ro", 1);
+    test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ;
+    fp_ro_registry_init();
+    ro_global_add_stat(0xaa, 0xbb);
+    EXPECT(reg_len == 16);
+    EXPECT(g_ro_rd_fd >= FP_FD_CACHE_MIN);
+    long cached = g_ro_rd_fd;
+
+    /* Guest reuses the low fd number: cached high fd still reads the real
+     * registry; attacker bytes are ignored. */
+    guest_take_low(0);
+    guest_plant_record(0x11, 0x22);
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+    EXPECT(ro_global_has_stat(0x11, 0x22) == 0);
+    EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
+    EXPECT(g_ro_rd_fd == cached);
+
+    /* Guest steals the cached high fd number (untracked reuse): fstat
+     * identity mismatch drops the cache entry without closing it and
+     * reopens the canonical registry path at a fresh high fd. */
+    guest_take_high(0);
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+    EXPECT(ro_global_has_stat(0x11, 0x22) == 0);
+    EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
+    EXPECT(reg_close_guest == 0);
+    EXPECT(g_ro_rd_fd >= FP_FD_CACHE_MIN);
+    EXPECT(g_ro_rd_fd != cached);
+
+    /* (3) Trap close/dup3/close_range hooks drop the cached high fd;
+     * unrelated descriptors leave it alone. */
+    setup();
+    add_bind("/ro", "/ro", 1);
+    test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ;
+    fp_ro_registry_init();
+    ro_global_add_stat(0xaa, 0xbb);
+    long hfd = g_ro_rd_fd;
+    EXPECT(hfd >= FP_FD_CACHE_MIN);
+    ro_rd_fd_replaced(hfd + 1);
+    EXPECT(g_ro_rd_fd == hfd);
+    ro_rd_fd_replaced(hfd);
+    EXPECT(g_ro_rd_fd == -1);
+    EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
+    EXPECT(g_ro_rd_fd >= FP_FD_CACHE_MIN);
+    long hfd2 = g_ro_rd_fd;
+    ro_rd_fd_replaced_range(hfd2 + 1, hfd2 + 10);
+    EXPECT(g_ro_rd_fd == hfd2);
+    ro_rd_fd_replaced_range(hfd2 - 10, hfd2 + 10);
+    EXPECT(g_ro_rd_fd == -1);
+
+    /* (4) fcntl dup failure with a sufficient rlimit falls back to
+     * ephemeral mode instead of caching a low fd. */
+    setup();
+    add_bind("/ro", "/ro", 1);
+    test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ;
+    reg_dup_fail = 1;
+    fp_ro_registry_init();
+    ro_global_add_stat(0xaa, 0xbb);
+    EXPECT(reg_len == 16);
+    EXPECT(g_ro_rd_fd == -1);
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
+    EXPECT(g_ro_rd_fd == -1);
+    ENDCASE();
+}
+
+static void t_rd_mid_sync_takeover(void)
+{
+    CASE("rd-mid-sync-takeover");
+    setup();
+    add_bind("/ro", "/ro", 1);
+    /* Ephemeral path: RLIMIT too small so each sync opens a low fd. */
+    test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ - 1;
+    fp_ro_registry_init();
+    memset(reg_buf, 0, sizeof(reg_buf));
+    reg_len = 0;
+    for (uint64_t i = 0; i < 64; i++) {
+        uint64_t rec[2] = { 0x1000 + i, 0x2000 + i };
+        memcpy(reg_buf + reg_len, rec, sizeof(rec));
+        reg_len += sizeof(rec);
+    }
+    EXPECT(reg_len == 1024);       /* two 512-byte pread64 chunks */
+    g_ro_seen_n = 0;
+    g_ro_scan_off = 0;
+    g_ro_file_sz = 0;
+    g_ro_sentinel = 0;
+    /* Guest takes over the low fd number right after the first chunk. */
+    reg_takeover_after = 1;
+    EXPECT(ro_global_has_stat(0x1000, 0x2000) == 1);
+    /* Sync stopped after the first chunk, ignored the foreign bytes, and
+     * never closed the reused (guest-owned) descriptor. */
+    EXPECT(g_ro_seen_n == 32);
+    EXPECT(reg_close_guest == 0);
+    EXPECT(g_ro_rd_fd == -1);
+    /* The next sync opens a fresh low fd and completes the real tail; the
+     * attacker records that sat at offset 512 of the foreign file were
+     * never mirrored. */
+    EXPECT(ro_global_has_stat(0x900000 + 32, 0xa00000 + 32) == 0);
+    EXPECT(reg_close_guest == 0);
+    EXPECT(ro_global_has_stat(0x1000 + 32, 0x2000 + 32) == 1);
+    EXPECT(ro_global_has_stat(0x1000 + 63, 0x2000 + 63) == 1);
+    EXPECT(g_ro_seen_n == 64);
+    EXPECT(g_ro_rd_fd == -1);
+    ENDCASE();
+}
+
 int main(void)
 {
     t_ro_deny();
@@ -819,5 +1120,7 @@ int main(void)
     t_fd_guest_ro_registry();
     t_fd_guest_ro_no_ro();
     t_fd_overlay_upper();
+    t_rd_fd_protection();
+    t_rd_mid_sync_takeover();
     SUMMARY("ro_bind");
 }

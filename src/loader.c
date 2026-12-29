@@ -1949,13 +1949,17 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
 
     if (probe_mode_requested(orig_envp)) {
         char feat[512];
-        char stats[96];
+        char stats[128];
         static const char nl = '\n';
         int fl = fp_features_format(feat, sizeof(feat));
         if (fl > 0) fp_sc3(FP_NR_write, 1, (long)feat, (long)fl);
         fp_sc3(FP_NR_write, 1, (long)&nl, 1);
-        int sl = fp_snprintf(stats, sizeof(stats), "svc_nrs=%u cache_gen=%u\n",
-                             fp_svc_supported_count(), fp_svc_cache_gen());
+        int epoch_shared = 0;
+        (void)fp_dir_epoch_snapshot(&epoch_shared);
+        int sl = fp_snprintf(stats, sizeof(stats),
+                             "svc_nrs=%u cache_gen=%u dir_epoch=%s\n",
+                             fp_svc_supported_count(), fp_svc_cache_gen(),
+                             epoch_shared ? "shm" : "local");
         if (sl > 0) fp_sc3(FP_NR_write, 1, (long)stats, (long)sl);
         fp_sc1(FP_NR_exit_group, 0);
     }
