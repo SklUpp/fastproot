@@ -974,7 +974,23 @@ static void t_seal_fail_atomic(void)
     stub_mprot_clear_fail();
     EXPECT(*(uint32_t *)((uintptr_t)elf2 + TEXT_OFF + 4) == SVCW);
     EXPECT(g_relay_page_count == 0);
-    EXPECT(stub_munmap_count() >= 1);
+    EXPECT(stub_munmap_count() >= 2); /* relay pool + tables: hit emitted a relay */
+    {
+        uintptr_t tpg2 = ((uintptr_t)elf2 + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
+        int touched2 = 0, failed_rx2 = 0;
+        for (int i = 0; i < stub_mprot_count(); i++) {
+            uintptr_t a;
+            size_t l;
+            long p;
+            stub_mprot_get(i, &a, &l, &p);
+            if (a <= tpg2 && tpg2 < a + l)
+                touched2 = 1;
+            if (p == (FP_PROT_READ | FP_PROT_EXEC))
+                failed_rx2++;
+        }
+        EXPECT(touched2 == 0);
+        EXPECT(failed_rx2 >= 1);
+    }
     EXPECT(mprot_had_rwx() == 0);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(elf2, RO_OFF + 64);
