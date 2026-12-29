@@ -124,7 +124,7 @@ registry_shell() {
         echo "  FAIL registry-wiring: private ENOSYS array still present"
         bad=1
     fi
-    for f in src/fastproot.c src/features.c; do
+    for f in src/launcher_bpf.c src/features.c; do
         grep -q FP_TIER_ "$ROOT/$f" || {
             echo "  FAIL registry-wiring: $f does not consume the registry"
             bad=1
