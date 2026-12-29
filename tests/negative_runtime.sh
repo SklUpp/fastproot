@@ -129,6 +129,75 @@ expect_rc "fchmodat2 AT_EMPTY_PATH on O_PATH lower fd" 0 \
 [ "$(stat -c %a "$UPPER/opq/file" 2>/dev/null)" = "600" ] ||
     fail "upper opq/file mode not 600 (got $(stat -c %a "$UPPER/opq/file" 2>/dev/null))"
 
+# Overlay copy-up 0600 lower file: host upper mode must be 600 in -0, no -0,
+# and -L. Under -L the l2s backing (.fp.l2s.*) must stay 600 when l2s
+# conversion engages (host linkat EACCES/EPERM); on hardlink-capable hosts
+# the regular upper assertion below covers the mode check instead.
+cat > "$TD/neg_ov_cu_mode.c" <<EOF
+$PRELUDE
+static unsigned char g_st[144];
+static unsigned char g_buf[8];
+__attribute__((naked)) void _start(void){ __asm__ volatile("mov x0, sp\n\tb _start_c\n"); }
+void _start_c(long *sp){
+ long argc=sp[0]; char **argv=(char**)(sp+1);
+ int do_link=argc>1 && seq(argv[1],"link");
+ long fd=sc6(56,-100,(long)"/cu0600",0x401,0,0,0); /* O_WRONLY|O_APPEND */
+ if(fd<0) ex(10);
+ if(sc6(64,fd,(long)"X",1,0,0,0)!=1) ex(11);
+ if(sc6(80,fd,(long)g_st,0,0,0,0)!=0) ex(12);
+ if((*(unsigned int*)(g_st+16) & 07777U)!=0600U) ex(13);
+ sc6(57,fd,0,0,0,0,0);
+ if(do_link){
+   if(sc6(37,-100,(long)"/cu0600",-100,(long)"/cu0600_link",0,0)!=0) ex(14);
+   if(sc6(79,-100,(long)"/cu0600",(long)g_st,0,0,0)!=0) ex(15);
+   if((*(unsigned int*)(g_st+16) & 07777U)!=0600U) ex(16);
+   if(sc6(79,-100,(long)"/cu0600_link",(long)g_st,0,0,0)!=0) ex(17);
+   if((*(unsigned int*)(g_st+16) & 07777U)!=0600U) ex(18);
+   long rfd=sc6(56,-100,(long)"/cu0600_link",0,0,0,0);
+   if(rfd<0) ex(19);
+   long n=sc6(63,rfd,(long)g_buf,4,0,0,0);
+   sc6(57,rfd,0,0,0,0,0);
+   if(n!=3 || g_buf[0]!='L' || g_buf[1]!='\n' || g_buf[2]!='X') ex(20);
+ }
+ ex(0);
+}
+EOF
+build_probe neg_ov_cu_mode "$TD/neg_ov_cu_mode.c"
+for cu_mode in dash0 nodash0 L; do
+    CUL="$TD/cu-lower-$cu_mode"; CUU="$TD/cu-upper-$cu_mode"
+    mkdir -p "$CUL" "$CUU"
+    printf 'L\n' > "$CUL/cu0600"
+    chmod 0600 "$CUL/cu0600"
+    cp "$TD/neg_ov_cu_mode" "$CUL/neg_ov_cu_mode"
+    case "$cu_mode" in
+        dash0) cu_flags=(-0); cu_arg="";;
+        nodash0) cu_flags=(); cu_arg="";;
+        L) cu_flags=(-0 -L); cu_arg="link";;
+    esac
+    expect_rc "overlay copy-up 0600 host mode ($cu_mode)" 0 \
+        "$FP" --clean-env --overlay="$CUU" "${cu_flags[@]}" \
+        -k 6.6.0-fastproot -r "$CUL" /neg_ov_cu_mode $cu_arg
+    CUM="$CUU/cu0600"
+    if [ -L "$CUM" ]; then
+        CUM=$(readlink -f "$CUM") || fail "overlay copy-up $cu_mode: cannot resolve upper link"
+        case "$(basename "$CUM")" in
+            .fp.l2s.*) : ;;
+            *) fail "overlay copy-up $cu_mode: unexpected upper target $(basename "$CUM")" ;;
+        esac
+    fi
+    [ "$(stat -c %a "$CUM" 2>/dev/null)" = "600" ] ||
+        fail "overlay copy-up $cu_mode: upper mode $(stat -c %a "$CUM" 2>/dev/null) != 600"
+    [ "$(stat -c %a "$CUL/cu0600")" = "600" ] ||
+        fail "overlay copy-up $cu_mode: lower mode mutated"
+    [ "$(cat "$CUM" 2>/dev/null)" = "$(printf 'L\nX')" ] ||
+        fail "overlay copy-up $cu_mode: upper content wrong"
+    for bf in "$CUU"/.fp.l2s.*; do
+        [ -e "$bf" ] || [ -L "$bf" ] || continue
+        [ "$(stat -c %a "$bf")" = "600" ] ||
+            fail "overlay copy-up $cu_mode: backing $(basename "$bf") mode $(stat -c %a "$bf") != 600"
+    done
+done
+
 cat > "$TD/neg_r11_sock.c" <<EOF
 $PRELUDE
 static char g_ch='x';
@@ -1883,43 +1952,74 @@ else
     ok "guest seccomp proxy fork during build resets lock"
 fi
 
-# auxv AT_UID/EUID/GID/EGID publish live g_state ids restored from __FP_IDS after exec.
+# auxv parity: /proc/self/auxv AT_PHDR/ENTRY/UID/EUID/GID/EGID must byte-match
+# the stack auxv in -0, without -0, and after fake setresid + execve (__FP_IDS).
 cat > "$TD/neg_auxv.c" <<EOF
 $PRELUDE
-static int seq2(const char*a,const char*b){ int i=0; while(a[i]&&a[i]==b[i]) i++; return a[i]==b[i]; }
+static unsigned long g_paux[256];
+static unsigned long afind(unsigned long *aux,unsigned long want,int *ok){
+ for(int i=0;aux[2*i]!=0;i++) if(aux[2*i]==want){ *ok=1; return aux[2*i+1]; }
+ *ok=0; return 0;
+}
 __attribute__((naked)) void _start(void){ __asm__ volatile("mov x0, sp\n\tb _start_c\n"); }
 void _start_c(long *sp){
  long argc=sp[0]; char **argv=(char**)(sp+1);
  char **envp=argv+argc+1;
- int phase2=0;
- for(int i=0;envp[i];i++) if(seq2(envp[i],"PHASE2=1")) phase2=1;
- if(phase2){
-   char **e=envp; while(*e) e++;
-   unsigned long *aux=(unsigned long*)(e+1);
-   unsigned long uid=~0UL,euid=~0UL,gid=~0UL,egid=~0UL;
-   for(int i=0;aux[2*i]!=0;i++){
-     if(aux[2*i]==11) uid=aux[2*i+1];
-     else if(aux[2*i]==12) euid=aux[2*i+1];
-     else if(aux[2*i]==13) gid=aux[2*i+1];
-     else if(aux[2*i]==14) egid=aux[2*i+1];
-   }
-   if(uid!=100) ex(81);
-   if(euid!=200) ex(82);
-   if(gid!=400) ex(83);
-   if(egid!=500) ex(84);
-   ex(0);
+ int phase2=0, phase_exec=0;
+ for(int i=0;envp[i];i++) if(seq(envp[i],"PHASE2=1")) phase2=1;
+ if(argc>1 && seq(argv[1],"cred")) phase_exec=1;
+ char **e=envp; while(*e) e++;
+ unsigned long *saux=(unsigned long*)(e+1);
+ long fd=sc6(56,-100,(long)"/proc/self/auxv",0,0,0,0);
+ if(fd<0) ex(70);
+ long total=0; char *dst=(char*)g_paux;
+ for(;;){
+   long n=sc6(63,fd,(long)(dst+total),(long)(sizeof(g_paux)-(unsigned long)total),0,0,0);
+   if(n==-4) continue;
+   if(n<0) ex(80);
+   if(n==0) break;
+   total+=n;
+   if((unsigned long)total>=sizeof(g_paux)) break;
  }
- if(sc6(149,400,500,600,0,0,0)!=0) ex(72);
- if(sc6(147,100,200,300,0,0,0)!=0) ex(71);
- char *nenv[2]; nenv[0]="PHASE2=1"; nenv[1]=0;
- sc6(221,(long)"/neg_auxv",(long)argv,(long)nenv,0,0,0);
- ex(73);
+ sc6(57,fd,0,0,0,0,0);
+ if(total<16) ex(80);
+ static const unsigned long keys[6]={3,9,11,12,13,14};
+ for(int k=0;k<6;k++){
+   int a=0,b=0;
+   unsigned long x=afind(saux,keys[k],&a), y=afind(g_paux,keys[k],&b);
+   if(!a || !b || x!=y) ex(81+k);
+ }
+ int ok=0;
+ unsigned long uid=afind(saux,11,&ok), euid=afind(saux,12,&ok),
+               gid=afind(saux,13,&ok), egid=afind(saux,14,&ok);
+ if(phase2){
+   if(uid!=100) ex(91);
+   if(euid!=200) ex(92);
+   if(gid!=400) ex(93);
+   if(egid!=500) ex(94);
+ }
+ if(uid!=(unsigned long)sc6(174,0,0,0,0,0,0)) ex(95);
+ if(euid!=(unsigned long)sc6(175,0,0,0,0,0,0)) ex(96);
+ if(gid!=(unsigned long)sc6(176,0,0,0,0,0,0)) ex(97);
+ if(egid!=(unsigned long)sc6(177,0,0,0,0,0,0)) ex(98);
+ if(phase_exec && !phase2){
+   if(sc6(149,400,500,600,0,0,0)!=0) ex(71);
+   if(sc6(147,100,200,300,0,0,0)!=0) ex(72);
+   char *nenv[2]; nenv[0]="PHASE2=1"; nenv[1]=0;
+   sc6(221,(long)"/neg_auxv",(long)argv,(long)nenv,0,0,0);
+   ex(73);
+ }
+ ex(0);
 }
 EOF
 build_probe neg_auxv "$TD/neg_auxv.c"
 cp "$TD/neg_auxv" "$ROOT/neg_auxv"
-expect_rc "C2 auxv AT_UID/EUID/GID/EGID from g_state" 0 \
+expect_rc "C2 auxv /proc == stack parity (-0)" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_auxv
+expect_rc "C2 auxv /proc == stack parity (no -0)" 0 \
+    "$FP" --clean-env -k 6.6.0-fastproot -r "$ROOT" /neg_auxv
+expect_rc "C2 auxv AT_UID/EUID/GID/EGID from g_state" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_auxv cred
 
 # statfs ST_RDONLY on :ro binds; security.capability EOPNOTSUPP under -0; DAC widen keeps 0555.
 cat > "$TD/neg_statfs.c" <<EOF

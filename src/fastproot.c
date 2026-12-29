@@ -1631,7 +1631,7 @@ int main(int argc, char **argv) {
 
         snprintf(cfg.shm_dir, sizeof(cfg.shm_dir),
                  "%s/.fp-shm-%d", cfg.rt_dir, (int)getpid());
-        if (mkdir(cfg.shm_dir, 0777) != 0 && errno != EEXIST)
+        if (mkdir(cfg.shm_dir, 0700) != 0 && errno != EEXIST)
             cfg.shm_dir[0] = '\0';
     }
     snprintf(cfg.cfg_file, sizeof(cfg.cfg_file), "%s/.fp-cfg-%d.bin", cfg.rt_dir, (int)getpid());

@@ -248,8 +248,10 @@ where it exists; `--` options are accepted only as documented.
 - **`/proc/self/maps` and `/proc/self/status`.** Synthesized in the trap layer:
   `status` reports the guest executable name and fake-id0 `Uid`/`Gid`; `maps`
   rewrites host mappings under rootfs/binds back to guest paths. `cmdline`,
-  `environ`, `auxv` and `mounts` are synthesized alongside them; other
-  `/proc/<pid>` process views remain host-backed. With `-k` (or
+  `environ`, `auxv` and `mounts` are synthesized alongside them;
+  `/proc/self/auxv` is a byte copy of the guest stack auxv (AT_UID/EUID/GID/
+  EGID/ENTRY/PHDR match the stack); other `/proc/<pid>` process views remain
+  host-backed. With `-k` (or
   `--distro`/`compat_uname`) `/proc/sys/kernel/osrelease` is synthesized from
   the emulated release. `/proc/self/mountinfo` and `--shared-proc` are not
   implemented.
