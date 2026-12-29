@@ -164,6 +164,7 @@ int install_seccomp(const FpConfig *cfg) {
     bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, nr));
 
     int early_sendto_insns = 6;
+    int early_recvfrom_insns = 6;
     int early_clone_insns = 1;
     int early_prctl_insns = 1;
     int early_fcntl_insns = 5;
@@ -183,7 +184,8 @@ int install_seccomp(const FpConfig *cfg) {
     }
     if (n_fast_allow > 0) {
         /* 32-bit BPF_JA offset: not limited to the 8-bit jt/jf field. */
-        int to_allow = early_sendto_insns + early_clone_insns + early_prctl_insns +
+        int to_allow = early_sendto_insns + early_recvfrom_insns +
+                       early_clone_insns + early_prctl_insns +
                        early_fcntl_insns + early_ioctl_insns + tramp_insns +
                        dispatch_insns;
         bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_allow);
@@ -193,6 +195,28 @@ int install_seccomp(const FpConfig *cfg) {
      * The JEQ jt targets the trampoline's ret_allow JA (8-bit safe); the
      * JA targets check_gate directly with a 32-bit offset. */
     {
+        int to_allow = 1 + early_recvfrom_insns + early_clone_insns +
+                       early_prctl_insns + early_fcntl_insns +
+                       early_ioctl_insns + 1; /* skip tramp_gate */
+        int to_gate = early_recvfrom_insns + early_clone_insns +
+                      early_prctl_insns + early_fcntl_insns +
+                      early_ioctl_insns + tramp_insns + dispatch_insns + 1;
+        if (to_allow > 255) {
+            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+            return -1;
+        }
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_sendto);
+        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
+        bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]));
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_allow, 0, 0);
+        bpf_emit(&b, BPF_JMP | BPF_JA, 0, 0, (uint32_t)to_gate);
+    }
+    /* Early recvfrom check (6 insns): tolerate the connected-socket form
+     * (src_addr == NULL, identical to the trap handler fast path
+     * regs[4]==0, which also skips guest fd bookkeeping) natively; a
+     * non-NULL addr must reach the gate for sockaddr export/rewrite. */
+    {
         int to_allow = 1 + early_clone_insns + early_prctl_insns + early_fcntl_insns +
                        early_ioctl_insns + 1; /* skip tramp_gate */
         int to_gate = early_clone_insns + early_prctl_insns + early_fcntl_insns +
@@ -201,7 +225,7 @@ int install_seccomp(const FpConfig *cfg) {
             fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
             return -1;
         }
-        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_sendto);
+        bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_recvfrom);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]));

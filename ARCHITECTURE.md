@@ -51,7 +51,7 @@ ABI отвергается загрузчиком; `--probe` экспортир�
 
 | Уровень | Механизм | Покрытие | Цена |
 |---|---|---|---|
-| **Tier 0** | `SECCOMP_RET_ALLOW` в BPF по `nr` | `read`, `write`, `futex`, `close`, `lseek`, `pread64`, `pwrite64`, `ppoll`, `epoll_pwait`, `clock_gettime`, `rt_sigreturn`, `getpid`, `gettid`, `sendto(dest=NULL)`, `ioctl` (кроме `TCGETS2`/`TCSETS2*`/`TIOCGSID`) | нативно, ~0 ns |
+| **Tier 0** | `SECCOMP_RET_ALLOW` в BPF по `nr` | `read`, `write`, `futex`, `close`, `lseek`, `pread64`, `pwrite64`, `ppoll`, `epoll_pwait`, `clock_gettime`, `rt_sigreturn`, `getpid`, `gettid`, `sendto(dest=NULL)`, `recvfrom(src=NULL)`, `ioctl` (кроме `TCGETS2`/`TCSETS2*`/`TIOCGSID`) | нативно, ~0 ns |
 | **Tier A** | freestanding `LD_PRELOAD` `libfp_preload.so` | glibc/musl: `open*`, `stat*`, `dup*`, `accept*`, `recvfrom/msg`, xattr, `mknod`, `chroot` | call внутри процесса |
 | **Tier B** | патч `svc #0` в main ELF и `PT_INTERP` + relay в ±128 MiB | `glibc`/`musl`/static ELF с распознанным `mov x8, #imm` | ~0.1–0.6 µs |
 | **Tier C** | `SECCOMP_RET_TRAP` → `SIGSYS` + виртуализация `rt_sigprocmask`/`rt_sigaction` | `.so`, Go, `Bionic`, JIT, неподдержанные `svc`, `clone(CLONE_THREAD)` (все `clone(220)`), заблокированные Android вызовы (`ioctl` `TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2`/`TIOCGSID`) | ~0.83 µs |

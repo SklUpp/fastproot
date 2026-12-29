@@ -146,7 +146,7 @@ static void t_traced(void)
         FP_NR_inotify_add_watch, FP_NR_bind, FP_NR_connect, FP_NR_sendmsg,
         FP_NR_accept, FP_NR_accept4, FP_NR_recvmsg, FP_NR_sendmmsg, FP_NR_recvmmsg,
         FP_NR_socket,
-        FP_NR_recvfrom, FP_NR_getsockname, FP_NR_getpeername,
+        FP_NR_getsockname, FP_NR_getpeername,
         FP_NR_rt_sigprocmask, FP_NR_rt_sigaction, FP_NR_brk, FP_NR_dup,
         FP_NR_dup3, FP_NR_close_range, FP_NR_rseq, FP_NR_futex_waitv,
         FP_NR_set_robust_list, FP_NR_get_robust_list, FP_NR_open_tree,
@@ -168,14 +168,14 @@ static void t_traced(void)
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0, 0) == 90);
-    EXPECT(count_traced(1, 0, 0) == 91);
-    EXPECT(count_traced(0, 1, 0) == 107);
-    EXPECT(count_traced(1, 1, 0) == 108);
-    EXPECT(count_traced(0, 0, 1) == 91);
-    EXPECT(count_traced(1, 0, 1) == 92);
-    EXPECT(count_traced(0, 1, 1) == 107);
-    EXPECT(count_traced(1, 1, 1) == 108);
+    EXPECT(count_traced(0, 0, 0) == 89);
+    EXPECT(count_traced(1, 0, 0) == 90);
+    EXPECT(count_traced(0, 1, 0) == 106);
+    EXPECT(count_traced(1, 1, 0) == 107);
+    EXPECT(count_traced(0, 0, 1) == 90);
+    EXPECT(count_traced(1, 0, 1) == 91);
+    EXPECT(count_traced(0, 1, 1) == 106);
+    EXPECT(count_traced(1, 1, 1) == 107);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
     EXPECT(lookup(FP_NR_fstat)->tiers & FP_TIER_COND_L2S);
@@ -193,16 +193,16 @@ static void t_bpf_budget(void)
     int n_fast = count_fast(1, 1, 1, 1);
     int max_jt = 2 * n_traced - 1;
     int prog_len = 4 + (n_fast ? n_fast + 1 : 0) +
-                   (6 + 1 + 1 + 5 + 8) + 2 + 2 * n_traced + 1 + 7;
-    EXPECT(n_traced == 109);
-    EXPECT(max_jt == 217);
+                   (6 + 6 + 1 + 1 + 5 + 8) + 2 + 2 * n_traced + 1 + 7;
+    EXPECT(n_traced == 108);
+    EXPECT(max_jt == 215);
     /* Phase 4.5 plan invariant: max_jt guideline <= 225, hard ceiling 235
-     * (current 217 leaves room for 9 more traced rows: 2*118-1 = 235). */
+     * (current 215 leaves room for 10 more traced rows: 2*118-1 = 235). */
     EXPECT(max_jt <= 235);
     EXPECT(max_jt <= 255);
     EXPECT(prog_len <= 512);
     /* W6.1 decision (2026-12-29): equality jumps ride the 8-bit jt field
-     * (max 217/255, headroom for ~19 more traced nrs).  A 32-bit BPF_JA
+     * (max 215/255, headroom for ~20 more traced nrs).  A 32-bit BPF_JA
      * trampoline for equality is only needed past that; until then the
      * overflow path in install_seccomp fails installation loudly instead
      * of emitting a truncated jump.  Revisit when max_jt approaches 255. */

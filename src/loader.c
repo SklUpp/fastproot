@@ -1910,12 +1910,12 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
      * stay after self_relocate: no GOT-relative code may run before
      * the loader relocates itself.  RLIMIT_STACK == 3; ~0UL is
      * RLIM_INFINITY. */
-    {
-        unsigned long rlim[2];
-        if (fp_sc2(FP_NR_getrlimit, 3, (long)rlim) == 0 &&
-            rlim[0] != ~0UL && rlim[0] < 128UL * 1024UL)
-            fp_sc1(FP_NR_exit_group, 126);
-    }
+    unsigned long stack_rlim[2] = {0, 0};
+    int stack_rlim_ok =
+        (fp_sc2(FP_NR_getrlimit, 3, (long)stack_rlim) == 0);
+    if (stack_rlim_ok && stack_rlim[0] != ~0UL &&
+        stack_rlim[0] < 128UL * 1024UL)
+        fp_sc1(FP_NR_exit_group, 126);
 
     int orig_argc = (int)orig_sp[0];
     char **orig_argv = (char **)&orig_sp[1];
@@ -2167,11 +2167,10 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
                            &stack_prev_hi);
     uintptr_t stack_floor = 0;
     if (stack_vhi) {
-        unsigned long rlim[2];
         uintptr_t rlim_floor = 0;
-        if (fp_sc2(FP_NR_getrlimit, 3, (long)rlim) == 0 &&
-            rlim[0] != ~0UL && stack_vhi > (uintptr_t)rlim[0])
-            rlim_floor = stack_vhi - (uintptr_t)rlim[0];
+        if (stack_rlim_ok && stack_rlim[0] != ~0UL &&
+            stack_vhi > (uintptr_t)stack_rlim[0])
+            rlim_floor = stack_vhi - (uintptr_t)stack_rlim[0];
         stack_floor = stack_prev_hi + (uintptr_t)g_page_size;
         if (rlim_floor > stack_floor) stack_floor = rlim_floor;
     }

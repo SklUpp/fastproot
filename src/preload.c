@@ -554,6 +554,13 @@ long recvmsg(int fd, void *msg, int flags) {
 }
 
 long recvfrom(int fd, void *buf, size_t len, int flags, void *addr, unsigned int *addrlen) {
+    if (!addr) {
+        /* No sockaddr to export: BPF early-allows this exact shape
+         * (args[4] == 0), so use the raw gate stub like sendto(). */
+        fp_dispatch_fn raw = (fp_dispatch_fn)(uintptr_t)FP_GATE_ADDR;
+        return ret_long(raw(fd, (long)buf, (long)len, flags, 0, 0,
+                            FP_NR_recvfrom));
+    }
     return ret_long(fp_call(FP_NR_recvfrom, fd, (long)buf, (long)len, flags, (long)addr, (long)addrlen));
 }
 int sendmmsg(int fd, void *msgvec, unsigned int vlen, int flags) {
