@@ -37,8 +37,13 @@ static void on_sigsys(int sig, const void *info, void *uc){
  /* Replay resumes after the trapped svc (frame pc already past it):
   * the handler only records si_code, it must not adjust pc. */
 }
-void _start(void){
- long *sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+/* Naked entry: sp must be read before any prologue lowers it (a plain
+ * _start frame made the compiler read argc/argv from the wrong slot,
+ * silently routing "strict" runs into the killallow path below). */
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile("mov x0, sp\n\tb _start_c\n");
+}
+void _start_c(long *sp) {
  long argc = sp[0];
  char **argv = (char **)(sp + 1);
  if (argc >= 2 && argv[1][0] == 's') {
@@ -47,6 +52,7 @@ void _start(void){
    if (r >= 0) ex(98);
    long fd = sc6(56,-100,(long)"/work/seccomp_probe.txt",0,0,0,0);
    if (fd < 0) ex(99);
+   sc6(64,1,(long)"STRICTOK\n",9,0,0,0);
    ex(0);
  }
  if(sc6(64,1,(long)"ARMED\n",6,0,0,0)!=6) ex(96);
