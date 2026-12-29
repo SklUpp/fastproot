@@ -168,11 +168,14 @@ static void write_one(int fd, char c) {
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
 #define IPC_RMID 0
-#define IPC_SET 1
-#define IPC_STAT 2
+#define IPC_SET     1
+#define IPC_STAT    2
+#define SHM_RDONLY  010000
+#define EIDRM_ERR   43
 #define W6_READ_LEN 160
 
-/* backing paths are /dev/shm/.fp-sysv-<shmid> (shmid = key & 0x7fffffff) */
+/* backing paths are /dev/shm/.fp-sysv-<shmid>; the shmid is now a unique
+ * per-generation positive int returned by shmget (not derived from key). */
 static void seg_path(int shmid, char *out, usize cap, int del) {
     const char *pfx = "/dev/shm/.fp-sysv-";
     usize o = 0;
@@ -191,20 +194,102 @@ static void seg_path(int shmid, char *out, usize cap, int del) {
     out[o] = '\0';
 }
 
-static int expected_id(int key) {
-    unsigned int u = (unsigned int)key & 0x7fffffffU;
-    if (u == 0) u = 1;
-    return (int)u;
+static void seg_meta_path(int shmid, char *out, usize cap) {
+    char p[96];
+    seg_path(shmid, p, sizeof(p), 0);
+    usize o = 0;
+    for (; p[o] && o + 1 < cap; o++) out[o] = p[o];
+    for (const char *s = ".meta"; *s && o + 1 < cap; s++) out[o++] = *s;
+    out[o] = '\0';
+}
+
+static void index_path(int key, char *out, usize cap) {
+    const char *pfx = "/dev/shm/.fp-sysv-k-";
+    usize o = 0;
+    for (const char *p = pfx; *p && o + 1 < cap; p++) out[o++] = *p;
+    unsigned int v = (unsigned int)key;
+    char d[16];
+    int n = 0;
+    if (v == 0) d[n++] = '0';
+    while (v > 0) {
+        d[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    while (n > 0 && o + 1 < cap) out[o++] = d[--n];
+    out[o] = '\0';
+}
+
+static unsigned int path_mode0777(const char *path) {
+    unsigned char st[256];
+    for (int i = 0; i < 256; i++) st[i] = 0;
+    if (sc6(NR_newfstatat, AT_FDCWD, (long)path, (long)st, AT_SYMLINK_NOFOLLOW, 0, 0) != 0)
+        return 0;
+    unsigned int m = 0;
+    __builtin_memcpy(&m, st + 16, 4);
+    return m & 0777U;
+}
+
+struct ldir64 {
+    unsigned long ino;
+    long off;
+    unsigned short reclen;
+    unsigned char type;
+    char name[];
+};
+
+static int name_has_sysv_prefix(const char *name) {
+    const char *pfx = ".fp-sysv-";
+    for (int i = 0; pfx[i]; i++)
+        if (name[i] != pfx[i]) return 0;
+    return 1;
+}
+
+static void check_shm_dir_clean(void) {
+    long fd = sc6(56 /* openat */, AT_FDCWD, (long)"/dev/shm", 0x4000 /* O_DIRECTORY */,
+                  0, 0, 0);
+    if (fd < 0) fail_num("shm dir open", fd);
+    char buf[2048];
+    for (;;) {
+        long n = sc6(61 /* getdents64 */, fd, (long)buf, sizeof(buf), 0, 0, 0);
+        if (n < 0) {
+            sc6(57, fd, 0, 0, 0, 0, 0);
+            fail_num("shm dir getdents", n);
+        }
+        if (n == 0) break;
+        long off = 0;
+        while (off < n) {
+            struct ldir64 *d = (struct ldir64 *)(buf + off);
+            if (d->reclen < 19 || off + d->reclen > n) break;
+            if (name_has_sysv_prefix(d->name)) {
+                out_str("  leftover shm file: ");
+                out_str(d->name);
+                out_str("\n");
+                sc6(57, fd, 0, 0, 0, 0, 0);
+                fail("shm dir not clean");
+            }
+            off += d->reclen;
+        }
+    }
+    sc6(57, fd, 0, 0, 0, 0, 0);
 }
 
 static void cleanup_key(int key) {
-    int id = expected_id(key);
-    char p[96], pd[96];
-    (void)shmctl(id, IPC_RMID, 0);
-    seg_path(id, p, sizeof(p), 0);
-    seg_path(id, pd, sizeof(pd), 1);
-    raw_unlink(p);
-    raw_unlink(pd);
+    for (int i = 0; i < 4; i++) {
+        ERRNO = 0;
+        int id = shmget(key, 0, 0);
+        if (id <= 0) break;
+        (void)shmctl(id, IPC_RMID, 0);
+        char p[96], pd[96], pm[96];
+        seg_path(id, p, sizeof(p), 0);
+        seg_path(id, pd, sizeof(pd), 1);
+        seg_meta_path(id, pm, sizeof(pm));
+        raw_unlink(p);
+        raw_unlink(pd);
+        raw_unlink(pm);
+    }
+    char ip[96];
+    index_path(key, ip, sizeof(ip));
+    raw_unlink(ip);
 }
 
 /* --------------------------------------------------- mt: same-address shmdt */
@@ -244,8 +329,7 @@ static void run_mt(void) {
     int key = 0x51a83001;
     cleanup_key(key);
     int id = shmget(key, 8192, IPC_CREAT | 0600);
-    if (id < 0) fail_num("mt shmget", ERRNO);
-    if (id != expected_id(key)) fail("mt shmid");
+    if (id <= 0) fail_num("mt shmget", ERRNO);
     unsigned long tids[MT_THREADS];
     for (long t = 0; t < MT_THREADS; t++) {
         if (pthread_create(&tids[t], 0, mt_worker, (void *)t) != 0)
@@ -291,11 +375,9 @@ static void run_mt(void) {
 static void run_rmid(void) {
     for (int round = 0; round < RMID_ROUNDS; round++) {
         int key = 0x51a83101 + round;
-        int id = expected_id(key);
         cleanup_key(key);
-        int sid = shmget(key, RMID_SIZE, IPC_CREAT | 0600);
-        if (sid < 0) fail_num("rmid shmget", ERRNO);
-        if (sid != id) fail("rmid shmid");
+        int id = shmget(key, RMID_SIZE, IPC_CREAT | 0600);
+        if (id <= 0) fail_num("rmid shmget", ERRNO);
 
         int to_child[2];
         if (pipe(to_child) != 0) fail("rmid pipe");
@@ -305,11 +387,11 @@ static void run_rmid(void) {
             close(to_child[1]);
             char c = 0;
             if (read(to_child[0], &c, 1) != 1) _exit(2);
-            int r = shmctl(sid, IPC_RMID, 0);
+            int r = shmctl(id, IPC_RMID, 0);
             _exit(r == 0 ? 0 : 3);
         }
         close(to_child[0]);
-        char *p = (char *)shmat(sid, 0, 0);
+        char *p = (char *)shmat(id, 0, 0);
         if (p == (char *)-1) fail_num("rmid shmat", ERRNO);
         for (usize off = 0; off < RMID_SIZE; off += 4096) p[off] = (char)(off >> 12);
         if (write(to_child[1], "x", 1) != 1) fail("rmid sync write");
@@ -340,7 +422,7 @@ static void run_rmid(void) {
             fail("rmid race leaked backing file");
         }
         /* A removed segment must not attach again. */
-        if (shmat(sid, 0, 0) != (char *)-1) fail("rmid segment attachable after delete");
+        if (shmat(id, 0, 0) != (char *)-1) fail("rmid segment attachable after delete");
     }
     pass("rmid-race");
 }
@@ -354,6 +436,9 @@ static volatile int get_epoch;
 static volatile int get_done;
 static volatile int get_fail;
 static volatile int get_key;
+static volatile int get_sid;
+
+static void run_stress(void);
 
 static void *get_worker(void *arg) {
     (void)arg;
@@ -368,10 +453,21 @@ static void *get_worker(void *arg) {
         seen = ep;
         int key = __atomic_load_n(&get_key, __ATOMIC_RELAXED);
         int id = shmget(key, GET_SIZE, IPC_CREAT | 0600);
-        if (id < 0) {
+        if (id <= 0) {
             __atomic_store_n(&get_fail, 1000 + (ERRNO & 255), __ATOMIC_RELAXED);
-        } else if (id != expected_id(key)) {
-            __atomic_store_n(&get_fail, 2000 + ((unsigned)id & 255), __ATOMIC_RELAXED);
+        } else {
+            int seen_id = __atomic_load_n(&get_sid, __ATOMIC_RELAXED);
+            if (seen_id == 0) {
+                int zero = 0;
+                if (__atomic_compare_exchange_n(&get_sid, &zero, id, 0,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                    seen_id = id;
+                else
+                    seen_id = zero;
+            }
+            if (seen_id != id)
+                __atomic_store_n(&get_fail, 2000 + ((unsigned)id & 255),
+                                 __ATOMIC_RELAXED);
         }
         __atomic_fetch_add(&get_done, 1, __ATOMIC_RELEASE);
     }
@@ -386,9 +482,9 @@ static void run_get(void) {
     __atomic_store_n(&get_epoch, 0, __ATOMIC_RELEASE);
     for (int round = 1; round <= GET_ROUNDS; round++) {
         int key = 0x51a84001 + round;
-        int id = expected_id(key);
         __atomic_store_n(&get_fail, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&get_done, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&get_sid, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&get_key, key, __ATOMIC_RELAXED);
         __atomic_store_n(&get_epoch, round, __ATOMIC_RELEASE);
         while (__atomic_load_n(&get_done, __ATOMIC_ACQUIRE) < GET_THREADS) do_yield();
@@ -402,6 +498,10 @@ static void run_get(void) {
             cleanup_key(key);
             fail("concurrent shmget saw incomplete segment");
         }
+        int id = __atomic_load_n(&get_sid, __ATOMIC_RELAXED);
+        if (id <= 0) fail("concurrent shmget saw no id");
+        if (shmget(key, GET_SIZE, IPC_CREAT | 0600) != id)
+            fail("concurrent shmget id changed");
         char *p = (char *)shmat(id, 0, 0);
         if (p == (char *)-1) {
             out_str("  get round ");
@@ -417,18 +517,104 @@ static void run_get(void) {
     __atomic_store_n(&get_epoch, -1, __ATOMIC_RELEASE);
     for (int t = 0; t < GET_THREADS; t++)
         if (pthread_join(tids[t], 0) != 0) fail("get pthread_join");
+    run_stress();
     pass("get-concurrent");
+}
+
+/* ---------------------------------------- T5: multi-process key stress loop */
+#define ST_NPROC 6
+#define ST_ITERS 40
+#define ST_SIZE 65536UL
+#define ST_KEY 0x51a8a001
+
+static int stress_child(int idx) {
+    long base = (long)idx * 64;
+    for (int it = 0; it < ST_ITERS; it++) {
+        ERRNO = 0;
+        int id = shmget(ST_KEY, ST_SIZE, IPC_CREAT | 0600);
+        if (id <= 0) {
+            int e = ERRNO;
+            if (e == 16 /* EBUSY */) return 100;
+            return 101 + (e & 63);
+        }
+        char *p = (char *)shmat(id, 0, 0);
+        if (p == (char *)-1) {
+            int e = ERRNO;
+            /* A peer may have IPC_RMIDed the segment between shmget and
+             * shmat; native SysV also answers EIDRM/EINVAL/ENOENT. */
+            if (e != 43 && e != 22 && e != 2) return 200 + (e & 63);
+        } else {
+            p[base] = (char)(0x40 + idx);
+            p[base + 7] = (char)(it & 0x7f);
+            if (p[base] != (char)(0x40 + idx) ||
+                p[base + 7] != (char)(it & 0x7f))
+                return 210;
+            if (shmdt(p) != 0) {
+                int e = ERRNO;
+                if (e == 16) return 220;
+                return 221 + (e & 31);
+            }
+        }
+        ERRNO = 0;
+        int r = shmctl(id, IPC_RMID, 0);
+        if (r != 0) {
+            int e = ERRNO;
+            if (e == 16 /* EBUSY */) return 300;
+            if (e != 22 && e != 2 && e != 43) return 301 + (e & 63);
+        }
+    }
+    return 0;
+}
+
+static void run_stress(void) {
+    cleanup_key(ST_KEY);
+    int go[2];
+    if (pipe(go) != 0) fail("stress pipe");
+    int pids[ST_NPROC];
+    for (int i = 0; i < ST_NPROC; i++) {
+        int pid = fork();
+        if (pid < 0) fail("stress fork");
+        if (pid == 0) {
+            close(go[1]);
+            char c = 0;
+            if (read(go[0], &c, 1) != 1) _exit(5);
+            close(go[0]);
+            alarm(30);
+            _exit(stress_child(i));
+        }
+        pids[i] = pid;
+    }
+    close(go[0]);
+    for (int i = 0; i < ST_NPROC; i++)
+        if (write(go[1], "x", 1) != 1) fail("stress release write");
+    close(go[1]);
+    int bad = 0;
+    for (int i = 0; i < ST_NPROC; i++) {
+        int st = 0;
+        if (waitpid(pids[i], &st, 0) != pids[i]) fail("stress waitpid");
+        if ((st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) {
+            out_str("  stress child ");
+            out_num(i);
+            out_str(" status ");
+            out_num(st);
+            out_str("\n");
+            bad = 1;
+        }
+    }
+    if (bad) fail("stress child failed");
+    check_shm_dir_clean();
+    cleanup_key(ST_KEY);
+    pass("stress-procs");
 }
 
 /* --------------------------------------------------- symlink: dangling link */
 static void run_symlink(void) {
     int key = 0x51a85001;
-    int id = expected_id(key);
     char path[96], marker[96];
-    seg_path(id, path, sizeof(path), 0);
-    seg_path(id, marker, sizeof(marker), 1);
+    cleanup_key(key);
+    index_path(key, path, sizeof(path));
+    seg_path(0, marker, sizeof(marker), 1);
     raw_unlink(path);
-    raw_unlink(marker);
     if (raw_symlink("/nonexistent-fp-shm-target", path) != 0) fail("symlink setup");
     int pid = fork();
     if (pid < 0) fail("symlink fork");
@@ -447,7 +633,8 @@ static void run_symlink(void) {
     int st = 0;
     if (waitpid(pid, &st, 0) != pid) fail("symlink wait");
     raw_unlink(path);
-    raw_unlink(marker);
+    cleanup_key(key);
+    (void)marker;
     if ((st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) {
         out_str("  symlink child status ");
         out_num(st);
@@ -493,8 +680,8 @@ static void run_errno(void) {
     if (ERRNO != 22 /* EINVAL */) fail_num("errno private size0", ERRNO);
 
     /* Backing-file creation failure in both shmget branches: RLIMIT_FSIZE
-     * makes ftruncate fail with EFBIG, which sysv_create_published returns
-     * as -EFBIG and must reach the caller as positive EFBIG. */
+     * makes ftruncate fail with EFBIG, which must reach the caller as
+     * positive EFBIG. */
     int key = 0x51a87001;
     cleanup_key(key);
     int pid = fork();
@@ -638,14 +825,47 @@ static void run_fork(void) {
 }
 
 /* ------------------------------------------------- deleted segment reuse */
+static void run_rmid3(void) {
+    int key = 0x51a86002;
+    cleanup_key(key);
+    int sid = shmget(key, 4096, IPC_CREAT | 0600);
+    if (sid <= 0) fail_num("rmid3 shmget", ERRNO);
+    int pid = fork();
+    if (pid < 0) fail("rmid3 fork");
+    if (pid == 0) {
+        /* Third process that never attached to the segment. */
+        int r = shmctl(sid, IPC_RMID, 0);
+        _exit(r == 0 ? 0 : 1);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) fail("rmid3 waitpid");
+    if ((st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) fail("rmid3 child failed");
+    char path[96], marker[96], meta[96], ipath[96];
+    seg_path(sid, path, sizeof(path), 0);
+    seg_path(sid, marker, sizeof(marker), 1);
+    seg_meta_path(sid, meta, sizeof(meta));
+    index_path(key, ipath, sizeof(ipath));
+    if (path_exists(path) || path_exists(marker) || path_exists(meta))
+        fail("rmid3 left segment files");
+    if (path_exists(ipath)) fail("rmid3 left key index");
+    if (shmat(sid, 0, 0) != (char *)-1) fail("rmid3 old id attachable");
+    int sid2 = shmget(key, 4096, IPC_CREAT | 0600);
+    if (sid2 <= 0) fail_num("rmid3 recreate", ERRNO);
+    if (sid2 == sid) fail("rmid3 recreate reused shmid");
+    char *q = (char *)shmat(sid2, 0, 0);
+    if (q == (char *)-1) fail_num("rmid3 recreate shmat", ERRNO);
+    if (q[0] != 0 || q[4095] != 0) fail("rmid3 recreate data not fresh");
+    if (shmdt(q) != 0) fail_num("rmid3 recreate shmdt", ERRNO);
+    if (shmctl(sid2, IPC_RMID, 0) != 0) fail_num("rmid3 recreate RMID", ERRNO);
+    cleanup_key(key);
+}
+
 static void run_deleted(void) {
     int key = 0x51a86001;
-    int id = expected_id(key);
-    char path[96], marker[96];
+    char path[96], marker[96], meta[96];
     cleanup_key(key);
     int sid = shmget(key, 8192, IPC_CREAT | 0600);
-    if (sid < 0) fail_num("deleted shmget", ERRNO);
-    if (sid != id) fail("deleted shmid");
+    if (sid <= 0) fail_num("deleted shmget", ERRNO);
     char *p = (char *)shmat(sid, 0, 0);
     if (p == (char *)-1) fail_num("deleted shmat", ERRNO);
     p[0] = 0x5a;
@@ -666,44 +886,55 @@ static void run_deleted(void) {
         fail("deleted shmget no-create");
     }
 
-    /* IPC_CREAT while the old backing file is still pinned by a live
-     * attachment cannot publish a second segment at the same deterministic
-     * key path; it must fail instead of returning the deleted id. */
+    /* T1: immediate IPC_CREAT|IPC_EXCL while the old generation is still
+     * attached succeeds with a new unique shmid; the generations are
+     * isolated.  EBUSY is no longer returned. */
     ERRNO = 0;
-    r = shmget(key, 8192, IPC_CREAT | 0600);
-    if (r == sid) fail("deleted segment reused by shmget");
-    if (r != -1 || ERRNO != 16 /* EBUSY */) {
+    int sid2 = shmget(key, 8192, IPC_CREAT | IPC_EXCL | 0600);
+    if (sid2 <= 0) {
         out_str("  deleted create r=");
-        out_num(r);
+        out_num(sid2);
         out_str(" errno=");
         out_num(ERRNO);
         out_str("\n");
         fail("deleted shmget create");
     }
+    if (sid2 == sid) fail("deleted recreate reused live shmid");
+    char *q = (char *)shmat(sid2, 0, 0);
+    if (q == (char *)-1) fail_num("deleted new shmat", ERRNO);
+    if (q[0] != 0 || q[8191] != 0) fail("deleted segment data reused");
+    q[0] = 0x11;
+    q[8191] = 0x22;
+    if (p[0] != 0x5a || p[8191] != 0x6b) fail("deleted old segment mutated");
 
     if (shmdt(p) != 0) fail_num("deleted shmdt", ERRNO);
-    seg_path(id, path, sizeof(path), 0);
-    seg_path(id, marker, sizeof(marker), 1);
-    if (path_exists(path) || path_exists(marker))
+    seg_path(sid, path, sizeof(path), 0);
+    seg_path(sid, marker, sizeof(marker), 1);
+    seg_meta_path(sid, meta, sizeof(meta));
+    if (path_exists(path) || path_exists(marker) || path_exists(meta))
         fail("deleted detach left backing files");
+    if (q[0] != 0x11 || q[8191] != 0x22) fail("deleted new data lost after old detach");
+    if (shmdt(q) != 0) fail_num("deleted new shmdt", ERRNO);
+    if (shmctl(sid2, IPC_RMID, 0) != 0) fail_num("deleted new RMID", ERRNO);
 
-    sid = shmget(key, 8192, IPC_CREAT | 0600);
-    if (sid < 0) fail_num("deleted recreate", ERRNO);
-    if (sid != id) fail("deleted recreate shmid");
-    char *q = (char *)shmat(sid, 0, 0);
-    if (q == (char *)-1) fail_num("deleted recreate shmat", ERRNO);
-    if (q[0] != 0 || q[8191] != 0) fail("deleted segment data reused");
-    if (shmdt(q) != 0) fail_num("deleted recreate shmdt", ERRNO);
-    if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("deleted recreate RMID", ERRNO);
+    /* A later generation gets its own id as well. */
+    int sid3 = shmget(key, 8192, IPC_CREAT | 0600);
+    if (sid3 <= 0) fail_num("deleted recreate", ERRNO);
+    if (sid3 == sid2 || sid3 == sid) fail("deleted recreate shmid reused");
+    char *q3 = (char *)shmat(sid3, 0, 0);
+    if (q3 == (char *)-1) fail_num("deleted recreate shmat", ERRNO);
+    if (q3[0] != 0 || q3[8191] != 0) fail("deleted recreate data not fresh");
+    if (shmdt(q3) != 0) fail_num("deleted recreate shmdt", ERRNO);
+    if (shmctl(sid3, IPC_RMID, 0) != 0) fail_num("deleted recreate RMID", ERRNO);
+
+    run_rmid3();
     cleanup_key(key);
     pass("deleted-reuse");
 }
 
 /* --------------------------------------------------------- IPC_SET bad id */
 static void run_set(void) {
-    int badkey = 0x51a89f01;
-    int badid = expected_id(badkey);
-    cleanup_key(badkey);
+    int badid = 0x51a89f01;
     unsigned char ds[W6_READ_LEN];
     for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
     unsigned int mode = 0640;
@@ -724,7 +955,62 @@ static void run_set(void) {
     int key = 0x51a89e01;
     cleanup_key(key);
     int sid = shmget(key, 4096, IPC_CREAT | 0600);
-    if (sid < 0) fail_num("set shmget", ERRNO);
+    if (sid <= 0) fail_num("set shmget", ERRNO);
+    char *p = (char *)shmat(sid, 0, 0);
+    if (p == (char *)-1) fail_num("set shmat", ERRNO);
+    p[0] = 0x5a;
+    p[4095] = 0x6b;
+    if (shmdt(p) != 0) fail_num("set shmdt", ERRNO);
+
+    /* T4: child forked before the parent IPC_SET inherits the old local
+     * seg mode 0600; IPC_STAT must still observe the new mode from meta. */
+    int to_child[2], to_parent[2];
+    if (pipe(to_child) != 0 || pipe(to_parent) != 0) fail("set pipe");
+    int pid = fork();
+    if (pid < 0) fail("set fork");
+    if (pid == 0) {
+        close(to_child[1]);
+        close(to_parent[0]);
+        char c = 0;
+        read_all(to_child[0], &c, 1);
+        unsigned char st[W6_READ_LEN];
+        for (int i = 0; i < W6_READ_LEN; i++) st[i] = 0;
+        if (shmctl(sid, IPC_STAT, st) != 0) _exit(31);
+        unsigned int got = 0;
+        __builtin_memcpy(&got, st + 20, 4);
+        if ((got & 0777U) != 0400U) _exit(32);
+        char bp[96];
+        seg_path(sid, bp, sizeof(bp), 0);
+        if (path_mode0777(bp) != 0600U) _exit(33);
+        char *ro = (char *)shmat(sid, 0, SHM_RDONLY);
+        if (ro == (char *)-1) _exit(34);
+        if (ro[0] != 0x5a || ro[4095] != 0x6b) _exit(35);
+        if (shmdt(ro) != 0) _exit(36);
+        write_one(to_parent[1], 'M');
+        _exit(0);
+    }
+    close(to_child[0]);
+    close(to_parent[1]);
+    unsigned int m400 = 0400;
+    __builtin_memcpy(ds + 20, &m400, 4);
+    if (shmctl(sid, IPC_SET, ds) != 0) fail_num("set IPC_SET 0400", ERRNO);
+    write_one(to_child[1], 'S');
+    char ack = 0;
+    read_all(to_parent[0], &ack, 1);
+    if (ack != 'M') fail("set child ack");
+    int cst = 0;
+    if (waitpid(pid, &cst, 0) != pid) fail("set wait child");
+    if ((cst & 0x7f) != 0 || ((cst >> 8) & 0xff) != 0) {
+        out_str("  set child status ");
+        out_num(cst);
+        out_str("\n");
+        fail("set cross-process mode/flock child failed");
+    }
+    close(to_child[1]);
+    close(to_parent[0]);
+
+    unsigned int m640 = 0640;
+    __builtin_memcpy(ds + 20, &m640, 4);
     if (shmctl(sid, IPC_SET, ds) != 0) fail_num("set IPC_SET", ERRNO);
     unsigned char st[W6_READ_LEN];
     for (int i = 0; i < W6_READ_LEN; i++) st[i] = 0;
@@ -745,11 +1031,11 @@ static void run_set(void) {
 /* --------------------------------------- deleted segment across processes */
 static void run_xdeleted(void) {
     int key = 0x51a86101;
-    int id = expected_id(key);
-    char path[96], marker[96];
+    char path[96], marker[96], meta[96];
     cleanup_key(key);
     int sid = shmget(key, 8192, IPC_CREAT | 0600);
-    if (sid != id) fail_num("xdeleted create", sid);
+    if (sid <= 0) fail_num("xdeleted create", sid);
+    int id = sid;
 
     int to_child[2], to_parent[2];
     if (pipe(to_child) != 0 || pipe(to_parent) != 0) fail("xdeleted pipe");
@@ -792,15 +1078,16 @@ static void run_xdeleted(void) {
     close(to_parent[0]);
     seg_path(id, path, sizeof(path), 0);
     seg_path(id, marker, sizeof(marker), 1);
-    if (path_exists(path) || path_exists(marker))
+    seg_meta_path(id, meta, sizeof(meta));
+    if (path_exists(path) || path_exists(marker) || path_exists(meta))
         fail("xdeleted child detach left backing files");
 
     /* Child reaped the backing file; parent must not wedge on its stale
      * deleted record when recreating the key. */
     ERRNO = 0;
     int sid2 = shmget(key, 8192, IPC_CREAT | 0600);
-    if (sid2 < 0) fail_num("xdeleted recreate", ERRNO);
-    if (sid2 != id) fail("xdeleted recreate shmid");
+    if (sid2 <= 0) fail_num("xdeleted recreate", ERRNO);
+    if (sid2 == id) fail("xdeleted recreate reused dead shmid");
     char *q = (char *)shmat(sid2, 0, 0);
     if (q == (char *)-1) fail_num("xdeleted recreate shmat", ERRNO);
     if (q[0] != 0 || q[8191] != 0) fail("xdeleted segment data reused");
@@ -817,8 +1104,9 @@ static void run_xdeleted(void) {
 #define XSET_BAD_KEY  0x51a89f01
 
 static void run_setx_child(void) {
-    int sid = expected_id(XSET_GOOD_KEY);
-    int badid = expected_id(XSET_BAD_KEY);
+    int sid = shmget(XSET_GOOD_KEY, 0, 0);
+    if (sid <= 0) _exit(19);
+    int badid = XSET_BAD_KEY;
     unsigned char ds[W6_READ_LEN];
     for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
     unsigned int mode = 0640;
@@ -857,12 +1145,10 @@ static void run_setx_child(void) {
 }
 
 static void run_setx(char **argv, char **envp) {
-    int sid_id = expected_id(XSET_GOOD_KEY);
     cleanup_key(XSET_GOOD_KEY);
     cleanup_key(XSET_BAD_KEY);
     int sid = shmget(XSET_GOOD_KEY, 4096, IPC_CREAT | 0600);
-    if (sid < 0) fail_num("setx shmget", ERRNO);
-    if (sid != sid_id) fail("setx shmid");
+    if (sid <= 0) fail_num("setx shmget", ERRNO);
 
     char *cargv[3];
     cargv[0] = argv[0];
@@ -910,11 +1196,13 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "xdeleted")) run_xdeleted();
     if (str_eq(which, "setx-child")) run_setx_child();
     if (all || str_eq(which, "setx")) run_setx(argv, envp);
+    if (str_eq(which, "stress")) run_stress();
     if (!all && !str_eq(which, "errno") && !str_eq(which, "fork") &&
         !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
         !str_eq(which, "symlink") && !str_eq(which, "deleted") &&
         !str_eq(which, "set") && !str_eq(which, "xdeleted") &&
-        !str_eq(which, "setx") && !str_eq(which, "setx-child"))
+        !str_eq(which, "setx") && !str_eq(which, "setx-child") &&
+        !str_eq(which, "stress"))
         fail("unknown scenario");
     return 0;
 }
