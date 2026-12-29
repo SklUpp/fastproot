@@ -233,6 +233,25 @@ int fp_guest_seccomp_active(void);
  * fall back to a direct copy only in that case). */
 long fp_safe_copy_from_guest(void *dst, const void *src, size_t len);
 long fp_safe_copy_to_guest(void *dst, const void *src, size_t len);
+/* Overlay translation modes (values are dispatch state stored per thread by
+ * fp_overlay_set_write and consumed by fp_overlay_map_guest in overlay.c). */
+enum FpOverlayMode {
+    FP_OV_MODE_READ = 0,          /* default/read-only syscall */
+    FP_OV_MODE_MUTATE = 1,        /* other mutating syscalls (metadata, O_TMPFILE) */
+    FP_OV_MODE_OPEN_READ = 2,     /* open read-only */
+    FP_OV_MODE_OPEN_CREAT = 3,    /* open O_CREAT without O_EXCL */
+    FP_OV_MODE_OPEN_WRITE = 4,    /* open for write without O_CREAT */
+    FP_OV_MODE_OPEN_CREAT_EXCL = 5, /* open O_CREAT|O_EXCL */
+    FP_OV_MODE_LOOKUP = 6,        /* path-walk lookup: ignore whiteouts */
+    FP_OV_MODE_RMDIR = 7,         /* rmdir: lower children in merged view */
+    FP_OV_MODE_RENAME = 8,        /* rename source/destination */
+    FP_OV_MODE_UNLINK = 9,        /* unlink: lower-only delete by caller */
+    FP_OV_MODE_CREATE_DST = 10,   /* mkdir/symlink/mknod/link destination */
+    FP_OV_MODE_RENAME_DST = 11,   /* rename destination: never copy victim up */
+    FP_OV_MODE_FD_MUTATE = 12,    /* fd-based metadata mutation */
+    FP_OV_MODE_OPEN_CREAT_TRUNC = 13, /* O_CREAT + O_TRUNC metadata copy-up */
+    FP_OV_MODE_OPEN_WRITE_TRUNC = 14  /* O_TRUNC without O_CREAT metadata copy-up */
+};
 void fp_overlay_set_write(int on);
 int fp_overlay_mode(void);
 void fp_overlay_after_fork(void);
