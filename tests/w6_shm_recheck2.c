@@ -12,6 +12,8 @@
  *            (IPC_PRIVATE) and named paths (EINVAL and EFBIG)
  *   fork     child immediately after fork must not inherit a stuck SHM lock
  *            (EBUSY) while two threads hammer shmget/shmat/shmdt/IPC_RMID
+ *   deleted  shmget must not hand a deleted segment to a new caller by key
+ *   set      shmctl(IPC_SET) rejects a nonexistent shmid with EINVAL
  *
  * Guest build (glibc rootfs, no crt needed):
  *   clang --target=aarch64-linux-gnu -O2 -fPIE -pie -nostdlib \
@@ -147,7 +149,9 @@ static void pass(const char *scenario) {
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
 #define IPC_RMID 0
+#define IPC_SET 1
 #define IPC_STAT 2
+#define W6_READ_LEN 160
 
 /* backing paths are /dev/shm/.fp-sysv-<shmid> (shmid = key & 0x7fffffff) */
 static void seg_path(int shmid, char *out, usize cap, int del) {
@@ -614,6 +618,111 @@ static void run_fork(void) {
     pass("fork-lock");
 }
 
+/* ------------------------------------------------- deleted segment reuse */
+static void run_deleted(void) {
+    int key = 0x51a86001;
+    int id = expected_id(key);
+    char path[96], marker[96];
+    cleanup_key(key);
+    int sid = shmget(key, 8192, IPC_CREAT | 0600);
+    if (sid < 0) fail_num("deleted shmget", ERRNO);
+    if (sid != id) fail("deleted shmid");
+    char *p = (char *)shmat(sid, 0, 0);
+    if (p == (char *)-1) fail_num("deleted shmat", ERRNO);
+    p[0] = 0x5a;
+    p[8191] = 0x6b;
+    if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("deleted RMID", ERRNO);
+
+    /* The key was removed while still attached: a non-creating lookup must
+     * report ENOENT, not the removed segment. */
+    ERRNO = 0;
+    int r = shmget(key, 8192, 0);
+    if (r == sid) fail("deleted segment returned by shmget");
+    if (r != -1 || ERRNO != 2 /* ENOENT */) {
+        out_str("  deleted no-create r=");
+        out_num(r);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("deleted shmget no-create");
+    }
+
+    /* IPC_CREAT while the old backing file is still pinned by a live
+     * attachment cannot publish a second segment at the same deterministic
+     * key path; it must fail instead of returning the deleted id. */
+    ERRNO = 0;
+    r = shmget(key, 8192, IPC_CREAT | 0600);
+    if (r == sid) fail("deleted segment reused by shmget");
+    if (r != -1 || ERRNO != 16 /* EBUSY */) {
+        out_str("  deleted create r=");
+        out_num(r);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("deleted shmget create");
+    }
+
+    if (shmdt(p) != 0) fail_num("deleted shmdt", ERRNO);
+    seg_path(id, path, sizeof(path), 0);
+    seg_path(id, marker, sizeof(marker), 1);
+    if (path_exists(path) || path_exists(marker))
+        fail("deleted detach left backing files");
+
+    sid = shmget(key, 8192, IPC_CREAT | 0600);
+    if (sid < 0) fail_num("deleted recreate", ERRNO);
+    if (sid != id) fail("deleted recreate shmid");
+    char *q = (char *)shmat(sid, 0, 0);
+    if (q == (char *)-1) fail_num("deleted recreate shmat", ERRNO);
+    if (q[0] != 0 || q[8191] != 0) fail("deleted segment data reused");
+    if (shmdt(q) != 0) fail_num("deleted recreate shmdt", ERRNO);
+    if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("deleted recreate RMID", ERRNO);
+    cleanup_key(key);
+    pass("deleted-reuse");
+}
+
+/* --------------------------------------------------------- IPC_SET bad id */
+static void run_set(void) {
+    int badkey = 0x51a89f01;
+    int badid = expected_id(badkey);
+    cleanup_key(badkey);
+    unsigned char ds[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) ds[i] = 0;
+    unsigned int mode = 0640;
+    __builtin_memcpy(ds + 20, &mode, 4);
+
+    ERRNO = 0;
+    int r = shmctl(badid, IPC_SET, ds);
+    if (r == 0) fail("IPC_SET accepted nonexistent shmid");
+    if (r != -1 || ERRNO != 22 /* EINVAL */) {
+        out_str("  IPC_SET bad r=");
+        out_num(r);
+        out_str(" errno=");
+        out_num(ERRNO);
+        out_str("\n");
+        fail("IPC_SET bad shmid errno");
+    }
+
+    int key = 0x51a89e01;
+    cleanup_key(key);
+    int sid = shmget(key, 4096, IPC_CREAT | 0600);
+    if (sid < 0) fail_num("set shmget", ERRNO);
+    if (shmctl(sid, IPC_SET, ds) != 0) fail_num("set IPC_SET", ERRNO);
+    unsigned char st[W6_READ_LEN];
+    for (int i = 0; i < W6_READ_LEN; i++) st[i] = 0;
+    if (shmctl(sid, IPC_STAT, st) != 0) fail_num("set IPC_STAT", ERRNO);
+    unsigned int got = 0;
+    __builtin_memcpy(&got, st + 20, 4);
+    if ((got & 0777U) != 0640U) {
+        out_str("  IPC_SET mode got ");
+        out_num((long)(got & 0777U));
+        out_str("\n");
+        fail("IPC_SET mode not applied");
+    }
+    if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("set RMID", ERRNO);
+    cleanup_key(key);
+    pass("set-bad-id");
+}
+
 static int str_eq(const char *a, const char *b) {
     while (*a && *a == *b) {
         a++;
@@ -632,9 +741,12 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "symlink")) run_symlink();
     if (all || str_eq(which, "errno")) run_errno();
     if (all || str_eq(which, "fork")) run_fork();
+    if (all || str_eq(which, "deleted")) run_deleted();
+    if (all || str_eq(which, "set")) run_set();
     if (!all && !str_eq(which, "errno") && !str_eq(which, "fork") &&
         !str_eq(which, "mt") && !str_eq(which, "rmid") && !str_eq(which, "get") &&
-        !str_eq(which, "symlink"))
+        !str_eq(which, "symlink") && !str_eq(which, "deleted") &&
+        !str_eq(which, "set"))
         fail("unknown scenario");
     return 0;
 }

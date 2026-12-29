@@ -1,5 +1,6 @@
 #include "fp_config.h"
 #include "fp_sys.h"
+#include "fp_icache.h"
 #include "fp_preload_internal.h"
 
 /* ---------- shared dispatch helpers ---------- */
@@ -63,16 +64,15 @@ static int g_wxso_state; /* 0 unknown, 1 on, 2 off */
 static int wxso_enabled(void) {
     int st = __atomic_load_n(&g_wxso_state, __ATOMIC_ACQUIRE);
     if (st) return st == 1;
+    if (!environ) return 0; /* not initialized yet: leave state unlatched */
     st = 2;
-    if (environ) {
-        for (char **e = environ; *e; e++) {
-            if ((*e)[0] == '_' && (*e)[1] == '_' && (*e)[2] == 'F' &&
-                (*e)[3] == 'P' && (*e)[4] == '_' && (*e)[5] == 'W' &&
-                (*e)[6] == 'X' && (*e)[7] == 'S' && (*e)[8] == 'O' &&
-                (*e)[9] == '=' && (*e)[10] == '1' && (*e)[11] == '\0') {
-                st = 1;
-                break;
-            }
+    for (char **e = environ; *e; e++) {
+        if ((*e)[0] == '_' && (*e)[1] == '_' && (*e)[2] == 'F' &&
+            (*e)[3] == 'P' && (*e)[4] == '_' && (*e)[5] == 'W' &&
+            (*e)[6] == 'X' && (*e)[7] == 'S' && (*e)[8] == 'O' &&
+            (*e)[9] == '=' && (*e)[10] == '1' && (*e)[11] == '\0') {
+            st = 1;
+            break;
         }
     }
     __atomic_store_n(&g_wxso_state, st, __ATOMIC_RELEASE);
@@ -88,34 +88,6 @@ static void *ret_ptr(long r) {
         return (void *)(uintptr_t)-1;
     }
     return (void *)(uintptr_t)r;
-}
-
-static uintptr_t preload_ctr_line(unsigned shift) {
-    uint64_t ctr = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uintptr_t line = 4ULL << ((ctr >> shift) & 0xfULL);
-    /* Pre-4.6 kernels do not emulate CTR_EL0 across big.LITTLE cores; a
-     * 64-byte report from one core could skip lines on a 32-byte core, so
-     * never step more than 32 bytes per maintenance instruction. */
-    if (!line || (line & (line - 1)) != 0 || line > 32)
-        line = 32;
-    return line;
-}
-
-static void preload_clear_cache(void *start, void *end) {
-    /* Mirror loader.c __clear_cache: CTR_EL0 IminLine is bits [3:0],
-     * DminLine is bits [19:16] (words); flush data to PoU, barrier, then
-     * invalidate each I-cache line and synchronize. */
-    uintptr_t dline = preload_ctr_line(16);
-    uintptr_t iline = preload_ctr_line(0);
-    uintptr_t s = (uintptr_t)start & ~(dline - 1) & ~(iline - 1);
-    uintptr_t e = (uintptr_t)end;
-    for (uintptr_t p = s; p < e; p += dline)
-        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish" ::: "memory");
-    for (uintptr_t p = s; p < e; p += iline)
-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
-    __asm__ volatile("dsb ish\nisb" ::: "memory");
 }
 
 static void wxso_discard(long base, size_t len, int flags) {
@@ -157,8 +129,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset) {
         done += (size_t)n;
     }
     if (prot & FP_PROT_EXEC)
-        preload_clear_cache((void *)(uintptr_t)base,
-                            (void *)(uintptr_t)(base + (long)len));
+        fp_icache_flush((void *)(uintptr_t)base,
+                        (void *)(uintptr_t)(base + (long)len));
     long mr = raw_sc(FP_NR_mprotect, base, (long)len, (long)prot, 0, 0, 0);
     if (mr < 0) {
         wxso_discard(base, len, flags);
