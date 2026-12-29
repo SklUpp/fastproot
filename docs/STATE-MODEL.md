@@ -49,6 +49,9 @@ across exec. *Loader restart* — the loader is entered again through
 | `g_fdcache`, `g_dirfd_safe` | path/trap | non-blocking/atomic | lost; pins `CLOEXEC` | child writes refused |
 | `g_vdirs`, `g_vdir_mask`, `g_vdir_word`, `g_vdir_probed` | trap | owner-tagged lock | lost; inherited fds re-probed on first `getdents64` | child mutators refused |
 | `g_brk_*` | trap | owner-tagged lock | lost | not snapshotted |
+| `g_proxy_lock`, `g_guest_seccomp_pending` | trap | owner-tagged lock / atomic | lost; fork child resets both | shared; guest filter inherited |
+| `g_safecopy_word`, `g_safecopy_fd` | guest_mem | owner-tagged lock + cached fd | lost; fd closed | child skips cache |
+| `g_dac_word`, `g_dac_slots` | dac | owner-tagged lock + slot table | reset on fork | shared; serialized widens |
 | `g_cwd_*`, `g_vroot_*` | path | owner-tagged seqlock/ring + double buffer | `__FP_CWD`/`__FP_ROOT` | child repairs/reads host cwd |
 | `g_vfork_active`, `g_proc_pid` | trap | atomic/read | re-init (`getpid`) | inherited counter; pid differs |
 | `g_guest_sigsys_*`, `g_sigact_word` | trap | atomic fn pointer | lost; guest reinstalls | shared; mutations locked |
@@ -160,7 +163,7 @@ across exec. *Loader restart* — the loader is entered again through
   self-reentrant `chdir` buffers in the 8-slot `g_cwd_pending` ring and the
   owner drains the newest entry before publishing an even sequence. A vfork
   child reads host `/proc/self/cwd` and detranslates it. `g_vroot_slot[2]` is
-  double-buffered; writers serialize on `g_vroot_wlock`, publish
+  double-buffered; writers serialize on `g_vroot_word`, publish
   `g_vroot_cur` last and bump `g_dir_epoch`; fail-closed on proven self-reentry
   or bounded wait exhaustion. Fork repair fixes tattered cwd/ring/locks; the
   guest view survives exec through `__FP_CWD`/`__FP_ROOT`.
@@ -175,14 +178,20 @@ across exec. *Loader restart* — the loader is entered again through
   child resumes from a copied full arm64 `rt_sigframe` on a pooled private
   128 KiB altstack while maskable signals are blocked across `clone`; the
   explicit-stack non-thread fallback restores child SP. Non-vfork fork children
-  reset locks (`g_brk_word`, `g_sigact_word`, `g_vdir_word`, `g_ro_lock`,
-  `g_ro_global_lock`, `g_ro_seen_n`/`g_ro_scan_off`, path/cwd/vroot/dircache,
-  scratch `in_use`/`data_busy`, thread altstack pool); a `CLONE_VM` child
-  without `CLONE_SIGHAND` gets a private altstack/action.
+  reset locks and in-flight state (`g_brk_word`, `g_sigact_word`,
+  `g_proxy_lock`, `g_guest_seccomp_pending`, `g_vdir_word`/`vdir_after_fork()`,
+  `g_ro_lock`, `g_ro_global_lock`/`g_ro_seen_n`/`g_ro_scan_off`,
+  `g_safecopy_word` + `g_safecopy_fd`, `g_dac_word` + `g_dac_slots`,
+  path/cwd/vroot/dircache/epoch, scratch `in_use`/`data_busy`, overlay thread
+  table, thread altstack pool); a `CLONE_VM` child without `CLONE_SIGHAND`
+  gets a private altstack/action.
 - **Guest `SIGSYS` action and seccomp.** `g_guest_sigsys_act` is written under
   `g_sigact_word`; the handler reads only the atomic published function pointer;
   busy/self-reentry returns `-EBUSY` without tearing state. Guest seccomp uses
-  `g_guest_seccomp_pending` and `g_guest_seccomp_installed`; a non-negative
+  `g_guest_seccomp_pending` and `g_guest_seccomp_installed`; `g_proxy_lock`
+  (owner-tagged, `tid_lock_acquire`) serializes the proxied-filter build and
+  loader-range scan, and a fork child resets it together with
+  `g_guest_seccomp_pending` (in-flight installs owned by dead peers); a non-negative
   install return (including listener fd) latches installed, carried by
   `__FP_SECCOMP=1|2` (2 = the guest filter contains a
   `SECCOMP_RET_TRAP` return, detected at install time; a foreign host
@@ -230,8 +239,9 @@ across exec. *Loader restart* — the loader is entered again through
 Signal safety: no unbounded blocking waits. Resolved locks: scratch CAS;
 `g_brk_word`, `g_sigact_word`, `g_vdir_word` (bounded owner-tagged spin;
 fail-closed/timeout); `g_fdcache[i].lock` non-blocking miss; `g_cwd_word`
-wait/buffer ring (8 slots); `g_vroot_wlock` bounded and fail-closed;
-`g_ro_lock` fail-closed. `SIGSYS` is unblocked in `fp_trap_init`; `SIGPIPE` is
+  wait/buffer ring (8 slots); `g_vroot_word` bounded and fail-closed;
+  `g_ro_lock`, `g_proxy_lock` fail-closed. `SIGSYS` is unblocked in
+  `fp_trap_init`; `SIGPIPE` is
 reset in the launcher child before exec.
 
 ## 5. Hazards and residuals

@@ -1943,6 +1943,27 @@ expect_rc "guest ERRNO filter proxied, open works" 0 \
 expect_rc "guest seccomp proxy loader range past 16KiB maps" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe range
 
+# P2-1: fork while sibling threads hammer proxied seccomp() installs.  The
+# forked child must inherit g_proxy_lock unlocked, install/call trapped
+# syscalls without EBUSY (pre-fix rc=40), and never hang on a dead owner.
+set +e
+timeout 60 "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" \
+    /seccomp_proxy_probe fork >"$TD/fork.out" 2>"$TD/fork.err"
+frc=$?
+if [ "$frc" -eq 77 ]; then
+    if [ -n "${CI:-}" ]; then
+        fail "seccomp proxy fork: CLONE_THREAD unavailable (probe rc77) in CI"
+    fi
+    echo "neg: skip seccomp proxy fork race (CLONE_THREAD unavailable, probe rc77)"
+elif [ "$frc" -eq 124 ]; then
+    fail "seccomp proxy fork: timed out (child hung on inherited g_proxy_lock?)"
+elif [ "$frc" -ne 0 ]; then
+    sed 's/^/  stderr: /' "$TD/fork.err" >&2
+    fail "seccomp proxy fork race: rc=$frc"
+else
+    ok "guest seccomp proxy fork during build resets lock"
+fi
+
 # C2: auxv AT_UID/EUID/GID/EGID must publish the live g_state ids
 # restored from __FP_IDS, not the static launch targets.  Probe:
 # setresgid+setresuid (in that order) then execve self; phase 2 walks

@@ -572,6 +572,8 @@ long handle_clone(long a0, long a1, long a2, long a3, long a4,
                 __atomic_store_n(&g_vfork_active, 0U, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_brk_word, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_sigact_word, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_proxy_lock, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_guest_seccomp_pending, 0U, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_vdir_word, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_ro_lock, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_ro_global_lock, 0ULL, __ATOMIC_RELEASE);
