@@ -4496,6 +4496,58 @@ cp "$TD/neg_nlinkfd" "$LOWER/neg_nlinkfd"
 expect_rc "B2 overlay dir fstat nlink=1 (-L)" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -L -k 6.6.0-fastproot -r "$LOWER" /neg_nlinkfd
 
+# --------------------------------------------------------------- B3 O_TRUNC
+# Metadata-only copy-up for O_TRUNC write-opens (0644 positive), with the
+# can_trunc data-safety gate: a 0444 lower file without -0 must fail
+# EACCES and keep its contents (never truncated by a doomed copy-up).
+python3 -c "
+import os
+p='$LOWER/etc/truncok'
+with open(p,'wb') as f: f.write(b'D'*4096)
+os.truncate(p, 4*1024*1024)
+os.chmod(p, 0o644)"
+printf 'KEEP' > "$LOWER/etc/trunckeep"; chmod 0444 "$LOWER/etc/trunckeep"
+cat > "$TD/neg_ovtrunc.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd=sc6(56,-100,(long)"/etc/truncok",512|1|2048,0,0,0);
+ if(fd<0) ex(61);
+ if(sc6(64,fd,(long)"ok",2,0,0,0)!=2) ex(62);
+ sc6(57,fd,0,0,0,0,0);
+ if(rd1("/etc/truncok")!='o') ex(63);
+ char buf[144];
+ if(sc6(79,-100,(long)"/etc/truncok",(long)buf,0,0,0)!=0) ex(64);
+ if(*(unsigned int*)(buf+16)!=0100644U) ex(65);
+ if(*(long*)(buf+48)!=2) ex(66);
+ ex(0);
+}
+EOF
+build_probe neg_ovtrunc "$TD/neg_ovtrunc.c"
+cp "$TD/neg_ovtrunc" "$LOWER/neg_ovtrunc"
+LOWER_TRUNC_HASH_BEFORE=$(hash_of "$LOWER/etc/truncok")
+expect_rc "B3 O_TRUNC metadata copy-up (0644)" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_ovtrunc
+[ "$(hash_of "$LOWER/etc/truncok")" = "$LOWER_TRUNC_HASH_BEFORE" ] ||
+    fail "B3 mutated the lower truncok file"
+ok "B3 lower file untouched"
+cat > "$TD/neg_ovkeep.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd=sc6(56,-100,(long)"/etc/trunckeep",512|1|2048,0,0,0);
+ if(fd!=-13) ex(66); /* EACCES without -0: no truncation may happen */
+ char kb[8];
+ long kfd=sc6(56,-100,(long)"/etc/trunckeep",0,0,0,0);
+ if(kfd<0) ex(67);
+ long n=sc6(63,kfd,(long)kb,4,0,0,0);
+ if(n!=4 || kb[0]!='K' || kb[3]!='P') ex(68);
+ ex(0);
+}
+EOF
+build_probe neg_ovkeep "$TD/neg_ovkeep.c"
+cp "$TD/neg_ovkeep" "$LOWER/neg_ovkeep"
+expect_rc "B3 O_TRUNC 0444 without -0 keeps data" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -k 6.6.0-fastproot -r "$LOWER" /neg_ovkeep
+
 # Tight stack rlimit: launcher and loader must either run the guest or
 # exit cleanly (126) through their stack-floor guards -- never segfault
 # or misplace the guest stack.  96 KiB sits below both 128 KiB floors

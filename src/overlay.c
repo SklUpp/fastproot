@@ -1067,7 +1067,7 @@ static int ov_copyup_origin_matches(const char *guest, const struct fp_stat *su,
 }
 
 static int ov_copy_up_file(const char *lower, const char *upper, const struct fp_stat *st,
-                           FpScratch *s) {
+                           FpScratch *s, int meta_only) {
     char *tmp = s->ov_tmp2;
     int tn = ov_sibling_tmp(tmp, FP_PATH_MAX, upper);
     if (tn < 0) return tn;
@@ -1077,7 +1077,10 @@ static int ov_copy_up_file(const char *lower, const char *upper, const struct fp
     long out = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                       FP_O_WRONLY | FP_O_CREAT | FP_O_EXCL | FP_O_CLOEXEC, 0600);
     if (out < 0) { fp_sc1(FP_NR_close, in); return (int)out; }
-    int err = ov_copy_fd_data(in, out, s);
+    /* meta_only (B3, O_TRUNC write-open): publish an empty upper file
+     * with the lower metadata/xattrs; the body is deliberately not
+     * copied because the guest open truncates to 0 anyway. */
+    int err = meta_only ? 0 : ov_copy_fd_data(in, out, s);
     if (!err) ov_copy_xattrs(in, out, s);
     fp_sc1(FP_NR_close, in);
     if (!err) {
@@ -1200,8 +1203,20 @@ static void ov_chain_restore(char *path, const struct ov_chain_rec *rec,
     }
 }
 
+/* B3 data-safety gate: metadata-only copy-up for an O_TRUNC write-open
+ * is only allowed when the subsequent kernel open on the new upper
+ * file can succeed.  Without write permission the open would fail
+ * with EACCES after we already truncated -- destroying guest data.
+ * fake_id0 root is widened by the DAC override at open time, which
+ * applies to the fresh upper file exactly as to a full copy-up. */
+static int ov_can_trunc(const char *lo) {
+    if (g_cfg->fake_id0 && g_state.euid == 0 && g_state.fsuid == 0)
+        return 1;
+    return fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)lo, 2 /* W_OK */) == 0;
+}
+
 static int ov_copy_up(const char *lower, const char *upper,
-                      const struct fp_stat *st, FpScratch *s) {
+                      const struct fp_stat *st, FpScratch *s, int meta_only) {
     char *up = s->ov_tmp1;
     size_t ul = fp_strlen(upper);
     if (ul + 1 >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
@@ -1232,7 +1247,7 @@ static int ov_copy_up(const char *lower, const char *upper,
             /* EEXIST: a pre-existing upper dir keeps its own mode. */
             else rc = r == -FP_EEXIST ? 0 : (int)r;
         } else if ((st->st_mode & 0170000U) == 0100000U) {
-            rc = ov_copy_up_file(lower, upper, st, s);
+            rc = ov_copy_up_file(lower, upper, st, s, meta_only);
         } else if ((st->st_mode & 0170000U) == 0120000U) {
             char *tgt = s->ov_tmp2;
             long n = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)lower,
@@ -1444,7 +1459,7 @@ static int ov_copy_up_dir_tree(const char *lower, const char *upper,
     struct fp_stat pre;
     int existed = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)upper,
                          (long)&pre, FP_AT_SYMLINK_NOFOLLOW) == 0;
-    int r = ov_copy_up(lower, upper, st, s);
+    int r = ov_copy_up(lower, upper, st, s, 0);
     if (r < 0) return r;
     /* Capture the mode the upper tree root must end up with: the guest-set
      * mode for a pre-existing dir, the exact lower mode for a fresh one
@@ -2034,7 +2049,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
          * would resurrect the lower object.  Creation modes keep the marker
          * until the creating syscall succeeds (handlers clear it then). */
         if (mode == 0 || mode == 2 || mode == 4 || mode == 7 ||
-            mode == 1 || mode == 9)
+            mode == 1 || mode == 9 || mode == 14)
             return -FP_ENOENT;
         had_wh = 1;
     }
@@ -2075,7 +2090,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
             return ov_mode12_temp(lo, &sl, le, host_out, s);
         }
         if (le) {
-            r = ov_copy_up(lo, up, &sl, s);
+            r = ov_copy_up(lo, up, &sl, s, 0);
             if (r < 0) return r;
         }
         fp_strcpy(host_out, up);
@@ -2102,7 +2117,8 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 4) {  /* open for write without O_CREAT */
+    if (mode == 4 || mode == 14) {  /* open for write without O_CREAT;
+                                      14 = O_TRUNC variant (B3) */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le) {
             if (((sl.st_mode & 0170000U) == 0040000U)) {
@@ -2112,7 +2128,12 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
                 fp_strcpy(host_out, lo);
                 return 1;
             }
-            r = ov_copy_up(lo, up, &sl, s);
+            /* B3: O_TRUNC discards the body anyway -- copy metadata
+             * only, but only when the open can actually write. */
+            int meta = (mode == 14) &&
+                       ((sl.st_mode & 0170000U) == 0100000U) &&
+                       ov_can_trunc(lo);
+            r = ov_copy_up(lo, up, &sl, s, meta);
             if (r < 0) return r;
         }
         fp_strcpy(host_out, up);
@@ -2132,7 +2153,8 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 3) {  /* O_CREAT without O_EXCL */
+    if (mode == 3 || mode == 13) {  /* O_CREAT without O_EXCL;
+                                       13 = O_TRUNC variant (B3) */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le && !had_wh) {
             if (((sl.st_mode & 0170000U) == 0040000U)) {
@@ -2142,7 +2164,10 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
                 fp_strcpy(host_out, lo);
                 return 1;
             }
-            r = ov_copy_up(lo, up, &sl, s);
+            int meta = (mode == 13) &&
+                       ((sl.st_mode & 0170000U) == 0100000U) &&
+                       ov_can_trunc(lo);
+            r = ov_copy_up(lo, up, &sl, s, meta);
             if (r < 0) return r;
             fp_strcpy(host_out, up);
             return 1;
@@ -2177,7 +2202,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         if (mode == 8 && ((sl.st_mode & 0170000U) == 0040000U))
             r = ov_copy_up_dir_tree(lo, up, &sl, s);
         else
-            r = ov_copy_up(lo, up, &sl, s);
+            r = ov_copy_up(lo, up, &sl, s, 0);
         if (r < 0) return r;
     } else if (!ue && !le && mode == 8) {
         r = ov_ensure_upper_parents(guest, up);

@@ -5773,6 +5773,12 @@ static int overlay_write_syscall(long nr, long a2)
          * leaving the lower tree and its directory untouched. */
         if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE) return 1;
         if (cr && (fl & FP_O_EXCL)) return 5;
+        /* B3: O_TRUNC write-opens take the metadata-only copy-up modes
+         * (13 = with O_CREAT, 14 = without); overlay.c re-checks write
+         * permission before truncating anything (ov_can_trunc). */
+        if ((fl & FP_O_TRUNC) &&
+            ((fl & FP_O_ACCMODE) != FP_O_RDONLY))
+            return cr ? 13 : 14;
         if (cr) return 3;
         if (wr) return 4;
         return 2;
