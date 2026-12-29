@@ -831,13 +831,27 @@ cmd_ps() {
     done
     [ "$shown" = 1 ] || printf 'no active sessions\n'
 }
-rootfs_flag_value() { # <process cwd> <argv...>
+read_process_prefix() { # <pid>
+    local pid=$1 entry
+    local -a entries=()
+    mapfile -d '' -t entries 2>/dev/null < "/proc/$pid/environ" || return 1
+    for entry in "${entries[@]}"; do
+        case "$entry" in
+            PREFIX=*)
+                printf '%s\n' "${entry#PREFIX=}"
+                return 0 ;;
+        esac
+    done
+    return 1
+}
+rootfs_flag_value() { # <process cwd> <process PREFIX> <argv...>
     # Emit the rootfs path fastproot would use: the last -r/--rootfs=
-    # value (which wins over --distro), else $ROOTDIR/<distro>.  Mirrors
-    # fastproot's option grammar: stop at "--" or the first non-option
-    # word; unknown or incomplete options emit nothing (fail closed).
-    local proc_cwd=${1:-}
-    shift
+    # value (which wins over --distro), else the target PREFIX's
+    # var/lib/proot-distro/installed-rootfs/<distro>.  Mirrors fastproot's
+    # option grammar: stop at "--" or the first non-option word; unknown,
+    # incomplete, or prefix-less distro options emit nothing (fail closed).
+    local proc_cwd=${1:-} proc_prefix=${2:-}
+    shift 2
     local -a argv=("$@")
     local i=1 arg next val='' dval='' have_rootfs=0
     while [ "$i" -lt "${#argv[@]}" ]; do
@@ -919,7 +933,11 @@ rootfs_flag_value() { # <process cwd> <argv...>
         i=$((i + 1))
     done
     if [ "$have_rootfs" = 0 ] && [ -n "$dval" ]; then
-        val="$ROOTDIR/$dval"
+        if [ -n "$proc_prefix" ]; then
+            val="$proc_prefix/var/lib/proot-distro/installed-rootfs/$dval"
+        else
+            val=''
+        fi
     fi
     printf '%s\n' "$val"
 }
@@ -948,7 +966,7 @@ rootfs_under_rootdir() { # <rootfs flag value> [process cwd]
     return 1
 }
 cmd_kill() {
-    local pid=${1:-} sig=${2:-TERM} rootfs_val='' proc_cwd=''
+    local pid=${1:-} sig=${2:-TERM} rootfs_val='' proc_cwd='' proc_prefix=''
     [ -n "$pid" ] || die "kill PID [SIGNAL]"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "invalid pid: $pid"
     local -a argv=()
@@ -961,7 +979,8 @@ cmd_kill() {
     # Only the rootfs flag value identifies the session root; guest argv
     # and -b/option values may legitimately mention paths under $ROOTDIR.
     proc_cwd=$(readlink -- "/proc/$pid/cwd" 2>/dev/null || :)
-    rootfs_val=$(rootfs_flag_value "$proc_cwd" "${argv[@]}")
+    proc_prefix=$(read_process_prefix "$pid" 2>/dev/null || :)
+    rootfs_val=$(rootfs_flag_value "$proc_cwd" "$proc_prefix" "${argv[@]}")
     rootfs_under_rootdir "$rootfs_val" "$proc_cwd" ||
         die "refusing to signal process outside $ROOTDIR: $pid"
     kill -s "$sig" "$pid" || die "kill failed"

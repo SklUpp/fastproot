@@ -780,7 +780,11 @@ printf 'PASS copy_sync_ps\n'
 
 # fp-rootfs kill must read only the rootfs flag value (-r/--rootfs), never
 # match root paths appearing in bind values or guest argv.
-mkdir -p "$TD/kill-outside" "$TD/roots2/demo" || exit 2
+mkdir -p "$TD/kill-outside" "$TD/roots2/demo" \
+         "$TD/distro-prefix/var/lib/proot-distro" \
+         "$TD/other-prefix/var/lib/proot-distro/installed-rootfs/demo" || exit 2
+ln -s "$TD/roots" "$TD/distro-prefix/var/lib/proot-distro/installed-rootfs" ||
+    lifecycle_fail "cannot create distro prefix fixture"
 cat > "$TD/fakeproc.c" <<'EOF'
 static inline long sc2(long nr, long a0, long a1) {
     register long x8 __asm__("x8") = nr;
@@ -799,6 +803,7 @@ EOF
     echo "fp_rootfs: failed to build fake fastproot fixture" >&2
     exit 2
 }
+FAKE_PREFIX="$TD/distro-prefix"
 FAKE_PID=''
 stop_fake() {
     [ -n "${FAKE_PID:-}" ] || return 0
@@ -807,12 +812,25 @@ stop_fake() {
     FAKE_PID=''
 }
 spawn_fake() {
-    local cwd=$1 prev_dir
+    local cwd=$1 prev_dir saved_prefix='' had_prefix=0
     shift
     prev_dir=$PWD
+    if [ "${PREFIX+x}" = x ]; then
+        had_prefix=1
+        saved_prefix=$PREFIX
+    fi
     cd "$cwd" || return 1
-    "$TD/fastproot-fake" "$@" >/dev/null 2>&1 &
+    if [ -n "${FAKE_PREFIX:-}" ]; then
+        PREFIX="$FAKE_PREFIX" "$TD/fastproot-fake" "$@" >/dev/null 2>&1 &
+    else
+        unset PREFIX
+        "$TD/fastproot-fake" "$@" >/dev/null 2>&1 &
+    fi
     FAKE_PID=$!
+    if [ "$had_prefix" = 1 ]; then
+        PREFIX=$saved_prefix
+        export PREFIX
+    fi
     cd "$prev_dir" || return 1
     local i=0
     local -a fargv=()
@@ -921,6 +939,15 @@ expect_killed "kill --distro default rootfs" "$TD" \
     --distro demo /bin/true
 expect_killed "kill --distro= default rootfs" "$TD" \
     --distro=demo /bin/true
+FAKE_PREFIX="$TD/other-prefix"
+expect_kill_refused "kill --distro outside target prefix" "$TD" \
+    --distro demo /bin/true
+FAKE_PREFIX=''
+expect_kill_refused "kill --distro missing target PREFIX" "$TD" \
+    --distro demo /bin/true
+expect_killed "kill -r ignores missing target PREFIX" "$TD" \
+    -r "$TD/roots/demo" /bin/true
+FAKE_PREFIX="$TD/distro-prefix"
 expect_killed "kill value flags before -r" "$TD" \
     -i 0:0 -w /tmp -r "$TD/roots/demo" /bin/true
 expect_killed "kill relative -r resolved from process cwd" "$TD/roots" \
