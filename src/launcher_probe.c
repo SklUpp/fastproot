@@ -356,7 +356,10 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     {
         int traced = 0;
         int max_jt = doctor_bpf_max_jt(cfg, &traced);
-        printf("bpf-headroom: max_jt=%d/255 (traced=%d)\n", max_jt, traced);
+        printf("bpf-headroom: max_jt=%d/255 (traced=%d fake_id0=%d "
+               "compat_uname=%d link2symlink=%d track_close=%d)\n",
+               max_jt, traced, cfg->fake_id0, cfg->compat_uname,
+               cfg->link2symlink, cfg->track_close);
     }
     printf("result: %s\n", fail ? "FAIL" : "ok");
     return fail ? 1 : 0;
