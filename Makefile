@@ -11,6 +11,7 @@ LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so
 
+PRELOAD_SRCS = src/preload.c src/preload_shm.c
 PRELOAD_CFLAGS = -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -fno-stack-protector -fno-builtin -mno-outline-atomics -mgeneral-regs-only -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables -mbranch-protection=none -Iinclude
 PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 # Android/Termux cross build: bionic has no link-time libc on non-Android hosts.
@@ -47,8 +48,8 @@ bin/fastproot-loader: src/loader_entry.S src/loader.c src/path.c src/overlay.c s
 	$(CC) $(LOADER_CFLAGS) $(LOADER_LDFLAGS) \
 		src/loader_entry.S src/loader.c src/path.c src/overlay.c src/trap.c src/scratch.c src/sigframe.c src/vdir.c src/sock_unix.c src/fake_proc.c src/ro_bind.c src/cred.c src/nr_policy.c src/svc_patch.c src/features.c -o $@
 
-bin/libfp_preload.so: src/preload.c include/fp_config.h include/fp_sys.h include/fp_nr_table.h include/fp_limits.h include/fp_diag.h | bin
-	$(CC) $(PRELOAD_CFLAGS) $(PRELOAD_LDFLAGS) src/preload.c -o $@
+bin/libfp_preload.so: $(PRELOAD_SRCS) include/fp_config.h include/fp_sys.h include/fp_nr_table.h include/fp_limits.h include/fp_diag.h include/fp_preload_internal.h | bin
+	$(CC) $(PRELOAD_CFLAGS) $(PRELOAD_LDFLAGS) $(PRELOAD_SRCS) -o $@
 	@command -v patchelf >/dev/null 2>&1 && patchelf --remove-rpath $@ || true
 
 android-jnilibs: all
@@ -127,7 +128,7 @@ lint:
 	for f in src/*.c; do \
 		case $$f in \
 		src/fastproot.c) flags="$(CFLAGS)";; \
-		src/preload.c) flags="$(filter-out -shared,$(PRELOAD_CFLAGS))";; \
+		src/preload*.c) flags="$(filter-out -shared,$(PRELOAD_CFLAGS))";; \
 		*) flags="$(LOADER_CFLAGS)";; \
 		esac; \
 		log=$$out/$$(basename "$$f").log; \
