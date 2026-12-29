@@ -4401,6 +4401,17 @@ expect_rc "wave1.3 foreign TRAP + guest ERRNO filter -> ENOSYS alive" 0 \
 expect_rc "wave1.3 foreign TRAP + guest RET_TRAP + SIG_IGN -> SIGSYS" 159 \
     "$TD/neg_w13_wrap" "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w13_guest t
 
+# Phase 0.3 audit: guest seccomp installs are proxied (loader ip range
+# ALLOWed first) so a guest ERRNO allowlist cannot break the trap
+# handler's own syscalls; STRICT mode must never reach the kernel.
+build_probe seccomp_proxy_probe "$FPROOT_REPO/tests/seccomp_proxy_probe.c"
+cp "$TD/seccomp_proxy_probe" "$ROOT/seccomp_proxy_probe"
+printf 'Z' > "$ROOT/work/seccomp_probe.txt"
+expect_rc "seccomp strict rejected, process alive" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe strict
+expect_rc "guest ERRNO filter proxied, open works" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /seccomp_proxy_probe killallow
+
 # Tight stack rlimit: launcher and loader must either run the guest or
 # exit cleanly (126) through their stack-floor guards -- never segfault
 # or misplace the guest stack.  96 KiB sits below both 128 KiB floors

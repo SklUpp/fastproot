@@ -130,6 +130,234 @@ static int guest_fprog_has_trap(uintptr_t fprog) {
     fp_scratch_release_restore(s, prev);
     return r;
 }
+/* --- Guest seccomp proxy filter (Phase 0.3 audit) -----------------------
+ * The guest filter is installed PROXIED: a prologue ALLOWs syscalls
+ * issued from the gate page / loader image (the trap handler's own
+ * calls trampoline through the gate and must not be killed/errno'd
+ * by a guest allowlist), then the guest's original filter runs
+ * unchanged.  One carve-out keeps the W2.5 contract: a large mmap
+ * (len >= 16 MiB, e.g. the brk reservation of >= FP_BRK_MIN) falls
+ * through to the guest filter, so a deny-large-mmap filter still
+ * degrades brk; handler temp mmaps are page-scale and stay allowed.
+ * SPEC_ALLOW is added to the install flags so the guest filter cannot
+ * silently re-enable SSBD.  NEW_LISTENER installs forward unproxied
+ * (a listener fd must name the exact filter the guest expects). */
+struct fp_bpf_insn { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };
+#define FP_PROXY_MAX_INSNS 4096
+#define FP_PROXY_PROLOGUE 32
+#define FP_PROXY_MMAP_LEN_MAX 0x01000000U /* 16 MiB, below FP_BRK_MIN */
+static struct fp_bpf_insn g_proxy_filter[FP_PROXY_MAX_INSNS];
+static volatile uint32_t g_proxy_lock;
+static uint64_t g_loader_lo, g_loader_hi; /* cached image range, 0 = unset */
+
+static void proxy_emit_range(struct fp_bpf_insn *p, int *pos, uint64_t lo, uint64_t hi) {
+    /* 6 insns: ip in [lo,hi) -> RET ALLOW; else fall through. */
+    uint32_t lo32 = (uint32_t)lo;
+    uint32_t hi32 = (uint32_t)(hi - 1 < lo ? lo : hi - 1);
+    int i = *pos;
+    p[i + 0] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 12}; /* LD ip_hi */
+    p[i + 1] = (struct fp_bpf_insn){0x05 | 0x10 | 0x00, 0, 4,
+                                    (uint32_t)(lo >> 32)};        /* JEQ hi, else out */
+    p[i + 2] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 8}; /* LD ip_lo */
+    p[i + 3] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 0, 2, lo32}; /* JGE lo */
+    p[i + 4] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 1, 0,
+                                     hi32 + 1}; /* JGE hi_end -> out (wrap ok) */
+    p[i + 5] = (struct fp_bpf_insn){0x06 | 0x00, 0, 0, 0x7fff0000U}; /* ALLOW */
+    *pos = i + 6;
+}
+
+/* Range of the loader image from /proc/self/maps (VMA pathname == exe).
+ * Cached after first successful scan; failures yield [0,0) (the
+ * prologue then allows nothing and the guest filter applies as-is). */
+static int proxy_loader_range(FpScratch *s, uint64_t *lo_out, uint64_t *hi_out) {
+    static int tried;
+    if (g_loader_lo) {
+        *lo_out = g_loader_lo;
+        *hi_out = g_loader_hi;
+        return 1;
+    }
+    if (tried) return 0;
+    tried = 1;
+    char exepath[512];
+    long en = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)"/proc/self/exe", (long)exepath,
+                     (long)sizeof(exepath) - 1);
+    if (en <= 0) return 0;
+    exepath[en] = 0;
+    long fd = fp_sc3(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/maps", FP_O_RDONLY);
+    if (fd < 0) return 0;
+    char *buf = s->scratch;
+    size_t cap = FP_PATH_MAX;
+    uint64_t lo = ~0ULL, hi = 0;
+    size_t len = 0;
+    int eof = 0;
+    while (!eof) {
+        long n = fp_sc3(FP_NR_read, fd, (long)(buf + len), (long)(cap - len));
+        if (n < 0) break;
+        if (n == 0) {
+            eof = 1;
+        }
+        len += (size_t)n;
+        size_t start = 0;
+        for (size_t i = 0; i <= len; i++) {
+            if (i == len || buf[i] == '\n') {
+                if (i > start) {
+                    /* line: lo-hi perms off dev ino pathname */
+                    uint64_t v_lo = 0, v_hi = 0;
+                    int ok = 1;
+                    size_t j = start;
+                    for (int part = 0; part < 2 && ok; part++) {
+                        uint64_t v = 0;
+                        int any = 0;
+                        while (j < i && buf[j] != '-' && buf[j] != ' ') {
+                            char c = buf[j];
+                            int d = (c >= '0' && c <= '9') ? c - '0' :
+                                (c >= 'a' && c <= 'f')     ? c - 'a' + 10 :
+                                (c >= 'A' && c <= 'F')     ? c - 'A' + 10 :
+                                                             -1;
+                            if (d < 0) {
+                                ok = 0;
+                                break;
+                            }
+                            v = (v << 4) | (uint64_t)d;
+                            any = 1;
+                            j++;
+                        }
+                        if (!any) ok = 0;
+                        if (part == 0) v_lo = v;
+                        else
+                            v_hi = v;
+                        if (j < i && buf[j] == '-') j++;
+                    }
+                    if (ok) {
+                        /* pathname is the field after ino: find it and
+                         * compare with exepath */
+                        size_t k = start;
+                        int field = 0;
+                        while (k < i && field < 5) {
+                            while (k < i && buf[k] == ' ') k++;
+                            if (k < i && buf[k] != ' ') field++;
+                            while (k < i && buf[k] != ' ') k++;
+                        }
+                        while (k < i && buf[k] == ' ') k++;
+                        size_t pl = (size_t)en;
+                        if (k + pl == i) {
+                            int same = 1;
+                            for (size_t t = 0; t < pl; t++)
+                                if (buf[k + t] != exepath[t]) {
+                                    same = 0;
+                                    break;
+                                }
+                            if (same) {
+                                if (v_lo < lo) lo = v_lo;
+                                if (v_hi > hi) hi = v_hi;
+                            }
+                        }
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        if (start) {
+            for (size_t t = start; t < len; t++) buf[t - start] = buf[t];
+            len -= start;
+        }
+        if (eof) break;
+        if (len >= cap - 4096) break; /* pathological line; stop */
+    }
+    fp_sc1(FP_NR_close, fd);
+    if (hi > lo && lo != ~0ULL) {
+        g_loader_lo = lo;
+        g_loader_hi = hi;
+        *lo_out = lo;
+        *hi_out = hi;
+        return 1;
+    }
+    return 0;
+}
+
+/* Install guest fprog at gfprog with proxies flags.  Returns kernel r,
+ * or -FP_EINVAL when the guest filter + prologue exceeds BPF_MAXINSNS. */
+static long guest_seccomp_install_proxy(FpScratch *s, uintptr_t gfprog, long gflags) {
+    unsigned char hdr[16];
+    if (copy_from_guest(hdr, (void *)gfprog, sizeof(hdr)) != 0) return -FP_EFAULT;
+    unsigned int len = (unsigned int)hdr[0] | ((unsigned int)hdr[1] << 8);
+    uintptr_t filter = 0;
+    fp_memcpy(&filter, hdr + 8, sizeof(filter));
+    if (!filter || len == 0 || len > FP_PROXY_MAX_INSNS) return -FP_EINVAL;
+    int prologue = 0;
+    uint64_t llo = 0, lhi = 0;
+    int have_loader = proxy_loader_range(s, &llo, &lhi);
+    /* Serialize proxy build: installs are rare; a bounded spin is fine. */
+    unsigned spins = 0;
+    while (__atomic_exchange_n(&g_proxy_lock, 1U, __ATOMIC_ACQUIRE)) {
+        __asm__ __volatile__("yield" ::: "memory");
+        if (++spins > 1000000U) return -FP_EBUSY;
+    }
+    struct fp_bpf_insn *p = g_proxy_filter;
+    int pos = 0;
+    /* nr/len pre-check (indices 0..5; IPCHECKS starts at 6):
+     *   non-mmap            -> IPCHECKS
+     *   mmap, len >= 16MiB  -> GUEST (original filter)
+     *   mmap, len <  16MiB  -> IPCHECKS
+     * The two GUEST jumps are patched once the prologue length (pos)
+     * is known: insn3 jf and insn5 jt both target index pos. */
+    p[pos++] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 0};  /* LD nr */
+    p[pos++] = (struct fp_bpf_insn){0x05 | 0x10 | 0x00, 0, 4, FP_NR_mmap}; /* JEQ mmap */
+    p[pos++] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 28}; /* LD len_hi */
+    p[pos++] = (struct fp_bpf_insn){0x05 | 0x10 | 0x00, 0, 0, 0};  /* JEQ 0 (patched) */
+    p[pos++] = (struct fp_bpf_insn){0x00 | 0x00 | 0x20, 0, 0, 24}; /* LD len_lo */
+    p[pos++] = (struct fp_bpf_insn){0x05 | 0x30 | 0x00, 0, 0,
+                                     FP_PROXY_MMAP_LEN_MAX}; /* JGE max (patched) */
+    /* IPCHECKS: gate page + loader image.  The gate page is required:
+     * every internal loader syscall trampolines through g_fp_gate
+     * (fp_sys.h), so its svc executes at gate ip.  Accepted leak,
+     * consistent with the non-sandbox threat model: guest fast-allow
+     * syscalls also execute at gate ip and are thereby exempt from
+     * the guest filter; handler re-issues of traced syscalls are
+     * exempt for the same reason.  The nr/len pre-check above keeps
+     * large-mmap semantics (brk degradation) guest-filtered. */
+    proxy_emit_range(p, &pos, g_gate_addr, g_gate_addr + g_page_size);
+    if (have_loader) {
+        /* split at 4GiB boundary if the image straddles it */
+        uint64_t mid = (llo & ~0xffffffffULL) + 0x100000000ULL;
+        if (lhi > mid && (llo >> 32) != ((lhi - 1) >> 32)) {
+            proxy_emit_range(p, &pos, llo, mid);
+            proxy_emit_range(p, &pos, mid, lhi);
+        } else {
+            proxy_emit_range(p, &pos, llo, lhi);
+        }
+    }
+    prologue = pos;
+    p[3].jf = (uint8_t)(prologue - 4);
+    p[5].jt = (uint8_t)(prologue - 6);
+    if ((unsigned int)prologue + len > FP_PROXY_MAX_INSNS) {
+        __atomic_store_n(&g_proxy_lock, 0U, __ATOMIC_RELEASE);
+        return -FP_EINVAL;
+    }
+    for (unsigned int off = 0; off < len;) {
+        unsigned int chunk = len - off;
+        if (chunk > 64) chunk = 64;
+        if (copy_from_guest(&p[prologue + off], (void *)(filter + (uintptr_t)off * 8),
+                            chunk * 8) != 0) {
+            __atomic_store_n(&g_proxy_lock, 0U, __ATOMIC_RELEASE);
+            return -FP_EFAULT;
+        }
+        off += chunk;
+    }
+    struct fp_sock_fprog_bits { uint16_t len; uint16_t pad; void *filter; } pf;
+    pf.len = (uint16_t)(prologue + len);
+    pf.pad = 0;
+    pf.filter = p;
+    /* SPEC_ALLOW (4) so the guest filter cannot re-enable SSBD; TSYNC and
+     * other guest flags pass through.  Retry without SPEC_ALLOW if the
+     * kernel refuses it (pre-4.17 or seccomp restrictions). */
+    long r = fp_sc3(FP_NR_seccomp, 1, gflags | 4L, (long)&pf);
+    if (r == -FP_EINVAL && (gflags & 4L) == 0)
+        r = fp_sc3(FP_NR_seccomp, 1, gflags, (long)&pf);
+    __atomic_store_n(&g_proxy_lock, 0U, __ATOMIC_RELEASE);
+    return r;
+}
+
 /* The handler runs asynchronously and only needs the guest function pointer.
  * Publish it separately with an atomic store so a concurrent guest
  * rt_sigaction() cannot tear or race the unlocked handler read. */
@@ -2776,7 +3004,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
             if (!a2) return -FP_EFAULT;
             int has_trap = guest_fprog_has_trap((uintptr_t)a2);
             __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
-            long r = fp_sc3(FP_NR_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, 0, a2);
+            long r;
+            {
+                FpScratch *prev = NULL, *ps = fp_scratch_acquire_save(&prev);
+                r = ps ? guest_seccomp_install_proxy(ps, (uintptr_t)a2, 0) : -FP_ENOMEM;
+                if (ps) fp_scratch_release_restore(ps, prev);
+            }
             if (r >= 0) {
                 __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_guest_seccomp_has_trap,
@@ -2792,12 +3025,21 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
          * the call so concurrent trap handlers use the safe fallback, but only
          * latch `installed` when the kernel accepts the filter. */
         int installing = (a0 == 1);
+        /* SECCOMP_FILTER_FLAG_NEW_LISTENER (8): forward unproxied. */
+        int listener = installing && (a1 & 8L);
         int has_trap = 0;
         if (installing) {
             has_trap = guest_fprog_has_trap((uintptr_t)a2);
             __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
         }
-        long r = fp_sc3(nr, a0, a1, a2);
+        long r;
+        if (installing && !listener) {
+            FpScratch *prev = NULL, *ps = fp_scratch_acquire_save(&prev);
+            r = ps ? guest_seccomp_install_proxy(ps, (uintptr_t)a2, a1) : -FP_ENOMEM;
+            if (ps) fp_scratch_release_restore(ps, prev);
+        } else {
+            r = fp_sc3(nr, a0, a1, a2);
+        }
         if (installing) {
             /* A successful filter install returns 0, or a listener fd with
              * SECCOMP_FILTER_FLAG_NEW_LISTENER; only negative is failure. */
