@@ -340,7 +340,7 @@ this table before merge.
 - `include/fp_limits.h`: `FP_EXEC_BLOCK_MAX < FP_ALTSTACK_FRAME_MIN`,
   `FP_SHEBANG_POOL_MAX >= FP_EXEC_BLOCK_MAX`.
 - `src/features.c`: feature table count equals `FP_FEAT_COUNT`.
-- `src/trap.c`: vfork header fits `FpScratch.guest2`; `stack_pad >=
+- `src/clone.c`: vfork header fits `FpScratch.guest2`; `stack_pad >=
   FP_ALTSTACK_FRAME_MIN` and is trailing; `FP_SCRATCH_SLOTS > 2`.
 - `src/vdir.c`: `g_dirfd_safe` snapshot fits `scratch`.
 - Module split (Wave 4, behavior-preserving): `src/scratch.c` owns the slot
