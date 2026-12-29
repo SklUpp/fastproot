@@ -167,4 +167,35 @@ format-check:
 clean:
 	rm -rf bin
 
-.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate format-check
+# Review hand-off bundles (Phase 0, fastproot9): code/tests/scripts/docs,
+# no env rootfs payloads; output XML must stay untracked (see .gitignore).
+# NOTE: without a local repomix binary the target falls back to unpinned
+# `npx -y repomix` (fetches latest from npm; needs network on first run).
+repomix:
+	@RM=$$(command -v repomix 2>/dev/null || echo "npx -y repomix"); \
+	if [ -n "$$(git ls-files -- 'repomix-*.xml' 2>/dev/null)" ]; then \
+		echo "repomix: ERROR repomix-*.xml tracked by git (git rm --cached them)"; exit 1; \
+	fi; \
+	rm -f repomix-main.*.xml; \
+	n=0; \
+	run_pack() { n=$$((n + 1)); out="repomix-main.$$n.xml"; \
+		echo "repomix: $$out $$*"; \
+		$$RM --style xml --no-security-check --output "$$out" "$$@" \
+			|| { echo "repomix: failed building $$out"; exit 1; }; }; \
+	run_pack include src; \
+	run_pack --include 'tests/unit/**' .; \
+	run_pack --include 'tests/*.sh,tests/*.c,tests/*.h,tests/*.inc,tests/*.py,tests/*.md' .; \
+	run_pack --ignore '**/roots/**,**/cache/**' tests/neg_fragments tests/golden_fragments tests/manual tests/fuzz tests/envs; \
+	run_pack scripts contrib docs; \
+	run_pack --include 'Makefile,LICENSE,.clang-format,.gitignore,.shellcheckrc,.github/workflows/**,.github/release-body.md,README.md,ARCHITECTURE.md,KERNELS.md,LIMITATIONS.md,THIRD_PARTY_NOTICES.md' .; \
+	echo "repomix: $$n packs built, untracked OK"
+
+check-fast:
+	$(MAKE) all
+	$(MAKE) unit
+	$(MAKE) lint
+	$(MAKE) docs-check
+	git diff --check
+	git diff --cached --check
+
+.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate format-check repomix check-fast
