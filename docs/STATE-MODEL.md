@@ -18,7 +18,7 @@ across exec. *Loader restart* — the loader is entered again through
 - **Per-process, recreated on each loader start:** `load_config` maps a fresh
   `FpConfig`; `init_proc_state` rebuilds `FpProcState`; the gate is mapped;
   `fp_trap_init` installs the `SIGSYS` action and 128 KiB altstack;
-  `fp_scratch_init` maps 256 slots; `fp_features_probe` re-probes host syscalls;
+  `fp_scratch_init` maps 1024 slots; `fp_features_probe` re-probes host syscalls;
   `fp_ro_registry_init` derives the RO registry; `guest_exe` is rebuilt.
 - **Carried across exec by the kernel:** fds, host cwd, ids, umask, signal
   mask/dispositions, seccomp filter. The loader re-derives its view through
@@ -102,7 +102,7 @@ across exec. *Loader restart* — the loader is entered again through
   `CLONE_THREAD` is demoted when ucontext/altstack/scratch is unusable; true
   NULL-stack vfork children use `vs->stack_pad`, other `CLONE_VM` children get a
   private altstack; diagnostics are suppressed while `g_vfork_active != 0`.
-- **Scratch pool (`FpScratch`).** 256 slots, one atomic exchange to acquire
+- **Scratch pool (`FpScratch`).** 1024 slots, one atomic exchange to acquire
   and one store to release; no malloc/blocking. Fields valid through the
   issuing syscall: `host1/guest1/host2/guest2`, `scratch/scratch2`,
   `xhost1/xguest1`, `l2s_hit`, `stack_pad` (128 KiB), `in_use`, plus
@@ -270,7 +270,7 @@ reset in the launcher child before exec.
   `g_sigact_word`; `brk` uses owner-tagged lock and returns current break on
   timeout; non-directory dirfd with dot components returns `ENOTDIR` via
   no-follow empty-path probe.
-- **H11 scratch exhaustion.** Nested dispatch/vfork uses more slots; at 256 the
+- **H11 scratch exhaustion.** Nested dispatch/vfork uses more slots; at 1024 the
   guest gets `-ENOMEM` (no corruption), indistinguishable from kernel ENOMEM.
 - **H12 gate/IP trust.** Offset-0 raw gate executes any syscall at the gate IP
   (allowed by filter); guest can bypass dispatch for `rt_sigprocmask`/
@@ -362,7 +362,7 @@ this table before merge.
     allocate its own slot so the frozen parent's cwd/vroot/dirfd snapshot in
     `vs->guest1/host1/scratch` survives until `vfork_restore`. `exit`/
    `exit_group` leave before any slot is taken. `FP_SCRATCH_SLOTS`
-   is 256 and `FP_OV_THREAD_SLOTS` is 512 (both powers of two; the latter
+   is 1024 and `FP_OV_THREAD_SLOTS` is 512 (both powers of two; the latter
    masks overlay thread slots).
   - Overlay copy-up through 0555/0500 parents: the direct upper parent is
     widened with `|0200` before create/copy and restored on every exit path
