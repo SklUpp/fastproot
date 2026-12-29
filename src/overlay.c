@@ -2026,7 +2026,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         return -FP_ENAMETOOLONG;
     struct fp_stat su, sl;
     int ue = ov_stat(up, &su, 0);
-    if (mode == 6) {  /* path-walk lookup: ignore whiteouts, read-only */
+    if (mode == FP_OV_MODE_LOOKUP) {  /* path-walk lookup: ignore whiteouts, read-only */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (ov_stat(lo, &sl, 0)) { fp_strcpy(host_out, lo); return 1; }
         fp_strcpy(host_out, up);
@@ -2048,13 +2048,15 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         /* Never drop a whiteout during translation: a later failing syscall
          * would resurrect the lower object.  Creation modes keep the marker
          * until the creating syscall succeeds (handlers clear it then). */
-        if (mode == 0 || mode == 2 || mode == 4 || mode == 7 ||
-            mode == 1 || mode == 9 || mode == 14)
+        if (mode == FP_OV_MODE_READ || mode == FP_OV_MODE_OPEN_READ ||
+            mode == FP_OV_MODE_OPEN_WRITE || mode == FP_OV_MODE_RMDIR ||
+            mode == FP_OV_MODE_MUTATE || mode == FP_OV_MODE_UNLINK ||
+            mode == FP_OV_MODE_OPEN_WRITE_TRUNC)
             return -FP_ENOENT;
         had_wh = 1;
     }
     int r;
-    if (mode == 12) {
+    if (mode == FP_OV_MODE_FD_MUTATE) {
         /* fd-based mutation (fchmod/utimensat/linkat on an open
          * descriptor): the object exists through the fd even when
          * whiteouted for pathname lookup. */
@@ -2096,7 +2098,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 7) {  /* rmdir: lower children are part of the merged view */
+    if (mode == FP_OV_MODE_RMDIR) {  /* rmdir: lower children are part of the merged view */
         if (le && !((sl.st_mode & 0170000U) == 0040000U)) {
             if (!ue) return -FP_ENOTDIR;
         } else if (le) {
@@ -2111,13 +2113,13 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 0 || mode == 2) {
+    if (mode == FP_OV_MODE_READ || mode == FP_OV_MODE_OPEN_READ) {
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le) { fp_strcpy(host_out, lo); return 1; }
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 4 || mode == 14) {  /* open for write without O_CREAT;
+    if (mode == FP_OV_MODE_OPEN_WRITE || mode == FP_OV_MODE_OPEN_WRITE_TRUNC) {  /* open for write without O_CREAT;
                                       14 = O_TRUNC variant (B3) */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le) {
@@ -2130,7 +2132,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
             }
             /* B3: O_TRUNC discards the body anyway -- copy metadata
              * only, but only when the open can actually write. */
-            int meta = (mode == 14) &&
+            int meta = (mode == FP_OV_MODE_OPEN_WRITE_TRUNC) &&
                        ((sl.st_mode & 0170000U) == 0100000U) &&
                        ov_can_trunc(lo);
             r = ov_copy_up(lo, up, &sl, s, meta);
@@ -2139,7 +2141,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 5) {  /* O_CREAT|O_EXCL */
+    if (mode == FP_OV_MODE_OPEN_CREAT_EXCL) {  /* O_CREAT|O_EXCL */
         if (had_wh) {
             r = ov_ensure_upper_parents(guest, up);
             if (r < 0) return r;
@@ -2153,7 +2155,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 3 || mode == 13) {  /* O_CREAT without O_EXCL;
+    if (mode == FP_OV_MODE_OPEN_CREAT || mode == FP_OV_MODE_OPEN_CREAT_TRUNC) {  /* O_CREAT without O_EXCL;
                                        13 = O_TRUNC variant (B3) */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         if (le && !had_wh) {
@@ -2164,7 +2166,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
                 fp_strcpy(host_out, lo);
                 return 1;
             }
-            int meta = (mode == 13) &&
+            int meta = (mode == FP_OV_MODE_OPEN_CREAT_TRUNC) &&
                        ((sl.st_mode & 0170000U) == 0100000U) &&
                        ov_can_trunc(lo);
             r = ov_copy_up(lo, up, &sl, s, meta);
@@ -2177,7 +2179,7 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 10) {  /* mkdir/symlink/mknod/link destination: no copy-up */
+    if (mode == FP_OV_MODE_CREATE_DST) {  /* mkdir/symlink/mknod/link destination: no copy-up */
         if (!had_wh && ue) { fp_strcpy(host_out, up); return 1; }
         if (!had_wh && le) return -FP_EEXIST;
         if (had_wh && ue) { fp_strcpy(host_out, up); return 1; }
@@ -2186,11 +2188,11 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 9) {  /* unlink: lower-only deletion is emulated by caller */
+    if (mode == FP_OV_MODE_UNLINK) {  /* unlink: lower-only deletion is emulated by caller */
         fp_strcpy(host_out, up);
         return 1;
     }
-    if (mode == 11) {  /* rename destination: never copy the victim up */
+    if (mode == FP_OV_MODE_RENAME_DST) {  /* rename destination: never copy the victim up */
         if (ue) { fp_strcpy(host_out, up); return 1; }
         r = ov_ensure_upper_parents(guest, up);
         if (r < 0) return r;
@@ -2199,15 +2201,15 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
     }
     /* mode 1: other mutating syscalls; mode 8: rename source/dest */
     if (!ue && le && !had_wh) {
-        if (mode == 8 && ((sl.st_mode & 0170000U) == 0040000U))
+        if (mode == FP_OV_MODE_RENAME && ((sl.st_mode & 0170000U) == 0040000U))
             r = ov_copy_up_dir_tree(lo, up, &sl, s);
         else
             r = ov_copy_up(lo, up, &sl, s, 0);
         if (r < 0) return r;
-    } else if (!ue && !le && mode == 8) {
+    } else if (!ue && !le && mode == FP_OV_MODE_RENAME) {
         r = ov_ensure_upper_parents(guest, up);
         if (r < 0) return r;
-    } else if (ue && le && !had_wh && mode == 8 &&
+    } else if (ue && le && !had_wh && mode == FP_OV_MODE_RENAME &&
                ((sl.st_mode & 0170000U) == 0040000U) &&
                ((su.st_mode & 0170000U) == 0040000U)) {
         /* Mixed directory rename: the upper dir exists but lower-only

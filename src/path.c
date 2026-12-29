@@ -812,7 +812,7 @@ static int fp_guest_to_host_lookup(const char *guest_path, char *host_out) {
     if (!g_cfg->overlay_lower[0])
         return fp_guest_to_host(guest_path, host_out);
     int saved = fp_overlay_mode();
-    fp_overlay_set_write(6);
+    fp_overlay_set_write(FP_OV_MODE_LOOKUP);
     int r = fp_guest_to_host(guest_path, host_out);
     fp_overlay_set_write(saved);
     return r;

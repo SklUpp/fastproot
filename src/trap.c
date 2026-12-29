@@ -4117,7 +4117,7 @@ clone_dispatch:;
              * below has run, and run before fake_proc_open (a synthetic
              * /proc file still crosses a bind and has to fail EXDEV). */
             int ov_saved = fp_overlay_mode();
-            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(0);
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_READ);
             int special_chk = FP_SPECIAL_NONE;
             int chk = fp_translate_path_scoped_ex(target_dfd, path, follow,
                                                   s->host1, s->guest1, &special_chk,
@@ -4793,7 +4793,7 @@ clone_dispatch:;
              * view, without mutating upper.  The post-translation
              * checks below re-run identically on the mode-8/11 paths. */
             int ov_saved_pre = fp_overlay_mode();
-            fp_overlay_set_write(0);
+            fp_overlay_set_write(FP_OV_MODE_READ);
             int pre_err = 0;
             struct fp_stat pre_src_st, pre_dst_st;
             int have_src = 0, have_dst = 0;
@@ -4862,7 +4862,7 @@ clone_dispatch:;
          * read-mode translation would hand the kernel the lower path and
          * rename (or fail on) the lower object instead of the upper copy. */
         int ov_saved_src = fp_overlay_mode();
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(8);
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_RENAME);
         int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
         if (rc < 0) { res = rc; break; }
@@ -4871,7 +4871,7 @@ clone_dispatch:;
         fp_strcpy(s->xguest1, s->guest1);
         /* EXCHANGE needs the destination copied up too (mode 8); plain
          * replacement uses mode 11 so the victim is never copied up. */
-        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write((rflags & 2U) ? 8 : 11); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
+        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write((rflags & 2U) ? FP_OV_MODE_RENAME : FP_OV_MODE_RENAME_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
         if (rc < 0) { res = rc; break; }
         if (fp_is_mountpoint(s->guest2)) { res = -FP_EBUSY; break; }
         fp_strcpy(s->host1, s->xhost1);
@@ -5151,7 +5151,7 @@ clone_dispatch:;
                      * the same cache/whiteout epilogue as a path link. */
                     int tfd = fp_overlay_tmp_fd();
                     int ov_saved_e2 = fp_overlay_mode();
-                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
                     int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
                     if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
                     if (rc2 < 0) { res = rc2; break; }
@@ -5173,7 +5173,7 @@ clone_dispatch:;
                     fp_strcpy(s->xhost1, s->host1);
                     fp_strcpy(s->xguest1, s->guest1);
                     int ov_saved_e2 = fp_overlay_mode();
-                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+                    if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
                     int rc2 = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
                     if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e2);
                     if (rc2 < 0) { res = rc2; break; }
@@ -5210,7 +5210,7 @@ clone_dispatch:;
                 }
             }
             int ov_saved_e = fp_overlay_mode();
-            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+            if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
             int rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s);
             if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_e);
             if (rc < 0) { res = rc; break; }
@@ -5240,7 +5240,7 @@ clone_dispatch:;
          * mode 10 (creation destination: upper parents materialised,
          * whiteout-only names allowed, lower-only names -EEXIST). */
         int ov_saved_src = fp_overlay_mode();
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(1);
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_MUTATE);
         int rc = fp_translate_path((int)a0, (const char *)a1, follow, s->host1, s->guest1, NULL, s);
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved_src);
         if (rc < 0) { res = rc; break; }
@@ -5248,7 +5248,7 @@ clone_dispatch:;
         if (ro_src) { res = ro_src; break; }
         fp_strcpy(s->xhost1, s->host1);
         fp_strcpy(s->xguest1, s->guest1);
-        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
+        { int ov_saved = fp_overlay_mode(); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST); rc = fp_translate_path((int)a2, (const char *)a3, 0, s->host2, s->guest2, NULL, s); if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved); }
         if (rc < 0) { res = rc; break; }
         fp_strcpy(s->host1, s->xhost1);
         fp_strcpy(s->guest1, s->xguest1);
@@ -6053,7 +6053,7 @@ static int overlay_write_syscall(long nr, long a2)
         if (nr == FP_NR_openat) {
             fl = (uint64_t)a2;
         } else if (copy_from_guest(&fl, (const void *)a2, sizeof(fl)) != 0) {
-            return 2;
+            return FP_OV_MODE_OPEN_READ;
         }
         int wr = (fl & (FP_O_WRONLY | FP_O_RDWR | FP_O_TRUNC | FP_O_APPEND)) != 0;
         int cr = (fl & FP_O_CREAT) != 0;
@@ -6061,29 +6061,30 @@ static int overlay_write_syscall(long nr, long a2)
          * treat it as creation so a lower-only directory is materialized
          * (empty) in upper and the inode lives on the upper filesystem,
          * leaving the lower tree and its directory untouched. */
-        if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE) return 1;
-        if (cr && (fl & FP_O_EXCL)) return 5;
+        if ((fl & FP_O_TMPFILE) == FP_O_TMPFILE) return FP_OV_MODE_MUTATE;
+        if (cr && (fl & FP_O_EXCL)) return FP_OV_MODE_OPEN_CREAT_EXCL;
         /* B3: O_TRUNC write-opens take the metadata-only copy-up modes
          * (13 = with O_CREAT, 14 = without); overlay.c re-checks write
          * permission before truncating anything (ov_can_trunc). */
         if ((fl & FP_O_TRUNC) &&
             ((fl & FP_O_ACCMODE) != FP_O_RDONLY))
-            return cr ? 13 : 14;
-        if (cr) return 3;
-        if (wr) return 4;
-        return 2;
+            return cr ? FP_OV_MODE_OPEN_CREAT_TRUNC
+                      : FP_OV_MODE_OPEN_WRITE_TRUNC;
+        if (cr) return FP_OV_MODE_OPEN_CREAT;
+        if (wr) return FP_OV_MODE_OPEN_WRITE;
+        return FP_OV_MODE_OPEN_READ;
     }
     switch (nr) {
     case FP_NR_unlinkat:
-        return (a2 & FP_AT_REMOVEDIR) ? 7 : 9;
+        return (a2 & FP_AT_REMOVEDIR) ? FP_OV_MODE_RMDIR : FP_OV_MODE_UNLINK;
     case FP_NR_renameat:
     case FP_NR_renameat2:
-        return 8;
+        return FP_OV_MODE_RENAME;
     case FP_NR_mkdirat:
     case FP_NR_symlinkat:
     case FP_NR_linkat:
     case FP_NR_mknodat:
-        return 10;
+        return FP_OV_MODE_CREATE_DST;
     case FP_NR_fchmodat:
     case FP_NR_fchmodat2:
     case FP_NR_fchownat:
@@ -6098,9 +6099,9 @@ static int overlay_write_syscall(long nr, long a2)
     case FP_NR_removexattr:
     case FP_NR_lremovexattr:
     case FP_NR_fremovexattr:
-        return 1;
+        return FP_OV_MODE_MUTATE;
     default:
-        return 0;
+        return FP_OV_MODE_READ;
     }
 }
 
@@ -6108,7 +6109,7 @@ static long dispatch_syscall(long nr, long a0, long a1, long a2, long a3, long a
                              struct fp_ucontext *uc)
 {
     int ov = g_cfg->overlay_lower[0] != 0;
-    int saved_ov_mode = ov ? fp_overlay_mode() : 0;
+    int saved_ov_mode = ov ? fp_overlay_mode() : FP_OV_MODE_READ;
     FpScratch *saved_bound = fp_overlay_bound_scratch();
     fp_overlay_bind_scratch(NULL);
     if (ov)

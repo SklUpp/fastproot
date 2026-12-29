@@ -151,7 +151,7 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
          * without copying a lower victim up.  An existing lower object
          * surfaces as EEXIST from the mapper; bind reports EADDRINUSE. */
         int ov_saved = fp_overlay_mode();
-        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(10);
+        if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
         rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 0, s->host1, s->guest1, NULL, s);
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(ov_saved);
         if (rc == -FP_EEXIST) return -FP_EADDRINUSE;

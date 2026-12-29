@@ -438,7 +438,7 @@ int fd_overlay_upper_path(long fd, FpScratch *s, int allow_path) {
     /* Mode 12: fd-based metadata mutation on a lower-backed descriptor.
      * overlay.c copies up only a genuine copy-up of this fd's inode and
      * uses a detached temp when the name was removed or replaced. */
-    fp_overlay_set_write(12);
+    fp_overlay_set_write(FP_OV_MODE_FD_MUTATE);
     fp_overlay_set_fd_identity(idok ? 1 : 0,
                                idok ? (unsigned long)idst.st_dev : 0,
                                idok ? (unsigned long)idst.st_ino : 0);
