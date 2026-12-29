@@ -30,6 +30,7 @@ extern long read(int fd, void *buf, usize len);
 extern long write(int fd, const void *buf, usize len);
 extern int close(int fd);
 extern int pause(void);
+extern int execve(const char *path, char *const argv[], char *const envp[]);
 extern unsigned long pthread_create(unsigned long *tid, const void *attr,
                                    void *(*start)(void *), void *arg);
 extern int pthread_join(unsigned long tid, void **ret);
@@ -57,6 +58,50 @@ static usize slen(const char *s) {
 
 static void out_str(const char *s) {
     sc3(64, 1, (long)s, (long)slen(s));
+}
+
+static long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static int path_exists(const char *path) {
+    unsigned char st[256];
+    return sc6(79 /* newfstatat */, -100, (long)path, (long)st, 0x100, 0, 0) == 0;
+}
+
+static int fmt_int(long v, char *buf, int cap) {
+    char tmp[24];
+    int n = 0;
+    if (v < 0) return -1;
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0 && n < 24) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    if (n >= cap) return -1;
+    for (int i = 0; i < n; i++) buf[i] = tmp[n - 1 - i];
+    buf[n] = '\0';
+    return n;
+}
+
+static int parse_int(const char *s) {
+    int v = 0;
+    while (*s) {
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10 + (*s - '0');
+        s++;
+    }
+    return v;
 }
 
 static void out_num(long v) {
@@ -93,6 +138,17 @@ static void pass(const char *scenario) {
     out_str("PASS w6-shm ");
     out_str(scenario);
     out_str("\n");
+}
+
+static void seg_file_path(int shmid, const char *suffix, char *out, int cap) {
+    const char *pfx = "/dev/shm/.fp-sysv-";
+    int o = 0;
+    for (const char *p = pfx; *p && o + 1 < cap; p++) out[o++] = *p;
+    char d[16];
+    int n = fmt_int(shmid, d, sizeof(d));
+    for (int i = 0; i < n && o + 1 < cap; i++) out[o++] = d[i];
+    for (const char *p = suffix; *p && o + 1 < cap; p++) out[o++] = *p;
+    out[o] = '\0';
 }
 
 #define IPC_PRIVATE 0
@@ -184,7 +240,37 @@ static void run_mt(void) {
 }
 
 /* ------------------------------------------------------------ X11 RMID order */
-static void run_x11(void) {
+static void run_x11_child(char **argv) {
+    if (!argv[2] || !argv[3] || !argv[4]) child_fail("x11b argv");
+    int id = parse_int(argv[2]);
+    int rfd = parse_int(argv[3]);
+    int wfd = parse_int(argv[4]);
+    if (id <= 0 || rfd < 0 || wfd < 0) child_fail("x11b args");
+
+    char sig = 0;
+    read_all(rfd, &sig, 1);
+    if (sig != 'R') child_fail("x11b first signal");
+
+    /* Fresh process image (exec'd self, no fork-inherited shmid record):
+     * attach the segment IPC_RMIDed while A is still attached. */
+    char *c = (char *)shmat(id, 0, 0);
+    if (c == (char *)-1) child_fail("x11b shmat after RMID");
+    if (c[0] != 0x5a || c[4095] != 0x6b) child_fail("x11b data");
+    c[1] = 0x77;
+    write_one(wfd, 'K');
+
+    /* A detaches; B's mapping and data must still work. */
+    read_all(rfd, &sig, 1);
+    if (sig != 'A') child_fail("x11b second signal");
+    if (c[0] != 0x5a || c[4095] != 0x6b) child_fail("x11b data after A detach");
+    c[2] = 0x66;
+    if (c[2] != 0x66) child_fail("x11b own write");
+    write_one(wfd, 'W');
+    if (shmdt(c) != 0) child_fail("x11b shmdt");
+    _exit(0);
+}
+
+static void run_x11(const char *self, char **envp) {
     int key = 0x51a7b001;
     int id = shmget(key, 8192, IPC_CREAT | 0600);
     if (id < 0) fail("x11 shmget");
@@ -222,6 +308,67 @@ static void run_x11(void) {
     close(done[0]);
     /* Last detach unlinked the removed segment; new attach must fail. */
     if (shmat(id, 0, 0) != (char *)-1) fail("x11 shmat after last detach");
+
+    /* Real X11 MIT-SHM ordering with an independent process image: B is
+     * forked BEFORE A's shmat, then execs a fresh copy of this probe.  B
+     * receives the shmid explicitly and attaches it after A's IPC_RMID. */
+    int key2 = 0x51a7b002;
+    for (int i = 0; i < 4; i++) {
+        int old = shmget(key2, 0, 0);
+        if (old < 0) break;
+        (void)shmctl(old, IPC_RMID, 0);
+    }
+    int id2 = shmget(key2, 8192, IPC_CREAT | 0600);
+    if (id2 <= 0) fail("x11b shmget");
+    int to_child[2], to_parent[2];
+    if (pipe(to_child) != 0 || pipe(to_parent) != 0) fail("x11b pipe");
+    int pid2 = fork();
+    if (pid2 < 0) fail("x11b fork");
+    if (pid2 == 0) {
+        close(to_child[1]);
+        close(to_parent[0]);
+        char idbuf[16], rbuf[16], wbuf[16];
+        if (fmt_int(id2, idbuf, sizeof(idbuf)) < 0 ||
+            fmt_int(to_child[0], rbuf, sizeof(rbuf)) < 0 ||
+            fmt_int(to_parent[1], wbuf, sizeof(wbuf)) < 0)
+            child_fail("x11b fmt");
+        char *cargv[6];
+        cargv[0] = (char *)self;
+        cargv[1] = (char *)"x11b";
+        cargv[2] = idbuf;
+        cargv[3] = rbuf;
+        cargv[4] = wbuf;
+        cargv[5] = 0;
+        execve(self, cargv, envp);
+        child_fail("x11b execve");
+    }
+    close(to_child[0]);
+    close(to_parent[1]);
+    char *p2 = (char *)shmat(id2, 0, 0);
+    if (p2 == (char *)-1) fail("x11b parent shmat");
+    p2[0] = 0x5a;
+    p2[4095] = 0x6b;
+    if (shmctl(id2, IPC_RMID, 0) != 0) fail("x11b parent RMID");
+    write_one(to_child[1], 'R');
+    char ack2 = 0;
+    read_all(to_parent[0], &ack2, 1);
+    if (ack2 != 'K') fail("x11b child attach ack");
+    if (p2[1] != 0x77) fail("x11b child write visibility");
+    if (shmdt(p2) != 0) fail("x11b parent shmdt");
+    write_one(to_child[1], 'A');
+    read_all(to_parent[0], &ack2, 1);
+    if (ack2 != 'W') fail("x11b child after-detach work");
+    close(to_child[1]);
+    close(to_parent[0]);
+    int st2 = 0;
+    if (waitpid(pid2, &st2, 0) != pid2) fail("x11b waitpid");
+    if ((st2 & 0x7f) != 0 || ((st2 >> 8) & 0xff) != 0) fail("x11b child status");
+    char f1[96], f2[96], f3[96];
+    seg_file_path(id2, "", f1, sizeof(f1));
+    seg_file_path(id2, ".del", f2, sizeof(f2));
+    seg_file_path(id2, ".meta", f3, sizeof(f3));
+    if (path_exists(f1) || path_exists(f2) || path_exists(f3))
+        fail("x11b files remain after last detach");
     pass("x11-rmid-attach");
 }
 
@@ -310,7 +457,6 @@ static void run_pg(void) {
 }
 
 static int probe_main(int argc, char **argv, char **envp) {
-    (void)envp;
     int all = 1;
     if (argc > 1) {
         all = 0;
@@ -318,7 +464,10 @@ static int probe_main(int argc, char **argv, char **envp) {
             run_mt();
         } else if (slen(argv[1]) == 3 && argv[1][0] == 'x' && argv[1][1] == '1' &&
                    argv[1][2] == '1') {
-            run_x11();
+            run_x11(argv[0], envp);
+        } else if (slen(argv[1]) == 4 && argv[1][0] == 'x' && argv[1][1] == '1' &&
+                   argv[1][2] == '1' && argv[1][3] == 'b') {
+            run_x11_child(argv);
         } else if (slen(argv[1]) == 2 && argv[1][0] == 'p' && argv[1][1] == 'g') {
             run_pg();
         } else {
@@ -327,7 +476,7 @@ static int probe_main(int argc, char **argv, char **envp) {
     }
     if (all) {
         run_mt();
-        run_x11();
+        run_x11(argv[0], envp);
         run_pg();
     }
     return 0;
