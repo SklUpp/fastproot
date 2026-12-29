@@ -842,7 +842,7 @@ static void t_relay_reuse(void)
     reqs[1].phdrs = (const Elf64_Phdr *)(eb + 64);
     reqs[1].path_hint = "unit-b";
     stub_mprot_reset();
-    fp_svc_patch_batch(reqs, 2);
+    fp_svc_patch_batch(reqs, 2, 0);
     EXPECT(g_relay_page_count == 1);
     uintptr_t rbase = g_relay_page_count ? g_relay_pages[0].base : 0;
     EXPECT(rbase != 0);
@@ -910,6 +910,63 @@ static void t_pipeline_prot(void)
     EXPECT(g_relay_page_count ? g_relay_pages[0].sealed == 1 : 0);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(elf, RO_OFF + 64);
+    ENDCASE();
+}
+
+static void t_st_guaranteed_skip_stat(void)
+{
+    CASE("st-guaranteed-skips-stat");
+    stub_cache_clear();
+    uint8_t desc[20];
+    for (int i = 0; i < 20; i++)
+        desc[i] = (uint8_t)(0x70 + i);
+    uint32_t text[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t *elf = mkelf_note(text, desc);
+    uintptr_t bias = (uintptr_t)elf;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + eh->e_phoff);
+    FpSvcPatchReq req;
+    fp_memset(&req, 0, sizeof(req));
+    req.load_bias = bias;
+    req.ehdr = eh;
+    req.phdrs = ph;
+    req.path_hint = "unit-st-guaranteed";
+
+    g_relay_page_count = 0;
+    stub_stat_reset();
+    g_known_st = 0;
+    g_known_mt = 0;
+    stub_mprot_reset();
+    fp_svc_patch_batch(&req, 1, 1);
+    EXPECT(stub_stat_opens() == 0);
+    EXPECT((*(uint32_t *)(bias + TEXT_OFF + 4) & 0xfc000000U) == 0x14000000U);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf, RO_OFF + 64);
+
+    /* guaranteed_st=0 keeps the /proc/self/stat single-thread check. */
+    uint8_t desc2[20];
+    for (int i = 0; i < 20; i++)
+        desc2[i] = (uint8_t)(0x80 + i);
+    uint32_t text2[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t *elf2 = mkelf_note(text2, desc2);
+    uintptr_t bias2 = (uintptr_t)elf2;
+    const Elf64_Ehdr *eh2 = (const Elf64_Ehdr *)elf2;
+    const Elf64_Phdr *ph2 = (const Elf64_Phdr *)(elf2 + eh2->e_phoff);
+    req.load_bias = bias2;
+    req.ehdr = eh2;
+    req.phdrs = ph2;
+    req.path_hint = "unit-st-checked";
+
+    g_relay_page_count = 0;
+    stub_stat_reset();
+    g_known_st = 0;
+    g_known_mt = 0;
+    stub_mprot_reset();
+    fp_svc_patch_batch(&req, 1, 0);
+    EXPECT(stub_stat_opens() == 1);
+    EXPECT((*(uint32_t *)(bias2 + TEXT_OFF + 4) & 0xfc000000U) == 0x14000000U);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf2, RO_OFF + 64);
     ENDCASE();
 }
 
@@ -1021,6 +1078,7 @@ int main(void)
     t_shared_page_prot();
     t_pipeline_prot();
     t_relay_reuse();
+    t_st_guaranteed_skip_stat();
     t_seal_fail_atomic();
     SUMMARY("svc_patch");
 }

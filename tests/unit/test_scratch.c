@@ -20,11 +20,20 @@ static FpScratch *bound_scratch;
 FpScratch *fp_overlay_bound_scratch(void) { return bound_scratch; }
 void fp_overlay_bind_scratch(FpScratch *s) { bound_scratch = s; }
 
+static int scratch_mmap_calls;
+static int scratch_mmap_fail_n;
+static long scratch_mmap_fail_ret = -FP_ENOMEM;
+
 static long scratch_gate(long a0, long a1, long a2, long a3, long a4, long a5,
                          long nr)
 {
     switch (nr) {
     case FP_NR_mmap: {
+        scratch_mmap_calls++;
+        if (scratch_mmap_fail_n > 0) {
+            scratch_mmap_fail_n--;
+            return scratch_mmap_fail_ret;
+        }
         void *p = mmap((void *)a0, (size_t)a1, (int)a2, (int)a3, (int)a4,
                        (off_t)a5);
         return p == MAP_FAILED ? -errno : (long)p;
@@ -42,6 +51,20 @@ static long scratch_gate(long a0, long a1, long a2, long a3, long a4, long a5,
 
 fp_gate_t g_fp_gate = scratch_gate;
 uint64_t g_page_size = 4096;
+
+static void scratch_drop_pool(void)
+{
+    if (g_scratch_lo && g_scratch_hi > g_scratch_lo)
+        munmap((void *)g_scratch_lo, (size_t)(g_scratch_hi - g_scratch_lo));
+    g_scratch_lo = g_scratch_hi = 0;
+    g_scratch_pool = NULL;
+    g_scratch_guarded = 0;
+    g_scratch_slotbytes = 0;
+    g_scratch_stride = sizeof(FpScratch);
+    g_scratch_max_slots = FP_SCRATCH_SLOTS;
+    memset(g_scratch_state, 0, sizeof(g_scratch_state));
+    bound_scratch = NULL;
+}
 
 int main(void)
 {
@@ -137,6 +160,83 @@ int main(void)
 
     CASE("unbusy-null");
     fp_scratch_unbusy(NULL);
+    ENDCASE();
+
+    CASE("degrade-1024-enomem-to-256");
+    scratch_drop_pool();
+    scratch_mmap_fail_n = 1;
+    scratch_mmap_fail_ret = -FP_ENOMEM;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 256);
+    EXPECT(scratch_mmap_calls == 2);
+    EXPECT(g_scratch_lo != 0 && (g_scratch_lo & 4095U) == 0);
+    EXPECT(g_scratch_hi - g_scratch_lo == 256U * g_scratch_stride);
+    {
+        FpScratch *held[256];
+        int got = 0;
+        for (int i = 0; i < 256; i++) {
+            held[i] = fp_scratch_acquire();
+            if (!held[i])
+                break;
+            got++;
+        }
+        EXPECT(got == 256);
+        EXPECT(fp_scratch_acquire() == NULL);
+        fp_scratch_reset_all();
+        FpScratch *again = fp_scratch_acquire();
+        EXPECT(again != NULL);
+        fp_scratch_release(again);
+        for (int i = 0; i < got; i++)
+            fp_scratch_release(held[i]);
+    }
+    ENDCASE();
+
+    CASE("degrade-256-enomem-to-64");
+    scratch_drop_pool();
+    scratch_mmap_fail_n = 2;
+    scratch_mmap_fail_ret = -FP_ENOMEM;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 64);
+    EXPECT(scratch_mmap_calls == 3);
+    EXPECT(g_scratch_hi - g_scratch_lo == 64U * g_scratch_stride);
+    {
+        FpScratch *held[64];
+        int got = 0;
+        for (int i = 0; i < 64; i++) {
+            held[i] = fp_scratch_acquire();
+            if (!held[i])
+                break;
+            got++;
+        }
+        EXPECT(got == 64);
+        EXPECT(fp_scratch_acquire() == NULL);
+        for (int i = 0; i < got; i++)
+            fp_scratch_release(held[i]);
+    }
+    ENDCASE();
+
+    CASE("degrade-non-enomem-fails-fast");
+    scratch_drop_pool();
+    scratch_mmap_fail_n = 10;
+    scratch_mmap_fail_ret = -FP_EACCES;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == -FP_EACCES);
+    EXPECT(scratch_mmap_calls == 1);
+    EXPECT(g_scratch_pool == NULL);
+    EXPECT(g_scratch_max_slots == FP_SCRATCH_SLOTS);
+    ENDCASE();
+
+    CASE("degrade-all-enomem-fails");
+    scratch_drop_pool();
+    scratch_mmap_fail_n = 3;
+    scratch_mmap_fail_ret = -FP_ENOMEM;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == -FP_ENOMEM);
+    EXPECT(scratch_mmap_calls == 3);
+    EXPECT(g_scratch_pool == NULL);
+    scratch_mmap_fail_n = 0;
     ENDCASE();
 
     SUMMARY("scratch");

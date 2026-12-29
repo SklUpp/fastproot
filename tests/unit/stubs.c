@@ -299,6 +299,7 @@ static int w2_calls;
 
 /* ---- unexpected syscall counter ---- */
 static long unexpected_n;
+static int stat_opens;
 
 /* ---- fixed /proc/self/stat: single-threaded (num_threads = 1) ----
  * Field 20 after ")" must read 1; the module parses it by counting tokens. */
@@ -488,6 +489,7 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
             return f->num;
         }
         if (fp_strcmp(p, "/proc/self/stat") == 0) {
+            stat_opens++;
             struct FFd *f = fd_alloc_num(0);
             if (!f)
                 return -FP_EMFILE;
@@ -677,6 +679,7 @@ void stubs_reset_cfg(void)
     scratch_used[0] = scratch_used[1] = 0;
     copy_from_guest_n = 0;
     copy_from_guest_fail_lo = copy_from_guest_fail_hi = 0;
+    stat_opens = 0;
 }
 
 void stub_write_reset(void)
@@ -777,6 +780,9 @@ long stub_unexpected(void)
 {
     return unexpected_n;
 }
+
+void stub_stat_reset(void) { stat_opens = 0; }
+int stub_stat_opens(void) { return stat_opens; }
 
 void fp_overlay_set_write(int on) { (void)on; }
 int fp_overlay_mode(void) { return 0; }

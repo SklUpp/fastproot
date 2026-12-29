@@ -625,7 +625,11 @@ static int fp_svc_seal_relays(size_t base_index) {
 static int g_known_mt = 0;
 static int g_known_st = 0;
 
-static int is_single_threaded(void) {
+static int is_single_threaded(int guaranteed_st) {
+    /* execve guarantees exactly one thread, and the loader calls the batch
+     * before any guest code exists: skip the /proc/self/stat read. */
+    if (guaranteed_st)
+        return 1;
     if (__atomic_load_n(&g_known_mt, __ATOMIC_RELAXED))
         return 0;
     /* svc patching runs in the loader before guest code, so one positive
@@ -934,10 +938,10 @@ static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
  *     and syscalls fall back to the seccomp trap),
  *   C publish branch words into guest .text pages mapped RW without X,
  *     restoring each page's ELF protection and flushing the I-cache. */
-void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs) {
+void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_st) {
     if (!g_cfg || !g_cfg->svc_patch || !reqs || nreqs == 0) return;
     if (nreqs > FP_SVC_PATCH_BATCH_MAX) nreqs = FP_SVC_PATCH_BATCH_MAX;
-    if (!is_single_threaded()) return;
+    if (!is_single_threaded(guaranteed_st)) return;
 
     /* Per-ELF site arrays plus one shared offset scratch for cache I/O; all
      * mapped, never on the loader stack or in BSS. */
@@ -992,6 +996,6 @@ void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
     req.phdrs = phdrs;
     req.path_hint = path_hint;
     req.relay_hint = relay_hint;
-    fp_svc_patch_batch(&req, 1);
+    fp_svc_patch_batch(&req, 1, 0);
 }
 
