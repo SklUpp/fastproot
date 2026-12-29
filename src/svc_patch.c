@@ -599,9 +599,9 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, 
 }
 
 static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
+                               const Elf64_Phdr *ph,
                                char *out, size_t out_sz) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return 0;
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_NOTE) continue;
         /* Non-allocatable PT_NOTE is not mapped at load_bias + p_vaddr. */
@@ -649,7 +649,9 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
     return 0;
 }
 
-void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint) {
+void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
+                      const Elf64_Phdr *phdrs, const char *path_hint,
+                      uintptr_t relay_hint) {
     if (!g_cfg || !g_cfg->svc_patch) return;
     FpScratch *prev = NULL;
     int owned = 0;
@@ -671,16 +673,16 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     FpSvcSite *sites = (FpSvcSite *)tables;
     uint64_t *svc_offsets = (uint64_t *)(tables + sites_bytes);
 
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
+    const Elf64_Ehdr *eh = ehdr;
     static FpSvcCacheHdr cache_hdr;
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
+    const Elf64_Phdr *ph = phdrs;
     size_t nsites = 0;
     uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) |
                            (g_cfg->compat_uname ? 2U : 0U) |
                            ((uint32_t)FP_VERSION << 8);
 
     int has_cache = cache_path &&
-        build_id_cache_path(load_bias, eh, cache_path, FP_PATH_MAX);
+        build_id_cache_path(load_bias, eh, ph, cache_path, FP_PATH_MAX);
     if (has_cache) {
         long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)cache_path,
                           FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
