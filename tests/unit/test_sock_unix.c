@@ -45,14 +45,16 @@ int dac_override_eligible(const char *host, const char *guest)
     return 0;
 }
 int dac_parent_widen(const char *host, char *parent, size_t cap,
-                     uint32_t *orig)
+                     uint32_t *orig, uint64_t *dev_out, uint64_t *ino_out)
 {
     (void)host; (void)parent; (void)cap; (void)orig;
+    (void)dev_out; (void)ino_out;
     return 0;
 }
-void dac_parent_restore(const char *parent, uint32_t orig)
+void dac_parent_restore_w(const char *parent, uint32_t orig, int w,
+                          uint64_t dev, uint64_t ino)
 {
-    (void)parent; (void)orig;
+    (void)parent; (void)orig; (void)w; (void)dev; (void)ino;
 }
 
 long ro_deny(const char *guest) { (void)guest; return 0; }

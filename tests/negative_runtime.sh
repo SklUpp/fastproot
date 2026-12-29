@@ -4644,7 +4644,7 @@ cat > "$TD/neg_nlinkfd.c" <<EOF
 $PRELUDE
 void _start(void){
  long fd=sc6(56,-100,(long)"/finddir",65536|2048,0,0,0);
- if(fd<0) ex(90);
+ if(fd<0) ex(100+(-fd<99?-fd:99)); /* 90-era: encodes errno for CI diagnosis */
  char buf[144];
  if(sc6(80,fd,(long)buf,0,0,0,0)!=0) ex(91);
  if(*(unsigned int*)(buf+20)!=1) ex(92);

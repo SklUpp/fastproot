@@ -393,11 +393,14 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (r == -FP_EACCES && nr == FP_NR_bind &&
         dac_override_eligible(s->host1, s->guest1)) {
+        /* C4-4: same bare-retry pattern as the trap.c overrides --
+         * attempt the bind even when widening was a no-op (peer). */
         uint32_t orig = 0;
-        if (dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig)) {
-            r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
-            dac_parent_restore(s->scratch, orig);
-        }
+        uint64_t dev = 0, ino = 0;
+        int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig,
+                                 &dev, &ino);
+        r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
+        dac_parent_restore_w(s->scratch, orig, w, dev, ino);
     }
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
     if (r == 0 && nr == FP_NR_bind && g_cfg->overlay_lower[0])

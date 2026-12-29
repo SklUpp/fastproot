@@ -109,8 +109,9 @@ extern uint32_t fp_guest_auxv_words;
 /* Fake-id0 DAC override helpers shared with sock_unix.c (trap.c). */
 int dac_override_eligible(const char *host, const char *guest);
 int dac_parent_widen(const char *host, char *parent, size_t cap,
-                     uint32_t *orig);
-void dac_parent_restore(const char *parent, uint32_t orig);
+                     uint32_t *orig, uint64_t *dev_out, uint64_t *ino_out);
+void dac_parent_restore_w(const char *parent, uint32_t orig, int w,
+                          uint64_t dev, uint64_t ino);
 
 /* Directory-fd identity slot type (defined in vdir.c) */
 #define FP_MAX_VDIRS 64

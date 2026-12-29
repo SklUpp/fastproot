@@ -63,8 +63,8 @@ void _start_c(long *sp) {
         if (n < 0) wkv("err.read", n);
         else { rb[n] = 0; wstr("read.data="); wstr(rb); wln(); }
         /* fstat on the open fd */
-        if (sc6(80, fd, (long)buf, 0, 0, 0, 0) == 0) dump_stat("fstat", buf);
-        else wkv("err.fstat", -1);
+        { long r = sc6(80, fd, (long)buf, 0, 0, 0, 0);
+          if (r == 0) dump_stat("fstat", buf); else wkv("err.fstat", r); }
         /* dup3 -> 42, fstat the dup */
         if (sc6(24, fd, 42, 0, 0, 0, 0) == 42 &&
             sc6(80, 42, (long)buf, 0, 0, 0, 0) == 0) {
@@ -75,16 +75,18 @@ void _start_c(long *sp) {
     }
 
     /* newfstatat (follow) + uid */
-    if (sc6(79, -100, (long)"/work/data.txt", (long)buf, 0, 0, 0) == 0) {
+    { long r = sc6(79, -100, (long)"/work/data.txt", (long)buf, 0, 0, 0);
+      if (r == 0) {
         dump_stat("stat", buf);
         wstr("stat.uid="); wnum(*(u32 *)(buf + 24)); wln();
-    } else wkv("err.stat", -1);
+      } else wkv("err.stat", r); }
 
     /* lstat symlink + readlink */
-    if (sc6(79, -100, (long)"/work/link", (long)buf, 0x100, 0, 0) == 0) {
+    { long r = sc6(79, -100, (long)"/work/link", (long)buf, 0x100, 0, 0);
+      if (r == 0) {
         wstr("lstat.mode="); wnum(*(u32 *)(buf + 16)); wln();
         wstr("lstat.nlink="); wnum(*(u32 *)(buf + 20)); wln();
-    } else wkv("err.lstat", -1);
+      } else wkv("err.lstat", r); }
     {
         char tb[64];
         long n = sc6(78, -100, (long)"/work/link", (long)tb, sizeof(tb) - 1, 0, 0);
@@ -93,10 +95,11 @@ void _start_c(long *sp) {
     }
 
     /* lstat hardlink pair member (link2symlink under -L) */
-    if (sc6(79, -100, (long)"/work/h2", (long)buf, 0x100, 0, 0) == 0) {
+    { long r = sc6(79, -100, (long)"/work/h2", (long)buf, 0x100, 0, 0);
+      if (r == 0) {
         wstr("h2.mode="); wnum(*(u32 *)(buf + 16)); wln();
         wstr("h2.nlink="); wnum(*(u32 *)(buf + 20)); wln();
-    } else wkv("err.h2", -1);
+      } else wkv("err.h2", r); }
 
     /* statx on /work */
     for (int i = 0; i < 256; i++) xbuf[i] = 0;
@@ -159,8 +162,10 @@ void _start_c(long *sp) {
     {
         int sv[2];
         sv[0] = sv[1] = -1;
-        if (sc6(199, 1, 1, 0, (long)sv, 0, 0) != 0) wkv("err.socketpair", -1);
-        else {
+        long r = sc6(199, 1, 1, 0, (long)sv, 0, 0);
+        if (r != 0) {
+            wkv("err.socketpair", r);
+        } else {
             sc6(64, sv[0], (long)"h", 1, 0, 0, 0);
             char c = 0;
             long n = sc6(63, sv[1], (long)&c, 1, 0, 0, 0);
@@ -192,9 +197,10 @@ void _start_c(long *sp) {
     }
 
     /* merged overlay dir nlink */
-    if (sc6(79, -100, (long)"/mgd", (long)buf, 0, 0, 0) == 0) {
+    { long r = sc6(79, -100, (long)"/mgd", (long)buf, 0, 0, 0);
+      if (r == 0) {
         wstr("mgd.nlink="); wnum(*(u32 *)(buf + 20)); wln();
-    } else wkv("err.mgd", -1);
+      } else wkv("err.mgd", r); }
 
     /* ro bind: read + statfs ST_RDONLY */
     {

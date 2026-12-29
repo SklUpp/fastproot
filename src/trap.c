@@ -1704,32 +1704,23 @@ static uint32_t dac_lock_token(void) {
     return tid > 0 ? (uint32_t)tid : fp_thread_token();
 }
 
-static int dac_slot_exists(uint64_t dev, uint64_t ino) {
+/* Drop one widen reference by slot identity (dev,ino) handed back by
+ * dac_widen_ref; host is only the final-restore chmod path.  Keyed by
+ * identity, not by a fresh pathname stat: a concurrent rename/delete
+ * of the parent must not leak the reference (slot exhaustion would
+ * degrade every later widen to legacy).  Lock acquisition retries a
+ * bounded number of times; persistent failure leaks the one
+ * reference rather than corrupting a peer's count. */
+static void dac_widen_unref_id(uint64_t dev, uint64_t ino, const char *host) {
     uint32_t tok = dac_lock_token();
-    if (!tid_lock_acquire(&g_dac_word, tok)) return 0;
-    int found = 0;
-    for (int i = 0; i < FP_DAC_SLOTS; i++) {
-        struct fp_dac_slot *sl = &g_dac_slots[i];
-        if (sl->used && sl->dev == dev && sl->ino == ino) { found = 1; break; }
-    }
-    tid_lock_release(&g_dac_word);
-    return found;
-}
-
-/* Drop one widen reference on host's inode; restore the recorded
- * original mode when the last reference goes away.  No-op when the
- * inode has no slot (legacy widen path owns the restore). */
-static void dac_widen_unref(const char *host) {
-    struct fp_stat st;
-    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0) != 0)
-        return;
-    uint32_t tok = dac_lock_token();
-    if (!tid_lock_acquire(&g_dac_word, tok)) return;
+    int locked = 0;
+    for (int tries = 0; tries < 3 && !locked; tries++)
+        locked = tid_lock_acquire(&g_dac_word, tok);
+    if (!locked) return;
     struct fp_dac_slot *hit = NULL;
     for (int i = 0; i < FP_DAC_SLOTS; i++) {
         struct fp_dac_slot *sl = &g_dac_slots[i];
-        if (sl->used && sl->dev == (uint64_t)st.st_dev &&
-            sl->ino == (uint64_t)st.st_ino) { hit = sl; break; }
+        if (sl->used && sl->dev == dev && sl->ino == ino) { hit = sl; break; }
     }
     if (hit && --hit->refs == 0) {
         /* Restore while still holding the slot lock: releasing the
@@ -1745,10 +1736,15 @@ static void dac_widen_unref(const char *host) {
 }
 
 /* Take a widen reference on host for want_bits.  Returns 1 = ref held
- * (caller must dac_widen_unref), 0 = no widen needed (bits already
- * present and no slot, or stat failed), -1 = table full / lock
- * contention (caller degrades to the legacy widen/restore pair). */
-static int dac_widen_ref(const char *host, uint32_t want_bits) {
+ * (caller must dac_widen_unref_id(*dev_out, *ino_out, host)),
+ * 0 = no widen needed (bits already present and no slot, or stat
+ * failed), -1 = table full / lock contention (caller degrades to the
+ * legacy widen/restore pair).  Decisions and the widen chmod run
+ * under the slot lock on a fresh re-stat, so a peer's disjoint widen
+ * bits are never clobbered by a stale chmod target and slot->orig
+ * is never a peer's widened mode. */
+static int dac_widen_ref(const char *host, uint32_t want_bits,
+                         uint64_t *dev_out, uint64_t *ino_out) {
     /* Restat loop: a peer may widen+restore between our stat and lock,
      * leaving bits-sufficient with no slot -- re-stat a few times
      * before reporting "no widen needed" (0). */
@@ -1756,9 +1752,14 @@ static int dac_widen_ref(const char *host, uint32_t want_bits) {
         struct fp_stat st;
         if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0) != 0)
             return 0;
-        uint32_t cur = (uint32_t)st.st_mode & 07777U;
         uint32_t tok = dac_lock_token();
         if (!tid_lock_acquire(&g_dac_word, tok)) return -1;
+        /* Refresh under the lock: the pre-lock stat may be stale. */
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0) != 0) {
+            tid_lock_release(&g_dac_word);
+            return 0;
+        }
+        uint32_t cur = (uint32_t)st.st_mode & 07777U;
         struct fp_dac_slot *slot = NULL, *free_slot = NULL;
         for (int i = 0; i < FP_DAC_SLOTS; i++) {
             struct fp_dac_slot *sl = &g_dac_slots[i];
@@ -1783,13 +1784,16 @@ static int dac_widen_ref(const char *host, uint32_t want_bits) {
             slot->refs = 0;
         }
         slot->refs++;
-        tid_lock_release(&g_dac_word);
         if ((cur & want_bits) != want_bits &&
             fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)host,
                    (long)(cur | want_bits), 0) != 0) {
-            dac_widen_unref(host);
+            if (--slot->refs == 0) slot->used = 0;
+            tid_lock_release(&g_dac_word);
             return 0;
         }
+        *dev_out = (uint64_t)st.st_dev;
+        *ino_out = (uint64_t)st.st_ino;
+        tid_lock_release(&g_dac_word);
         return 1;
     }
     return 0;
@@ -1797,10 +1801,13 @@ static int dac_widen_ref(const char *host, uint32_t want_bits) {
 
 /* Temporarily add owner write+search bits to the parent directory of host
  * under -0 (CAP_DAC_OVERRIDE emulation for creations/deletions in 0555
- * directories).  Returns 1 when the mode changed; parent receives the
- * directory path and orig its original mode for dac_parent_restore(). */
+ * directories).  Returns 2 = refcounted widen (restore via
+ * dac_parent_restore_w with the dev/ino identity), 1 = legacy widen
+ * (restore chmods *orig), 0 = nothing widened by us (caller retries
+ * bare -- bits may be present via a peer).  Parent receives the
+ * directory path and orig the pre-widen mode. */
 int dac_parent_widen(const char *host, char *parent, size_t cap,
-                     uint32_t *orig) {
+                     uint32_t *orig, uint64_t *dev_out, uint64_t *ino_out) {
     const char *sl = fp_strrchr(host, '/');
     if (!sl) return 0;
     size_t plen = (size_t)(sl - host);
@@ -1823,8 +1830,9 @@ int dac_parent_widen(const char *host, char *parent, size_t cap,
      * flight the bits are already present, but the caller still needs
      * a refcounted retry window -- dac_widen_ref decides (slot hit
      * takes a ref even when bits are sufficient). */
-    int wr = dac_widen_ref(parent, 0300U);
-    if (wr > 0) { *orig = o; return 1; }
+    uint64_t dev = 0, ino = 0;
+    int wr = dac_widen_ref(parent, 0300U, &dev, &ino);
+    if (wr > 0) { *orig = o; *dev_out = dev; *ino_out = ino; return 2; }
     if (wr == 0) return 0;
     /* Table full / lock contention: legacy widen/restore pair, but
      * only when the bits are actually missing -- if a peer already
@@ -1838,16 +1846,17 @@ int dac_parent_widen(const char *host, char *parent, size_t cap,
     return 1;
 }
 
-void dac_parent_restore(const char *parent, uint32_t orig) {
-    /* Refcounted widens restore the recorded original when the last
-     * reference drops; legacy widens (no slot) restore directly. */
-    struct fp_stat st;
-    if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)parent, (long)&st, 0) == 0 &&
-        dac_slot_exists((uint64_t)st.st_dev, (uint64_t)st.st_ino)) {
-        dac_widen_unref(parent);
+/* Pairing-exact restore: the kind returned by dac_parent_widen (or
+ * dac_widen_ref) decides ownership -- never guess via slot probing,
+ * which could consume a peer's reference or chmod a stale orig. */
+void dac_parent_restore_w(const char *parent, uint32_t orig, int w,
+                          uint64_t dev, uint64_t ino) {
+    if (w == 2) {
+        dac_widen_unref_id(dev, ino, parent);
         return;
     }
-    (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)parent, (long)orig, 0);
+    if (w == 1)
+        (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)parent, (long)orig, 0);
 }
 
 static long dac_open_retry(const char *host, int fl, long mode,
@@ -1865,8 +1874,10 @@ static long dac_open_retry(const char *host, int fl, long mode,
  * longer name simply does not match. */
 static int guest_xattr_is_security_capability(long uname) {
     char nb[24];
-    if (copy_from_guest(nb, (void *)uname, sizeof(nb) - 1) != 0) return 0;
-    nb[sizeof(nb) - 1] = '\0';
+    fp_memset(nb, 0, sizeof(nb));
+    /* 21 bytes = name + NUL: a name+terminator ending exactly at a
+     * page boundary must not fault the copy (C4-6). */
+    if (copy_from_guest(nb, (void *)uname, 21) != 0) return 0;
     return fp_strcmp(nb, "security.capability") == 0;
 }
 
@@ -1894,10 +1905,11 @@ static long dac_open_override(const char *host, const char *guest, int fl,
         if (need != 0) {
             /* C4: refcounted widen -- concurrent threads on this inode
              * share one recorded original; only the last drop restores. */
-            int wr = dac_widen_ref(host, need);
+            uint64_t dev = 0, ino = 0;
+            int wr = dac_widen_ref(host, need, &dev, &ino);
             if (wr > 0) {
                 long r2 = dac_open_retry(host, fl, mode, open2);
-                dac_widen_unref(host);
+                dac_widen_unref_id(dev, ino, host);
                 return r2;
             }
             if (wr == 0) {
@@ -1918,15 +1930,12 @@ static long dac_open_override(const char *host, const char *guest, int fl,
     }
     if ((fl & FP_O_CREAT) && s) {
         uint32_t orig = 0;
-        if (dac_parent_widen(host, s->scratch, FP_PATH_MAX, &orig)) {
-            long r2 = dac_open_retry(host, fl, mode, open2);
-            dac_parent_restore(s->scratch, orig);
-            return r2;
-        }
-        /* Widen reported "nothing to do" (bits present, possibly via a
-         * peer whose slot just freed): one bare retry before giving
-         * up with the original EACCES. */
-        return dac_open_retry(host, fl, mode, open2);
+        uint64_t dev = 0, ino = 0;
+        int w = dac_parent_widen(host, s->scratch, FP_PATH_MAX, &orig,
+                                 &dev, &ino);
+        long r2 = dac_open_retry(host, fl, mode, open2);
+        dac_parent_restore_w(s->scratch, orig, w, dev, ino);
+        return r2;
     }
     return res;
 }
@@ -1938,10 +1947,11 @@ static long dac_rename_override(long nr, long a4, FpScratch *s, long res) {
     if (res != -FP_EACCES) return res;
     int w1 = 0, w2 = 0;
     uint32_t o1 = 0, o2 = 0;
+    uint64_t d1 = 0, i1 = 0, d2 = 0, i2 = 0;
     if (dac_override_eligible(s->host1, s->guest1))
-        w1 = dac_parent_widen(s->host1, s->ov_up, FP_PATH_MAX, &o1);
+        w1 = dac_parent_widen(s->host1, s->ov_up, FP_PATH_MAX, &o1, &d1, &i1);
     if (dac_override_eligible(s->host2, s->guest2))
-        w2 = dac_parent_widen(s->host2, s->ov_lo, FP_PATH_MAX, &o2);
+        w2 = dac_parent_widen(s->host2, s->ov_lo, FP_PATH_MAX, &o2, &d2, &i2);
     /* Attempt once even when neither parent needed widening (bits may
      * be present via a peer's in-flight widen whose slot just freed);
      * on a genuine EACCES this simply returns res again. */
@@ -1956,8 +1966,8 @@ static long dac_rename_override(long nr, long a4, FpScratch *s, long res) {
         r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)s->host1,
                    FP_AT_FDCWD, (long)s->host2);
     }
-    if (w2) dac_parent_restore(s->ov_lo, o2);
-    if (w1) dac_parent_restore(s->ov_up, o1);
+    dac_parent_restore_w(s->ov_lo, o2, w2, d2, i2);
+    dac_parent_restore_w(s->ov_up, o1, w1, d1, i1);
     return r;
 }
 
@@ -1965,9 +1975,11 @@ static long dac_unlink_override(FpScratch *s, long res, long flags) {
     if (res != -FP_EACCES || !dac_override_eligible(s->host1, s->guest1))
         return res;
     uint32_t orig = 0;
-    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig);
+    uint64_t dev = 0, ino = 0;
+    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig, &dev,
+                             &ino);
     long r = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, flags);
-    if (w) dac_parent_restore(s->scratch, orig);
+    dac_parent_restore_w(s->scratch, orig, w, dev, ino);
     return r;
 }
 
@@ -1975,9 +1987,11 @@ static long dac_mkdir_override(FpScratch *s, long res, long mode) {
     if (res != -FP_EACCES || !dac_override_eligible(s->host1, s->guest1))
         return res;
     uint32_t orig = 0;
-    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig);
+    uint64_t dev = 0, ino = 0;
+    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig, &dev,
+                             &ino);
     long r = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, mode);
-    if (w) dac_parent_restore(s->scratch, orig);
+    dac_parent_restore_w(s->scratch, orig, w, dev, ino);
     return r;
 }
 
@@ -1985,9 +1999,11 @@ static long dac_symlink_override(long target, FpScratch *s, long res) {
     if (res != -FP_EACCES || !dac_override_eligible(s->host1, s->guest1))
         return res;
     uint32_t orig = 0;
-    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig);
+    uint64_t dev = 0, ino = 0;
+    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig, &dev,
+                             &ino);
     long r = fp_sc3(FP_NR_symlinkat, target, FP_AT_FDCWD, (long)s->host1);
-    if (w) dac_parent_restore(s->scratch, orig);
+    dac_parent_restore_w(s->scratch, orig, w, dev, ino);
     return r;
 }
 
@@ -1995,9 +2011,11 @@ static long dac_mknod_override(FpScratch *s, long res, long mode, long dev) {
     if (res != -FP_EACCES || !dac_override_eligible(s->host1, s->guest1))
         return res;
     uint32_t orig = 0;
-    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig);
+    uint64_t ddev = 0, dino = 0;
+    int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig, &ddev,
+                             &dino);
     long r = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, mode, dev);
-    if (w) dac_parent_restore(s->scratch, orig);
+    dac_parent_restore_w(s->scratch, orig, w, ddev, dino);
     return r;
 }
 
@@ -2006,10 +2024,12 @@ static long dac_link_override(FpScratch *s, long res, long src_fd,
     if (res != -FP_EACCES || !dac_override_eligible(s->host2, s->guest2))
         return res;
     uint32_t orig = 0;
-    int w = dac_parent_widen(s->host2, s->scratch, FP_PATH_MAX, &orig);
+    uint64_t dev = 0, ino = 0;
+    int w = dac_parent_widen(s->host2, s->scratch, FP_PATH_MAX, &orig, &dev,
+                             &ino);
     long r = fp_sc5(FP_NR_linkat, src_fd, src_path, FP_AT_FDCWD,
                     (long)s->host2, flags);
-    if (w) dac_parent_restore(s->scratch, orig);
+    dac_parent_restore_w(s->scratch, orig, w, dev, ino);
     return r;
 }
 
@@ -2022,13 +2042,14 @@ static int l2s_convert_and_link(FpScratch *s);
 static long dac_l2s_convert(FpScratch *s) {
     int w1 = 0, w2 = 0;
     uint32_t o1 = 0, o2 = 0;
+    uint64_t d1 = 0, i1 = 0, d2 = 0, i2 = 0;
     if (dac_override_eligible(s->host1, s->guest1))
-        w1 = dac_parent_widen(s->host1, s->ov_up, FP_PATH_MAX, &o1);
+        w1 = dac_parent_widen(s->host1, s->ov_up, FP_PATH_MAX, &o1, &d1, &i1);
     if (dac_override_eligible(s->host2, s->guest2))
-        w2 = dac_parent_widen(s->host2, s->ov_lo, FP_PATH_MAX, &o2);
+        w2 = dac_parent_widen(s->host2, s->ov_lo, FP_PATH_MAX, &o2, &d2, &i2);
     long r = l2s_convert_and_link(s);
-    if (w2) dac_parent_restore(s->ov_lo, o2);
-    if (w1) dac_parent_restore(s->ov_up, o1);
+    dac_parent_restore_w(s->ov_lo, o2, w2, d2, i2);
+    dac_parent_restore_w(s->ov_up, o1, w1, d1, i1);
     return r;
 }
 
@@ -3451,6 +3472,12 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
                         fp_scratch_release_restore(fs, fprev);
                     }
                     if (cacheable && probed) {
+                        /* C4-5: on fd reuse the known bit is already set,
+                         * so clear it before the dev/ino stores -- a
+                         * concurrent reader must never pair a torn
+                         * (new dev, old ino) with the old is-bit. */
+                        __atomic_fetch_and(&g_l2s_fd_known[w], ~bit,
+                                           __ATOMIC_RELAXED);
                         __atomic_store_n(&g_l2s_fd_dev[(uint32_t)a0],
                                          (uint64_t)st->st_dev, __ATOMIC_RELAXED);
                         __atomic_store_n(&g_l2s_fd_ino[(uint32_t)a0],
@@ -5614,6 +5641,9 @@ clone_dispatch:;
             const char *fb = compat_fallback_host(res, s->guest1, 0, s);
             if (fb) res = fp_sc2(nr, (long)fb, a1);
         }
+        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
+            guest_xattr_is_security_capability(a1))
+            res = -FP_EOPNOTSUPP;
         break;
     }
 
@@ -5646,10 +5676,13 @@ clone_dispatch:;
                 res = tfd >= 0
                           ? fp_sc2(FP_NR_fremovexattr, tfd, a1)
                           : fp_sc2(FP_NR_removexattr, (long)s->host1, a1);
-                break;
+            } else {
+                res = fp_sc2(FP_NR_fremovexattr, a0, a1);
             }
         }
-        res = fp_sc2(FP_NR_fremovexattr, a0, a1);
+        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
+            guest_xattr_is_security_capability(a1))
+            res = -FP_EOPNOTSUPP;
         break;
     }
 
@@ -6098,6 +6131,22 @@ long fp_svc_dispatch(uint64_t *regs, uint64_t resume_pc) {
         (void)fp_sc1((long)regs[8], (long)regs[0]);
         for (;;) __asm__ __volatile__("" ::: "memory");
     }
+    /* C3-1: NULL-address accept/recvfrom must not hold the altstack
+     * scratch slot across a blocking wait (mirrors the pre-scratch
+     * fast paths in dispatch_syscall_inner). */
+    if (regs[8] == (uint64_t)FP_NR_accept && regs[1] == 0) {
+        long r = fp_sc3(FP_NR_accept, (long)regs[0], 0, 0);
+        if (r >= 0) guest_fd_forget((int)r);
+        return r;
+    }
+    if (regs[8] == (uint64_t)FP_NR_accept4 && regs[1] == 0) {
+        long r = fp_sc4(FP_NR_accept4, (long)regs[0], 0, 0, (long)regs[3]);
+        if (r >= 0) guest_fd_forget((int)r);
+        return r;
+    }
+    if (regs[8] == (uint64_t)FP_NR_recvfrom && regs[4] == 0)
+        return fp_sc6(FP_NR_recvfrom, (long)regs[0], (long)regs[1],
+                      (long)regs[2], (long)regs[3], 0, 0);
     long r;
     FpScratch *prev = NULL;
     FpScratch *stk = fp_scratch_acquire_save(&prev);

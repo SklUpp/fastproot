@@ -26,7 +26,7 @@ fi
 TMPBASE="${TMPDIR:-${PREFIX:-/tmp}/tmp}"
 [ -d "$TMPBASE" ] && [ -w "$TMPBASE" ] || TMPBASE=/tmp
 TD=$(mktemp -d "$TMPBASE/fp-tierpar.XXXXXX")
-fail() { echo "tier_parity: FAIL $*"; echo "tier_parity: workdir kept at $TD"; exit 1; }
+fail() { echo "tier_parity: FAIL $*"; echo "tier_parity: workdir kept at $TD"; trap - EXIT; exit 1; }
 cleanup_ok() { rm -rf "$TD"; }
 trap cleanup_ok EXIT
 
