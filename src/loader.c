@@ -98,7 +98,7 @@ static int fp_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                 else if (*fmt == 'p') { PUTC('0'); PUTC('x'); }
             }
             if (!left_justify && zero_pad) while (pad-- > 0) PUTC('0');
-            while (n > 0) PUTC(tmp[--n]);
+            while (n > 0) { char ch = tmp[--n]; PUTC(ch); } /* consume even when full (see %s) */
             if (left_justify) while (pad-- > 0) PUTC(' ');
         } else if (*fmt == 'c') {
             char ch = (char)va_arg(ap, int); /* consume even when full (see %s) */
