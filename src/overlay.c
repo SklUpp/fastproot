@@ -1891,6 +1891,11 @@ int fp_overlay_tmp_fd(void) {
  * modified. */
 static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
                           int have_lower, char *host_out, FpScratch *s) {
+    /* Detached temps only copy regular files; a non-regular lower object
+     * must not materialize as an empty regular temp (pre-P1-3 behaviour
+     * for whiteout-hidden paths was -ENOENT). */
+    if (have_lower && st && (st->st_mode & 0170000U) != 0100000U)
+        return -FP_ENOENT;
     int fd = ov_tmp_fd_get(s);
     if (fd < 0) return fd;
     if (have_lower && st && (st->st_mode & 0170000U) == 0100000U) {
