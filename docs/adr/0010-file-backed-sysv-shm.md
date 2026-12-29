@@ -20,21 +20,29 @@ tracer or a launch-ABI change.
 - `shmget(key, size, shmflg)` creates or opens a regular file under the
   guest's `/dev/shm` view (translated to `g_cfg->shm_dir/.fp-sysv-<id>` when
   compat `/dev/shm` is active, or the explicit `/dev/shm` bind when one covers
-  it). The backing file is sized with `ftruncate`. `IPC_PRIVATE` allocates a
-  process-unique id; named keys map deterministically to a positive id so
-  separate processes agree on the identifier.
+  it). The backing file is sized with `ftruncate` and always stays mode
+  `0600`. Every generation (named and `IPC_PRIVATE`) allocates a unique
+  positive `shmid` atomically (`O_CREAT|O_EXCL` probe); a sidecar
+  `.fp-sysv-<id>.meta` carries key/mode/owner metadata and a
+  `.fp-sysv-k-<key>` index publishes the current generation for named keys.
+  Namespace mutations are serialized by an exclusive flock on
+  `.fp-sysv.lock` (always acquired after the per-process mutex).
 - `shmat()` maps the backing file with `MAP_SHARED` (`SHM_RDONLY` chooses
   read-only protection) and records the mapping in a per-process attachment
   table.
-- `shmdt()` unmaps the recorded mapping; `shmctl(IPC_RMID)` marks the
-  segment deleted but defers unlinking the backing file while any
-  attachment lives (local or foreign): deletion is persisted as a
-  `<path>.del` marker, and the last detach in any process unlinks both
-  files and reclaims the slot. Each `shmat()` holds a shared flock on a
-  separate descriptor. `shmctl(IPC_STAT)` fills `shmid64_ds` from `fstat`
-  plus the in-process segment record, probing foreign attachments with a
-  non-blocking exclusive flock so `shm_nattch` is nonzero for segments
-  attached only by other processes; `IPC_SET` updates the recorded mode.
+- `shmdt()` unmaps the recorded mapping.
+- `shmctl(IPC_RMID)` (from any process) reads the key from `.meta`, drops
+  the key index only if it still names this generation, marks
+  `<path>.del`, and defers unlinking while any attachment lives (local or
+  foreign): the last detach in any process unlinks backing, `.del` and
+  `.meta` and reclaims the slot. Each `shmat()` holds a shared flock on a
+  separate descriptor, including `shmat` after `IPC_RMID` from an
+  independent process (X11 MIT-SHM) while any attachment remains.
+  `shmctl(IPC_STAT)` fills `shmid64_ds` from `.meta` plus `fstat`, probing
+  foreign attachments with a non-blocking exclusive flock so `shm_nattch`
+  is nonzero for segments attached only by other processes; `IPC_SET`
+  publishes the new metadata (tmp + `linkat`/`renameat2`) under the control
+  lock and is visible cross-process; the backing file mode never changes.
 - Every syscall the wrappers issue goes through the gate dispatcher, so path
   translation and seccomp policy apply; no host SysV IPC syscall is issued.
   ADR 0006 still governs the kernel-level boundary: the wrappers never call
@@ -42,15 +50,15 @@ tracer or a launch-ABI change.
 
 Limits (explicit, not silent): 64 live segments and 128 attachments per
 process; requested `shmat` addresses and `SHM_RND`/`SHM_REMAP` are accepted but
-the kernel chooses the address; permission bits are reported in `IPC_STAT`
-but only host-file `0600` access is enforced; `SHM_LOCK`, `SHM_INFO`/`IPC_INFO`
-and `SHM_STAT` return `EINVAL`; named keys that differ only in bit 31 collide
-after masking to a positive identifier; recreating a named key with
-`shmget(key, size, IPC_CREAT)` after `IPC_RMID` while an old attachment still
-pins the backing file returns `EBUSY` (the deterministic key-to-`shmid`
-mapping cannot host two live generations) until the last detach reaps the
-backing file, after which the key recreates normally; segments are visible
-across `fork` but a new launcher invocation has a fresh runtime `shm_dir` and
+the kernel chooses the address; permission checks use the `.meta` mode bits
+(owner/group/other class by uid/egid), but the backing file always stays
+`0600`, so a non-owner attach still fails at `open()` with `EACCES` (the
+metadata is readable for `IPC_STAT`/`IPC_RMID` owner checks); supplementary
+groups are not consulted; `SHM_LOCK`, `SHM_INFO`/`IPC_INFO` and `SHM_STAT`
+return `EINVAL`; recreating a named key after `IPC_RMID` succeeds
+immediately with a fresh generation id even while an old attachment pins
+the previous generation (never `EBUSY`); segments are visible across
+`fork` but a new launcher invocation has a fresh runtime `shm_dir` and
 `shmget` state.
 
 ## Consequences
