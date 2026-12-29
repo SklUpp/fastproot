@@ -146,6 +146,11 @@ static void ofd_close(int fd)
     }
 }
 
+/* Configurable publish-path results (B1): renameat2/linkat knobs.
+ * -FP_ENOSYS default mirrors kernels/filesystems without the call. */
+static long gate_renameat2_ret = -FP_ENOSYS;
+static long gate_linkat_ret = -FP_ENOSYS;
+
 /* Configurable tgkill results for owner-dead checks and calibration. */
 static long gate_tgkill_self = 0;
 static long gate_tgkill_other = -FP_ESRCH;
@@ -244,6 +249,43 @@ static long overlay_gate(long a0, long a1, long a2, long a3, long a4,
         return ofd_find((int)a0) ? 0 : -FP_EBADF;
     case FP_NR_ftruncate:
         return ofd_find((int)a0) ? 0 : -FP_EBADF;
+    case FP_NR_renameat2: {
+        if (gate_renameat2_ret != 0)
+            return gate_renameat2_ret;
+        const char *oldp = (const char *)a1;
+        const char *newp = (const char *)a3;
+        int oi = fs_find(oldp);
+        if (oi < 0)
+            return -FP_ENOENT;
+        if (fs_find(newp) >= 0)
+            return -FP_EEXIST;
+        snprintf(nodes[oi].path, sizeof(nodes[oi].path), "%s", newp);
+        return 0;
+    }
+    case FP_NR_linkat: {
+        if (gate_linkat_ret != -FP_ENOSYS)
+            return gate_linkat_ret;
+        const char *oldp = (const char *)a1;
+        const char *newp = (const char *)a3;
+        int oi = fs_find(oldp);
+        if (oi < 0)
+            return -FP_ENOENT;
+        if (fs_find(newp) >= 0)
+            return -FP_EEXIST;
+        return fs_add(newp, nodes[oi].mode);
+    }
+    case FP_NR_renameat: {
+        const char *oldp = (const char *)a1;
+        const char *newp = (const char *)a3;
+        int oi = fs_find(oldp);
+        if (oi < 0)
+            return -FP_ENOENT;
+        int ni = fs_find(newp);
+        if (ni >= 0)
+            fs_del(newp);
+        snprintf(nodes[oi].path, sizeof(nodes[oi].path), "%s", newp);
+        return 0;
+    }
     default:
         return -FP_ENOSYS;
     }
@@ -271,6 +313,8 @@ static void setup(void)
     memset(scratch_pool, 0, sizeof(scratch_pool));
     fp_overlay_after_fork();
     g_ov_mode_fallback = 0;
+    gate_renameat2_ret = -FP_ENOSYS;
+    gate_linkat_ret = -FP_ENOSYS;
     gate_tgkill_self = 0;
     gate_tgkill_other = -FP_ESRCH;
     gate_tgkill_calls = 0;
@@ -938,8 +982,35 @@ static void t_map_modes(void)
     ENDCASE();
 }
 
+/* ---- B1: strict publish fallthrough (renameat2 ENOSYS + linkat EPERM) ---- */
+static void t_publish_link_strict(void)
+{
+    setup();
+    /* Android storage: no RENAME_NOREPLACE, no hardlinks.  linkat -> EPERM
+     * must fall through to the stat+renameat fallback, not error out. */
+    gate_linkat_ret = -FP_EPERM;
+    EXPECT(fs_add("/u/.fp-cu.tmp", FP_S_IFREG | 0600) == 0);
+    EXPECT(ov_publish_link_strict("/u/.fp-cu.tmp", "/u/dst") == 0);
+    EXPECT(fs_find("/u/dst") >= 0);
+    EXPECT(fs_find("/u/.fp-cu.tmp") < 0);
+
+    /* Existing destination: strict publish must surface -EEXIST and
+     * leave the destination untouched. */
+    EXPECT(fs_add("/u/.fp-cu.t2", FP_S_IFREG | 0600) == 0);
+    EXPECT(fs_add("/u/dst2", FP_S_IFREG | 0644) == 0);
+    gate_linkat_ret = -FP_EEXIST;
+    EXPECT(ov_publish_link_strict("/u/.fp-cu.t2", "/u/dst2") == -FP_EEXIST);
+    EXPECT(fs_find("/u/dst2") >= 0);
+
+    /* renameat2 answering -EEXIST directly short-circuits. */
+    gate_renameat2_ret = -FP_EEXIST;
+    EXPECT(ov_publish_link_strict("/u/.fp-cu.t2", "/u/dst2") == -FP_EEXIST);
+    ENDCASE();
+}
+
 int main(void)
 {
+    t_publish_link_strict();
     t_encoding();
     t_join_and_paths();
     t_owner_and_slots();

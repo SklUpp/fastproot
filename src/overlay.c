@@ -861,7 +861,6 @@ static int ov_publish_link_strict(const char *tmp, const char *dst) {
         (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
         return 0;
     }
-    if (r != -FP_ENOSYS && r != -FP_EINVAL && r != -FP_EOPNOTSUPP) return (int)r;
     if (r == -FP_EEXIST) return -FP_EEXIST;
     if (r != -FP_EACCES && r != -FP_EPERM && r != -FP_EXDEV && r != -FP_EINVAL &&
         r != -FP_EOPNOTSUPP && r != -FP_ENOSYS)
@@ -1764,9 +1763,6 @@ static int ov_tmp_fd_min(void) {
         return (int)(lim - FP_FD_CACHE_SZ);
     if (lim > 8)
         return (int)(lim - 8);
-    if (lim == 0 || lim > (uint32_t)FP_FD_CACHE_MIN) return FP_FD_CACHE_MIN;
-    if (lim > (uint32_t)(FP_FD_CACHE_SZ + 8)) return (int)(lim - FP_FD_CACHE_SZ);
-    if (lim > 8) return (int)(lim - 8);
     return 0;
 }
 
