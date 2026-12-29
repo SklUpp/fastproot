@@ -155,19 +155,24 @@ static void dir_epoch_map_init(void) {
         return;
     }
     long pg = g_page_size ? (long)g_page_size : 4096L;
-    /* Another process may already have sized (and mapped) this file:
-     * truncating it under a live MAP_SHARED page would SIGBUS the owner.
-     * Size it only when still empty. */
+    /* Size a fresh/short file to at least one map page before mmap.  Only
+     * extension happens and every process grows to the same page-sized
+     * minimum, so no live MAP_SHARED mapping is ever truncated (which would
+     * SIGBUS its owner).  Re-stat to prove the size before mapping. */
     struct fp_stat est;
-    if (fp_sc4(FP_NR_newfstatat, fd, 0, (long)&est, FP_AT_EMPTY_PATH) != 0) {
+    if (fp_sc2(FP_NR_fstat, fd, (long)&est) != 0) {
         fp_sc1(FP_NR_close, fd);
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
         return;
     }
-    if (est.st_size == 0 && fp_sc2(FP_NR_ftruncate, fd, pg) != 0) {
-        fp_sc1(FP_NR_close, fd);
-        __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
-        return;
+    if (est.st_size < pg) {
+        if (fp_sc2(FP_NR_ftruncate, fd, pg) != 0 ||
+            fp_sc2(FP_NR_fstat, fd, (long)&est) != 0 ||
+            est.st_size < pg) {
+            fp_sc1(FP_NR_close, fd);
+            __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
+            return;
+        }
     }
     long p =
         fp_sc6(FP_NR_mmap, 0, pg, FP_PROT_READ | FP_PROT_WRITE, FP_MAP_SHARED, fd, 0);
@@ -176,7 +181,13 @@ static void dir_epoch_map_init(void) {
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
         return;
     }
-    g_dir_epoch_shm = (volatile uint32_t *)p;
+    /* A fresh page word is zero, which also means "no epoch" in cache
+     * entries: publish 1 before exposing the shared mapping. */
+    volatile uint32_t *word = (volatile uint32_t *)p;
+    uint32_t expect = 0;
+    (void)__atomic_compare_exchange_n(word, &expect, 1U, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE);
+    g_dir_epoch_shm = word;
     __atomic_store_n(&g_dir_epoch_state, 2U, __ATOMIC_RELEASE);
 }
 
@@ -206,7 +217,16 @@ static inline uint32_t dir_epoch_load(void) {
 }
 
 void fp_dircache_invalidate(void) {
-    __atomic_add_fetch(dir_epoch_word(), 1, __ATOMIC_ACQ_REL);
+    /* Zero is the cache-entry "no epoch" sentinel: the CAS loop makes
+     * MAX -> 1 a single atomic transition (never exposes 0). */
+    volatile uint32_t *word = dir_epoch_word();
+    uint32_t cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t next = cur == 0xffffffffU ? 1U : cur + 1U;
+        if (__atomic_compare_exchange_n(word, &cur, next, 1, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            break;
+    }
 }
 
 void fp_locks_reset_after_fork(void) {
