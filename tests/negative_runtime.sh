@@ -1778,8 +1778,10 @@ upper = os.path.join(td, 'w1ov-upper')
 os.makedirs(lower, exist_ok=True)
 os.makedirs(upper, exist_ok=True)
 for name, data in (('rofd', b'data\n'), ('repl', b'old\n'),
-                   ('ж' * 60, b'c'), ('A' * 250, b'L')):
+                   ('ж' * 60, b'c'), ('A' * 250, b'L'),
+                   ('wdir/f', b'wkeep\n'), ('odir/g', b'okeep\n')):
     p = os.path.join(lower, name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, 'wb') as f:
         f.write(data)
     os.chmod(p, 0o644)
@@ -1793,6 +1795,26 @@ expect_rc "wave1.6 overlay mode12 identity + utf8 + long names" 0 \
     fail "wave1.6 overlay: rofd resurrected in upper"
 [ "$(stat -c '%a' "$TD/w1ov-lower/work/repl")" = "644" ] ||
     fail "wave1.6 overlay: replacement file mode mutated"
+# Mode-12 fd ops under removed/recreated parents: content preserved, no
+# resurrection of the whiteouted/opaque names in upper, lower untouched.
+[ ! -e "$TD/w1ov-upper/work/wdir" ] ||
+    fail "wave1.6 overlay: whiteouted parent resurrected in upper"
+[ ! -e "$TD/w1ov-upper/work/wdir/f" ] ||
+    fail "wave1.6 overlay: whiteouted child resurrected in upper"
+[ "$(cat "$TD/w1ov-upper/work/wlink" 2>/dev/null)" = "wkeep" ] ||
+    fail "wave1.6 overlay: whiteout-parent linkat content lost"
+[ -d "$TD/w1ov-upper/work/odir" ] ||
+    fail "wave1.6 overlay: recreated parent missing in upper"
+[ ! -e "$TD/w1ov-upper/work/odir/g" ] ||
+    fail "wave1.6 overlay: opaque lower child resurrected in upper"
+[ "$(cat "$TD/w1ov-upper/work/olink" 2>/dev/null)" = "okeep" ] ||
+    fail "wave1.6 overlay: opaque-parent linkat content lost"
+[ "$(stat -c '%a' "$TD/w1ov-lower/work/wdir/f")" = "644" ] &&
+[ "$(stat -c '%a' "$TD/w1ov-lower/work/odir/g")" = "644" ] ||
+    fail "wave1.6 overlay: lower mode mutated by fd ops"
+[ "$(cat "$TD/w1ov-lower/work/wdir/f")" = "wkeep" ] &&
+[ "$(cat "$TD/w1ov-lower/work/odir/g")" = "okeep" ] ||
+    fail "wave1.6 overlay: lower content mutated by fd ops"
 
 . "$(dirname "$SELF")/neg_fragments/neg_overlay_c.inc"
 # ---------------------------------------------------------------- wave-1 (plan W1.2-W1.5, W1.7) agent probes
