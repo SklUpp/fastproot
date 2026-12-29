@@ -204,6 +204,76 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_install\n'
 
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -- "$1" | awk '{print $NF}'
+    else
+        echo "fp_rootfs: no SHA-256 tool" >&2
+        exit 2
+    fi
+}
+life_hash=$(sha256_of "$TD/life.tar.gz") || exit 2
+if ! run_lifecycle install verified "file://$TD/life.tar.gz" --sha256 "$life_hash" \
+    >"$TD/sha-ok.out" 2>"$TD/sha-ok.err"; then
+    cat "$TD/sha-ok.err" >&2
+    lifecycle_fail "install with correct --sha256 failed"
+fi
+[ -f "$TD/life-roots/verified/etc/os-release" ] ||
+    lifecycle_fail "verified install is missing os-release"
+if find "$TD/life-roots" -maxdepth 1 \( -name '.install.*' -o -name '.download.*' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "verified install leaked temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_sha256_ok\n'
+
+bad_hash=0000000000000000000000000000000000000000000000000000000000000000
+if run_lifecycle install badsha "file://$TD/life.tar.gz" --sha256 "$bad_hash" \
+    >"$TD/sha-bad.out" 2>"$TD/sha-bad.err"; then
+    lifecycle_fail "install accepted archive with wrong --sha256"
+fi
+if [ -e "$TD/life-roots/badsha" ] || [ -L "$TD/life-roots/badsha" ]; then
+    lifecycle_fail "wrong --sha256 still created rootfs contents"
+fi
+if ! grep -q 'SHA-256 mismatch' "$TD/sha-bad.err" ||
+    ! grep -q "$bad_hash" "$TD/sha-bad.err"; then
+    cat "$TD/sha-bad.err" >&2
+    lifecycle_fail "missing SHA-256 mismatch diagnostic"
+fi
+if find "$TD/life-roots" -maxdepth 1 \( -name '.install.*' -o -name '.download.*' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "wrong --sha256 leaked temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_sha256_mismatch\n'
+
+nonhex_hash=$(printf '%064d' 0 | tr '0' 'z')
+for malformed_hash in abcd "$nonhex_hash"; do
+    if run_lifecycle install malformed "file://$TD/does-not-exist.tar.gz" \
+        --sha256 "$malformed_hash" \
+        >"$TD/sha-malformed.out" 2>"$TD/sha-malformed.err"; then
+        lifecycle_fail "install accepted malformed --sha256: $malformed_hash"
+    fi
+    if ! grep -q 'invalid --sha256' "$TD/sha-malformed.err"; then
+        cat "$TD/sha-malformed.err" >&2
+        lifecycle_fail "missing malformed --sha256 diagnostic"
+    fi
+    if [ -e "$TD/life-roots/malformed" ]; then
+        lifecycle_fail "malformed --sha256 created rootfs contents"
+    fi
+    if find "$TD/life-roots" -maxdepth 1 \
+        \( -name '.install.*' -o -name '.download.*' -o -name '.lock.malformed' \) \
+        -print -quit | grep -q .; then
+        lifecycle_fail "malformed --sha256 leaked temporary files"
+    fi
+done
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_sha256_malformed\n'
+
 printf 'dev-only\n' > "$TD/life-roots/life/dev/marker"
 mkdir -p "$TD/life-roots/life/proc" "$TD/life-roots/life/sys"
 printf 'proc-only\n' > "$TD/life-roots/life/proc/marker"

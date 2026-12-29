@@ -243,6 +243,20 @@ cleanup_all() {
     release_mutation_lock || :
 }
 trap cleanup_all EXIT
+sha256_file() { # <file>: print lowercase SHA-256 hex digest
+    local file=$1 out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(sha256sum -- "$file" | awk '{print $1}') || return 1
+    elif command -v openssl >/dev/null 2>&1; then
+        out=$(openssl dgst -sha256 -- "$file" | awk '{print $NF}') || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        out=$(shasum -a 256 -- "$file" | awk '{print $1}') || return 1
+    else
+        printf 'fp-rootfs: no SHA-256 tool found (sha256sum, openssl, or shasum)\n' >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
 validate_archive_paths() { # <archive> <strip-components>: validate names and links before extraction
     local file=$1 strip=${2:-0} listing
     if listing=$(tar -tvf "$file" --numeric-owner 2>/dev/null); then
@@ -375,7 +389,9 @@ Usage: fp-rootfs <command> [options]
 Commands:
   list                 installed rootfs
   catalog              known aliases and URLs
-  install NAME [URL]   download/extract a rootfs (--force replaces)
+  install NAME [URL] [--sha256 HEX] [--force]
+                       download/extract a rootfs (--force replaces;
+                       --sha256 verifies SHA-256 before extraction)
   login NAME           interactive /bin/sh -l
   run NAME CMD...      run one command
   backup NAME [FILE]   tar.gz excluding /dev,/proc,/sys
@@ -482,14 +498,26 @@ extract_archive() { # <archive> <dest> <strip-components>: detect gzip/xz/bzip2/
 
 cmd_install() {
     local name=$1; shift
-    local url='' force=0
+    local url='' force=0 sha256='' have_sha256=0
     while [ $# -gt 0 ]; do
         case $1 in
             --force) force=1 ;;
-            *) [ -z "$url" ] || die "install NAME [URL] [--force]"; url=$1 ;;
+            --sha256)
+                [ $# -ge 2 ] || die "invalid --sha256 (expected 64 hex chars): missing value"
+                sha256=$2
+                have_sha256=1
+                shift ;;
+            *) [ -z "$url" ] || die "install NAME [URL] [--sha256 HEX] [--force]"; url=$1 ;;
         esac
         shift
     done
+    if [ "$have_sha256" = 1 ]; then
+        case "$sha256" in
+            *[!0-9a-fA-F]*) die "invalid --sha256 (expected 64 hex chars): $sha256" ;;
+        esac
+        [ "${#sha256}" -eq 64 ] || die "invalid --sha256 (expected 64 hex chars): $sha256"
+        sha256=$(printf '%s' "$sha256" | tr 'A-F' 'a-f')
+    fi
     valid_name "$name" || die "invalid name: $name"
     local dest; dest=$(path_for "$name")
     mkdir -p "$ROOTDIR" || die "cannot create rootfs directory: $ROOTDIR"
@@ -508,6 +536,13 @@ cmd_install() {
         [ -n "$alt" ] && [ "$alt" != "$url" ] || die "download failed: $url"
         curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$alt" ||
             die "download failed: $alt"
+    fi
+    if [ "$have_sha256" = 1 ]; then
+        local actual
+        actual=$(sha256_file "$file") || die "cannot compute SHA-256 for $url"
+        if [ "$actual" != "$sha256" ]; then
+            die "SHA-256 mismatch for $url: expected $sha256, got ${actual:0:12}..."
+        fi
     fi
     local strip=1
     [ "$archive" = alpine ] && strip=0
@@ -865,7 +900,7 @@ cmd=${1:-}; [ -n "$cmd" ] || { usage; exit 2; }; shift
 case $cmd in
     list) cmd_list ;;
     catalog) cmd_catalog ;;
-    install) [ $# -ge 1 ] || die "install NAME [URL]"; cmd_install "$@" ;;
+    install) [ $# -ge 1 ] || die "install NAME [URL] [--sha256 HEX] [--force]"; cmd_install "$@" ;;
     login) [ $# -ge 1 ] || die "login NAME"; exec_guest "$1" "${@:2}" /bin/sh -l ;;
     run) [ $# -ge 2 ] || die "run NAME CMD..."; name=$1; shift; exec_guest "$name" "$@" ;;
     backup) [ $# -ge 1 ] || die "backup NAME [FILE]"; cmd_backup "$@" ;;
