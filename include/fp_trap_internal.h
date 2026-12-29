@@ -1,6 +1,6 @@
 /* Cross-file declarations for the modules split out of trap.c (Wave 4):
  * scratch.c, vdir.c, sock_unix.c, fake_proc.c, ro_bind.c, cred.c,
- * guest_mem.c, l2s.c, dac.c.
+ * guest_mem.c, l2s.c, dac.c, clone.c, dents.c.
  * Behavior-preserving split: only linkage changed, no semantics. */
 #ifndef FP_TRAP_INTERNAL_H
 #define FP_TRAP_INTERNAL_H
@@ -81,6 +81,19 @@ long fake_fchown(long fd);
 
 /* trap.c helpers used by the split modules */
 int guest_dirfd_guest(int dfd, char *out, size_t outsz, FpScratch *s);
+extern volatile uint64_t g_brk_word;
+extern volatile uint64_t g_sigact_word;
+
+/* clone.c */
+extern volatile uint32_t g_sigsys_kill_active;
+long handle_clone3(long a0, long a1, long a2, long a3, long a4,
+                   struct fp_ucontext *uc);
+long handle_clone(long a0, long a1, long a2, long a3, long a4,
+                  struct fp_ucontext *uc);
+
+/* dents.c */
+long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest);
+long handle_getdents64(int fd, void *buf, size_t sz);
 
 /* guest_mem.c */
 extern volatile int g_safecopy_fd;
