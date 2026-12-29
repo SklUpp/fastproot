@@ -24,6 +24,11 @@ static void run_loader_range(void){
   * filter that kills rt_sigreturn (nr 139) traps the loader's restorer
   * at the loader image IP: with the range found the proxy allows it,
   * without the range the handler return dies by SIGSYS. */
+ /* Own fixture: the shared /work/w.txt is clobbered by earlier suites. */
+ { long wf = sc6(56, -100, (long)"/work/range_w.txt", 1 | 64 | 512, 0644, 0, 0);
+   if (wf < 0) ex(90);
+   if (sc6(64, wf, (long)"w", 1, 0, 0, 0) != 1) ex(90);
+   sc6(57, wf, 0, 0, 0, 0, 0); }
  long p = sc6(222, 0, 512L * 4096, 3, 0x22, -1, 0);
  if (p < 0) ex(91);
  for (int i = 0; i < 512; i++)
@@ -35,7 +40,7 @@ static void run_loader_range(void){
  rfilt[3].code = 0x06; rfilt[3].jt = 0; rfilt[3].jf = 0; rfilt[3].k = 0x7fff0000; /* ALLOW */
  struct sprog pr; pr.len = 4; pr.filter = rfilt;
  if (sc6(277, 1, 0, (long)&pr, 0, 0, 0) < 0) ex(93);
- long fd = sc6(56, -100, (long)"/work/w.txt", 0, 0, 0, 0);
+ long fd = sc6(56, -100, (long)"/work/range_w.txt", 0, 0, 0, 0);
  if (fd < 0) ex(94);
  char c = 0; long nn = -4;
  for (int t = 0; t < 3 && nn == -4; t++) nn = sc6(63, fd, (long)&c, 1, 0, 0, 0);
