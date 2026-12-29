@@ -793,9 +793,10 @@ static long open_epilogue(int fl, long mode, int special, FpScratch *s,
     return out;
 }
 
-/* statx availability routing.  The supported floor (4.14) has statx, but an
- * app seccomp filter or an older/permissive host may still deny it; when the
- * probe says so, synthesize the basic fields from newfstatat. */
+/* statx availability routing.  Linux 4.4 (the supported floor) lacks statx,
+ * and an app seccomp filter or a permissive host may still deny it on newer
+ * kernels; when the probe says so, or statx returns ENOSYS after the probe,
+ * synthesize the basic fields from newfstatat. */
 static uint32_t dev_major(unsigned long dev) {
     return (uint32_t)(((dev >> 8) & 0xfffUL) | ((dev >> 32) & 0xfffff000UL));
 }

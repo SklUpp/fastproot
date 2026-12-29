@@ -24,8 +24,9 @@ across exec. *Loader restart* — the loader is entered again through
   mask/dispositions, seccomp filter. The loader re-derives its view through
   internal env entries (`FP_CFG_FD`, `FP_CFG_FILE`, `__FP_ABI`, `__FP_EXE`,
   `__FP_EXE_FD`, `__FP_CWD`, `__FP_ROOT`, `__FP_IDS`, `__FP_MASK`,
-  `__FP_SECCOMP`, `__FP_FEATS`, `__FP_WXSO`), stripped from the
-  guest-visible environment.
+  `__FP_SECCOMP`, `__FP_FEATS`, `__FP_WXSO`); the loader strips these from
+  the guest-visible environment except `__FP_WXSO=1`, which stays visible to
+  the preload tier (ADR 0011).
 - **Host artifacts outliving a launcher process:** private `rt_dir`
   (`.fp-rt-*`) for config, linker config, `resolv.conf`, `/dev/shm`, RO
   registry and snapshot scratch; private `unix_dir` for long `AF_UNIX` aliases;
@@ -178,13 +179,23 @@ across exec. *Loader restart* — the loader is entered again through
   child resumes from a copied full arm64 `rt_sigframe` on a pooled private
   128 KiB altstack while maskable signals are blocked across `clone`; the
   explicit-stack non-thread fallback restores child SP. Non-vfork fork children
-  reset locks and in-flight state (`g_brk_word`, `g_sigact_word`,
-  `g_proxy_lock`, `g_guest_seccomp_pending`, `g_vdir_word`/`vdir_after_fork()`,
-  `g_ro_lock`, `g_ro_global_lock`/`g_ro_seen_n`/`g_ro_scan_off`,
-  `g_safecopy_word` + `g_safecopy_fd`, `g_dac_word` + `g_dac_slots`,
-  path/cwd/vroot/dircache/epoch, scratch `in_use`/`data_busy`, overlay thread
-  table, thread altstack pool); a `CLONE_VM` child without `CLONE_SIGHAND`
-  gets a private altstack/action.
+  re-init `g_proc_pid` from `getpid` and reset locks and in-flight state:
+  `g_vfork_active`; owner-tagged `g_brk_word`, `g_sigact_word`,
+  `g_proxy_lock`, `g_vdir_word`, `g_ro_lock`, `g_ro_global_lock`,
+  `g_safecopy_word`, `g_dac_word`; `g_guest_seccomp_pending`; `g_safecopy_fd`
+  exchanged to `-1` and the inherited memfd closed; `g_dac_slots` zeroed;
+  `vdir_after_fork()` (rebuild `g_vdir_mask`/`g_vdir_high_count`, drop
+  half-written slots); `ro_global_after_fork()` (zero `g_ro_seen_n`/
+  `g_ro_scan_off` and the `g_ro_hidx` index mirror); `fp_locks_reset_after_fork()`
+  (in-flight `g_dir_epoch_state` 1→0, clear `g_fdcache[].refs`/`.lock`, repair
+  an interrupted `g_cwd_word` writer, clear `g_cwd_pending` and
+  `g_cwd_pending_seq`, release an odd `g_vroot_word`, finish half-written
+  `g_dircache` sequences); `fp_overlay_after_fork()` (clear the overlay
+  thread table when an overlay lower layer is configured);
+  `fp_scratch_reset_all()` (clear every slot's `in_use`/`data_busy`);
+  `thr_altstack_after_fork()` (clear pool and unpooled altstack ownership,
+  unmapping unpooled stacks not currently in use). A `CLONE_VM` child without
+  `CLONE_SIGHAND` gets a private altstack/action.
 - **Guest `SIGSYS` action and seccomp.** `g_guest_sigsys_act` is written under
   `g_sigact_word`; the handler reads only the atomic published function pointer;
   busy/self-reentry returns `-EBUSY` without tearing state. Guest seccomp uses
@@ -216,15 +227,20 @@ across exec. *Loader restart* — the loader is entered again through
   `fp_guest_auxv_addr` and counts are written by the loader just before guest
   entry, live in the mapped guest stack and are immutable afterward. Synthetic
   `/proc` helpers read them plus `g_state`.
-- **`__FP_FEATS` and `__FP_WXSO` markers.** Both are internal, stripped from
-  guest environments, and carried across exec. `__FP_FEATS=<hex>` caches the
-  probed `g_features` mask (1..8 hex digits, no bits beyond `FP_FEAT_COUNT`);
-  the loader accepts and reuses it only when the marker is well-formed and
-  neither probe mode nor a guest seccomp filter is marked; otherwise it
-  probes fresh. `__FP_WXSO=1` is
-  the `--wx-so-fallback` marker (ADR 0011): it routes loader-owned `ET_DYN`
-  images without `PT_INTERP` through the anonymous copy path and is forwarded
-  across in-process exec chains. Neither marker changes `FpConfig` or
+- **`__FP_FEATS` and `__FP_WXSO` markers.** `__FP_FEATS=<hex>` is internal,
+  stripped from guest environments, and carried across exec; it caches the
+  probed `g_features` mask (1..8 hex digits, no bits beyond `FP_FEAT_COUNT`).
+  The loader reuses it only when the marker is well-formed and neither
+  `__FP_PROBE` nor `__FP_SECCOMP` is present in its environment; otherwise it
+  probes fresh. `__FP_WXSO` is the `--wx-so-fallback` marker (ADR 0011):
+  `init_proc_state` sets `g_wx_so_fallback` only for an exact
+  `__FP_WXSO=1`; when set, `map_elf_fd` forces the anonymous copy path for
+  loader-mapped `ET_DYN` images without `PT_INTERP`. Unlike other internal
+  `__FP_*` entries, `__FP_WXSO` stays visible in the guest environment so the
+  preload tier can read it from `environ` and latch its `mmap`/`mmap64`
+  fallback; on a guest exec, `exec_build_and_run` strips stale `__FP_WXSO`
+  entries from the loader-restart envp and re-adds one `__FP_WXSO=1` when
+  `g_wx_so_fallback` is set. Neither marker changes `FpConfig` or
   `FP_LAUNCH_ABI`.
 
 ## 4. Signal-context entry points

@@ -23,17 +23,21 @@ prove execute permission when `/proc` is restricted.
    the entry of the copy path, before copying bytes. Any half-finished
    file-backed executable mapping from a failed mmap attempt is discarded, so
    the copy path never leaves file-backed `PROT_EXEC` pages behind.
-2. The loader accepts an optional `--wx-so-fallback` launcher flag delivered
-   as the internal `__FP_WXSO=1` environment marker (no `FpConfig` field and
-   no `FP_LAUNCH_ABI` bump). The loader strips the marker from guest
-   environments and forwards it across in-process exec chains. When set, an
-   `ET_DYN` image without `PT_INTERP` (shared object / dynamic linker loaded
-   by the loader) is mapped through the anonymous copy path even if the host
-   allows the file mmap; the existing `EACCES`/`EPERM` retry through the copy
-   path remains unconditional for all images. Its scope is limited to images
-   the loader maps: until the preload tier intercepts `mmap(PROT_EXEC, fd)`
-   from `ld.so`, it covers loading of the main ELF and its `PT_INTERP`, but
-   not third-party `.so` files in dynamic guests.
+2. The launcher accepts the optional `--wx-so-fallback` flag and delivers it
+   to the loader as the internal `__FP_WXSO=1` environment marker (no
+   `FpConfig` field and no `FP_LAUNCH_ABI` bump). `init_proc_state` in
+   `loader.c` enables `g_wx_so_fallback` only for an exact `__FP_WXSO=1`
+   value. The marker stays visible in the guest environment so the preload
+   tier can read it (decision 5); across in-process exec chains
+   `exec_build_and_run` strips stale `__FP_WXSO` entries from the
+   loader-restart environment and re-adds one `__FP_WXSO=1` when
+   `g_wx_so_fallback` is set. When enabled, an `ET_DYN` image without
+   `PT_INTERP` (shared object / dynamic linker loaded by the loader) is
+   mapped through the anonymous copy path even if the host allows the file
+   mmap; the existing `EACCES`/`EPERM` retry through the copy path remains
+   unconditional for all images. Loader-side scope is the main ELF and its
+   `PT_INTERP`; dynamic guest mappings are covered by the preload tier
+   (decision 5) for PLT `mmap`/`mmap64` calls only.
 3. Execute-permission validation in `loader.c` keeps the mode-bit check
    against our real uid/gid from `fstat` as the authoritative fallback when
    `faccessat(..., X_OK)` fails with `ENOENT`/`ENOTDIR`/`EACCES` (restricted
@@ -46,17 +50,19 @@ prove execute permission when `/proc` is restricted.
    arithmetic is checked against page alignment overflow.
 4. `fp_exec_in_process()` retries an executable descriptor duplication with
    `F_DUPFD, 3` when `F_DUPFD, 200` fails under a small `RLIMIT_NOFILE`.
-5. The preload tier reads the internal `__FP_WXSO=1` marker from the guest
-   environment and exports `mmap`/`mmap64`. A file-backed executable mapping
-   denied with `EACCES`/`EPERM` is retried as an anonymous read/write
-   mapping with the same `MAP_FIXED`/`MAP_FIXED_NOREPLACE` semantics, the
-   file window is `pread64`-loaded directly (EOF tail remains zero), the
-   I-cache is cleaned/invalidated before `mprotect(PROT_EXEC)`, and
-   `MAP_SHARED` or anonymous requests are never substituted. The marker
-   stays visible to the preload tier (unlike other internal `__FP_*`
-   variables). Interception covers dynamic-symbol `mmap`/`mmap64` calls;
-   `ld.so`'s internal `svc` instructions bypass the PLT and are not
-   intercepted.
+5. The preload tier scans the guest environment for the exact
+   `__FP_WXSO=1` entry (latching the result after the first successful scan)
+   and exports `mmap`/`mmap64` (weak alias). An `fd >= 0`, `PROT_EXEC`,
+   non-`MAP_ANONYMOUS`, non-`MAP_SHARED` mapping denied with
+   `EACCES`/`EPERM` is retried as an anonymous read/write mapping preserving
+   the requested `MAP_FIXED`/`MAP_FIXED_NOREPLACE` placement, the file
+   window is `pread64`-loaded directly (EOF tail remains zero), the I-cache
+   is cleaned/invalidated before `mprotect(PROT_EXEC)`, and `MAP_SHARED` or
+   anonymous requests are never substituted. The marker stays visible to
+   the preload tier (unlike other internal `__FP_*` variables, which the
+   loader strips from the guest environment). Interception covers
+   dynamic-symbol `mmap`/`mmap64` calls; `ld.so`'s internal `svc`
+   instructions bypass the PLT and are not intercepted.
 
 ## Consequences
 
