@@ -1,47 +1,12 @@
 /* Freestanding raw-syscall probe for the fastproot argument fuzzer.
- *
- * Build (see tests/fuzz_args.sh):
- *   clang -O2 -fno-builtin -fno-stack-protector -nostdlib -static -fPIE \
- *         -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack \
- *         -o args_probe args_probe.c
- *
- * Modes:
- *   args_probe batch <casefile>   one case per text line, id comes from the line
- *   args_probe case "<line>"      run exactly one case
- *
- * Case line (9 space-separated tokens, no spaces inside a token):
- *   <id> <op> <dfd1> <p1> <dfd2> <p2> <flags> <mode> <mask>
- * Ops and the tokens they use:
- *   openat     dfd1 p1 flags mode      openat(dfd1, p1, flags, mode)
- *   renameat2  dfd1 p1 dfd2 p2 flags   renameat2(dfd1, p1, dfd2, p2, flags)
- *   statx      dfd1 p1 flags mask      statx(dfd1, p1, flags, mask, 256B buf)
- *   symlinkat  p1=target dfd2 p2       symlinkat(target, dfd2, p2)
- * A dfd token of "-" is AT_FDCWD; any other dfd token is opened as
- * O_PATH|O_DIRECTORY, falling back to O_PATH for a non-directory (the syscall
- * then sees a regular-file dirfd).  A path token of "@" is the empty string
- * (statx AT_EMPTY_PATH).
- *
- * Output: one result line and two state lines per case, plus one tested-call
- * line for statx:
- *   R <id> <op> <rc> <errno> <extra>
- *     rc is 0 on success, -1 on error; errno is positive.
- *     extra is the returned stx_mask (8 hex digits) for a successful statx,
- *     otherwise "-".
- *   T <id> <mask> <mode> <size> <ino>       (statx only)
- *     The tested statx call's returned fields, not a follow-up stat:
- *     8 hex mask, 4 hex mode (type + permissions), decimal size, 16 hex ino.
- *     "- - - -" on error.  Statx cases run in guest and native on the very
- *     same tree, so ino is comparable and catches link-vs-target mixups.
- *   S <id> <slot> <rc> <errno> <mode> <size> <hash> <link>
- *     slot is 1 for the primary path, 2 for the rename destination, "n/a"
- *     when the op has no second path.  The state is read back with
- *     newfstatat(AT_SYMLINK_NOFOLLOW): mode is 4 hex digits (type + permissions),
- *     size decimal, hash "h<16 hex>:<bytes>" for regular files (FNV-1a over
- *     the first 64 KiB) and link "x<hex target>" for symlinks; "-" otherwise.
- *
- * The output is path-free so the same transcript can be compared between a
- * native run and a guest run on a bind-mounted copy of an identical tree.
- */
+ * Build: clang -O2 -fno-builtin -fno-stack-protector -nostdlib -static -fPIE
+ * -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack args_probe.c -o args_probe.
+ * argv: batch <casefile> | case "<line>"; case tokens:
+ * <id> <op> <dfd1> <p1> <dfd2> <p2> <flags> <mode> <mask>
+ * (op: openat, renameat2, statx, symlinkat; dfd "-"=AT_FDCWD, else
+ * O_PATH|O_DIRECTORY falling back O_PATH; path "@"=empty).
+ * Output (path-free, guest/native comparable): R result, T statx fields,
+ * S newfstatat state per path slot (mode hex, size, FNV hash / link target). */
 #include "../fp_probe_common.h"
 
 #define NR_openat      56

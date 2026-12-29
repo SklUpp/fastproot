@@ -1,17 +1,6 @@
-/* W6-A4 standalone probe: SysV shared-memory thread safety, X11 RMID ordering
- * and PostgreSQL cross-process nattch semantics for libfp_preload.so.
- *
- * Dynamic musl guest (so shmget/shmat/shmdt/shmctl get real dynamic
- * relocations and LD_PRELOAD interposes ahead of libc):
- *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
- *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
- *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
- *     tests/w6_shm_probe.c -o probe
- *   bin/fastproot --clean-env -k 6.6.0-fastproot -r <alpine-root> /w6_shm_probe
- *
- * Optional argv[1]: mt | x11 | pg (default runs all three).
- * Prints "PASS w6-shm <scenario>" per scenario; exits 0 only if all pass.
- */
+/* SysV SHM thread-safety, X11 RMID ordering and PostgreSQL nattch probe for
+ * libfp_preload.so (dynamic musl guest; LD_PRELOAD interposes ahead of libc).
+ * argv[1]: mt | x11 | pg (default all); prints PASS per scenario. */
 typedef unsigned long usize;
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -187,10 +176,8 @@ static int g_mt_fail;
 static int g_mt_errno;
 static int g_mt_shared_id;
 
-/* First failure wins: later workers must not overwrite the originating step
- * or its errno while successful workers drain their in-flight iterations.
- * __atomic_compare_exchange goes through the compiler's atomic expansion;
- * the guest -nostdlib builds link it without libgcc outline helpers. */
+/* First failure wins: later workers must not overwrite step or errno; guest
+ * -nostdlib builds link __atomic_compare_exchange without libgcc helpers. */
 static void mt_fail_at(int step, int e) {
     int cur = 0;
     if (__atomic_compare_exchange_n(&g_mt_fail, &cur, step, 0,
@@ -331,9 +318,7 @@ static void run_x11(const char *self, char **envp) {
     /* Last detach unlinked the removed segment; new attach must fail. */
     if (shmat(id, 0, 0) != (char *)-1) fail("x11 shmat after last detach");
 
-    /* Real X11 MIT-SHM ordering with an independent process image: B is
-     * forked BEFORE A's shmat, then execs a fresh copy of this probe.  B
-     * receives the shmid explicitly and attaches it after A's IPC_RMID. */
+    /* Independent process image: B execs a fresh probe and attaches after A's IPC_RMID. */
     int key2 = 0x51a7b002;
     for (int i = 0; i < 4; i++) {
         int old = shmget(key2, 0, 0);
@@ -400,9 +385,7 @@ static void run_pg(void) {
     int id = shmget(key, 8192, IPC_CREAT | 0600);
     if (id < 0) fail("pg shmget");
 
-    /* Part A: child (forked before the parent attaches) sees the parent's
-     * attachment via IPC_STAT; its own local nattch is 0 so the answer must
-     * come from the backing-file flock. */
+    /* Part A: child sees parent's attachment via IPC_STAT from backing-file flock. */
     int sync1[2], sync2[2];
     if (pipe(sync1) != 0 || pipe(sync2) != 0) fail("pg pipe");
     int pid = fork();

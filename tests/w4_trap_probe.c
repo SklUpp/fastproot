@@ -1,25 +1,7 @@
-/* Wave-4 trap regression probe (freestanding, raw svc like the other probes).
- * Build with:
- *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
- *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *      -mno-outline-atomics -Wl,-e,_start tests/w4_trap_probe.c -o probe
- * Modes (argv[1]):
- *   l2s-empty   -L: an O_PATH|O_NOFOLLOW fd on a link2symlink name statted
- *               via AT_EMPTY_PATH (with and without AT_SYMLINK_NOFOLLOW,
- *               newfstatat and statx) reports the backing target's regular
- *               type/mode and nlink >= 2.
- *   l2s-fstat   -L (no -0): fstat(fd) on an open link2symlink name agrees
- *               with stat/lstat on st_nlink >= 2; a plain file keeps 1.
- *   dac-create  -0: symlinkat, linkat, mknodat and AF_UNIX bind inside a
- *               0555 parent succeed by temporarily widening it; the parent
- *               mode is restored to 0555 on success and error retries.
- *   envp-bound  execve with a concurrently toggled envp array: the envp
- *               copy loop must stay bounded by the counted envc_orig, so
- *               every attempt succeeds instead of returning -E2BIG.
- *   env-ok      exit target used by envp-bound.
- *   root-clean  guest / must not expose any loader .fp-* runtime files
- *               (verifies --upper/--overlay runtime-dir placement).
- */
+/* Trap regression probe (freestanding, raw svc). Build: cc --target=aarch64-linux-gnu
+ * -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin
+ * -mgeneral-regs-only -mno-outline-atomics -Wl,-e,_start w4_trap_probe.c -o probe.
+ * argv[1]: l2s-empty, l2s-fstat, dac-create (needs -0), envp-bound, env-ok, root-clean. */
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -173,7 +155,6 @@ static void install_linkat_eperm(void) {
     if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(12);
 }
 
-/* ------------------------------------------------------------------ W4.1 */
 static void run_l2s_empty(void) {
     mkdir_ok("/work");
     mkdir_ok("/work/w4e");
@@ -216,7 +197,6 @@ static void run_l2s_empty(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W4.5 */
 static void run_root_clean(void) {
     long fd = sc6(SYS_openat, AT_FDCWD, (long)"/",
                   O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
@@ -232,8 +212,7 @@ static void run_root_clean(void) {
             const char *name = (const char *)(g_io + off + 19);
             if (name[0] == '.' && name[1] == 'f' && name[2] == 'p' &&
                 name[3] == '-') {
-                /* Diagnostic for CI-only placement regressions: name the
-                 * leaked entry (rt vs ux) on stderr before exiting. */
+                /* Diagnostic for placement regressions: name the leaked entry on stderr. */
                 sc6(64, 2, (long)name, 24, 0, 0, 0);
                 ex(84);
             }
@@ -244,7 +223,6 @@ static void run_root_clean(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W4.4a */
 void env_toggle_entry(void) {
     __atomic_store_n(&g_thread_started, 1L, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&g_toggle_stop, __ATOMIC_RELAXED)) {
@@ -318,7 +296,6 @@ static void run_envp_bound(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W4.3 */
 static void check_dir_0555(const char *p) {
     u32 mode = 0;
     if (stat_at(p, &mode, 0) != 0) ex(60);
@@ -371,7 +348,6 @@ static void run_dac_create(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W4.2 */
 static void run_l2s_fstat(void) {
     mkdir_ok("/work");
     mkdir_ok("/work/w4f");

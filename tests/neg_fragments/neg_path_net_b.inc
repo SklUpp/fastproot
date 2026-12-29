@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_mmsg
 cat > "$TD/neg_mmsg.c" <<EOF
 $PRELUDE
 struct iov { void *base; unsigned long len; };
@@ -76,12 +75,8 @@ expect_rc "sendmmsg/recvmmsg + SCM_RIGHTS + abstract" 0 \
 expect_rc "mmsg under abstract isolation" 0 \
     "$FP" --clean-env --isolate-abstract-sockets -r "$ROOT" /neg_mmsg
 
-# ---------------------------------------------------------------- neg_mmsg2
-# recvmmsg semantics: MSG_WAITFORONE returns after the first message,
-# without it every element blocks but a timeout bounds the wait and
-# returns the partial count (EAGAIN when nothing arrived), a bad timeout
-# pointer is EFAULT up front, and a bad element pointer mid-array faults
-# cleanly with the count so far instead of crashing the trap.
+# recvmmsg: MSG_WAITFORONE returns after first; timeout bounds wait with partial
+# count (EAGAIN if none), bad timeout EFAULT, bad element faults cleanly.
 cat > "$TD/neg_mmsg2.c" <<EOF
 $PRELUDE
 struct iov { void *base; unsigned long len; };
@@ -175,12 +170,8 @@ cp "$TD/neg_mmsg2" "$ROOT/neg_mmsg2"
 expect_rc "recvmmsg WAITFORONE/timeout/EFAULT" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_mmsg2
 
-# ---------------------------------------------------------------- neg_range
-# Guest-range validation under an active guest seccomp filter: a statx
-# copy-out whose destination straddles a mapped->PROT_NONE boundary, or
-# sits inside the hole, must return -EFAULT (not crash the trap with a
-# direct memcpy into the hole).  Positive control: fully mapped
-# destination succeeds.  Layout: 3 pages RW, middle munmap'd.
+# Guest-range validation under seccomp: statx copy-out straddling/hole -> EFAULT
+# (no direct memcpy crash); fully mapped succeeds. Layout: 3 pages RW, middle munmap'd.
 cat > "$TD/neg_range.c" <<EOF
 $PRELUDE
 struct sf { u16 code; u8 jt; u8 jf; unsigned int k; };
@@ -233,11 +224,8 @@ cp "$TD/neg_range" "$ROOT/neg_range"
 expect_rc "guest range hole EFAULT under seccomp" 0 \
     "$FP" --clean-env -r "$ROOT" /neg_range
 
-# ---------------------------------------------------------------- neg_dirfd
-# dirfd-relative fstatat/statx under --overlay must see the merged view:
-# lower-only files through an upper dirfd, and whiteouted files as gone
-# through a lower dirfd.  (The g_dirfd_safe fast path must stay off
-# under overlay; with it on, the first stat returns -ENOENT.)
+# dirfd-relative fstatat/statx under overlay sees merged view: lower-only via
+# upper dirfd, whiteouts gone via lower; g_dirfd_safe fast path must stay off.
 mkdir -p "$LOWER/dd" "$UPPER/dd"
 printf 'F\n' > "$LOWER/dd/f"
 printf 'G\n' > "$LOWER/dd/g"

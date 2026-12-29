@@ -18,12 +18,9 @@
 #define FP_SCRATCH_SLOTS 1024
 #define FP_PRELOAD_GUEST_PATH "/.fp/libfp_preload.so"
 
-/* Launcher -> loader launch ABI.  The launcher exports __FP_ABI in the
- * environment and writes an FpCfgHeader immediately before the FpConfig
- * payload on FP_CFG_FD (and on FP_CFG_FILE, which carries the same bytes).
- * Bump FP_LAUNCH_ABI whenever the payload layout or launch semantics change:
- * the loader refuses to consume any config field unless its own constant, the
- * environment value and the header all agree. */
+/* Launcher -> loader ABI: __FP_ABI env + FpCfgHeader before FpConfig on
+ * FP_CFG_FD/FP_CFG_FILE.  Bump FP_LAUNCH_ABI on any layout/semantics change;
+ * loader refuses config unless constant, env value and header agree. */
 #define FP_LAUNCH_ABI    9U
 #define FP_ABI_ENV       "__FP_ABI"
 #define FP_PROBE_ENV     "__FP_PROBE"
@@ -86,8 +83,7 @@ typedef struct {
     FpBind binds[FP_MAX_BINDS];
 } FpConfig;
 
-/* Wire payload is variable-length: fixed config followed by exactly
- * nbinds bind records, so a bindless launch writes ~50 KiB, not 1.1 MiB. */
+/* Variable-length wire payload: fixed config plus exactly nbinds bind records. */
 #define FP_CFG_FIXED_SIZE ((size_t)offsetof(FpConfig, binds))
 #define FP_CFG_PAYLOAD_SIZE_FOR(nbinds) \
     (sizeof(FpCfgHeader) + FP_CFG_FIXED_SIZE + (size_t)(nbinds) * sizeof(FpBind))

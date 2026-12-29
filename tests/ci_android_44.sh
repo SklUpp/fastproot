@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
-# W4.1: run fastproot's test suites under two external host seccomp profiles.
-#
-#   android-zygote  SECCOMP_RET_TRAP (no FP_TRAP_TAG) on the new-syscall set,
-#                   EPERM on linkat, EACCES on NETLINK_AUDIT sockets.
-#   linux-4.4       ENOSYS for statx, copy_file_range, openat2, faccessat2,
-#                   fchmodat2, close_range, clone3, futex_waitv, rseq,
-#                   pidfd_open, memfd_create, process_vm_readv/writev.
-#
-# Both profiles are installed by tests/android_emu_harness.c on top of the
-# fastproot launcher and loader (through FP/LOADER wrapper scripts), so the
-# launcher, the loader, and every guest descendant run under the profile
-# while the host bash/coreutils that drive the suites stay outside it.  (An
-# Ubuntu glibc test shell itself calls rseq/faccessat2, which a zygote
-# SECCOMP_RET_TRAP profile is not meant for.)
-#
+# W4.1: run test suites under two external host seccomp profiles applied via
+# tests/android_emu_harness.c wrappers (host bash/coreutils stay outside):
+#   android-zygote  RET_TRAP (no FP_TRAP_TAG), EPERM on linkat, EACCES on NETLINK_AUDIT
+#   linux-4.4       ENOSYS for statx, copy_file_range, openat2, faccessat2, fchmodat2,
+#                   close_range, clone3, futex_waitv, rseq, pidfd_open, memfd_create
 # Usage: tests/ci_android_44.sh
 # Environment: FP, LOADER, CC, ENVROOT, TMPDIR, PROOT_TMP_DIR (defaults:
 #              repo bin/, clang, tests/envs/roots, writable temp dir).
@@ -93,10 +83,8 @@ for profile in android-zygote linux-4.4; do
 
     run_suite "$profile" probe_test.sh
     run_suite "$profile" negative_runtime.sh
-    # tests/compat_matrix.sh has no skip knob for its memfd_create +
-    # execveat(AT_EMPTY_PATH) case, and memfd_create is ENOSYS under the
-    # linux-4.4 profile.  Run it under the zygote profile only; the 4.4
-    # profile still exercises the other fallbacks through the other suites.
+    # memfd_create is ENOSYS under linux-4.4 and compat_matrix lacks a skip knob,
+    # so run it under the zygote profile only.
     if [ "$profile" = android-zygote ]; then
         run_suite "$profile" compat_matrix.sh
     else

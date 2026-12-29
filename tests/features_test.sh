@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# Feature-table parity gate.
-#
-# The loader measures host syscall availability at startup (features.c) and
-# routes emulation from it.  This test validates the table structurally against
-# a direct native probe (tests/envs/features_probe.c, the canonical oracle on
-# this device), asserts --no-svc-patch does not change it, and proves every
-# documented fail-closed nr returns ENOSYS with and without svc patching.
-#
-# Self-contained: the probe binary doubles as the guest command, so no distro
-# root is needed.  Exit 0 = PASS, 1 = FAIL, 77 = SKIP (no compiler).
+# Feature-table parity gate: loader-measured table (features.c) matches native
+# probe (tests/envs/features_probe.c), --no-svc-patch doesn't change it, and
+# fail-closed policy nrs return ENOSYS both ways.
+# Self-contained: probe doubles as guest command. Exit 0 PASS, 1 FAIL, 77 SKIP.
 set -u
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -41,9 +35,7 @@ fi
 mkdir -p "$TD/root"
 cp "$TD/probe" "$TD/root/probe"
 
-# Policy nrs are fail-closed by design: the loader reports them unavailable even
-# when the host supports them, so exclude them from native parity and assert
-# their ENOSYS behavior separately below.
+# Policy nrs are fail-closed by design: exclude from parity, assert ENOSYS separately.
 POLICY_NRS='landlock_create_ruleset|landlock_add_rule|landlock_restrict_self|memfd_secret|map_shadow_stack|statmount|listmount|fanotify_mark'
 norm() { printf '%s\n' "$1" | tr ' ' '\n' | grep -v '^$' |
          grep -vE "^(${POLICY_NRS})=[01]$" | sort; }
@@ -74,8 +66,7 @@ if ! diff -u <(norm "$patched") <(norm "$unpatched"); then
     fail "--no-svc-patch changed feature detection"
 fi
 
-# The probe calls every policy nr once, so verbose mode must name each of the
-# eight fail-closed syscalls exactly once (one diagnostic per nr per run).
+# Probe calls each policy nr once; verbose mode must name all eight exactly once.
 warns=$("$FP" --clean-env -v -r "$TD/root" /probe 2>&1 >/dev/null |
         sed -n 's/.*warning: \([a-z_]*\) ([0-9]*) is not implemented.*/\1/p')
 [ "$(printf '%s\n' "$warns" | wc -l)" -eq 8 ] ||
@@ -134,10 +125,8 @@ for mode in "" "--no-svc-patch"; do
         fail "policy nrs not ENOSYS with ${mode:-svc-patch}: '$out'"
 done
 
-# statx fallback conformance: flags 0x2000/0x4000 are valid sync types,
-# 0x6000 (both bits) and unknown bits are EINVAL.  A tiny seccomp launcher
-# forces statx to ENOSYS for the whole tree, so the loader measures statx=0
-# and the synthesizing path (newfstatat + validated copy-to-guest) runs.
+# statx fallback: 0x2000/0x4000 valid sync types, 0x6000/unknown EINVAL; seccomp
+# forces statx ENOSYS so synthesizing path (newfstatat + validated copy) runs.
 cat > "$TD/statx.c" <<'SEOF'
 static inline long sc(long n, long a, long b, long c, long d, long e) {
     register long x8 __asm__("x8") = n;
@@ -242,9 +231,8 @@ check_statx "fallback" "$fallback"
 grep -q 'features .*statx=0' "$fallback_err" ||
     fail "forced-fallback run did not measure statx=0"
 
-# faccessat2/fchmodat2 fallback conformance: force both syscalls to ENOSYS
-# with a tiny seccomp launcher, then verify flag validation, no-follow,
-# AT_EMPTY_PATH and the fchmodat fallback actually work.
+# faccessat2/fchmodat2 fallback: seccomp forces ENOSYS, then verify flags,
+# no-follow, AT_EMPTY_PATH and fchmodat fallback.
 cat > "$TD/access.c" <<'AEOF'
 typedef unsigned long u64;
 static inline long sc6(long n, long a, long b, long c, long d, long e, long f) {

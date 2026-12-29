@@ -53,7 +53,6 @@ now_us() {
     fi
 }
 
-# measure <proot|fastproot> <root> <script> -> milliseconds | TIMEOUT | ERR:<rc>
 measure() {
     local impl=$1 t0 t1 rc
     local root=$2 script=$3
@@ -81,7 +80,6 @@ measure() {
 
 is_ms() { case $1 in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
 
-# min of numeric runs; first non-numeric status when no run succeeded
 best_of() {
     local best="" status="" x
     for x in "$@"; do
@@ -161,7 +159,7 @@ wl_script() {
     echo "$GPATH$body"
 }
 
-wl_needs() { # extra guest binaries required for the workload
+wl_needs() {
     case $1 in
         gcc_3000) echo gcc ;;
         make_j2) echo make ;;
@@ -171,7 +169,7 @@ wl_needs() { # extra guest binaries required for the workload
     esac
 }
 
-gate() { # <name> <proot best> <fastproot best>
+gate() {
     local name=$1 p=$2 f=$3 ratio speedup
     if is_ms "$f" && is_ms "$p" && { [ "$p" = 0 ] || [ "$f" = 0 ]; }; then
         # Sub-millisecond integer readings: ratios would divide by zero.

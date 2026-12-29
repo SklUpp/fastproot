@@ -1,32 +1,17 @@
-/* guest_mem -- split from trap.c (Wave 4, behavior-preserving).
- * Guest-memory range validation and safe copy helpers.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* guest_mem -- guest-memory range validation and safe copy helpers. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
-/* Validate a guest range against /proc/self/maps, streamed line by line
- * (a dynamic guest can have far more than 32 KiB of maps text, and the
- * stack/BSS VMAs sit near the end).  The gate open/read/close used here
- * are syscalls any workable sandbox must allow for the guest's own I/O,
- * unlike memfd_create/process_vm_* which kill-on-deny profiles (file(1)'s
- * libseccomp sandbox) reject with SECCOMP_RET_KILL_PROCESS: a kernel-copy
- * helper syscall there kills the process before it can fall back.
- * Returns 1 when [ptr, ptr+len) is fully covered by VMAs with the wanted
- * permission (contiguously — a PROT_NONE/unmapped hole in the middle is a
- * failure, not just bad endpoints), 0 when not fully covered, -1 when
- * unavailable (memfd fallback). */
-/* Stack-local buffers: this leaf runs on the 128 KiB handler stack, so
- * per-call chunk/line arrays make the function fully reentrant — no
- * global busy flag for a signal-interrupted holder to strand (which
- * forced nested copies onto the memfd path), and no fork reset.  Only
- * the address-range + permission prefix of each maps line (<40 bytes)
- * is parsed, so a 128-byte line buffer suffices regardless of path
- * length.  W6-B4: the read chunk is 4 KiB from a fresh scratch slot when
- * one is available (fewer /proc/self/maps reads on Linux 4.4 without
- * process_vm_*), else a 1 KiB stack buffer. */
+/* Validate a guest range against /proc/self/maps, streamed line by line.
+ * open/read/close are allowed by any workable sandbox, unlike memfd_create/
+ * process_vm_* which kill-on-deny profiles reject with KILL_PROCESS before
+ * fallback. Returns 1 covered with wanted perm, 0 not covered, -1 unavailable. */
+/* Stack-local buffers make this leaf reentrant on the 128 KiB handler stack
+ * (no global busy flag, no fork reset). Only the range+perm prefix (<40 bytes)
+ * is parsed; 128-byte lines suffice. Chunk is 4 KiB fresh scratch or 1 KiB stack. */
 static int fp_guest_range_ok_chunk(const void *ptr, size_t len, int want_write,
                                    char *chunk, size_t chunk_sz) {
     if (len == 0) return 1;
@@ -80,8 +65,7 @@ static int fp_guest_range_ok_chunk(const void *ptr, size_t len, int want_write,
                         if (e > next) next = e < p1 ? e : p1;
                         if (next >= p1) stop = 1;
                     } else {
-                        /* s > next: a hole (or past the range).  Maps are
-                         * sorted, so no later VMA can extend coverage. */
+                        /* s > next: hole (maps sorted, no later VMA can cover). */
                         stop = 1;
                     }
                 }
@@ -94,8 +78,7 @@ static int fp_guest_range_ok_chunk(const void *ptr, size_t len, int want_write,
 }
 
 int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
-    /* A fresh slot's scratch is not live caller state; bound dispatcher
-     * scratch fields may hold path data, so never borrow those. */
+    /* Fresh slot scratch is not live caller state; never borrow bound fields. */
     FpScratch *prev = NULL;
     FpScratch *s = fp_scratch_acquire_save(&prev);
     if (s) {
@@ -108,25 +91,18 @@ int fp_guest_range_ok(const void *ptr, size_t len, int want_write) {
     return fp_guest_range_ok_chunk(ptr, len, want_write, chunk, sizeof(chunk));
 }
 
-/* Unified guest-memory copy fallback.  process_vm_* on self needs no
- * privilege, but Linux 4.4 without CONFIG_CROSS_MEMORY_ATTACH (or a sandbox
- * filter) may return ENOSYS/EPERM/EACCES; latch that once and use the same
- * maps-validated direct copy + memfd fallback as the guest-seccomp path. */
+/* process_vm_* fallback: Linux 4.4 without CONFIG_CROSS_MEMORY_ATTACH (or a
+ * sandbox) may return ENOSYS/EPERM/EACCES; latch once, use maps copy + memfd. */
 static volatile int g_pvm_unavailable = 0;
 
-/* W6-B4: one cached memfd at >= FP_FD_CACHE_MIN for safe copies once
- * process_vm_* is known unavailable (Linux 4.4) and no guest seccomp filter
- * is active.  pwrite/pread at offset 0 need no /proc/self/maps parse (two
- * syscalls per copy); the thread-token lock serializes the single backing
- * file so concurrent threads cannot overwrite each other's payload.  Self
- * re-entry (signal) and vfork children skip the cache. */
+/* One cached memfd (>= FP_FD_CACHE_MIN) once process_vm_* is unavailable:
+ * pwrite/pread at offset 0 need no maps parse; a thread-token lock serializes
+ * the backing. Self re-entry (signal) and vfork children skip the cache. */
 volatile int g_safecopy_fd = -1;
 volatile uint64_t g_safecopy_word = 0;
 
-/* Identity of the cached memfd, protected by g_safecopy_word alongside the
- * descriptor.  A stale descriptor number may have been reused by the guest
- * outside the tracked close/dup3 paths, so fstat catches that before any
- * pwrite into what would now be a foreign guest fd. */
+/* Cached memfd identity under g_safecopy_word; fstat catches a guest-reused
+ * descriptor number before any pwrite into a foreign guest fd. */
 static uint64_t g_safecopy_dev = 0;
 static uint64_t g_safecopy_ino = 0;
 
@@ -150,9 +126,8 @@ static int safecopy_fd_create(uint64_t *dev_out, uint64_t *ino_out) {
 }
 
 static long safecopy_cached(void *dst, const void *src, size_t len) {
-    /* from_guest: pwrite(guest src) validates the guest range, pread(host dst)
-     * copies out.  to_guest: pwrite(host src), then pread(guest dst) validates
-     * the guest range on copy_to_user.  Same two syscalls either way. */
+    /* from_guest: pwrite(guest src) validates, pread host; to_guest: pwrite
+     * host, pread guest validates on copy_to_user. Two syscalls either way. */
     if (fp_in_vfork_child()) return -FP_ENOSYS;
     uint32_t tok = fp_thread_token();
     if (!tid_lock_acquire(&g_safecopy_word, tok)) return -FP_ENOSYS;
@@ -164,9 +139,8 @@ static long safecopy_cached(void *dst, const void *src, size_t len) {
             if (fp_sc2(FP_NR_fstat, fd, (long)&st) != 0 ||
                 (uint64_t)st.st_dev != g_safecopy_dev ||
                 (uint64_t)st.st_ino != g_safecopy_ino) {
-                /* Descriptor number no longer names our memfd: drop the
-                 * cache entry without closing it (the guest owns it now)
-                 * and create a fresh memfd below. */
+                /* Descriptor no longer names our memfd: drop entry, don't
+                 * close (guest owns it), create a fresh one below. */
                 __atomic_store_n(&g_safecopy_fd, -1, __ATOMIC_RELEASE);
                 fd = -1;
             }
@@ -187,9 +161,7 @@ static long safecopy_cached(void *dst, const void *src, size_t len) {
             break;
         }
         if (w == -FP_EBADF) {
-            /* Guest closed or replaced the cached descriptor (close,
-             * close_range, dup3): never close the number again, it may
-             * belong to the guest now. */
+            /* Guest closed/replaced the cached fd: never close that number again. */
             __atomic_store_n(&g_safecopy_fd, -1, __ATOMIC_RELEASE);
             continue;
         }
@@ -201,8 +173,7 @@ static long safecopy_cached(void *dst, const void *src, size_t len) {
 }
 
 /* Guest close/dup3/close_range on a cached-fd number must serialize with an
- * in-flight safecopy_cached() so the descriptor cannot be reused for a guest
- * file mid-copy; invalidation is checked under the same lock. */
+ * in-flight safecopy_cached(), which checks invalidation under the same lock. */
 void safecopy_fd_replaced(long fd) {
     if (fd >= 0 &&
         __atomic_load_n(&g_safecopy_fd, __ATOMIC_RELAXED) == (int)fd)
@@ -219,8 +190,7 @@ long fp_copy_guest_safe(void *dst, const void *src, size_t len, int to_guest) {
         local.len = len;
         remote.base = to_guest ? dst : (void *)src;
         remote.len = len;
-        /* vfork children differ from g_proc_pid; fp_in_vfork_child is
-         * syscall-free unless a vfork is actually active. */
+        /* Difference from g_proc_pid only during an active vfork. */
         long pid = fp_in_vfork_child() ? fp_sc0(FP_NR_getpid) : (long)g_proc_pid;
         if (pid == 0) pid = fp_sc0(FP_NR_getpid);
         long r = fp_sc6(to_guest ? FP_NR_process_vm_writev
@@ -261,18 +231,12 @@ long copy_from_guest(void *dst, const void *src, size_t len) {
     return fp_copy_guest_safe(dst, src, len, 0);
 }
 
-/* Stage a guest pathname into s->upath without dereferencing the guest
- * pointer in-process: every predicate below (fake-proc leaves, clean
- * fast paths, magic-link/empty checks, preload spelling) runs on this
- * copy, so a bad pointer answers -EFAULT (or -ENAMETOOLONG past
- * FP_PATH_MAX) instead of faulting the loader.  Callers keep the
- * original guest pointer for translate/native calls; s->scratch stays
- * free as the walker work buffer. */
+/* Stage a guest pathname into s->upath without dereferencing guest pointers;
+ * every predicate below runs on this copy, so a bad pointer answers -EFAULT
+ * (or -ENAMETOOLONG) instead of faulting the loader. s->scratch stays free. */
 long stage_guest_path(const char *upath, FpScratch *s, const char **out) {
-    /* Stage into s->upath (translate's own field): predicates read it
-     * immediately, and a later translate of the staged pointer hits
-     * path_copy_user's self-copy fast path instead of re-copying.
-     * s->scratch stays free for walker temporaries. */
+    /* Stage into s->upath so predicates read it immediately and a later
+     * translate hits path_copy_user's self-copy fast path. */
     long n = fp_copy_guest_path(upath, s, s->upath, FP_PATH_MAX);
     if (n == -2) return -FP_ENAMETOOLONG;
     if (n < 0) return -FP_EFAULT;
@@ -280,8 +244,7 @@ long stage_guest_path(const char *upath, FpScratch *s, const char **out) {
     return 0;
 }
 
-/* Empty-string probe for AT_EMPTY_PATH branches: 1 empty, 0 nonempty,
- * -FP_EFAULT on a bad pointer.  One kernel-mediated byte, no staging. */
+/* 1 empty, 0 nonempty, -FP_EFAULT on bad pointer; no staging. */
 long guest_path_empty(const char *upath) {
     char c = 0;
     if (copy_from_guest(&c, upath, 1) != 0) return -FP_EFAULT;

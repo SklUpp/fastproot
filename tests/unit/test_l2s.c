@@ -1,12 +1,6 @@
-/* Logic-level unit tests for src/l2s.c.
- *
- * src/l2s.c is #included so the fd verdict cache, target/base/marker
- * classification, resolve-path helpers and the GC sweep are exercised
- * directly.  Link2symlink conversion itself (l2s_convert_and_link) is
- * driven through a fake syscall gate here only for the GC side; the
- * conversion syscall sequence and rollback paths need real host filesystem
- * behaviour and remain covered by the integration suites.
- */
+/* Logic-level tests for src/l2s.c (#included for statics: fd verdict cache,
+ * target classification, resolve helpers, GC sweep). Conversion itself is
+ * covered by integration suites. */
 #include "unit.h"
 #include "stubs.h"
 

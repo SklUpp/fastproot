@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# docs-check.sh — self-contained documentation gate: ADR shape, local links,
-# CLI man-page options vs `fastproot --help`. No network, no package installs.
+# docs-check.sh — documentation gate: ADR shape, local links, man page vs --help.
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
@@ -26,7 +25,7 @@ tmp=$(mktemp "$tmpbase/docs-check.XXXXXX") || {
 }
 trap 'rm -f "$tmp"' EXIT
 
-# --- (a) ADRs: NNNN-filename sequence 0001.., required sections, Status ------
+# --- ADRs ---
 
 adr_expected=1
 for adr in docs/adr/*.md; do
@@ -57,7 +56,7 @@ for adr in docs/adr/*.md; do
 done
 [ "$adr_expected" -gt 1 ] || err "no ADRs found in docs/adr"
 
-# --- (b) local Markdown links resolve to files and anchors -------------------
+# --- local Markdown links ---
 
 norm_label() {
     printf '%s' "$1" |
@@ -67,8 +66,7 @@ norm_label() {
             -e 's/[[:space:]]\{1,\}/ /g'
 }
 
-# GitHub-like heading slug: ASCII lowercase, Cyrillic case fold, spaces to '-',
-# ASCII punctuation removed except '-', UTF-8 letters preserved.
+# GitHub-like heading slug: fold case (incl. Cyrillic), drop ASCII punct except '-'.
 slugify() {
     printf '%s\n' "$1" |
         LC_ALL=C tr '[:upper:]' '[:lower:]' |
@@ -188,7 +186,7 @@ done <<EOF
 $md_list
 EOF
 
-# --- (c) CLI man-page options match bin/fastproot --help --------------------
+# --- man page options vs --help ---
 
 if [ ! -f bin/fastproot ]; then
     err "bin/fastproot not found; build it first (make) before running docs-check"

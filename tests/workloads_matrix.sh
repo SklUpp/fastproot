@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Universal workloads matrix: capability-gated checks for generic POSIX/glibc/musl
-# behavior, overlay/snapshot modes, large directories, and whichever common tool
-# families are present in a prepared rootfs.  No workload requires a fixed app set;
-# each group skips independently when its tools are absent.
+# Universal workloads matrix: capability-gated POSIX/glibc/musl behavior,
+# overlay/snapshot modes, large dirs, common tools; groups skip when tools absent.
 # Usage: tests/workloads_matrix.sh [rootfs-dir...]
 set -u
 STARTDIR=$PWD
@@ -65,8 +63,7 @@ run_overlay_cmd() { # <root> <overlay> <cmd...>
         -r "$R" -b /dev -b /proc "$@" 2>&1
 }
 
-# Raw getdents64 probe: lists /work/fp-rw/big with a tiny 256-byte buffer.
-# This forces many paginated getdents64 calls to exercise overlay merge cursors.
+# Raw getdents64 probe: 256-byte buffer forces paginated calls exercising overlay merge cursors.
 write_getdents_probe() { # <out.c>
     cat > "$1" <<'EOF'
 typedef unsigned short u16; typedef unsigned char u8;
@@ -109,8 +106,7 @@ void _start(void) {
 EOF
 }
 
-# Minimal rootfs with read-only host tool binds, used by snapshot/diff checks
-# so --ephemeral never copies a full distro root.
+# Minimal rootfs with read-only host tool binds so --ephemeral never copies a distro.
 make_minroot() { # <root> <minroot>
     local R=$1 M=$2
     mkdir -p "$M/usr" "$M/etc" "$M/proc" "$M/dev" "$M/tmp" "$M/work/proj" \
@@ -529,9 +525,7 @@ print("ok")' ; flag=-c ;;
         rw_fail "$tag:upper-diff-persist" "rc=$rc $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
     fi
 
-    # Overlay --diff: D under a subdir with no upper dir of its own
-    # (only the .fp-wh marker subtree exists) and under opaque /
-    # shadowed-.wh ancestors (P0-4).
+    # Overlay --diff: D under subdir with only .fp-wh marker, and under opaque/shadowed-.wh ancestors.
     local SU2="$TD/ovdiffsub-$tag"
     mkdir -p "$SU2/.fp-wh/work/proj"
     : > "$SU2/.fp-wh/work/proj/b%2Etxt.wh"

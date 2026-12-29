@@ -1,10 +1,6 @@
 #!/bin/sh
-# fastproot native unit tests: logic-level coverage of svc_patch.c and
-# path.c plus header invariants. No Termux, Android, rootfs, or privileges
-# needed; aarch64 only (path.c executes `mrs cntvct_el0`).
-#
-# Usage: bash tests/unit/run.sh [CC]
-# Exit: 0 all pass, 1 failure, 3 wrong architecture.
+# fastproot native unit tests (aarch64 only: path.c executes `mrs cntvct_el0`).
+# Usage: bash tests/unit/run.sh [CC]; exit 0 all pass, 1 failure, 3 wrong arch.
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -61,16 +57,14 @@ run_one test_cred "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_cred.c"
 run_one test_ro_bind "$ROOT/tests/unit/test_ro_bind.c"
 run_one test_vdir "$ROOT/tests/unit/test_vdir.c"
 run_one test_overlay "$ROOT/tests/unit/test_overlay.c"
-# Split-module smoke coverage (scratch pool, AF_UNIX abstract names,
-# /proc synthesis) so the sanitizer and coverage jobs exercise them too.
+# Split-module smoke coverage (scratch, AF_UNIX, /proc synthesis) for sanitizer/coverage jobs.
 run_one test_scratch "$ROOT/tests/unit/test_scratch.c"
 run_one test_l2s "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_l2s.c"
 run_one test_dac "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_dac.c"
 run_one test_sock_unix "$ROOT/tests/unit/stubs.c" "$ROOT/src/nr_policy.c" "$ROOT/tests/unit/test_sock_unix.c"
 run_one test_fake_proc "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_fake_proc.c"
 
-# Source-level registry wiring that a compiled test cannot see: every SVC row
-# must have a dispatcher case, and the ENOSYS policy must be table-driven.
+# Registry wiring checks: every SVC row has a dispatcher case; ENOSYS policy is table-driven.
 registry_shell() {
     hdr=$ROOT/include/fp_nr_table.h
     trap_src=$ROOT/src/trap.c
@@ -141,15 +135,10 @@ registry_shell() {
 }
 registry_shell
 
-# Freestanding artifact invariants: bin/fastproot-loader must have no dynamic
-# undefined symbols or NEEDED libraries; bin/libfp_preload.so may reference
-# only the weak hooks declared in include/fp_preload_internal.h
-# (__errno_location, malloc, __chk_fail) plus `environ` (src/preload.c).
-# FP/NEON: the Makefile's -mgeneral-regs-only flags are the primary
-# enforcement; this scan catches attribute-emitting flag regressions by
-# looking for Tag_FP/Tag_Advanced_SIMD/NEON/SIMD in readelf -n -A output
-# (AArch64 FP/SIMD live in build attributes, not GNU property notes).
-# Missing artifacts or readelf fail closed so the check cannot silently skip.
+# Freestanding artifacts: loader has no undefined symbols or NEEDED; preload
+# references only the weak hooks (__errno_location, malloc, __chk_fail) + environ.
+# FP/NEON is caught in readelf build attributes (Makefile -mgeneral-regs-only is
+# primary); missing artifacts or readelf fail closed.
 freestanding_check() {
     loader=$ROOT/bin/fastproot-loader
     preload=$ROOT/bin/libfp_preload.so

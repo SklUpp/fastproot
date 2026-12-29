@@ -1,6 +1,4 @@
-/* cred -- split from trap.c (Wave 4, behavior-preserving).
- * Guest<->host uid/gid owner mapping and the fake-id setter family.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* Guest<->host uid/gid owner mapping and the fake-id setter family. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
@@ -29,8 +27,7 @@ long fake_setuid(long uid) {
         g_state.uid = g_state.euid = g_state.suid = g_state.fsuid = u;
         return 0;
     }
-    /* Unprivileged setuid() may only switch the effective id, and only to
-     * the real or saved id. */
+    /* Unprivileged setuid() may only switch euid, and only to real or saved id. */
     if (u != g_state.uid && u != g_state.suid) return -FP_EPERM;
     g_state.euid = g_state.fsuid = u;
     return 0;

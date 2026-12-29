@@ -81,7 +81,7 @@ int main(void)
                                      (char *)dst, sizeof(dst)) == -1);
     put32(resv, 16, (uint32_t)sizeof(payload));
     EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),
-                                     (char *)(dst + 1), sizeof(dst) - 1) == -1); /* unaligned dst */
+                                     (char *)(dst + 1), sizeof(dst) - 1) == -1);
     put64(resv, 8, (uint64_t)(uintptr_t)payload);
     put32(resv, 16, 70000U); /* oversized payload */
     EXPECT(fp_relocate_extra_context((char *)resv, sizeof(resv),

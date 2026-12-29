@@ -3,10 +3,7 @@
 .global _start
 .type _start, %function
 _start:
-    /* x0 = orig_sp (argc, argv, envp, auxv)
-     * x1 = load_bias (__ehdr_start)
-     * x2 = _DYNAMIC
-     */
+    /* x0 = orig_sp (argc, argv, envp, auxv), x1 = load_bias, x2 = _DYNAMIC */
     mov     x0, sp
     adrp    x1, __ehdr_start
     add     x1, x1, :lo12:__ehdr_start
@@ -15,7 +12,6 @@ _start:
     /* Ensure 16-byte stack alignment */
     and     sp, x0, #~15
     bl      fp_loader_main
-    /* Should not return */
     mov     x8, #94
     mov     x0, #127
     svc     #0
@@ -28,21 +24,15 @@ fp_gate_code:
     svc     #0
     ret
     .space  52, 0
-    /* Offset 64 (FP_GATE_DISPATCH_OFF): patched at startup with fp_preload_dispatch.
-     * The 64/80 layout is verified at runtime in loader.c on the
-     * fp_gate_dispatch_slot / fp_gate_clone_entry labels: GNU as rejects
-     * `. - label` in .if, so the check cannot live here. */
+    /* Offset 64 (FP_GATE_DISPATCH_OFF): patched with fp_preload_dispatch; layout
+     * verified at runtime in loader.c (GNU as rejects `. - label` in .if). */
 .global fp_gate_dispatch_slot
 fp_gate_dispatch_slot:
     ldr     x16, 1f
     br      x16
 1:  .quad   0
-    /* Offset 80 (FP_GATE_CLONE_OFF): clone child-start gate.  The caller
-     * passes x1 = private stack block with [entry, arg] at its top.  The
-     * kernel gives the child SP = x1; the child loads entry/arg, moves SP to
-     * the block top (fresh private stack) and branches to the C/asm resume
-     * helper, never touching the parent's handler stack.  The parent sees
-     * x0 = pid > 0 and returns through x30. */
+    /* Offset 80 (FP_GATE_CLONE_OFF): clone child gate; x1 = private stack block
+     * with [entry, arg]. Child switches SP to block top, branches; parent returns. */
 .global fp_gate_clone_entry
 fp_gate_clone_entry:
     mov     x8, x6
@@ -66,8 +56,7 @@ fp_rt_sigreturn_trampoline:
 .global fp_clone_child_resume
 .type fp_clone_child_resume, %function
 fp_clone_child_resume:
-    /* x0 = copied rt_sigframe (128-byte siginfo + ucontext) on the child's
-     * private stack; rt_sigreturn reads the frame at SP. */
+    /* x0 = copied rt_sigframe on child private stack; rt_sigreturn reads frame at SP. */
     mov     sp, x0
     b       fp_rt_sigreturn_trampoline
 
@@ -85,8 +74,7 @@ fp_jump_to_guest:
 .global fp_svc_entry
 .type fp_svc_entry, %function
 fp_svc_entry:
-    /* Stack on entry has [sp, #0] = orig x16, [sp, #8] = orig x17.
-     * x17 holds address of code[4] (ldp x16, x17, [sp], #16; b site+4). */
+    /* [sp] = orig x16, [sp, #8] = orig x17; x17 = &code[4]. */
     sub     sp, sp, #256
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
@@ -153,8 +141,7 @@ fp_dispatch_on_stack:
 .global fp_dispatch_on_stack_uc
 .type fp_dispatch_on_stack_uc, %function
 fp_dispatch_on_stack_uc:
-    /* x0..x6 = nr, a0..a5; x7 = new_sp; [sp] = ucontext (9th argument).
-     * fp_dispatch_raw_uc takes 8 arguments, so ucontext goes in x7. */
+    /* x0..x6 = nr, a0..a5; x7 = new_sp; [sp] = ucontext (goes in x7). */
     ldr     x8, [sp]
     stp     x29, x30, [sp, #-32]!
     str     x19, [sp, #16]

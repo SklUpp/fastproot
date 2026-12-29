@@ -1,16 +1,7 @@
-/* W5.2 standalone probe: verifies the preload library's file-backed SysV
- * shared-memory wrappers inside a dynamically linked musl guest.
- *
- * Build against a musl rootfs so the four symbols get real dynamic
- * relocations (LD_PRELOAD then interposes them ahead of libc):
- *   clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start \
- *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
- *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
- *     tests/manual/w3_loader_probe.c -o probe
- *   bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot \
- *     -r <alpine-root> -b <probe-dir>:/mnt /mnt/probe
- * Exit 0 prints "PASS sysv-shm-roundtrip"; any failure prints "FAIL <step>".
- */
+/* Standalone probe for preload's file-backed SysV SHM wrappers inside a dynamic
+ * musl guest (LD_PRELOAD interposes real relocations). Build against musl rootfs
+ * (clang -O2 -fPIE -pie -nostdlib -Wl,-e,_start -l:libc.musl-aarch64.so.1) and
+ * run under fastproot; exit 0 prints PASS, failure prints FAIL <step>. */
 typedef unsigned long usize;
 
 extern int shmget(int key, usize size, int shmflg);

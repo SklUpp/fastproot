@@ -1,10 +1,5 @@
-/* Logic-level unit tests for src/scratch.c.
- *
- * src/scratch.c is #included so the guarded scratch slot pool, acquire /
- * release / nested-acquire binding, vfork-child token and owner-tagged lock
- * are driven directly.  The gate calls the host mmap/mprotect/munmap so the
- * real guard-page layout is exercised; tests/unit/stubs.c is not linked.
- */
+/* Logic-level tests for src/scratch.c (#included for statics; host
+ * mmap/mprotect/munmap so the real guard-page layout is exercised). */
 #include "unit.h"
 
 #include <errno.h>

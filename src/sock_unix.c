@@ -1,6 +1,4 @@
-/* sock_unix -- split from trap.c (Wave 4, behavior-preserving).
- * Unix socket address translation, abstract-namespace aliasing, fd passing.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* sock_unix -- AF_UNIX address translation, abstract-namespace aliasing, fd passing. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
@@ -27,9 +25,7 @@ static uint64_t unix_parent_hash(const char *parent) {
     return h;
 }
 
-/* Short alias component inside unix_dir: "u" + 11 base64url chars (64-bit
- * hash, 2 zero pad bits).  12 bytes versus the legacy ".fp-ux-"+16-hex
- * (23 bytes), saving 11 bytes of sun_path for the socket basename. */
+/* Short alias: "u" + 11 base64url chars (64-bit hash), 12 bytes vs legacy 23. */
 static void unix_hash_name_new(uint64_t h, char out[13]) {
     out[0] = 'u';
     for (int i = 0; i < 11; i++) {
@@ -41,8 +37,7 @@ static void unix_hash_name_new(uint64_t h, char out[13]) {
     out[12] = '\0';
 }
 
-/* Legacy alias component kept for parse compatibility with directories
- * created by older processes. */
+/* Legacy alias component kept for older processes' directories. */
 static void unix_hash_name_old(uint64_t h, char out[24]) {
     fp_memcpy(out, ".fp-ux-", 7);
     for (int i = 0; i < 16; i++)
@@ -76,7 +71,7 @@ static int unix_parent_alias(const char *parent, FpScratch *s) {
     long sr = fp_sc3(FP_NR_symlinkat, (long)parent, FP_AT_FDCWD, (long)s->scratch);
     if (sr == 0) return 0;
     if (sr != -FP_EEXIST) return (int)sr;
-    /* Another process won the symlink/create race: recheck its target. */
+    /* Another process won the race: recheck its target. */
     lr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->scratch,
                 (long)&st, FP_AT_SYMLINK_NOFOLLOW);
     if (lr != 0 || !FP_S_ISLNK(st.st_mode)) return -FP_EEXIST;
@@ -109,9 +104,8 @@ static int unix_alias_to_host(const char *path, FpScratch *s) {
                      (long)s->host2, FP_PATH_MAX - 1);
     if (rl <= 0) return -1;
     s->host2[rl] = '\0';
-    /* Never trust an alias symlink that does not match the hash encoded in
-     * its name; the alias directory is private, but a damaged or replaced
-     * symlink must fail closed rather than redirect bind/connect. */
+    /* Alias symlink must match the hash in its name; else fail closed rather
+     * than redirect bind/connect. */
     if (s->host2[0] != '/') return -1;
     uint64_t want = unix_parent_hash(s->host2);
     char expect[24];
@@ -137,8 +131,7 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
                                   int *pin_fd_out, FpScratch *s, int is_bind) {
     *pin_fd_out = -1;
-    /* Local copy: fp_translate_path() may use s->scratch for its own cwd
-     * lookup on a dircache miss, and user_path must survive that. */
+    /* Local copy: fp_translate_path() may use s->scratch for cwd lookup. */
     char sun_copy[sizeof(addr->sun_path)];
     size_t maxp = (size_t)path_len;
     fp_memcpy(sun_copy, addr->sun_path, maxp);
@@ -146,10 +139,8 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
 
     int rc;
     if (is_bind) {
-        /* bind creates the node: do not follow a final symlink, honour
-         * ro binds, and materialise overlay parents in upper (mode 10)
-         * without copying a lower victim up.  An existing lower object
-         * surfaces as EEXIST from the mapper; bind reports EADDRINUSE. */
+        /* bind creates the node: no follow final symlink, honour ro binds, overlay
+         * parents in upper; existing lower surfaces as EEXIST -> EADDRINUSE. */
         int ov_saved = fp_overlay_mode();
         if (g_cfg->overlay_lower[0]) fp_overlay_set_write(FP_OV_MODE_CREATE_DST);
         rc = fp_translate_path(FP_AT_FDCWD, sun_copy, 0, s->host1, s->guest1, NULL, s);
@@ -176,8 +167,7 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
         fp_memcpy(s->host2, s->host1, plen ? plen : 1);
         s->host2[plen ? plen : 1] = '\0';
         /* Prefer a persistent symlink alias so the bound name resolves in
-         * another process too.  Fall back to an O_PATH pin only when the
-         * private unix_dir alias cannot be represented inside sun_path. */
+         * another process; O_PATH pin only when it cannot fit in sun_path. */
         int ar = unix_parent_alias(s->host2, s);
         if (ar == 0) {
             int n = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
@@ -202,12 +192,9 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
     return 0;
 }
 
-/* Abstract AF_UNIX names have no filesystem node, so path translation cannot
- * scope them.  In opt-in isolation mode the host name is
- *   NUL + ".fp-abs-" + 8-hex-config-hash + ":" + guest-name
- * which gives same-rootfs processes a rendezvous point while keeping the host
- * and other rootfs/config views separate.  The guest spelling is restored on
- * readback.  The tag costs 17 bytes of the 107-byte abstract-name budget. */
+/* Abstract AF_UNIX names have no filesystem node. In isolation mode host name
+ * is NUL + ".fp-abs-" + 8-hex-config-hash + ":" + guest-name (same-rootfs
+ * rendezvous, views separate); guest spelling restored on readback. */
 #define FP_ABS_PREFIX_LEN 17U
 #define FP_ABS_MAX_NAME   (sizeof(((struct fp_sockaddr_un *)0)->sun_path) - 1U - FP_ABS_PREFIX_LEN)
 
@@ -240,17 +227,14 @@ static void abstract_prefix(char out[FP_ABS_PREFIX_LEN + 1]) {
     out[17] = '\0';
 }
 
-/* 1 when addr names an abstract AF_UNIX socket; *name_len receives the bytes
- * after the leading NUL (bounded by sun_path). */
+/* 1 when addr is abstract; *name_len gets bytes after the leading NUL. */
 static int guest_abstract_name(const struct fp_sockaddr_un *addr, long addrlen,
                                size_t *name_len) {
     if (!addr || addrlen <= 3 || addr->sun_family != FP_AF_UNIX ||
         addr->sun_path[0] != '\0')
         return 0;
     size_t n = (size_t)addrlen - 3;
-    /* Report at most FP_ABS_MAX_NAME name bytes (the tag prefix must
-     * still fit sun_path); prepare_abstract_addr rejects longer guest
-     * names with ENAMETOOLONG based on addrlen before trusting n. */
+    /* At most FP_ABS_MAX_NAME bytes (tag prefix must fit sun_path). */
     if (n > FP_ABS_MAX_NAME) n = FP_ABS_MAX_NAME;
     *name_len = n;
     return 1;
@@ -276,11 +260,8 @@ static long prepare_abstract_addr(const struct fp_sockaddr_un *addr, long addrle
 
 static uint32_t g_abs_autobind_seq;
 
-/* Linux autobinds an unbound AF_UNIX datagram socket to an untagged abstract
- * host name on its first send/connect.  In isolate mode that name is visible to
- * the host and cannot be reconstructed by a guest reply, so bind a tagged
- * guest-visible "auto-<pid>-<seq>" name before the operation.  Sockets already
- * bound to a pathname or abstract name are left untouched. */
+/* Linux autobinds unbound AF_UNIX dgram sockets to an untagged host abstract
+ * name; in isolate mode bind tagged "auto-<pid>-<seq>" first. */
 long abstract_autobind(long sockfd) {
     if (!g_cfg->isolate_abstract) return 0;
     struct fp_sockaddr_storage sa;
@@ -313,10 +294,8 @@ long abstract_autobind(long sockfd) {
     return -98;
 }
 
-/* Explicit bind(fd, {AF_UNIX}, sizeof(sa_family_t)) asks the kernel to
- * autobind.  Do the same in guest-isolated space so the socket never gets a
- * raw host abstract name.  A repeated family-only bind on an already-bound
- * socket is accepted by Linux; keep that behavior while retaining our tag. */
+/* Explicit family-only bind asks for autobind; do the same isolated so no raw
+ * host abstract name appears. Repeated binds stay accepted while keeping tag. */
 static long explicit_abstract_bind(long sockfd) {
     struct fp_sockaddr_storage sa;
     uint32_t sl = (uint32_t)sizeof(sa);
@@ -328,9 +307,7 @@ static long explicit_abstract_bind(long sockfd) {
     return abstract_autobind(sockfd);
 }
 
-/* Translate any guest AF_UNIX address we own.  Returns 1 and fills kaddr on
- * success, 0 when the syscall must pass the original address through, or a
- * negative errno for a fail-closed refusal (oversized isolated abstract name). */
+/* Translate guest AF_UNIX address we own: 1 = kaddr, 0 = pass through, <0 = fail closed. */
 long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
                                        struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
                                        int *pin_fd_out, FpScratch *s, int is_bind) {
@@ -345,11 +322,8 @@ long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
     return rc < 0 ? rc : 1;
 }
 
-/* Copy a guest sockaddr into handler-local storage before any field is
- * read.  Validates the pointer even when addrlen exceeds sizeof(*kua): a
- * bad pointer must answer -EFAULT, never fault the loader.  Only the
- * first sizeof(*kua) bytes are copied; callers that pass oversized
- * addresses through to the kernel keep the original pointer. */
+/* Copy guest sockaddr local before reading; validates pointer even when
+ * addrlen exceeds sizeof(*kua) so bad pointer answers -EFAULT. */
 int sock_addr_localize(const struct fp_sockaddr_un *addr, long addrlen,
                        struct fp_sockaddr_un *kua) {
     if (!addr || addrlen <= 0) return 0;
@@ -393,8 +367,7 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
     if (r == -FP_EACCES && nr == FP_NR_bind &&
         dac_override_eligible(s->host1, s->guest1)) {
-        /* C4-4: same bare-retry pattern as the trap.c overrides --
-         * attempt the bind even when widening was a no-op (peer). */
+        /* Retry bind even when widening was a no-op (peer may hold bits). */
         uint32_t orig = 0;
         uint64_t dev = 0, ino = 0;
         int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig,
@@ -408,11 +381,9 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     return r;
 }
 
-/* Rewrite a kernel non-abstract AF_UNIX address back into guest space.  Shared
- * by accept/recvmsg/getsockname/getpeername so they cannot drift. */
+/* Rewrite kernel non-abstract AF_UNIX address into guest space. */
 static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen, FpScratch *s) {
-    /* Strip our abstract-name tag so getsockname/getpeername/accept/recvmsg
-     * hand the guest back exactly the name it bound. */
+    /* Strip our abstract-name tag so the guest gets back the name it bound. */
     if (g_cfg->isolate_abstract && *klen > 2 && kaddr->sun_family == FP_AF_UNIX &&
         kaddr->sun_path[0] == '\0' && *klen > 2 + 1 + FP_ABS_PREFIX_LEN) {
         char pref[FP_ABS_PREFIX_LEN + 1];
@@ -444,8 +415,7 @@ static void unix_sock_addr_to_guest(struct fp_sockaddr_un *kaddr, uint32_t *klen
     }
 }
 
-/* Detranslate the kernel address (if AF_UNIX) and copy at most the guest
- * buffer capacity back, reporting the kernel's real length either way. */
+/* Detranslate kernel address (if AF_UNIX) and copy up to guest capacity. */
 static long copy_out_sock_addr(void *uaddr, uint32_t orig_len, uint32_t *uaddrlen_out,
                                struct fp_sockaddr_storage *kaddr, uint32_t klen, FpScratch *s) {
     if (klen >= 2 && kaddr->ss_family == FP_AF_UNIX)
@@ -462,7 +432,7 @@ long handle_get_sock_name(long nr, long sockfd, struct fp_sockaddr_un *addr,
     uint32_t orig_len = 0;
     if (copy_from_guest(&orig_len, addrlen, sizeof(orig_len)) < 0)
         return -FP_EFAULT;
-    /* move_addr_to_kernel: a negative length is EINVAL before any copy. */
+    /* Negative length is EINVAL before any copy. */
     if ((int32_t)orig_len < 0) return -FP_EINVAL;
     struct fp_sockaddr_storage kaddr;
     kaddr.ss_family = 0;
@@ -479,10 +449,7 @@ long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, 
     uint32_t orig_len = 0;
     long r;
     if (uaddr && !uaddrlen) return -FP_EFAULT;
-    /* The kernel validates addrlen before consuming the connection: a
-     * bad pointer returns EFAULT leaving the pending connection for the
-     * next accept.  Validate before the syscall for the same reason;
-     * closing the fd after would drop the queued peer. */
+    /* Validate before syscall: bad pointer leaves pending connection queued. */
     if (uaddr && copy_from_guest(&orig_len, (void *)uaddrlen,
                                  sizeof(orig_len)) < 0)
         return -FP_EFAULT;
@@ -504,16 +471,13 @@ long handle_accept(long nr, long sockfd, long uaddr, long uaddrlen, long flags, 
     return r;
 }
 
-/* recvfrom: the kernel fills the source sockaddr with a host AF_UNIX path;
- * detranslate it before the guest sees it. */
+/* Detranslate the host AF_UNIX source sockaddr before the guest sees it. */
 long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
                             long uaddrlen, FpScratch *s) {
     if (!uaddr)
         return fp_sc6(FP_NR_recvfrom, sockfd, buf, len, flags, 0, 0);
     if (!uaddrlen) return -FP_EFAULT;
-    /* Read and validate the length BEFORE consuming the datagram: a bad
-     * uaddrlen pointer or a negative length must leave the datagram
-     * queued (the kernel validates via move_addr_to_kernel first). */
+    /* Validate length BEFORE consuming the datagram so failure leaves it queued. */
     uint32_t orig_len = 0;
     if (copy_from_guest(&orig_len, (void *)uaddrlen, sizeof(orig_len)) < 0)
         return -FP_EFAULT;
@@ -530,14 +494,12 @@ long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
     return r;
 }
 
-/* SCM_RIGHTS descriptors arrived from a socket: none of them may inherit a
- * guest identity, and a stale pin must not survive the number's reuse. */
+/* SCM_RIGHTS fds inherit no guest identity; clear stale pins on reuse. */
 void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
     if (!msg->msg_control || msg->msg_controllen == 0) return;
     size_t off = 0;
     while (off + sizeof(struct fp_cmsghdr) <= msg->msg_controllen) {
-        /* msg itself is a handler-local copy; its msg_control buffer is
-         * guest memory and may be invalid: read in checked chunks. */
+        /* msg is local copy; msg_control is guest memory, read in chunks. */
         struct fp_cmsghdr hdr;
         if (copy_from_guest(&hdr, (const char *)msg->msg_control + off,
                             sizeof(hdr)) < 0)
@@ -556,9 +518,7 @@ void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
                     return;
                 for (size_t j = 0; j < chunk; j++) {
                     guest_fd_forget(fds[j]);
-                    /* A descriptor received from another process still names the
-                     * same inode; if its current guest path is under a read-only
-                     * bind, pin that identity for ftruncate/fchown checks. */
+                    /* Received fd still names same inode; pin identity if under a ro bind. */
                     if (fds[j] >= 0 && fd_guest_ro(fds[j], s))
                         ro_ino_add(fds[j]);
                 }
@@ -569,13 +529,10 @@ void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
     }
 }
 
-/* Hide internal .fp.l2s.* backing files from directory listings when -L is
- * active (prevents tools like git gc/fsck from tripping over backing files). */
+/* Hide internal .fp.l2s.* backing files from listings when -L is active. */
 long sock_sendmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
                       int umsg_local) {
-    /* umsg lives in guest memory, except for sendmmsg which passes a
-     * handler-local struct: never route local memory through
-     * copy_from_guest. */
+    /* umsg is guest memory except sendmmsg's local struct; never call copy_from_guest on local. */
     struct fp_msghdr lumsg;
     if (!umsg_ptr)
         return fp_sc3(FP_NR_sendmsg, fd, umsg_ptr, flags);
@@ -620,9 +577,7 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
     struct fp_msghdr *orig_umsg = (struct fp_msghdr *)umsg_ptr;
     if (!orig_umsg)
         return fp_sc3(FP_NR_recvmsg, fd, umsg_ptr, flags);
-    /* Work on a handler-local copy.  For recvmmsg (umsg_local) orig_umsg
-     * is already our stack struct, so assign it directly; guest memory
-     * only ever goes through copy_from_guest/copy_to_guest. */
+    /* Work on local copy; recvmmsg's umsg_local is already local. */
     struct fp_msghdr lumsg;
     if (umsg_local)
         lumsg = *orig_umsg;
@@ -664,8 +619,7 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
                 }
             }
             if (umsg_local) {
-                /* umsg is a handler-local struct (recvmmsg): write fields
-                 * directly instead of three copy_to_guest round trips. */
+                /* umsg is local (recvmmsg): write fields directly. */
                 orig_umsg->msg_namelen = new_namelen;
                 orig_umsg->msg_controllen = kmsg.msg_controllen;
                 orig_umsg->msg_flags = kmsg.msg_flags;
@@ -677,9 +631,7 @@ long sock_recvmsg_one(long fd, long umsg_ptr, long flags, FpScratch *s,
                               sizeof(kmsg.msg_flags)) < 0)
                 return -FP_EFAULT;
         } else {
-            /* The kernel wrote the real controllen/flags into the msghdr
-             * it received; refresh the local copy before scanning
-             * SCM_RIGHTS (directly for a local recvmmsg struct). */
+            /* Refresh local controllen/flags before scanning SCM_RIGHTS. */
             if (umsg_local)
                 lumsg = *orig_umsg;
             else if (copy_from_guest(&lumsg, orig_umsg, sizeof(lumsg)) < 0)

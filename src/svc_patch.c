@@ -8,19 +8,13 @@
 #define AARCH64_B_RANGE     0x08000000LL
 #define RELAY_SLOT_BYTES    40U
 #define RELAY_GATE_GUARD    0x100000ULL
-/* Worst case: two ELFs x MAX_SVC_SITES, one relay page per ~102 slots on a
- * 4 KiB page (40-byte slots).  Bounding the registry here means every
- * allocated relay page is covered by fp_svc_seal_relays()' RX pass. */
+/* Worst case: two ELFs x MAX_SVC_SITES; every relay page covered by RX pass. */
 #define RELAY_MAX_PAGES     256U
 #define MAX_SVC_SITES       FP_SVC_MAX_SITES
 #define SVC_CACHE_MAGIC     0x354356535046ULL
-/* Bumped whenever the set of sites or their encoding changes; a cache written
- * by a different algorithm is rejected exactly like a magic mismatch. */
+/* Bump when sites/encoding change; old caches rejected like magic mismatch. */
 #define FP_SVC_CACHE_GEN    2U
-/* Self-describing header: capacity lets a newer build reject an older cache
- * that the magic bump alone would not cover, gen catches algorithm changes
- * within the same format, and count keeps the read to the bytes actually used
- * instead of the full 64 KiB offset table. */
+/* Header: capacity rejects older caches, gen catches algorithm changes, count bounds read. */
 typedef struct {
     uint64_t magic;
     uint32_t count;
@@ -34,10 +28,7 @@ typedef struct {
     uint32_t branch;
 } FpSvcSite;
 
-/* Cache observability and bounded growth.  The counters are per-process and
- * published to tmp_dir for --probe in 32 fixed pid buckets so the stats file
- * count is bounded by construction; cache eviction trims .fp-svc-* files by
- * mtime so the cache cannot grow without bound across unrelated binaries. */
+/* Stats in 32 fixed pid buckets; eviction trims .fp-svc-* by mtime (bounded growth). */
 static uint32_t g_cache_hits, g_cache_misses, g_cache_evictions;
 
 static int svc_path_within(const char *child, const char *parent) {
@@ -48,12 +39,9 @@ static int svc_path_within(const char *child, const char *parent) {
     return child[plen] == '/' || child[plen] == '\0';
 }
 
-/* Shared base for all svc-cache artifacts (stats + patch cache).  The
- * shared tmp_dir is the cross-launch cache home, but it may point inside
- * the guest rootfs/upper tree (explicit FP_TMP_DIR), which would leak
- * .fp-svc-* into the guest; only then fall back to the private runtime
- * dir (already guaranteed guest-invisible).  Must stay consistent across
- * write/evict/read paths. */
+/* Shared base for svc-cache artifacts. tmp_dir may point inside the guest
+ * rootfs/upper (explicit FP_TMP_DIR), which would leak .fp-svc-*; only then
+ * fall back to private runtime dir. Must stay consistent across paths. */
 static const char *svc_base_dir(void) {
     if (g_cfg->rootfs[0] && svc_path_within(g_cfg->tmp_dir, g_cfg->rootfs) &&
         g_cfg->rt_dir[0])
@@ -88,8 +76,7 @@ static void __attribute__((noinline)) svc_stats_write(void) {
     char *dir = ss->ov_data;
     char *path = ss->ov_tmp1;
     char *tmp = ss->ov_tmp2;
-    /* Stats live in their own subdirectory so the cache eviction scan lists
-     * only cache files, not the whole shared tmp_dir. */
+    /* Stats live in a subdir so eviction scans only cache files. */
     fp_snprintf(dir, FP_PATH_MAX, "%s/.fp-svc-stats", svc_base_dir());
     (void)fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)dir, 0700);
     long pid = fp_sc0(FP_NR_getpid);
@@ -117,8 +104,7 @@ typedef struct {
     char name[96];
 } FpSvcCacheEnt;
 
-/* Oldest-first cache eviction: sort by mtime ascending, unlink all but the
- * newest `keep`. */
+/* Oldest-first eviction: sort by mtime, unlink all but newest `keep`. */
 static void svc_evict_oldest(long dfd, FpSvcCacheEnt *ents, size_t n, size_t keep,
                              int count_evictions) {
     if (n <= keep) return;
@@ -172,10 +158,7 @@ static void svc_cache_evict(void) {
                 off + de->d_reclen > (size_t)r)
                 break;
             const char *nm = de->d_name;
-            /* Cache files only: per-pid stats are trimmed on the
-             * svc_stats_write path (count-first scan).  Scanning and
-             * stat'ing them here too made every miss pay two full
-             * tmp_dir walks. */
+            /* Cache files only: stats are trimmed on svc_stats_write. */
             if (fp_strncmp(nm, ".fp-svc-", 8) == 0 &&
                 fp_strncmp(nm, ".fp-svc-stats", 13) != 0 &&
                 nent < ents_cap) {
@@ -195,10 +178,7 @@ static void svc_cache_evict(void) {
     fp_sc2(FP_NR_munmap, (long)ents, (long)ents_len);
     fp_sc1(FP_NR_close, dfd);
 }
-/* Supported-nr membership as four 512-bit maps keyed by
- * (fake_id0, compat_uname): SVC_FAKE_ID0 rows need fake0 (and win over
- * uname, matching the old scan's precedence), SVC_UNAME rows need uname.
- * Built lazily with atomic ORs like the ENOSYS policy map. */
+/* Supported-nr maps keyed by (fake_id0, compat_uname); fake0 wins; lazy atomic ORs. */
 static uint32_t g_svc_maps[4][FP_NR_BITMAP_WORDS];
 static unsigned g_svc_maps_ready;
 
@@ -256,8 +236,7 @@ static int svc_movz_x8(uint32_t insn) {
 static int svc_arg_insn(uint32_t insn) {
     if (insn == 0xd503201fU) return 1; /* nop */
     if ((insn & 31U) == 8U) return 0;  /* modifies x8 */
-    /* ldp/ldpsw/ldnp: L=1 pair loads. Rt2 may also clobber x8; with
-     * writeback (pre/post-index) Rn is updated too. */
+    /* ldp/ldpsw/ldnp: L=1 pair loads; Rt2 may clobber x8, writeback updates Rn. */
     if ((insn & 0x3a400000U) == 0x28400000U) {
         if (((insn >> 10) & 31U) == 8U) return 0;
         if (((insn >> 23) & 3U) & 1U && ((insn >> 5) & 31U) == 8U) return 0;
@@ -265,11 +244,9 @@ static int svc_arg_insn(uint32_t insn) {
     }
     {
         uint32_t rn = (insn >> 5) & 31U;
-        /* Load/store register immediate with writeback: loads (64-bit
-         * f840..., 32-bit b840...) and stores (64-bit f800..., 32-bit
-         * b800...), pre-index (bits 11:10 = 11 -> 0xc00) and post-index
-         * (01 -> 0x400); imm9 bits 20:12 are masked out.  All eight combos
-         * are needed: b800 is 32-bit STR writeback, b840 is 32-bit LDR. */
+        /* Load/store register immediate with writeback (pre/post-index,
+         * 64/32-bit); imm9 bits 20:12 masked out. All eight combos needed
+         * (b800 = 32-bit STR, b840 = 32-bit LDR writeback). */
         int wb = (insn & 0xffc00000U) == 0xa9800000U ||
                  (insn & 0xffc00000U) == 0xa8800000U ||
                  (insn & 0xffc00c00U) == 0xf8000c00U ||
@@ -294,13 +271,12 @@ static int svc_arg_insn(uint32_t insn) {
         (insn & 0xffc00000U) == 0x39400000U ||  /* ldrb */
         (insn & 0xffc00000U) == 0x79400000U)    /* ldrh */
         return 1;
-    /* adrp/literal loads: dest is bits 0..4, so the x8 check above covers them */
+    /* adrp/literal loads: dest bits 0..4 covered by x8 check above. */
     if ((insn & 0x9f000000U) == 0x90000000U ||
         (insn & 0xff000000U) == 0x58000000U ||
         (insn & 0xff000000U) == 0x18000000U)
         return 1;
-    /* add/sub shifted register (32/64 bit): compiler hoists x8 before the
-     * argument setup, so the marshal sequence between them must be walked. */
+    /* add/sub shifted register: walk marshal sequence, compiler may hoist x8 first. */
     if ((insn & 0xff000000U) == 0x8b000000U ||
         (insn & 0xff000000U) == 0xcb000000U ||
         (insn & 0xff000000U) == 0x0b000000U ||
@@ -341,17 +317,15 @@ typedef struct {
 static FpRelayPage g_relay_pages[RELAY_MAX_PAGES];
 static size_t g_relay_page_count;
 
-/* AArch64 B/BL imm26 encodes a signed word offset: [-128 MiB, +128 MiB). */
+/* B/BL imm26 signed word offset: [-128 MiB, +128 MiB). */
 static int relay_branch_ok(uintptr_t from, uintptr_t to) {
     if (to >= from)
         return (to - from) < (uintptr_t)AARCH64_B_RANGE;
     return (from - to) <= (uintptr_t)AARCH64_B_RANGE;
 }
 
-/* Pure address predicate for a candidate relay page [cand, cand + page):
- * excludes only the gate window [g_gate_addr, g_gate_addr + 1 MiB), saturating
- * the interval without uint64 wrap, and requires the trampoline to be inside
- * B/BL reach of the patched site. */
+/* Address predicate for relay candidate [cand, cand+page): excludes gate
+ * window and requires trampoline within B/BL reach of the site. */
 static int relay_candidate_ok(uintptr_t cand, uintptr_t near_addr, size_t page) {
     if (page == 0 || cand < 0x100000ULL)
         return 0;
@@ -382,10 +356,8 @@ static int emit_relay(uint32_t *code, uint32_t *site, uint32_t *branch_out) {
         !encode_b((uintptr_t)(code + 5), (uintptr_t)(site + 1), &back))
         return 0;
 
-    /* Assemble the fixed prologue locally and copy it to the relay page the
-     * same way as the pointers below (the page address is an integer-backed
-     * mmap result; direct stores trigger a false analyzer fixed-address
-     * finding). */
+    /* Assemble prologue locally and copy to relay page (integer-backed mmap;
+     * direct stores trigger a false analyzer fixed-address finding). */
     uint32_t pro[6];
     pro[0] = 0xa9bf47f0U; /* stp x16, x17, [sp, #-16]! */
     pro[1] = 0x580000f0U; /* ldr x16, [pc, #28] -> code[8] */
@@ -424,9 +396,7 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
         }
     }
 
-    /* The hint often lands on a just-mapped segment. A plain mmap usually
-     * returns a gap in the same neighbourhood; use it when it stays in branch
-     * range so the /proc/self/maps scan below is skipped. */
+    /* Plain mmap often finds a gap near the hint, skipping the maps scan below. */
     long any = fp_sc6(FP_NR_mmap, 0, (long)page,
                       FP_PROT_READ | FP_PROT_WRITE,
                       FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
@@ -442,9 +412,7 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
                       FP_O_RDONLY | FP_O_CLOEXEC, 0);
     if (mfd >= 0) {
         char mbuf[512];
-        /* Parse "lo-hi " incrementally across read chunks; once hi is
-         * complete the rest of the line (arbitrarily long) is skipped to
-         * the newline instead of aborting the scan on a >511-byte line. */
+        /* Parse "lo-hi " across read chunks; skip rest of line instead of aborting on >511 bytes. */
         enum { MAPS_LO = 0, MAPS_HI, MAPS_TAIL, MAPS_SKIP };
         int state = MAPS_LO;
         uintptr_t lo = 0, hi = 0, prev_end = 0x100000ULL;
@@ -516,12 +484,8 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
     return NULL;
 }
 
-/* Reserve a slot in a relay page mapped RW for the current batch (pages
- * [base_index, g_relay_page_count)).  Every relay page of the batch stays RW
- * from phase A until fp_svc_seal_relays() runs, so reuse never mprotects a
- * sealed page back to RW (sealed pages are skipped; a later batch maps fresh
- * pages).  The returned slot is unaccounted until emit_relay succeeds;
- * `fresh_out` lets the caller drop an empty new page. */
+/* Reserve a relay slot in this batch's RW pages; reuse never re-mprotects
+ * sealed pages. Slot unaccounted until emit_relay succeeds. */
 static uint32_t *relay_take_slot(size_t base_index, uintptr_t near_addr,
                                  size_t page, uintptr_t use_hint,
                                  size_t *index_out, int *fresh_out) {
@@ -552,10 +516,7 @@ static uint32_t *relay_take_slot(size_t base_index, uintptr_t near_addr,
     return base;
 }
 
-/* Phase A (Emit): write one relay per planned site into RW relay pages and
- * compact the list to the sites that actually got a relay.  A site that
- * cannot be placed within branch range is dropped and stays on the seccomp
- * trap path.  Guest .text is only read here, never written. */
+/* Phase A (Emit): write relay per site into RW pages; unplaceable stay on trap path. */
 static size_t relay_emit_sites(size_t base_index, FpSvcSite *sites, size_t n,
                                uintptr_t relay_hint, size_t page) {
     size_t out = 0;
@@ -597,12 +558,8 @@ static void relay_pool_disarm(size_t base_index) {
     g_relay_page_count = base_index;
 }
 
-/* Phase B (Seal): switch this batch's relay pages [base_index, count)
- * PROT_READ|PROT_EXEC and flush the I-cache for the bytes written in phase
- * A.  Any mprotect failure rolls the whole batch pool back (munmap those
- * pages, restore the registry length) so the caller skips phase C with
- * guest .text still pristine and zero RW relay pages left behind.  Relay
- * pages sealed by earlier batches are neither re-mprotected nor unmapped. */
+/* Phase B (Seal): make this batch's relay pages RX and flush I-cache; any
+ * mprotect failure rolls back the batch so C is skipped with .text pristine. */
 static int fp_svc_seal_relays(size_t base_index) {
     for (size_t i = base_index; i < g_relay_page_count; i++) {
         FpRelayPage *rp = &g_relay_pages[i];
@@ -626,23 +583,17 @@ static int g_known_mt = 0;
 static int g_known_st = 0;
 
 static int is_single_threaded(int guaranteed_st) {
-    /* execve guarantees exactly one thread, and the loader calls the batch
-     * before any guest code exists: skip the /proc/self/stat read. */
+    /* execve guarantees one thread before guest code: skip /proc/self/stat read. */
     if (guaranteed_st)
         return 1;
     if (__atomic_load_n(&g_known_mt, __ATOMIC_RELAXED))
         return 0;
-    /* svc patching runs in the loader before guest code, so one positive
-     * check covers both the interpreter and the main ELF. */
     if (__atomic_load_n(&g_known_st, __ATOMIC_RELAXED))
         return 1;
     char buf[512];
     long fd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/stat",
                      FP_O_RDONLY | FP_O_CLOEXEC, 0);
-    /* No /proc/self/stat (unmounted proc, SELinux denial): do not disable
-     * Tier B wholesale.  The only caller is fp_svc_patch_batch from
-     * fp_loader_main before guest entry, and execve guarantees exactly
-     * one thread in this process at that point. */
+    /* No /proc/self/stat: do not disable Tier B; caller runs single-threaded. */
     if (fd < 0) return 1;
     long n = fp_sc3(FP_NR_read, fd, (long)buf, sizeof(buf) - 1);
     fp_sc1(FP_NR_close, fd);
@@ -685,18 +636,13 @@ static uint32_t page_restore_prot(const Elf64_Phdr *ph, uint16_t phnum,
         if (ph[i].p_flags & PF_W) prot |= FP_PROT_WRITE;
         if (ph[i].p_flags & PF_X) prot |= FP_PROT_EXEC;
     }
-    /* The page holds a patched instruction, so it must stay executable even
-     * if the program headers are malformed. */
+    /* Page holds a patched instruction, so it must stay executable. */
     return prot ? prot : (FP_PROT_READ | FP_PROT_EXEC);
 }
 
-/* Phase C (Publish) for file-backed ELF mappings: SELinux execmod denies
- * restoring PROT_EXEC after an mprotect RW window, so page protections are
- * never changed and each branch word is written through /proc/self/mem,
- * which breaks COW for the private mapping.  An open failure skips this ELF
- * entirely (.text stays pristine and its svc sites fall back to SIGSYS); a
- * mid-ELF write failure stops publishing because every branch already
- * written still targets a valid sealed relay. */
+/* Phase C (Publish) for file-backed ELF: SELinux execmod denies restoring
+ * PROT_EXEC after RW, so write through /proc/self/mem (breaks COW). Open
+ * failure skips the ELF; mid-ELF failure stops publishing. */
 static void __attribute__((noinline)) publish_sites_mem(FpSvcSite *sites,
                                                         size_t n) {
     long mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
@@ -724,10 +670,7 @@ static void __attribute__((noinline)) publish_sites_mem(FpSvcSite *sites,
     fp_sc1(FP_NR_close, mem);
 }
 
-/* Phase C (Publish): branch words were already emitted into sealed relay
- * pages.  Anonymous copy mappings briefly take PROT_READ|PROT_WRITE (never
- * RWX), patch, and restore their ELF protection; file-backed mappings use
- * publish_sites_mem() so no mprotect ever touches their executable pages. */
+/* Phase C (Publish): anon copy takes RW (never RWX), patch, restore; file-backed use publish_sites_mem(). */
 static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n,
                           const Elf64_Phdr *ph, uint16_t phnum,
                           uintptr_t load_bias, int is_file_backed) {
@@ -744,9 +687,7 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n,
         uint32_t restore_prot = page_restore_prot(ph, phnum, load_bias, pg, page);
         size_t j = i + 1;
         uintptr_t run_end = pg + page;
-        /* Adjacent pages with the same original protection share one RW
-         * window; a page that also holds writable data must not be made
-         * read-only just because it contains text. */
+        /* Same-prot adjacent pages share one RW window; writable data pages stay writable. */
         while (j < n) {
             uintptr_t pj = (uintptr_t)sites[j].site & ~(uintptr_t)(page - 1);
             if (pj >= pg && pj < run_end) { j++; continue; }
@@ -766,7 +707,7 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n,
             fp_icache_flush((char *)pg, (char *)run_end);
             fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
         } else {
-            /* mprotect may have partially applied across VMAs; drop W again. */
+            /* mprotect may have partially applied; drop W again. */
             fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
             if (mem < 0)
                 mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
@@ -794,17 +735,16 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
     if (!g_cfg || !g_cfg->tmp_dir[0]) return 0;
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_NOTE) continue;
-        /* Non-allocatable PT_NOTE is not mapped at load_bias + p_vaddr. */
+        /* Non-allocatable PT_NOTE not mapped at load_bias + p_vaddr. */
         if (ph[i].p_memsz < sizeof(Elf64_Nhdr)) continue;
         int covered = 0;
         for (uint16_t j = 0; j < eh->e_phnum && !covered; j++) {
             if (ph[j].p_type != PT_LOAD) continue;
-            /* An unreadable LOAD is mapped PROT_NONE: reading the note faults. */
+            /* Unreadable LOAD is PROT_NONE: reading note faults. */
             if ((ph[j].p_flags & PF_R) == 0) continue;
             if (ph[i].p_vaddr < ph[j].p_vaddr) continue;
             uint64_t off = ph[i].p_vaddr - ph[j].p_vaddr;
-            /* Bound the difference before subtracting, or a NOTE far beyond the
-             * LOAD wraps the comparison and "covers" an unmapped address. */
+            /* Bound the difference or a far NOTE wraps the comparison. */
             if (off <= ph[j].p_memsz && ph[i].p_memsz <= ph[j].p_memsz - off)
                 covered = 1;
         }
@@ -839,9 +779,7 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
     return 0;
 }
 
-/* Phase A (Plan): resolve one ELF's svc sites, either from a valid build-id
- * cache or by scanning executable segments, and (on a miss) write the cache.
- * No guest text is modified and no relay is allocated yet. */
+/* Phase A (Plan): resolve ELF's svc sites from build-id cache or scan; write cache on miss. */
 static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
                            uint64_t *svc_offsets, FpScratch *ss) {
     const Elf64_Ehdr *eh = req->ehdr;
@@ -893,9 +831,7 @@ static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
             }
             if (valid) {
                 g_cache_hits++;
-                /* Cache-hit stats writes are opt-in: FASTPROOT_SVC_STATS=1
-                 * sets the launcher's cfg.svc_patch byte to 2, and --verbose
-                 * sets verbose.  Default cache hits avoid disk I/O. */
+                /* Cache-hit stats writes are opt-in (FASTPROOT_SVC_STATS=1 / --verbose). */
                 if (g_cfg->verbose || g_cfg->svc_patch >= 2)
                     svc_stats_write();
                 return cache_hdr.count;
@@ -903,7 +839,7 @@ static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
         }
     }
     for (uint16_t i = 0; i < eh->e_phnum && nsites < MAX_SVC_SITES; i++) {
-        /* PF_X without PF_R maps execute-only: scanning it would fault. */
+        /* PF_X without PF_R maps execute-only: scanning would fault. */
         if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & (PF_X | PF_R)) != (PF_X | PF_R))
             continue;
         uint32_t *text = (uint32_t *)(load_bias + ph[i].p_vaddr);
@@ -920,9 +856,7 @@ static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
         g_cache_misses++;
     }
     if (nsites >= MAX_SVC_SITES) {
-        /* Trailing svc sites stay unpatched: their syscalls still hit the
-         * seccomp SIGSYS trap (path translation intact), only slower.
-         * Loud once, because the degradation is otherwise silent. */
+        /* Trailing svc sites stay unpatched (SIGSYS trap, slower); warn once. */
         static int warned = 0;
         if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
             char msg[256];
@@ -964,28 +898,20 @@ static size_t svc_plan_elf(const FpSvcPatchReq *req, FpSvcSite *sites,
                 fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
         }
     }
-    /* Write stats once, after eviction, so g_cache_evictions is current. */
+    /* Write stats once after eviction so g_cache_evictions is current. */
     if (has_cache) svc_stats_write();
     return nsites;
 }
 
-/* 3-step svc patching pipeline for a batch of ELFs (interpreter + main):
- *   A plan & emit relays into shared RW anon relay pages (guest .text
- *     untouched; cache-hit and cache-miss take the identical path),
- *   B seal every relay page RX once (on any mprotect failure the whole
- *     relay pool is unmapped and C is skipped: guest .text stays pristine
- *     and syscalls fall back to the seccomp trap),
- *   C publish branch words into guest .text: anonymous copy mappings use
- *     a temporary RW window without X then restore their ELF protection;
- *     file-backed mappings write through /proc/self/mem without mprotect
- *     (SELinux execmod denies restoring PROT_EXEC on those). */
+/* 3-step svc patching for a batch of ELFs: A plan & emit relays into shared
+ * RW anon pages; B seal every relay page RX once (failure skips C);
+ * C publish branch words (anon RW window / file-backed via /proc/self/mem). */
 void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_st) {
     if (!g_cfg || !g_cfg->svc_patch || !reqs || nreqs == 0) return;
     if (nreqs > FP_SVC_PATCH_BATCH_MAX) nreqs = FP_SVC_PATCH_BATCH_MAX;
     if (!is_single_threaded(guaranteed_st)) return;
 
-    /* Per-ELF site arrays plus one shared offset scratch for cache I/O; all
-     * mapped, never on the loader stack or in BSS. */
+    /* Per-ELF site arrays plus shared offset scratch; never loader stack/BSS. */
     size_t page = (size_t)g_page_size ? (size_t)g_page_size : 4096U;
     size_t sites_bytes = (size_t)MAX_SVC_SITES * sizeof(FpSvcSite);
     size_t offs_bytes = (size_t)MAX_SVC_SITES * sizeof(uint64_t);
@@ -1006,8 +932,7 @@ void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_
     }
     svc_scratch_put(ss, prev, owned);
 
-    /* Phase A (Emit): relays for every ELF share the same RW relay pool
-     * slice [pool_start, g_relay_page_count) owned by this batch. */
+    /* Phase A (Emit): relays for all ELFs share this batch's RW pool slice. */
     size_t pool_start = g_relay_page_count;
     for (size_t i = 0; i < nreqs; i++) {
         FpSvcSite *sites = (FpSvcSite *)(tables + i * sites_bytes);
@@ -1015,10 +940,9 @@ void fp_svc_patch_batch(const FpSvcPatchReq *reqs, size_t nreqs, int guaranteed_
                                      reqs[i].relay_hint, page);
     }
 
-    /* Phase B (Seal): either every this-batch relay page is RX or none
-     * exist; earlier batches' sealed pages are untouched. */
+    /* Phase B (Seal): either every this-batch relay page is RX or none exist. */
     if (fp_svc_seal_relays(pool_start) == 0) {
-        /* Phase C (Publish): only reached with a sealed relay pool. */
+        /* Phase C (Publish): only reached with sealed relay pool. */
         for (size_t i = 0; i < nreqs; i++) {
             FpSvcSite *sites = (FpSvcSite *)(tables + i * sites_bytes);
             publish_sites(sites, counts[i], reqs[i].phdrs,

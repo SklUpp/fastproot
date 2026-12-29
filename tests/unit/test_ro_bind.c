@@ -1,14 +1,5 @@
-/* Logic-level unit tests for src/ro_bind.c with the real path predicates.
- *
- * src/path.c and src/ro_bind.c are #included so their pure helpers and the
- * read-only bind / inode registries are exercised directly.  tests/unit/
- * stubs.c is deliberately not linked: it hard-codes fp_overlay_map_guest()
- * and fp_vdir_guest() to no-op stubs, which would hide ro_bind's mode-12
- * handoff.  A small self-contained gate below models only the syscalls these
- * tests need (fstat, readlinkat, and a file-backed registry), plus a
- * controllable overlay mapper double whose caller-visible contract is the
- * same as overlay.c's.  Overlay copy-up itself is covered by test_overlay.c.
- */
+/* Logic-level tests for src/path.c + src/ro_bind.c (#included for statics;
+ * stubs.c not linked — its no-op overlay/vdir stubs would hide mode-12 handoff). */
 #include "unit.h"
 
 #include <signal.h>
@@ -28,7 +19,6 @@ FpProcState g_state;
 uint64_t g_gate_addr = FP_GATE_ADDR;
 uint64_t g_page_size = 4096;
 
-/* ---- minimal libc-backed fp_snprintf for the test binary ---- */
 int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
 {
     va_list ap;
@@ -38,7 +28,6 @@ int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
     return n < 0 ? 0 : n;
 }
 
-/* ---- scratch pool (path.c references these from untested walkers) ---- */
 uintptr_t g_scratch_lo = 0, g_scratch_hi = 0;
 long copy_from_guest(void *dst, const void *src, size_t len)
 {
@@ -67,7 +56,6 @@ void fp_scratch_release_restore(FpScratch *s, FpScratch *prev)
     (void)s; (void)prev;
 }
 
-/* ---- lock/thread helpers (ro_bind uses the per-process + global locks) ---- */
 static uint32_t test_tid = 1;
 uint32_t fp_thread_token(void) { return test_tid; }
 int tid_lock_acquire(volatile uint64_t *word, uint32_t tid)
@@ -84,7 +72,6 @@ void tid_lock_release(volatile uint64_t *word)
 static int vfork_child;
 int fp_in_vfork_child(void) { return vfork_child; }
 
-/* ---- path.c helper stubs not exercised here ---- */
 int fp_vdir_guest(int fd, char *out, size_t out_sz)
 {
     (void)fd; (void)out; (void)out_sz;
@@ -388,8 +375,7 @@ static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         memcpy((void *)a1, src + off, n);
         if (was_registry && reg_takeover_after > 0 &&
             --reg_takeover_after == 0) {
-            /* Guest reuses this fd number mid-sync: the same number now
-             * serves a foreign file carrying attacker records. */
+            /* Guest reused this fd mid-sync: it now serves a foreign file. */
             int fd = (int)a0;
             for (int i = 0; i < REG_LOW_MAX; i++) {
                 if (fd == reg_low_fd[i] && reg_low_used[i]) {
@@ -583,9 +569,9 @@ static void t_ino_table(void)
     ro_ino_add(30);
     EXPECT(g_ro_ino_n == 1);
     EXPECT(ro_ino_has(30) == 1);
-    EXPECT(ro_ino_has(31) == 1);    /* same (dev,ino) via another fd */
+    EXPECT(ro_ino_has(31) == 1);
     EXPECT(ro_ino_has(32) == 0);
-    ro_ino_add(31);                 /* duplicate must not add/evict */
+    ro_ino_add(31);
     EXPECT(g_ro_ino_n == 1);
     ro_ino_add(32);
     EXPECT(g_ro_ino_n == 2);
@@ -596,14 +582,14 @@ static void t_ino_table(void)
     memset(&g_ro_ino[0], 0, sizeof(g_ro_ino[0]));
     g_ro_ino[0].dev = 1;
     g_ro_ino[0].ino = 1;
-    ro_ino_add(30);                 /* would need a new slot */
+    ro_ino_add(30);
     EXPECT(g_ro_ino_n == FP_RO_INO_MAX);
 
-    /* Lock contention fails closed for has, and skips local add. */
+    /* Lock contention fails closed for has and skips local add. */
     setup();
     ufd_add(30, 1, 7, 8, FP_S_IFREG | 0644, NULL);
     g_ro_lock = 0xdead;
-    EXPECT(ro_ino_has(30) == 1);    /* fail closed */
+    EXPECT(ro_ino_has(30) == 1);
     ro_ino_add(30);
     EXPECT(g_ro_ino_n == 0);
     g_ro_lock = 0;
@@ -748,10 +734,8 @@ static void t_global_partial_tail(void)
     unsigned char img[32];
     memcpy(img, reg_buf, 32);
 
-    /* Peer crashed mid-write: 17-byte file (one whole record + 1 byte).
-     * Sync must consume the whole record and stop, not spin forever
-     * re-reading the partial tail at the same offset. alarm() turns a
-     * regression into a loud suite failure instead of a hang. */
+    /* Peer crashed mid-write: 17-byte file (record + 1 byte). Sync must stop
+     * rather than spin on the partial tail; alarm() turns regressions into failures. */
     memcpy(reg_buf, img, 17);
     reg_len = 17;
     g_ro_seen_n = 0;
@@ -801,18 +785,18 @@ static void t_fd_guest_ro(void)
     ufd_add(46, 1, 10, 26, FP_S_IFREG | 0644, "/rw/other");
     ufd_add(47, 1, 10, 20, FP_S_IFREG | 0644, "/rw/same-inode");
     EXPECT(fd_guest_ro(40, ts) == 0);
-    EXPECT(fd_guest_ro(41, ts) == 1); /* host RO prefix */
-    EXPECT(fd_guest_ro(42, ts) == 1); /* detranslates into /mnt */
-    EXPECT(fd_guest_ro(43, ts) == 0); /* writable most-specific child */
+    EXPECT(fd_guest_ro(41, ts) == 1);
+    EXPECT(fd_guest_ro(42, ts) == 1);
+    EXPECT(fd_guest_ro(43, ts) == 0);
     EXPECT(fd_guest_ro(44, ts) == 0);
-    EXPECT(fd_guest_ro(45, ts) == 0); /* readlink fails */
+    EXPECT(fd_guest_ro(45, ts) == 0);
 
     /* Per-process inode registry wins over path spelling. */
     ro_ino_add(40);
     EXPECT(g_ro_ino_n == 1);
     EXPECT(fd_guest_ro(40, ts) == 1);
-    EXPECT(fd_guest_ro(47, ts) == 1); /* same (dev,ino), different path */
-    EXPECT(fd_guest_ro(46, ts) == 0); /* different inode, non-ro path */
+    EXPECT(fd_guest_ro(47, ts) == 1);
+    EXPECT(fd_guest_ro(46, ts) == 0);
     ENDCASE();
 }
 
@@ -828,13 +812,12 @@ static void t_fd_guest_ro_registry(void)
     ufd_add(40, 1, 10, 20, FP_S_IFREG | 0644, "/rw/file");
     ufd_add(46, 1, 10, 20, FP_S_IFREG | 0644, "/rw/file2");
 
-    ro_ino_add(40); /* adds per-process + global record */
+    ro_ino_add(40);
     EXPECT(g_ro_ino_n == 1);
     EXPECT(g_ro_file_on == 1);
     EXPECT(reg_len == 16);
 
-    /* Drop the local table and mirror; the second fd with the same inode
-     * must still be denied through the shared registry file. */
+    /* Local table/mirror dropped: same-inode fd still denied via shared registry. */
     g_ro_ino_n = 0;
     g_ro_seen_n = 0;
     g_ro_scan_off = 0;
@@ -853,7 +836,7 @@ static void t_fd_guest_ro_no_ro(void)
     add_bind("/rw", "/rw", 0);
     fp_ro_registry_init();
     EXPECT(g_has_ro_binds == 0);
-    EXPECT(fd_guest_ro(40, ts) == 0); /* fast return, no fstat needed */
+    EXPECT(fd_guest_ro(40, ts) == 0);
     EXPECT(fd_guest_ro(40, NULL) == 1);
     ENDCASE();
 }
@@ -895,8 +878,7 @@ static void t_fd_overlay_upper(void)
     EXPECT(strcmp(ts->guest1, "/stale-guest") == 0);
     EXPECT(ov_id_calls == 0 && ov_map_calls == 0);
 
-    /* Lower root itself maps directly to the upper rootfs without invoking
-     * the overlay mapper or mode 12. */
+    /* Lower root maps directly to upper rootfs without overlay mapper or mode 12. */
     ov_map_host[0] = '\0';
     ov_map_rc = 0;
     ov_mode = 3;
@@ -906,9 +888,8 @@ static void t_fd_overlay_upper(void)
     EXPECT(strcmp(ts->guest1, "/") == 0);
     EXPECT(strcmp(ts->host1, "/r") == 0);
     EXPECT(ov_map_calls == 0 && ov_id_calls == 0);
-    EXPECT(ov_mode == 3); /* untouched */
+    EXPECT(ov_mode == 3);
 
-    /* Lower file: map success returns 1 and copies guest suffix. */
     ov_map_calls = 0;
     ov_id_calls = 0;
     ov_map_host[0] = '\0';
@@ -937,8 +918,7 @@ static void t_fd_overlay_upper(void)
     EXPECT(ov_map_seen_id_valid == 0);
     EXPECT(ov_map_seen_id_dev == 0 && ov_map_seen_id_ino == 0);
 
-    /* O_PATH: fd-only callers stay native; allow_path maps and a symlink
-     * reports 2 so callers do not follow the upper symlink. */
+    /* O_PATH: fd-only callers stay native; allow_path maps, symlink reports 2. */
     struct UnitFd *lf = ufd_find(54);
     lf->fl = FP_O_PATH;
     ov_map_calls = 0;
@@ -954,7 +934,6 @@ static void t_fd_overlay_upper(void)
     EXPECT(strcmp(ts->host1, "/r/link") == 0);
     EXPECT(ov_map_seen_mode == 12);
 
-    /* O_PATH regular file returns 1 (not 2). */
     struct UnitFd *rf = ufd_find(50);
     rf->fl = FP_O_PATH;
     ov_map_host[0] = '\0';
@@ -984,8 +963,7 @@ static void t_rd_fd_protection(void)
     EXPECT(reg_opens == opens0 + 1);
     EXPECT(reg_close_calls > 0);
 
-    /* Guest takes the low fd number used by ephemeral opens and plants a
-     * forged record: it must never enter the mirror. */
+    /* Guest low fd with forged record must never enter the mirror. */
     guest_take_low(0);
     guest_plant_record(0x11, 0x22);
     g_ro_seen_n = 0;
@@ -1004,8 +982,7 @@ static void t_rd_fd_protection(void)
     EXPECT(g_ro_rd_fd >= FP_FD_CACHE_MIN);
     long cached = g_ro_rd_fd;
 
-    /* Guest reuses the low fd number: cached high fd still reads the real
-     * registry; attacker bytes are ignored. */
+    /* Guest reuses the low fd: cached high fd still reads the real registry. */
     guest_take_low(0);
     guest_plant_record(0x11, 0x22);
     g_ro_seen_n = 0;
@@ -1016,9 +993,7 @@ static void t_rd_fd_protection(void)
     EXPECT(ro_global_has_stat(0xaa, 0xbb) == 1);
     EXPECT(g_ro_rd_fd == cached);
 
-    /* Guest steals the cached high fd number (untracked reuse): fstat
-     * identity mismatch drops the cache entry without closing it and
-     * reopens the canonical registry path at a fresh high fd. */
+    /* Guest steals the high fd: fstat mismatch drops cache without closing it. */
     guest_take_high(0);
     g_ro_seen_n = 0;
     g_ro_scan_off = 0;
@@ -1030,8 +1005,7 @@ static void t_rd_fd_protection(void)
     EXPECT(g_ro_rd_fd >= FP_FD_CACHE_MIN);
     EXPECT(g_ro_rd_fd != cached);
 
-    /* (3) Trap close/dup3/close_range hooks drop the cached high fd;
-     * unrelated descriptors leave it alone. */
+    /* (3) Trap close/dup3/close_range hooks drop cached high fd. */
     setup();
     add_bind("/ro", "/ro", 1);
     test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ;
@@ -1051,8 +1025,7 @@ static void t_rd_fd_protection(void)
     ro_rd_fd_replaced_range(hfd2 - 10, hfd2 + 10);
     EXPECT(g_ro_rd_fd == -1);
 
-    /* (4) fcntl dup failure with a sufficient rlimit falls back to
-     * ephemeral mode instead of caching a low fd. */
+    /* (4) fcntl dup failure falls back to ephemeral mode. */
     setup();
     add_bind("/ro", "/ro", 1);
     test_cfg.rlim_nofile = FP_FD_CACHE_MIN + FP_FD_CACHE_SZ;
@@ -1084,22 +1057,17 @@ static void t_rd_mid_sync_takeover(void)
         memcpy(reg_buf + reg_len, rec, sizeof(rec));
         reg_len += sizeof(rec);
     }
-    EXPECT(reg_len == 1024);       /* two 512-byte pread64 chunks */
+    EXPECT(reg_len == 1024);
     g_ro_seen_n = 0;
     g_ro_scan_off = 0;
     g_ro_file_sz = 0;
     g_ro_sentinel = 0;
-    /* Guest takes over the low fd number right after the first chunk. */
     reg_takeover_after = 1;
     EXPECT(ro_global_has_stat(0x1000, 0x2000) == 1);
-    /* Sync stopped after the first chunk, ignored the foreign bytes, and
-     * never closed the reused (guest-owned) descriptor. */
     EXPECT(g_ro_seen_n == 32);
     EXPECT(reg_close_guest == 0);
     EXPECT(g_ro_rd_fd == -1);
-    /* The next sync opens a fresh low fd and completes the real tail; the
-     * attacker records that sat at offset 512 of the foreign file were
-     * never mirrored. */
+    /* Next sync opens a fresh low fd and completes the real tail; attacker records never mirrored. */
     EXPECT(ro_global_has_stat(0x900000 + 32, 0xa00000 + 32) == 0);
     EXPECT(reg_close_guest == 0);
     EXPECT(ro_global_has_stat(0x1000 + 32, 0x2000 + 32) == 1);

@@ -1,19 +1,8 @@
-/* Standalone W6-B2 probe for src/overlay.c (host C, no loader):
- *  - copy-up provenance markers live under upper/.fp-cu (.cu), reads
- *    dual-read the legacy upper/.fp-wh/.cu location;
- *  - .fp-cu is hidden from merged-view directory visibility checks;
- *  - ov_tmp_fd_get dups the detached temp fd to >= FP_FD_CACHE_MIN via
- *    F_DUPFD_CLOEXEC (or below RLIMIT_NOFILE when it is smaller); mode-12
- *    temp mappings leave host_out empty and expose the fd through
- *    fp_overlay_tmp_fd();
- *  - two mode-12 copies on one cached temp rewind the offset after
- *    ftruncate and stay byte-identical without FICLONE/copy_file_range;
- *  - fp_overlay_link_fd materializes an unlinked/detached fd into upper with
- *    strict no-replace publish and preserves mode/scratch fields.
- * Build/run:
- *   cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude tests/manual/w6_overlay_probe.c \
- *      -o /tmp/w6_overlay_probe && /tmp/w6_overlay_probe
- */
+/* Host probe for src/overlay.c: .cu markers under upper/.fp-cu (dual-read
+ * legacy .fp-wh/.cu; hidden from visibility), detached temp fd dup >=
+ * FP_FD_CACHE_MIN (or below RLIMIT_NOFILE), offset rewind across mode-12 copies
+ * without FICLONE/copy_file_range, and fp_overlay_link_fd strict materialization.
+ * Build: cc -std=gnu11 -O1 -g -Wall -Wextra -Iinclude w6_overlay_probe.c -o probe */
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,10 +11,8 @@
 
 #include "fp_runtime.h"
 
-/* Overlay accessors; weak so the same probe also builds against pre-fix
- * overlay.c versions to show the RED state. */
+/* Weak so the probe also builds against pre-fix overlay.c (RED state). */
 extern int fp_overlay_tmp_fd(void) __attribute__((weak));
-/* Wave-2 linkat AT_EMPTY_PATH materialization helper. */
 extern int fp_overlay_link_fd(int fd, const char *dst, FpScratch *s)
     __attribute__((weak));
 
@@ -497,8 +484,7 @@ int main(void)
                                   &scratch_store),
         "new .fp-cu marker takes precedence over legacy fallback");
 
-    /* Hidden-in-listing check: upper dir with only .fp-wh/.fp-cu children
-     * and an empty lower dir has no visible children. */
+    /* Upper dir with only .fp-wh/.fp-cu children and empty lower has no visible children. */
     fs_add("/u/d", FP_S_IFDIR | 0755);
     fs_add("/l/d", FP_S_IFDIR | 0755);
     fs_add("/u/d/.fp-wh", FP_S_IFDIR | 0700);
@@ -531,8 +517,7 @@ int main(void)
         chk(0, "fp_overlay_tmp_fd accessor present");
     }
 
-    /* Detached mode-12 mapping clears the accessor on a later normal
-     * upper-path mapping (copy-up origin matches the open fd identity). */
+    /* Detached mode-12 mapping clears the accessor on a later normal mapping. */
     int lc = fs_add("/l/c", FP_S_IFREG | 0644);
     int uc = fs_add("/u/c", FP_S_IFREG | 0644);
     node_put("/l/c", "xyz", 3);

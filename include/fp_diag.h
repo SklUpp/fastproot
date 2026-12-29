@@ -1,7 +1,5 @@
-/* Keyed runtime diagnostics.  Fatal keys are always printed (a failed exec is
- * never silent); debug keys require FASTPROOT_DEBUG in the launch environment
- * (any non-empty value; "0" disables).  Both go to stderr as
- * "fastproot: <key>: <detail>", so a failing scenario greps as one key. */
+/* Keyed runtime diagnostics on stderr ("fastproot: <key>: <detail>").  Fatal
+ * keys always print; debug keys need non-empty FASTPROOT_DEBUG ("0" disables). */
 #ifndef FP_DIAG_H
 #define FP_DIAG_H
 

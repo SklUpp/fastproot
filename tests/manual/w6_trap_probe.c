@@ -1,19 +1,7 @@
-/* Wave-6 trap regression probe (freestanding, raw svc like the other probes).
- * Build with:
- *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
- *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *      -mno-outline-atomics -Wl,-e,_start tests/manual/w6_trap_probe.c -o probe
- * Modes (argv[1]):
- *   l2s-nlink0  -L -0 + linkat EPERM: fstat on an open fd whose l2s backing
- *               was unlinked must report st_nlink == 0 (not the emulated 2).
- *   l2s-rename  -L -0 + linkat EPERM: rename replacing one of two -L names
- *               keeps the backing; replacing the second name GCs it (no
- *               orphan .fp.l2s.<pid>.<seq> left behind).
- *   recv-rem    recvmmsg with a timeout writes the remaining time back into
- *               the guest timespec (partial/first-datagram return and expiry).
- *   dac-0555    -0: create file/mkdir/rename/unlink inside a 0555 directory
- *               succeed and the directory mode is restored to 0555 each time.
- */
+/* Trap regression probe (freestanding, raw svc). Build: cc --target=aarch64-linux-gnu
+ * -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin
+ * -mgeneral-regs-only -mno-outline-atomics -Wl,-e,_start w6_trap_probe.c -o probe.
+ * argv[1]: l2s-nlink0, l2s-rename (need -L -0 + linkat EPERM), recv-rem, dac-0555 (needs -0). */
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -143,8 +131,7 @@ static void install_linkat_eperm(void) {
     if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(12);
 }
 
-/* Count existing local l2s backing files in dir by probing the deterministic
- * sequential name space (guest getdents hides them under -L). */
+/* Count local l2s backings by probing the deterministic sequential name space. */
 static int count_l2s_backings(const char *dir, long pid) {
     int n = 0;
     for (long seq = 0; seq <= 64; seq++) {
@@ -158,7 +145,6 @@ static int count_l2s_backings(const char *dir, long pid) {
     return n;
 }
 
-/* ------------------------------------------------- W6-B3.1 l2s st_nlink==0 */
 static void run_l2s_nlink0(void) {
     mkdir_ok("/work");
     mkdir_ok("/work/w6n");
@@ -187,7 +173,6 @@ static void run_l2s_nlink0(void) {
     ex(0);
 }
 
-/* --------------------------------------------- W6-B3.2 rename-over-l2s GC */
 static void run_l2s_rename(void) {
     mkdir_ok("/work");
     mkdir_ok("/work/w6r");
@@ -214,7 +199,6 @@ static void run_l2s_rename(void) {
     ex(0);
 }
 
-/* ------------------------------------------- W6-C1 recvmmsg timeout update */
 static void run_recv_rem(void) {
     int sv[2];
     if (sc6(SYS_socketpair, 1 /* AF_UNIX */, 2 /* SOCK_DGRAM */, 0,
@@ -226,8 +210,8 @@ static void run_recv_rem(void) {
     m.iov = &io;
     m.iovlen = 1;
     long ts[2];
-    /* One queued datagram + WAITFORONE + 4s timeout: returns 1 immediately
-     * and must write the remaining time (< 4s, not the original value). */
+    /* One queued datagram + WAITFORONE + 4s timeout returns 1 and writes
+     * remaining time (< 4s). */
     if (sc6(SYS_write, sv[0], (long)"one", 3, 0, 0, 0) != 3) ex(61);
     ts[0] = 4;
     ts[1] = 500000000L;
@@ -248,7 +232,6 @@ static void run_recv_rem(void) {
     ex(0);
 }
 
-/* ------------------------------------------------ W6-C1 dac 0555 directory */
 static void check_mode_0555(void) {
     u32 mode = 0;
     if (stat_at("/work/w6d", &mode, 0) != 0) ex(70);
@@ -258,21 +241,17 @@ static void run_dac_0555(void) {
     mkdir_ok("/work");
     mkdir_ok("/work/w6d");
     if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w6d", 0555, 0, 0, 0) != 0) ex(72);
-    /* create file in 0555 dir */
     long fd = sc6(SYS_openat, AT_FDCWD, (long)"/work/w6d/f1",
                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, 0, 0);
     if (fd < 0) ex(73);
     if (sc6(SYS_write, fd, (long)"D\n", 2, 0, 0, 0) != 2) ex(74);
     sc6(SYS_close, fd, 0, 0, 0, 0, 0);
     check_mode_0555();
-    /* mkdir in 0555 dir */
     if (sc6(SYS_mkdirat, AT_FDCWD, (long)"/work/w6d/sub", 0755, 0, 0, 0) != 0) ex(75);
     check_mode_0555();
-    /* rename within 0555 dir */
     if (sc6(SYS_renameat, AT_FDCWD, (long)"/work/w6d/f1",
             AT_FDCWD, (long)"/work/w6d/f2", 0, 0) != 0) ex(76);
     check_mode_0555();
-    /* unlink in 0555 dir */
     if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6d/f2", 0, 0, 0, 0) != 0) ex(77);
     check_mode_0555();
     if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w6d/sub", AT_REMOVEDIR, 0, 0, 0) != 0) ex(78);

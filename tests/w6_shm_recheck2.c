@@ -1,39 +1,6 @@
-/* Wave 3 SysV SHM stress/recheck probe (musl or glibc guest, same freestanding
- * _start scaffold as w6_shm_probe.c).
- *
- * Scenarios (argv[1], default all):
- *   mt       concurrent shmdt() on the same address: exactly one must succeed
- *   rmid     shmdt() racing IPC_RMID from another process must not leak files
- *   get      concurrent shmget(key, size, IPC_CREAT) must all see the full
- *            segment (no transient st_size == 0)
- *   symlink  a dangling symlink at the backing path must fail fast with
- *            ELOOP/EEXIST instead of recursing shmget()
- *   errno    shmget failures report positive errnos in both the private
- *            (IPC_PRIVATE) and named paths (EINVAL and EFBIG)
- *   fork     child immediately after fork must not inherit a stuck SHM lock
- *            (EBUSY) while two threads hammer shmget/shmat/shmdt/IPC_RMID
- *   deleted  shmget must not hand a deleted segment to a new caller by key
- *   set      shmctl(IPC_SET) rejects a nonexistent shmid with EINVAL
- *   xdeleted cross-process RMID + child detach: stale local record must not
- *            wedge recreation of the same key
- *   setx     fresh self-exec image: IPC_SET on a foreign-created id is
- *            visible via IPC_STAT; nonexistent id returns EINVAL
- *   uid      run under -0: virtual creds create at uid 0, IPC_STAT reports
- *            uid 0, after setresuid(1000) a 0600 segment refuses shmat
- *            (EACCES) and IPC_RMID (EPERM) while a 0666 segment owned by 0
- *            attaches/reads/writes and stays visible via IPC_STAT
- *
- * Guest build (glibc rootfs, no crt needed):
- *   clang --target=aarch64-linux-gnu -O2 -fPIE -pie -nostdlib \
- *     -fno-stack-protector -Wl,-e,_start \
- *     -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 \
- *     tests/w6_shm_recheck2.c -o probe \
- *     <root>/usr/lib/aarch64-linux-gnu/libc.so.6
- * Guest run:
- *   bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot -r <root> \
- *     -b /dev -b /proc -b <dir>:/probe -b <shm-dir>:/dev/shm \
- *     /probe/w6_shm_recheck2 [mt|rmid|get|symlink|errno|fork]
- */
+/* SysV SHM stress/recheck probe (musl or glibc guest; freestanding _start,
+ * link with guest libc.so.6, run -0 for uid).
+ * argv[1] selects mt|rmid|get|symlink|errno|fork|deleted|set|xdeleted|setx|uid (default all). */
 typedef unsigned long usize;
 typedef unsigned int u32;
 typedef unsigned char u8;
@@ -181,8 +148,7 @@ static void write_one(int fd, char c) {
 #define EIDRM_ERR   43
 #define W6_READ_LEN 160
 
-/* backing paths are /dev/shm/.fp-sysv-<shmid>; the shmid is now a unique
- * per-generation positive int returned by shmget (not derived from key). */
+/* backing path is /dev/shm/.fp-sysv-<shmid>; shmid is per-generation, not from key. */
 static void seg_path(int shmid, char *out, usize cap, int del) {
     const char *pfx = "/dev/shm/.fp-sysv-";
     usize o = 0;
@@ -371,7 +337,6 @@ static void run_mt(void) {
             out_str(" (expected 1)\n");
             fail("mt multiple shmdt succeeded");
         }
-        /* The mapping is gone; reattach is the next round. */
     }
     __atomic_store_n(&mt_epoch, -1, __ATOMIC_RELEASE);
     for (int t = 0; t < MT_THREADS; t++)
@@ -434,7 +399,6 @@ static void run_rmid(void) {
             cleanup_key(key);
             fail("rmid race leaked backing file");
         }
-        /* A removed segment must not attach again. */
         if (shmat(id, 0, 0) != (char *)-1) fail("rmid segment attachable after delete");
     }
     pass("rmid-race");
@@ -553,8 +517,7 @@ static int stress_child(int idx) {
         char *p = (char *)shmat(id, 0, 0);
         if (p == (char *)-1) {
             int e = ERRNO;
-            /* A peer may have IPC_RMIDed the segment between shmget and
-             * shmat; native SysV also answers EIDRM/EINVAL/ENOENT. */
+            /* Peer may IPC_RMID between shmget and shmat: EIDRM/EINVAL/ENOENT ok. */
             if (e != 43 && e != 22 && e != 2) return 200 + (e & 63);
         } else {
             p[base] = (char)(0x40 + idx);
@@ -686,15 +649,12 @@ static int limit_fsize(unsigned long lim) {
 }
 
 static void run_errno(void) {
-    /* key==0 private branch: size 0 must fail with EINVAL, positive. */
     ERRNO = 0;
     int r = shmget(IPC_PRIVATE, 0, IPC_CREAT | 0600);
     if (r != -1) fail("errno private size0 accepted");
     if (ERRNO != 22 /* EINVAL */) fail_num("errno private size0", ERRNO);
 
-    /* Backing-file creation failure in both shmget branches: RLIMIT_FSIZE
-     * makes ftruncate fail with EFBIG, which must reach the caller as
-     * positive EFBIG. */
+    /* RLIMIT_FSIZE makes ftruncate fail EFBIG in both shmget branches. */
     int key = 0x51a87001;
     cleanup_key(key);
     int pid = fork();
@@ -760,9 +720,8 @@ static void *fk_worker(void *arg) {
             (void)shmdt(p);
         }
         (void)shmctl(id, IPC_RMID, 0);
-        /* Cheap shmdt misses take the SHM table lock without doing file
-         * I/O; repeating them widens the critical-section window so a
-         * fork is likely to land while the lock word is owned. */
+        /* Cheap shmdt misses take the SHM table lock without I/O; repeating
+         * widens the window so fork likely lands while the lock is owned. */
         for (int j = 0; j < 1024; j++) (void)shmdt((const void *)1);
     }
     __atomic_fetch_add(&fk_stop_ack, 1, __ATOMIC_RELEASE);
@@ -885,7 +844,6 @@ static void run_deleted(void) {
     p[8191] = 0x6b;
     if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("deleted RMID", ERRNO);
 
-    /* A repeated RMID on a segment already marked deferred-delete is EINVAL. */
     ERRNO = 0;
     int rr = shmctl(sid, IPC_RMID, 0);
     if (rr != -1 || ERRNO != 22 /* EINVAL */) {
@@ -897,8 +855,7 @@ static void run_deleted(void) {
         fail("deleted second RMID errno");
     }
 
-    /* The key was removed while still attached: a non-creating lookup must
-     * report ENOENT, not the removed segment. */
+    /* Key removed while attached: non-creating lookup reports ENOENT. */
     ERRNO = 0;
     int r = shmget(key, 8192, 0);
     if (r == sid) fail("deleted segment returned by shmget");
@@ -911,9 +868,8 @@ static void run_deleted(void) {
         fail("deleted shmget no-create");
     }
 
-    /* T1: immediate IPC_CREAT|IPC_EXCL while the old generation is still
-     * attached succeeds with a new unique shmid; the generations are
-     * isolated.  EBUSY is no longer returned. */
+    /* T1: IPC_CREAT|IPC_EXCL while old generation is attached yields a new
+     * unique shmid (isolated generations, no EBUSY). */
     ERRNO = 0;
     int sid2 = shmget(key, 8192, IPC_CREAT | IPC_EXCL | 0600);
     if (sid2 <= 0) {
@@ -938,7 +894,6 @@ static void run_deleted(void) {
     seg_meta_path(sid, meta, sizeof(meta));
     if (path_exists(path) || path_exists(marker) || path_exists(meta))
         fail("deleted detach left backing files");
-    /* RMID on a fully removed generation is EINVAL as well. */
     ERRNO = 0;
     rr = shmctl(sid, IPC_RMID, 0);
     if (rr != -1 || ERRNO != 22 /* EINVAL */) {
@@ -988,7 +943,6 @@ static void run_set(void) {
         fail("IPC_SET bad shmid errno");
     }
 
-    /* shmat on a never-existent id must be EINVAL, not EIDRM. */
     ERRNO = 0;
     void *badp = shmat(badid, 0, 0);
     if (badp != (void *)-1 || ERRNO != 22 /* EINVAL */) {
@@ -998,8 +952,7 @@ static void run_set(void) {
         fail("shmat bad shmid errno");
     }
 
-    /* P1: shmget mode requests come from meta, not a 3-bit mask of the
-     * entire 9-bit mode. */
+    /* P1: mode requests come from meta, not a 3-bit mask of the 9-bit mode. */
     int pkey = 0x51a89e02;
     cleanup_key(pkey);
     int pid0 = shmget(pkey, 4096, IPC_CREAT | 0000);
@@ -1038,8 +991,7 @@ static void run_set(void) {
     if (shmctl(pid2, IPC_RMID, 0) != 0) fail_num("perm 0600 RMID", ERRNO);
     cleanup_key(pkey2);
 
-    /* Published meta/index must land 0644 even under umask 077, while the
-     * backing file stays 0600. */
+    /* Published meta/index land 0644 even under umask 077; backing stays 0600. */
     int ukey = 0x51a89e04;
     cleanup_key(ukey);
     unsigned int saved_um = umask(077);
@@ -1066,8 +1018,7 @@ static void run_set(void) {
     p[4095] = 0x6b;
     if (shmdt(p) != 0) fail_num("set shmdt", ERRNO);
 
-    /* T4: child forked before the parent IPC_SET inherits the old local
-     * seg mode 0600; IPC_STAT must still observe the new mode from meta. */
+    /* T4: child forked before IPC_SET keeps local mode 0600; IPC_STAT reads meta. */
     int to_child[2], to_parent[2];
     if (pipe(to_child) != 0 || pipe(to_parent) != 0) fail("set pipe");
     int pid = fork();
@@ -1167,8 +1118,7 @@ static void run_xdeleted(void) {
     char ack = 0;
     read_all(to_parent[0], &ack, 1);
     if (ack != 'A') fail("xdeleted child attach");
-    /* Parent has no local attachment; RMID leaves backing+marker because
-     * the child holds the SH flock, and leaves parent's record deleted. */
+    /* Parent has no local attachment; child's SH flock keeps backing+marker. */
     if (shmctl(sid, IPC_RMID, 0) != 0) fail_num("xdeleted RMID", ERRNO);
     write_one(to_child[1], 'G');
     char det = 0;
@@ -1190,8 +1140,7 @@ static void run_xdeleted(void) {
     if (path_exists(path) || path_exists(marker) || path_exists(meta))
         fail("xdeleted child detach left backing files");
 
-    /* Child reaped the backing file; parent must not wedge on its stale
-     * deleted record when recreating the key. */
+    /* Child reaped backing; parent must not wedge on its stale deleted record. */
     ERRNO = 0;
     int sid2 = shmget(key, 8192, IPC_CREAT | 0600);
     if (sid2 <= 0) fail_num("xdeleted recreate", ERRNO);
@@ -1371,7 +1320,7 @@ static int probe_main(int argc, char **argv, char **envp) {
     if (all || str_eq(which, "xdeleted")) run_xdeleted();
     if (str_eq(which, "setx-child")) run_setx_child();
     if (all || str_eq(which, "setx")) run_setx(argv, envp);
-    /* uid requires -0 (virtual root); explicit-only, not part of "all". */
+    /* uid requires -0 (virtual root); explicit-only. */
     if (str_eq(which, "uid")) run_uid();
     if (str_eq(which, "stress")) run_stress();
     if (!all && !str_eq(which, "errno") && !str_eq(which, "fork") &&

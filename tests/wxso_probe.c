@@ -1,23 +1,8 @@
-/* W6.5 probe: preload mmap(PROT_EXEC, fd) fallback under --wx-so-fallback
- * (ADR 0011).  The probe installs a guest seccomp filter that answers
- * EACCES for file-backed PROT_EXEC mmap, then checks:
- *   1. EOF tail: 8-byte aarch64 function (mov w0,#42; ret) mapped in a
- *      page; zero tail, I-cache coherent, callable -> 42.
- *   2. MAP_FIXED: pre-reserved PROT_NONE range is replaced at the exact
- *      address and callable.
- *   3. MAP_SHARED|PROT_EXEC is not substituted: honest EACCES.
- *
- * Self-contained (no libc headers) so the same source builds either as a
- * host dynamic binary or against an Alpine musl lib:
- *   $CC -O1 -Wall tests/wxso_probe.c -o wxso_probe
- *   clang --target=aarch64-linux-gnu -O1 -Wall -DWXSO_NO_CRT -fPIE -pie \
- *     -nostdlib -fno-stack-protector -Wl,-e,_start \
- *     -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
- *     -L<alpine-root>/lib -Wl,-l:libc.musl-aarch64.so.1 \
- *     tests/wxso_probe.c -o wxso_probe
- * Run: bin/fastproot --clean-env --wx-so-fallback -r <root> \
- *         -b <lib dir> /work/wxso_probe
- */
+/* Probe for preload mmap(PROT_EXEC, fd) fallback under --wx-so-fallback (ADR 0011):
+ * guest seccomp answers EACCES for file-backed PROT_EXEC mmap, then checks
+ * EOF-tail page zeroing/I-cache, MAP_FIXED replacement, and that MAP_SHARED|
+ * PROT_EXEC is not substituted. Self-contained (no libc headers); builds host
+ * or against Alpine musl (-DWXSO_NO_CRT). Run: fastproot --wx-so-fallback. */
 typedef unsigned long usize;
 typedef long ssize;
 typedef unsigned short u16;

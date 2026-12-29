@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# Runtime ENOSYS fallback probe.
-#
-# The feature probe measures syscall availability before guest code runs, but
-# Android/LSM policy or a guest-installed seccomp filter can turn a previously
-# available host syscall into ENOSYS later.  This guest installs a seccomp
-# filter that returns ENOSYS for openat2, renameat2, close_range, statx,
-# faccessat2 and fchmodat2, and EPERM for linkat, AFTER the loader's feature
-# probe, then verifies that every documented runtime fallback still behaves
-# correctly, including adaptive link2symlink under EPERM.  The program is
-# static and freestanding so no rootfs or libc is needed.
+# Runtime ENOSYS fallback probe: guest installs seccomp returning ENOSYS for
+# openat2/renameat2/close_range/statx/faccessat2/fchmodat2 and EPERM for linkat
+# after the loader feature probe, verifying runtime fallbacks incl. adaptive
+# link2symlink. Static/freestanding (no rootfs/libc).
 set -u
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -420,8 +414,7 @@ want "close_range_many=0"
 want "close_range_many_left=0"
 }
 
-# Exercise both dispatch tiers: the SVCSIG path and the svc_patch path used
-# by dynamic guests on hosts where preload patching is available.
+# Exercise both dispatch tiers: SVCSIG and svc_patch (dynamic guests with preload).
 for mode in nosvc svc; do
     if [ "$mode" = nosvc ]; then extra=(--no-svc-patch); else extra=(); fi
     run_probe "run-$mode" "${extra[@]}"
@@ -436,11 +429,8 @@ run_probe_no_l2s() {
         echo "fallback_runtime: no-link2symlink probe failed" >&2
         exit 1
     }
-    # Without -L there is no conversion fallback.  Accept the designed
-    # outcomes: native success (0, hardlink-capable fs; gate-ip exemption
-    # keeps the guest EPERM filter off the handler's host linkat),
-    # EACCES (-13, fs refuses hardlinks e.g. Android storage), or EPERM
-    # (-1) if a future proxy change lets the guest filter reach it.
+    # Without -L no conversion: accept native 0 (gate-ip exemption keeps guest
+    # filter off host linkat), -13 EACCES, or -1 EPERM if filter reaches host linkat.
     printf '%s\n' "$out_no" | grep -qxE 'linkat_eperm_fallback=(-1|-13|0)' || {
         echo "fallback_runtime: expected EPERM or native success without link2symlink fallback" >&2
         fail=1

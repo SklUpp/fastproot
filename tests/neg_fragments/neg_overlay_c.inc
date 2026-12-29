@@ -1,6 +1,5 @@
-# ---------------------------------------------------------------- wave-2 overlay O_TMPFILE
-# openat(lower_dir, ".", O_TMPFILE|O_RDWR) must materialize the directory in
-# upper so the anonymous inode lives on the upper filesystem; lower untouched.
+# openat(lower_dir, ".", O_TMPFILE|O_RDWR) materializes dir in upper so anonymous
+# inode lives on upper fs; lower untouched.
 mkdir -p "$TD/w2ov-lower/otdir" "$TD/w2ov-upper"
 printf 'K\n' > "$TD/w2ov-lower/otdir/keep"
 build_probe w6_overlay_link_probe "$(dirname "$SELF")/w6_overlay_link_probe.c"
@@ -13,8 +12,7 @@ expect_rc "wave2 overlay O_TMPFILE lower-dir open" 0 \
 [ "$(cat "$TD/w2ov-lower/otdir/keep")" = "K" ] ||
     fail "wave2 overlay O_TMPFILE: lower keep changed"
 
-# wave-2 linkat AT_EMPTY_PATH on a detached (unlinked lower source) fd: copy
-# content into upper, clear destination whiteout, keep source removed.
+# linkat AT_EMPTY_PATH on unlinked lower fd: copy to upper, clear dest whiteout, keep source removed.
 mkdir -p "$TD/w2ov-lower/removed" "$TD/w2ov-rem-upper"
 printf 'DATA' > "$TD/w2ov-lower/removed/src"
 chmod 640 "$TD/w2ov-lower/removed/src"

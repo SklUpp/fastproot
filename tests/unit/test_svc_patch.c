@@ -1,16 +1,10 @@
-/* Logic-level unit tests for src/svc_patch.c.
- *
- * The module is #included so every static decoder/helper is exercised
- * directly; fp_svc_patch_elf itself is driven end-to-end with synthetic
- * ELFs and a fake syscall gate (no rootfs, no privileges).
- */
+/* Logic-level tests for src/svc_patch.c (#included for statics; synthetic ELFs + fake syscall gate). */
 #include "unit.h"
 #include "stubs.h"
 
 #include <elf.h>
-/* Production text lives in untagged kernel mappings, but the C heap hands
- * out MTE-tagged pointers that MAP_FIXED_NOREPLACE rejects. Map test ELFs
- * anonymously so site addresses are untagged, exactly like production. */
+/* Production text is untagged, but MTE-tagged heap pointers are rejected by
+ * MAP_FIXED_NOREPLACE; map test ELFs anonymously so site addresses are untagged. */
 #include <sys/mman.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -69,14 +63,13 @@ static int64_t dec_b(uint32_t w)
 static void t_movz_decode(void)
 {
     CASE("movz-decode");
-    /* Hand-checked against clang: movz x8,#56 = 0xd2800708,
-     * movz w8,#100 = 0x52800c88. */
+    /* Hand-checked against clang (movz x8,#56 / movz w8,#100). */
     EXPECT(svc_movz_x8(0xd2800708U) == 56);
     EXPECT(svc_movz_x8(0x52800c88U) == 100);
     EXPECT(svc_movz_x8(0xd2800008U) == 0);
     EXPECT(svc_movz_x8(0xd29fffe8U) == 0xffff);
-    EXPECT(svc_movz_x8(0xd2800700U) == -1); /* movz x0: wrong register */
-    EXPECT(svc_movz_x8(0x72800008U) == -1); /* movk is not movz */
+    EXPECT(svc_movz_x8(0xd2800700U) == -1);
+    EXPECT(svc_movz_x8(0x72800008U) == -1);
     EXPECT(svc_movz_x8(SVCW) == -1);
     ENDCASE();
 }
@@ -87,18 +80,18 @@ static void t_arg_walkable(void)
     EXPECT(svc_arg_insn(NOPW) == 1);
     EXPECT(svc_arg_insn(0xaa0103e0U) == 1); /* mov x0, x1 */
     EXPECT(svc_arg_insn(0x2a0103e0U) == 1); /* mov w0, w1 */
-    EXPECT(svc_arg_insn(0x91000001U) == 1); /* add x1, x0, #0 */
+    EXPECT(svc_arg_insn(0x91000001U) == 1);
     EXPECT(svc_arg_insn(0x90000000U) == 1); /* adrp x0 */
     EXPECT(svc_arg_insn(0x580000a0U) == 1); /* ldr x0, [pc] */
-    EXPECT(svc_arg_insn(0xb9400000U) == 1); /* ldr w0, [x0] */
-    EXPECT(svc_arg_insn(0x39400000U) == 1); /* ldrb w0, [x0] */
+    EXPECT(svc_arg_insn(0xb9400000U) == 1);
+    EXPECT(svc_arg_insn(0x39400000U) == 1);
     EXPECT(svc_arg_insn(0x79400000U) == 1); /* ldrh w0, [x0] (mask twin) */
-    EXPECT(svc_arg_insn(0xf90003e0U) == 1); /* str x0, [sp] */
-    EXPECT(svc_arg_insn(0xf8000000U) == 1); /* stur x0, [x0] */
+    EXPECT(svc_arg_insn(0xf90003e0U) == 1);
+    EXPECT(svc_arg_insn(0xf8000000U) == 1);
     EXPECT(svc_arg_insn(0xa90007e0U) == 1); /* stp x0, x1, [sp] */
     EXPECT(svc_arg_insn(0x93407c20U) == 1); /* sxtw x0, w1 */
-    EXPECT(svc_arg_insn(0x8b020020U) == 1); /* add x0, x1, x2 */
-    EXPECT(svc_arg_insn(0xcb020820U) == 1); /* sub shifted */
+    EXPECT(svc_arg_insn(0x8b020020U) == 1);
+    EXPECT(svc_arg_insn(0xcb020820U) == 1);
     EXPECT(svc_arg_insn(0x72800000U) == 1); /* movk w0 */
     ENDCASE();
 }
@@ -106,45 +99,42 @@ static void t_arg_walkable(void)
 static void t_arg_clobber(void)
 {
     CASE("arg-clobber");
-    /* Any instruction writing x8 (Rd/Rt == 8) stops the lookback. */
-    EXPECT(svc_arg_insn(0xaa0103e8U) == 0); /* mov x8, x1 */
-    EXPECT(svc_arg_insn(0x90000008U) == 0); /* adrp x8 */
-    EXPECT(svc_arg_insn(0x58000008U) == 0); /* ldr x8, [pc] */
-    EXPECT(svc_arg_insn(0xf9400008U) == 0); /* ldr x8, [x0] */
-    EXPECT(svc_arg_insn(0x91000008U) == 0); /* add x8, x0, #0 */
-    EXPECT(svc_arg_insn(0x72800008U) == 0); /* movk x8: Rd rule fires first */
-    /* ldp Rt2 == x8 clobbers (explicit comment in svc_arg_insn). */
-    EXPECT(svc_arg_insn(0xa94023e0U) == 0); /* ldp x0, x8, [sp] */
-    EXPECT(svc_arg_insn(0xa8c123e0U) == 0); /* ldp x0, x8, [sp], #16 */
-    EXPECT(svc_arg_insn(0xa94003e8U) == 0); /* ldp x8, x0, [sp] */
-    /* Writeback updates Rn, so Rn == x8 clobbers for pair loads. */
-    EXPECT(svc_arg_insn(0xa8c10500U) == 0); /* ldp x0, x1, [x8], #16 */
-    EXPECT(svc_arg_insn(0xa9c10500U) == 0); /* ldp x0, x1, [x8, #16]! */
+    /* Any instruction writing x8 (Rd/Rt == 8) stops the lookback; writeback
+     * (pair or pre/post-index) makes Rn == x8 clobber too. */
+    EXPECT(svc_arg_insn(0xaa0103e8U) == 0);
+    EXPECT(svc_arg_insn(0x90000008U) == 0);
+    EXPECT(svc_arg_insn(0x58000008U) == 0);
+    EXPECT(svc_arg_insn(0xf9400008U) == 0);
+    EXPECT(svc_arg_insn(0x91000008U) == 0);
+    EXPECT(svc_arg_insn(0x72800008U) == 0);
+    EXPECT(svc_arg_insn(0xa94023e0U) == 0);
+    EXPECT(svc_arg_insn(0xa8c123e0U) == 0);
+    EXPECT(svc_arg_insn(0xa94003e8U) == 0);
+    EXPECT(svc_arg_insn(0xa8c10500U) == 0);
+    EXPECT(svc_arg_insn(0xa9c10500U) == 0);
     /* Stores through x8 as a source also stop the scan (conservative). */
-    EXPECT(svc_arg_insn(0xf90003e8U) == 0); /* str x8, [sp] */
+    EXPECT(svc_arg_insn(0xf90003e8U) == 0);
     /* Unknown / control flow is not walkable. */
-    EXPECT(svc_arg_insn(0x14000000U) == 0); /* b */
+    EXPECT(svc_arg_insn(0x14000000U) == 0);
     EXPECT(svc_arg_insn(SVCW) == 0);
-    EXPECT(svc_arg_insn(0x10000000U) == 0); /* adr x0: not in walk list */
-    /* stp writeback through x8 as base updates x8, so it stops the scan. */
-    EXPECT(svc_arg_insn(0xa8810500U) == 0); /* stp x0, x1, [x8], #16 */
-    /* 32-bit and 64-bit ldr/str pre/post-index writeback with Rn == x8
-     * clobbers x8 (encodings assembled with clang aarch64). */
-    EXPECT(svc_arg_insn(0xb8404500U) == 0); /* ldr w0, [x8], #4   post */
-    EXPECT(svc_arg_insn(0xb8404d00U) == 0); /* ldr w0, [x8, #4]!  pre */
-    EXPECT(svc_arg_insn(0xb8004500U) == 0); /* str w0, [x8], #4   post */
-    EXPECT(svc_arg_insn(0xb8004d00U) == 0); /* str w0, [x8, #4]!  pre */
-    EXPECT(svc_arg_insn(0xf8408500U) == 0); /* ldr x0, [x8], #8   post */
-    EXPECT(svc_arg_insn(0xf8408d00U) == 0); /* ldr x0, [x8, #8]!  pre */
-    EXPECT(svc_arg_insn(0xf8008500U) == 0); /* str x0, [x8], #8   post */
-    EXPECT(svc_arg_insn(0xf8008d00U) == 0); /* str x0, [x8, #8]!  pre */
+    EXPECT(svc_arg_insn(0x10000000U) == 0);
+    EXPECT(svc_arg_insn(0xa8810500U) == 0);
+    /* 32/64-bit ldr/str pre/post-index writeback with Rn == x8 */
+    EXPECT(svc_arg_insn(0xb8404500U) == 0);
+    EXPECT(svc_arg_insn(0xb8404d00U) == 0);
+    EXPECT(svc_arg_insn(0xb8004500U) == 0);
+    EXPECT(svc_arg_insn(0xb8004d00U) == 0);
+    EXPECT(svc_arg_insn(0xf8408500U) == 0);
+    EXPECT(svc_arg_insn(0xf8408d00U) == 0);
+    EXPECT(svc_arg_insn(0xf8008500U) == 0);
+    EXPECT(svc_arg_insn(0xf8008d00U) == 0);
     {
         uint32_t t[] = { MOVZ(56), 0xb8404500U, SVCW };
-        EXPECT(svc_site_nr(t, 2) == -1); /* ldr w writeback stops scan */
+        EXPECT(svc_site_nr(t, 2) == -1);
     }
     {
         uint32_t t[] = { MOVZ(56), 0xb8004500U, SVCW };
-        EXPECT(svc_site_nr(t, 2) == -1); /* str w writeback stops scan */
+        EXPECT(svc_site_nr(t, 2) == -1);
     }
     ENDCASE();
 }
@@ -158,7 +148,7 @@ static void t_site_nr(void)
     }
     {
         uint32_t t[] = { MOVZ(56), MOVZ(57), SVCW };
-        EXPECT(svc_site_nr(t, 2) == 57); /* nearest movz wins */
+        EXPECT(svc_site_nr(t, 2) == 57);
     }
     {
         uint32_t t[] = { 0x52800c88U, SVCW }; /* movz w8, #100 */
@@ -168,12 +158,12 @@ static void t_site_nr(void)
         /* Full compiler-style marshal sequence stays walkable. */
         uint32_t t[] = {
             MOVZ(56),
-            0x90000000U, /* adrp x0 */
-            0x91000021U, /* add x1, x1, #0 */
-            0x580000a0U, /* ldr x0, [pc] */
-            0x39400000U, /* ldrb w0, [x0] */
-            0xa90007e0U, /* stp x0, x1, [sp] */
-            0xaa0103e0U, /* mov x0, x1 */
+            0x90000000U,
+            0x91000021U,
+            0x580000a0U,
+            0x39400000U,
+            0xa90007e0U,
+            0xaa0103e0U,
             SVCW
         };
         EXPECT(svc_site_nr(t, 7) == 56);
@@ -190,7 +180,7 @@ static void t_site_nr_window(void)
         for (int i = 1; i <= 11; i++)
             t[i] = NOPW;
         t[12] = SVCW;
-        EXPECT(svc_site_nr(t, 12) == 56); /* back == 12 still reaches */
+        EXPECT(svc_site_nr(t, 12) == 56);
     }
     {
         uint32_t t[14];
@@ -198,9 +188,9 @@ static void t_site_nr_window(void)
         for (int i = 1; i <= 12; i++)
             t[i] = NOPW;
         t[13] = SVCW;
-        EXPECT(svc_site_nr(t, 13) == -1); /* distance 13: out of window */
+        EXPECT(svc_site_nr(t, 13) == -1);
     }
-    EXPECT(svc_site_nr((uint32_t[]){ SVCW }, 0) == -1); /* at == 0 */
+    EXPECT(svc_site_nr((uint32_t[]){ SVCW }, 0) == -1);
     {
         /* movk is walkable but never a number source. */
         uint32_t t[] = { 0x72800008U, SVCW };
@@ -256,9 +246,8 @@ static void t_supported_nr(void)
         EXPECT(fp_svc_is_supported_nr(yes[i]) == 1);
     int no[] = {
         FP_NR_execve, FP_NR_execveat, FP_NR_read, FP_NR_write, FP_NR_mmap,
-        /* clone3 is BPF-traced only (wave-A audit fix): an svc-patched
-         * clone3 reaches dispatch with uc == NULL and cannot fix up a
-         * fork child's stack. */
+        /* clone3 is BPF-traced only: svc-patched clone3 reaches dispatch
+         * with uc == NULL and cannot fix up a fork child's stack. */
         FP_NR_mprotect, FP_NR_exit_group, FP_NR_clone, FP_NR_clone3, FP_NR_open_tree,
         FP_NR_io_uring_setup, -1, 0, 9999,
     };
@@ -309,10 +298,10 @@ static void t_encode_b(void)
         EXPECT(dec_b(out) == -0x8000000LL);
         out = 0;
         EXPECT(encode_b(0x18000004ULL, 0x10000000ULL, &out) == 0);
-        EXPECT(encode_b(0x8001000ULL, 0x1000, &out) == 1); /* -RANGE ok */
+        EXPECT(encode_b(0x8001000ULL, 0x1000, &out) == 1);
         EXPECT(dec_b(out) == -0x8000000LL);
         out = 0;
-        EXPECT(encode_b(0x8001004ULL, 0x1000, &out) == 0); /* -RANGE-4 out */
+        EXPECT(encode_b(0x8001004ULL, 0x1000, &out) == 0);
     }
     ENDCASE();
 }
@@ -326,13 +315,12 @@ static void t_relay_candidate_ok(void)
     /* Only [G, G + 1 MiB) is excluded; pages before and after are usable. */
     EXPECT(relay_candidate_ok(G - 2 * page, N, page) == 1);
     EXPECT(relay_candidate_ok(G - page, N, page) == 1);
-    EXPECT(relay_candidate_ok(G - 1, N, page) == 0); /* overlaps window */
+    EXPECT(relay_candidate_ok(G - 1, N, page) == 0);
     EXPECT(relay_candidate_ok(G, N, page) == 0);
     EXPECT(relay_candidate_ok(G + 0xFF000ULL, N, page) == 0);
     EXPECT(relay_candidate_ok(G + 0x100000ULL, N, page) == 1);
     EXPECT(relay_candidate_ok(G + 0x200000ULL, N, page) == 1);
 
-    /* Explicit -128 MiB..+128 MiB B/BL reachability. */
     const uintptr_t A = 0x10000000ULL;
     EXPECT(relay_candidate_ok(A + 0x7FFF000ULL, A, page) == 1);
     EXPECT(relay_candidate_ok(A + 0x8000000ULL, A, page) == 0);
@@ -452,7 +440,6 @@ static void patch_synth_fb(uintptr_t bias, uint8_t *elf, const char *hint,
     fp_svc_patch_batch(&req, 1, 1);
 }
 
-/* Cache path the module derives from the note descriptor. */
 static void cache_path_for(const uint8_t *desc20, char *out, size_t out_sz)
 {
     static const char hx[] = "0123456789abcdef";
@@ -508,9 +495,7 @@ static void t_cache_roundtrip(void)
         EXPECT(stub_unexpected() == 0);
     }
 
-    /* ELF-B: same build-id (hence same cache path), different load bias,
-     * but an UNSUPPORTED site the scan can never classify. A cache hit
-     * still patches it, proving the decode path does not rescan. */
+    /* ELF-B: same build-id/cache path, different bias, unsupported site: cache hit patches without rescan. */
     uint32_t textB[3] = { MOVZ(221), SVCW, NOPW };
     uint8_t *elfB = mkelf_note(textB, desc);
     uintptr_t biasB = (uintptr_t)elfB;
@@ -527,8 +512,7 @@ static void t_cache_roundtrip(void)
     ENDCASE();
 }
 
-/* Inject one cache variant over a pristine unsupported-site ELF and check
- * whether the site ends up patched. */
+/* Inject one cache variant over an unsupported-site ELF; return patched. */
 static int run_cache_variant(uint64_t magic, uint32_t gen, uint32_t count,
                              uint32_t flags, uint32_t capacity,
                              const uint64_t *offs, size_t offs_n,
@@ -565,19 +549,16 @@ static void t_cache_reject(void)
     /* Control: valid header patches the unscannable site. */
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, (uint32_t)FP_VERSION << 8, MAX_SVC_SITES,
                              &good, 1, 0, desc) == 1);
-    /* Rejection matrix: every variant must fall back to the scan, which
-     * finds nothing patchable, so the svc word survives. */
+    /* Rejection matrix: variants fall back to the scan, so the svc word survives. */
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC ^ 1ULL, FP_SVC_CACHE_GEN, 1, (uint32_t)FP_VERSION << 8,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
-    /* Gen mismatch is rejected like a bad magic. */
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN + 1, 1, (uint32_t)FP_VERSION << 8,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, 0, 1, (uint32_t)FP_VERSION << 8,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, ((uint32_t)FP_VERSION << 8) | 1U,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
-    /* compat_uname is part of the cache key too: a bit-1 mismatch (cache
-     * written without -k uname compat) must also reject. */
+    /* compat_uname is part of the cache key: bit-1 mismatch must reject. */
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, ((uint32_t)FP_VERSION << 8) | 2U,
                              MAX_SVC_SITES, &good, 1, 0, desc) == 0);
     EXPECT(run_cache_variant(SVC_CACHE_MAGIC, FP_SVC_CACHE_GEN, 1, (uint32_t)FP_VERSION << 8, MAX_SVC_SITES - 1,
@@ -624,8 +605,7 @@ static void t_cache_flags_fakeid0(void)
 static void t_scan_edges(void)
 {
     CASE("scan-edges");
-    /* Word 0 of a segment has no lookback room and is never patched,
-     * while a later site with a movz before it is. */
+    /* Word 0 has no lookback room; a later site with a movz before it is patched. */
     uint32_t text[3] = { SVCW, MOVZ(56), SVCW };
     uint8_t desc[20];
     fp_memset(desc, 0xab, sizeof(desc));
@@ -644,8 +624,7 @@ static void t_scan_edges(void)
 static void t_scan_limit_warn(void)
 {
     CASE("scan-limit-warn");
-    /* 8193 patchable sites: only MAX_SVC_SITES may patch, the rest stays,
-     * and exactly one warning is written across repeated calls. */
+    /* 8193 sites: only MAX_SVC_SITES patch, exactly one warning across calls. */
     const size_t nsvc = MAX_SVC_SITES + 1;
     const size_t nwords = nsvc * 2;
     size_t filesz = nwords * 4 + 2; /* +2: unaligned tail is ignored */
@@ -699,8 +678,7 @@ static void t_safe_phdrs(void)
     fp_memcpy(&eh, elf, sizeof(eh));
     Elf64_Phdr ph[4];
     fp_memcpy(ph, elf + 64, sizeof(ph));
-    /* e_phoff no longer points at the passed table: the patcher must use
-     * the phdr argument, never fabricate phdrs from eh + e_phoff. */
+    /* e_phoff is bogus: the patcher must use the phdr argument, never eh + e_phoff. */
     eh.e_phoff = 0x7ffffff0ULL;
     uintptr_t bias = (uintptr_t)elf;
     fp_svc_patch_elf(bias, &eh, ph, "unit-safe", 0);
@@ -720,8 +698,7 @@ static int mprot_write_runs(uintptr_t *addrs, size_t *lens, int cap)
         size_t l;
         long p;
         stub_mprot_get(i, &a, &l, &p);
-        /* publish opens each run PROT_READ|PROT_WRITE (no EXEC), then
-         * restores the ELF protection (PROT_READ|PROT_EXEC for .text). */
+        /* publish opens each run RW (no EXEC), then restores RX for .text. */
         if (p == (FP_PROT_READ | FP_PROT_WRITE)) {
             addrs[n] = a;
             lens[n] = l;
@@ -789,12 +766,10 @@ static void t_group_runs(void)
             EXPECT(addrs[0] == P && lens[0] == 0x2000);
             EXPECT(addrs[1] == P + 0x5000 && lens[1] == 0x1000);
         }
-        EXPECT(mprot_had_rwx() == 0); /* .text never mapped RWX */
-        /* restore_prot for .text is RX, not RW. */
+        EXPECT(mprot_had_rwx() == 0);
         EXPECT(mprot_count_exact(P, 0x2000, FP_PROT_READ | FP_PROT_EXEC) == 1);
     }
-    /* Unsorted input stops the run at the first out-of-order page: the
-     * grouping assumes scan order, and this pins that contract. */
+    /* Unsorted input stops the run at the first out-of-order page (pins scan-order contract). */
     sites[0].site = (uint32_t *)(P + 0x1000);
     sites[1].site = (uint32_t *)(P + 0);
     sites[2].site = (uint32_t *)(P + 0x2000);
@@ -836,8 +811,7 @@ static void t_shared_page_prot(void)
     ph[1].p_flags = PF_R | PF_W;
     ph[1].p_vaddr = 0x2000;
     ph[1].p_memsz = 0x1000;
-    /* Both segments share the first 16 KiB page: restoring only RX would make
-     * the data half read-only after svc patching. */
+    /* Both segments share the first 16 KiB page: RX alone would make the data half read-only. */
     EXPECT(page_restore_prot(ph, 2, 0, 0, 0x4000) ==
            (FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC));
     ENDCASE();
@@ -861,8 +835,7 @@ static void t_relay_reuse(void)
     uint8_t *eb = mkelf_note(tb, db);
     uintptr_t ba = (uintptr_t)ea, bb = (uintptr_t)eb;
 
-    /* Interpreter + main in one batch share relay pages while they are RW
-     * (page economy preserved without any RX->RW re-mprotect). */
+    /* Interpreter + main in one batch share relay pages while RW (no re-mprotect). */
     FpSvcPatchReq reqs[2];
     fp_memset(reqs, 0, sizeof(reqs));
     reqs[0].load_bias = ba;
@@ -892,13 +865,11 @@ static void t_relay_reuse(void)
     EXPECT(rbase && mprot_count_exact(rbase, g_page_size,
                                       FP_PROT_READ | FP_PROT_WRITE) == 0);
     EXPECT(mprot_had_rwx() == 0);
-    /* Text page: RW publish window without X, then RX restore. */
     uintptr_t tpg = (ba + TEXT_OFF) & ~(uintptr_t)(g_page_size - 1);
     EXPECT(mprot_count_exact(tpg, g_page_size, FP_PROT_READ | FP_PROT_WRITE) == 1);
     EXPECT(mprot_count_exact(tpg, g_page_size, FP_PROT_READ | FP_PROT_EXEC) == 1);
 
-    /* A later batch never re-mprotects the sealed relay page RW: it maps a
-     * fresh relay page and leaves the sealed one untouched. */
+    /* A later batch maps a fresh relay page and leaves the sealed one untouched. */
     uint8_t *ec = mkelf_note(tc, dc);
     uintptr_t bc = (uintptr_t)ec;
     stub_mprot_reset();
@@ -985,7 +956,7 @@ static void t_file_backed_mem_publish(void)
     EXPECT(mprot_had_rwx() == 0);
     /* I-cache flushed for the published branch site. */
     uintptr_t site = (uintptr_t)(bias + TEXT_OFF + 4);
-    EXPECT(icache_flush_calls == 2); /* relay seal flush + site publish flush */
+    EXPECT(icache_flush_calls == 2);
     EXPECT(icache_flush_lo <= site && site + sizeof(uint32_t) <= icache_flush_hi);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(elf, RO_OFF + 64);
@@ -1080,11 +1051,11 @@ static void t_file_backed_mem_write_fail(void)
     stub_pwrite_eintr(1);      /* first attempt retried */
     stub_pwrite_fail_after(1); /* second site fails */
     publish_sites(sites, 3, NULL, 0, 0, 1);
-    EXPECT(*w0 == 0x14000011U); /* first site published */
-    EXPECT(*w1 == SVCW);        /* failure stops the loop */
-    EXPECT(*w2 == SVCW);        /* remaining site left pristine */
+    EXPECT(*w0 == 0x14000011U);
+    EXPECT(*w1 == SVCW);
+    EXPECT(*w2 == SVCW);
     EXPECT(stub_mem_opens() == 1);
-    EXPECT(stub_pwrite_calls() == 3); /* EINTR, write ok, write fail */
+    EXPECT(stub_pwrite_calls() == 3);
     EXPECT(stub_pwrite_ok() == 1);
     EXPECT(stub_mprot_count() == 0);
     EXPECT(icache_flush_calls == 1);
@@ -1112,14 +1083,14 @@ static void t_file_backed_mem_short_write(void)
     icache_reset();
     stub_pwrite_short_once(2); /* first pwrite copies 2 of 4 bytes */
     publish_sites(sites, 2, NULL, 0, 0, 1);
-    EXPECT(*(uint32_t *)sites[0].site == 0x14000011U); /* remainder retry completed it */
-    EXPECT(*(uint32_t *)sites[1].site == 0x14000022U); /* loop continued to site 1 */
+    EXPECT(*(uint32_t *)sites[0].site == 0x14000011U);
+    EXPECT(*(uint32_t *)sites[1].site == 0x14000022U);
     EXPECT(stub_mem_opens() == 1);
     /* site0: short(2) + remainder(2); site1: full 4. */
     EXPECT(stub_pwrite_calls() == 3);
     EXPECT(stub_pwrite_ok() == 3);
     EXPECT(stub_mprot_count() == 0);
-    EXPECT(icache_flush_calls == 2); /* one flush per completed site */
+    EXPECT(icache_flush_calls == 2);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(mem, 8192);
     ENDCASE();

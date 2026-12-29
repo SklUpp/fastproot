@@ -345,8 +345,7 @@ print(\"pyok\")" | grep -qx pyok'
         skip rust_runtime "rustc missing"
     fi
     if have cc; then
-        # A tight guest altstack makes the trap dispatcher block signals;
-        # exec must restore the guest's mask before the new image starts.
+        # Tight altstack makes trap dispatcher block signals; exec must restore guest mask.
         check_eq exec_mask 143 fp_sh "$R" '
             cat >/tmp/sigprobe.c <<EOF
 #include <signal.h>
@@ -406,8 +405,7 @@ EOF
         check_eq php_runtime 4 fp_sh "$R" 'php83 -r "echo 2+2;"'
     fi
 
-    # ---- account management (addgroup is a symlink to adduser, which
-    # dispatches on $0: exec must keep the invoked name, or it creates a user)
+    # ---- account management (addgroup symlinks to adduser; exec must keep $0 name)
     if have addgroup adduser getent groupdel userdel; then
         local ah
         ah=$(fp_sh "$R" 'addgroup --help 2>&1' || true)

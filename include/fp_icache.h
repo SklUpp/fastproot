@@ -1,7 +1,5 @@
-/* ARM64 instruction-cache maintenance shared by the loader.  Freestanding:
- * no libc, no FP/NEON registers.  Step is capped at 32 bytes because
- * pre-4.6 kernels do not emulate CTR_EL0 across big.LITTLE cores; a
- * 64-byte report from one core could skip lines on a 32-byte core. */
+/* Freestanding ARM64 icache maintenance.  Step capped at 32 bytes: pre-4.6
+ * kernels do not emulate CTR_EL0 across big.LITTLE cores. */
 #ifndef FP_ICACHE_H
 #define FP_ICACHE_H
 
@@ -16,9 +14,8 @@ static inline uintptr_t fp_icache_ctr_line(unsigned shift) {
     return line;
 }
 
-/* CTR_EL0: IminLine is bits [3:0], DminLine is bits [19:16] (in words).
- * They differ on some cores; stepping IC IVAU by DminLine would skip
- * I-cache lines when IminLine < DminLine. */
+/* CTR_EL0 IminLine [3:0], DminLine [19:16] (in words); they differ on some
+ * cores, so step IC IVAU by IminLine. */
 static inline void fp_icache_flush(void *start, void *end) {
     uintptr_t dline = fp_icache_ctr_line(16);
     uintptr_t iline = fp_icache_ctr_line(0);

@@ -1,21 +1,5 @@
-# Deterministic loader arena overflow coverage (Wave 3 item 3.1).
-#
-# fp_loader_main bump-allocates argv_blk, 2*sizeof(LoadedElf) (~15.6 KiB)
-# and env_blk from stack_pad (128 KiB = 131072 B), falling back to mmap:
-#   argv_blk_sz = (raw_argc + 4) * 8   (raw_argc = guest argc)
-#   env_blk_sz  = (envc + 4) * 8       (envc <= 11 under --clean-env)
-# Cases:
-#   1) 15000 user args -> guest argc 15001:
-#        argv_blk = (15001+4)*8 = 120040 B  (fits; 131072-120040 = 11032 left)
-#        LoadedElf pair = 2*sizeof(LoadedElf) ~= 15600 B (spills -> elf_heap)
-#        env_blk <= 15*8 = 120 B (fits at 120048..120168)
-#   2) 17000 user args -> guest argc 17001:
-#        argv_blk = (17001+4)*8 = 136040 B > 131072 (spills -> argv_heap)
-#   3) guest execve of/into itself with 17000 args (argc 17001):
-#        exec_build_and_run blk_sz ~= (17001+48)*8 + strings > 16 KiB
-#        (FP_EXEC_BLOCK_MAX) and <= 1 MiB -> heap_blk=1, then the re-exec'd
-#        loader again takes argv_heap=1.
-# Assertions are behavioral (rc, argc, argv[0], first/last argument).
+# Deterministic loader arena overflow: 15k/17k args and re-exec push argv/env
+# blocks past stack_pad into mmap heaps; assertions are behavioral (rc/argv).
 cat > "$TD/neg_arena_probe.c" <<EOF
 $PRELUDE
 static void aw(const char *s) { sc6(64, 1, (long)s, (long)slen(s), 0, 0, 0); }

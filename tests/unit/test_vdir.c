@@ -1,11 +1,5 @@
-/* Logic-level unit tests for src/vdir.c.
- *
- * src/vdir.c is #included so the full directory-fd identity table (register,
- * snapshot/store, alias, clear/range, fork rebuild, dead-slot eviction,
- * allowlist fast rejection) is driven directly.  tests/unit/stubs.c is not
- * linked because it defines a fixed fp_vdir_guest() stub and no fstat; this
- * file supplies a small self-contained fstat gate and lock/scratch shims.
- */
+/* Logic-level tests for src/vdir.c (#included for statics; stubs.c not linked —
+ * provides its own fstat gate and lock/scratch shims). */
 #include "unit.h"
 
 #include <stdarg.h>
@@ -28,7 +22,6 @@ int fp_snprintf(char *buf, size_t size, const char *fmt, ...)
     return n < 0 ? 0 : n;
 }
 
-/* ---- lock / thread / scratch / cache shims ---- */
 static uint32_t test_tid = 1;
 uint32_t fp_thread_token(void) { return test_tid; }
 int tid_lock_acquire(volatile uint64_t *word, uint32_t tid)
@@ -68,7 +61,6 @@ void fp_fdcache_drop_dirfd(int fd)
     drop_dirfd_last = fd;
 }
 
-/* ---- synthetic fd -> stat gate ---- */
 #define UFDS_MAX 128
 struct UnitFd {
     int used;
@@ -141,7 +133,6 @@ static long vdir_gate(long a0, long a1, long a2, long a3, long a4, long a5,
     return -FP_ENOSYS;
 }
 
-/* ---- fixtures ---- */
 static void add_bind(const char *guest)
 {
     if (test_cfg.nbinds >= FP_MAX_BINDS)
@@ -208,15 +199,15 @@ static void t_has_bind_children(void)
     test_cfg.android_compat = 0;
 
     add_bind("/a/b");
-    EXPECT(has_bind_children("/") == 1);  /* any non-root bind */
-    EXPECT(has_bind_children("/a") == 1); /* child of bind parent */
+    EXPECT(has_bind_children("/") == 1);
+    EXPECT(has_bind_children("/a") == 1);
     EXPECT(has_bind_children("/a/b") == 0);
     EXPECT(has_bind_children("/a/c") == 0);
     EXPECT(has_bind_children("/ab") == 0);
     EXPECT(has_bind_children("/b") == 0);
 
     setup();
-    add_bind("/"); /* bind at guest root has glen 1: no children */
+    add_bind("/");
     EXPECT(has_bind_children("/") == 0);
 
     char big[FP_PATH_MAX + 2];
@@ -299,7 +290,6 @@ static void t_register_snapshot_store(void)
     EXPECT(done == 0 && keof == 0 && emitted == 0 && eof_pos == 0 &&
            ov_off == 0);
 
-    /* Rejections: negative, fstat failure, non-dir, too-long guest. */
     EXPECT(vdir_register(-1, "/x", 0) == 0);
     ufd_dir(11, 1, 2);
     EXPECT(vdir_register(11, "/x", 0) == 1);
@@ -321,7 +311,6 @@ static void t_register_snapshot_store(void)
     EXPECT(fp_vdir_guest(10, guest, sizeof(guest)) == 1);
     EXPECT(strcmp(guest, "/other") == 0);
 
-    /* vfork child skips registration. */
     vfork_child = 1;
     ufd_dir(13, 1, 4);
     EXPECT(vdir_register(13, "/vfork", 0) == 0);
@@ -408,7 +397,7 @@ static void t_clear_range_afterfork(void)
     EXPECT(g_vdir_high_count == 2);
     EXPECT((g_vdir_mask & (1ULL << 63)) != 0);
 
-    vdir_clear_range(5, 10); /* inclusive; 63/65/70 untouched */
+    vdir_clear_range(5, 10); /* inclusive */
     EXPECT(slot_fd_count(5) == 0 && slot_fd_count(10) == 0);
     EXPECT(slot_fd_count(63) == 1 && slot_fd_count(65) == 1);
     EXPECT(slot_fd_count(70) == 1);
@@ -428,12 +417,11 @@ static void t_clear_range_afterfork(void)
 
     /* Low/high clears update their respective trackers. */
     vdir_clear(-1);
-    vdir_clear(5); /* already clear: no change */
+    vdir_clear(5);
     vdir_clear(70);
     EXPECT(g_vdir_high_count == 0);
     EXPECT(slot_count() == 0);
 
-    /* Clear under lock contention does nothing. */
     ufd_dir(6, 1, 6);
     EXPECT(vdir_register(6, "/6", 0) == 1);
     g_vdir_word = 0xdead;
@@ -452,7 +440,6 @@ static void t_clear_range_afterfork(void)
     EXPECT(vdir_register(5, "/a", 0) == 1);
     EXPECT(vdir_register(65, "/high", 0) == 1);
     EXPECT(vdir_register(66, "/high2", 0) == 1);
-    /* Seed malformed slots (used=1, fd<0 or empty guest). */
     g_vdirs[10].used = 1;
     g_vdirs[10].fd = -1;
     fp_strcpy(g_vdirs[10].guest, "/bad");
@@ -562,7 +549,6 @@ static void t_alias_forget(void)
     EXPECT(slot_fd_count(40) == 0);
     EXPECT(drop_dirfd_calls == 1 && drop_dirfd_last == 40);
 
-    /* fd outside FP_DIRFD_SAFE_SZ must not touch the byte arrays. */
     ufd_dir(5000, 30, 5000);
     EXPECT(vdir_register(5000, "/highfd", 0) == 1);
     EXPECT(g_vdir_high_count == 1);
@@ -594,7 +580,7 @@ static void t_eviction(void)
         EXPECT(vdir_register(fd, path, 0) == 1);
     }
     EXPECT(slot_count() == FP_MAX_VDIRS);
-    EXPECT(g_vdir_high_count == 10); /* fds 64..73 */
+    EXPECT(g_vdir_high_count == 10);
     EXPECT((g_vdir_mask & (1ULL << 10)) != 0);
     EXPECT((g_vdir_mask & (1ULL << 63)) != 0);
 

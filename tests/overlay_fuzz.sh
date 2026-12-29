@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
-# Differential state-machine fuzzer for --overlay (wave 1, ninth review).
-#
-# One deterministic freestanding probe drives a seeded pseudo-random op
-# sequence (mkdir/rmdir/create/unlink/rename/renameat2 NOREPLACE+EXCHANGE/
-# symlink/link/fchmod-via-fd/stat/fstatat(dirfd)/100-file exhaustion)
-# against a fixed path pool under /fz and logs every errno.  The identical
-# sequence runs twice per seed: once on a plain rootfs (reference
-# semantics) and once under --overlay.  Logs — including a final sorted
-# tree dump (type, mode, size, first byte / link target / sorted dir
-# names) — must be byte-identical, and the lower tree's names, modes,
-# mtimes, sizes and content hashes must be bit-identical before/after.
-#
+# Differential state-machine fuzzer for --overlay: seeded op sequence
+# (mkdir/rmdir/create/unlink/rename/renameat2/symlink/link/fchmod-fd/stat/
+# fstatat/100-file exhaustion) runs on plain rootfs and --overlay; logs and
+# final tree dump must match and the lower tree must stay unchanged.
 # Usage: tests/overlay_fuzz.sh   Exit: 0 ok, 1 divergence, 2 setup problem.
 set -u
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -176,8 +168,7 @@ hash_cmd() {
 }
 
 snap_tree() { # <root> : names/types/modes/mtimes/sizes + content hashes
-    # Hash inline with a tool that exists in the child sh: calling the
-    # hash_cmd shell function from a fresh sh silently hashes nothing.
+    # Hash inline: calling hash_cmd function from fresh sh silently hashes nothing.
     ( cd "$1/fz" || exit 1
       find . -exec stat -c '%n %F %a %Y %s' {} + 2>/dev/null | LC_ALL=C sort
       find . -type f -exec sh -c 'for f; do sha256sum "$f" 2>/dev/null || shasum -a 256 "$f"; done' _ {} + | LC_ALL=C sort )

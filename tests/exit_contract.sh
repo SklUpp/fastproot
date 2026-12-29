@@ -92,8 +92,7 @@ run_root() { # <root>
         expect_out_empty "$L/stdout"
     done
 
-    # 2. Signal deaths: fastproot normalizes WIFSIGNALED to 128+sig, and the
-    #    guest must not continue past the signal (no AFTER on stdout).
+    # 2. Signal deaths normalize to 128+sig; guest must not continue past signal.
     local spec sig want
     for spec in TERM:143 KILL:137 SEGV:139 PIPE:141 INT:130; do
         sig=${spec%%:*} want=${spec##*:}
@@ -110,10 +109,8 @@ run_root() { # <root>
     expect_rc "$L" 0
     expect_out "$L/rc" "WAITRC:143"
 
-    # 4. `--` changes parsing for a binary literally named like an option.
-    #    The ELF lives in a per-run unique dir under the guest /tmp, bound
-    #    over /usr/local/bin (on the clean PATH) only for these two runs; no
-    #    fixed guest path is written, so concurrent runs cannot race.
+    # 4. `--` changes parsing for binary named like an option; ELF in per-run
+    #    unique dir bound over /usr/local/bin so concurrent runs cannot race.
     local optsrc="" optdir=""
     for optsrc in "$R/bin/bash" "$R/usr/bin/bash" "$R/bin/dash"; do
         [ -f "$optsrc" ] && break; optsrc=""

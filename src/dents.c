@@ -1,23 +1,16 @@
-/* dents -- split from trap.c (Wave 4 R3b, behavior-preserving).
- * getdents64 filtering, synthetic dirent emission, overlay merge,
- * and /dev whitelist splices.  Cross-file declarations live in
- * fp_trap_internal.h. */
+/* dents -- getdents64 filtering, synthetic dirent emission, overlay merge, /dev splices. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
-/* dev/ino (and optionally dir-ness) of an fd, so a reused descriptor
- * number can be recognised.  Only directories may occupy vdir slots. */
+/* dev/ino (and dir-ness) of an fd so a reused number is recognised; dirs only. */
 long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
-    /* Markers hide lower entries only: an upper descriptor lists its real
-     * files even when stale markers name them.  Identify the side by
-     * comparing the fd identity with the upper dir path. */
+    /* Markers hide lower entries only; an upper descriptor lists its real files. */
     int own_is_lower = 1;
     if (g_cfg->overlay_lower[0] && dir_guest && dir_guest[0]) {
-        /* Identity probe uses the bound scratch, not a 4 KiB stack path:
-         * this runs inside dispatch on the altstack. */
+        /* Identity probe uses bound scratch, not a 4 KiB stack path. */
         FpScratch *bs = fp_overlay_bound_scratch();
         int bacq = 0;
         if (!bs) { bs = fp_scratch_acquire(); bacq = bs != NULL; }
@@ -85,9 +78,7 @@ static const char *const g_dev_whitelist[] = {
 };
 #define FP_DEV_WHITELIST_N (sizeof(g_dev_whitelist) / sizeof(g_dev_whitelist[0]))
 
-/* Host object currently backing a whitelisted /dev leaf, or NULL when this
- * host does not offer it.  This mirrors android_compat_host_override() so the
- * listing agrees with what an open of the same name resolves to. */
+/* Host object backing whitelisted /dev leaf, or NULL; mirrors android_compat_host_override(). */
 static const char *dev_whitelist_host(const char *name, char *buf, size_t bufsz) {
     if (fp_strcmp(name, "pts") == 0) { fp_strcpy(buf, "/dev/pts"); return buf; }
     if (fp_strcmp(name, "shm") == 0) {
@@ -129,9 +120,7 @@ static long emit_guest_dirent(char *buf, size_t off, uint64_t ino, int64_t doff,
     return 0;
 }
 
-/* Build one dirent in the scratch staging buffer and publish it with
- * copy_to_guest: a guest buffer whose later pages are unmapped answers
- * -EFAULT (or a short partial count) instead of faulting the loader. */
+/* Build dirent in scratch and publish with copy_to_guest; faults give -EFAULT/partial. */
 static long emit_dirent_to_guest(void *buf, size_t off, FpScratch *s,
                                  uint64_t ino, int64_t doff, uint16_t reclen,
                                  uint8_t dtype, const char *name, size_t nlen) {
@@ -145,9 +134,7 @@ static long emit_dirent_to_guest(void *buf, size_t off, FpScratch *s,
 
 struct fp_seen_ent { const char *p; size_t n; };
 
-/* Overlay directory merge is kept out of handle_getdents64's own frame:
- * the dispatch stack is 32 KiB and the merge needs several path buffers.
- * Callers only enter here when --overlay is active. */
+/* Kept out of handle_getdents64's 32 KiB frame; only entered when --overlay active. */
 int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
                               int *wh_dir_exists);
 static __attribute__((noinline)) long overlay_merge_dirents(
@@ -156,8 +143,7 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         size_t *out_off, uint32_t *cursor, int *truncated,
         const char *cand_guest, const char *cand_rootfs, uint64_t *ov_off,
         FpScratch *s) {
-    /* Path/dir buffers live in the scratch slot, not on the 32 KiB
-     * altstack: up+lo+dbuf alone were 12 KiB before this frame. */
+    /* Path/dir buffers live in the scratch slot, not the 32 KiB altstack. */
     char *up = s->ov_up, *lo = s->ov_lo;
     struct fp_stat fst, ust, lst, st;
     if (fp_snprintf(up, FP_PATH_MAX, "%s%s", g_cfg->rootfs, dir_guest) >= FP_PATH_MAX ||
@@ -175,10 +161,7 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         other = up; own = lo;
     }
     if (!other) return 0;
-    /* W3.5: walk dir_guest's ancestors + check its marker dir once before
-     * the getdents loop.  A hidden/opaque dir means the lower side
-     * contributes nothing; with no upper/.fp-wh/<dir_guest> dir no
-     * per-child whiteout can exist, so fp_overlay_hidden() is skipped. */
+    /* Check ancestors+marker dir once before loop; no marker dir skips whiteouts. */
     int wh_dir_exists = 0;
     int dir_hidden = fp_overlay_merge_precheck(dir_guest, s, &wh_dir_exists);
     if (other == lo && dir_hidden) return 0;
@@ -192,13 +175,8 @@ static __attribute__((noinline)) long overlay_merge_dirents(
         else *ov_off = 0;
     }
     uint64_t next_off = use_off ? *ov_off : 0;
-    /* Continuation pass: idx must carry the previously emitted total,
-     * not just this pass's synth entries -- otherwise the /dev
-     * whitelist loop after this merge skips entries that were never
-     * emitted (idx < emitted stays true for the first items).  Raise
-     * only (B2): the bind loop above already advanced *idx over bind
-     * candidates that are part of `emitted`, so += double-counts them
-     * and the /dev loop would skip entries never emitted. */
+    /* Continuation pass: *idx carries total emitted so far, else /dev loop skips
+     * items. Raise only: bind loop already advanced *idx over emitted entries. */
     if (use_off && *idx < emitted) *idx = emitted;
     char *dbuf = s->ov_data;
     int done = 0;
@@ -255,9 +233,7 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
                        (long)cr, (long)&st,
                        FP_AT_SYMLINK_NOFOLLOW) == 0) {
-                /* other == up: skip only a visible own entry.  A hidden
-                 * own name (whiteout/opaque over lower) must not suppress
-                 * the upper file being merged. */
+                /* other == up: skip only a visible own entry; hidden own names don't suppress it. */
                 if (other != up || (!dir_hidden && !wh_dir_exists) ||
                     !fp_overlay_hidden(dir_guest, nm)) {
                     next_off = cur_off;
@@ -295,10 +271,7 @@ static __attribute__((noinline)) long overlay_merge_dirents(
     return 0;
 }
 
-/* Reconstruct a directory fd's guest identity (inherited across exec or
- * evicted from a full table) and re-register it, then refresh the
- * snapshot outputs.  Shared by the first-probe and identity-mismatch
- * paths so both re-probe in the same getdents64 call. */
+/* Reconstruct dir fd identity (inherited/evicted), re-register, refresh snapshot. */
 static int vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
                         int *is_syn, int *already_done, int *kernel_eof,
                         uint32_t *emitted, uint64_t *eof_pos, uint64_t *ov_off,
@@ -317,8 +290,7 @@ static int vdir_reprobe(int fd, char *dir_guest, size_t dir_guest_sz,
                                already_done, kernel_eof, emitted, eof_pos,
                                ov_off, slot_dev, slot_ino);
         if (!ok && dir_guest && dir_guest_sz) {
-            /* g_vdirs full: still return the reconstructed guest path so
-             * read_dents_filtered can filter whiteouts without a slot. */
+            /* Table full: still return guest path so caller can filter whiteouts. */
             size_t n = fp_strlen(ds->guest1);
             if (n < dir_guest_sz) fp_memcpy(dir_guest, ds->guest1, n + 1);
             else dir_guest[0] = '\0';
@@ -354,17 +326,13 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
         return r;
     }
     if (dir_guest[0]) {
-        /* close() is native, so the fd number may be reused by a socket, pipe
-         * or another directory: answer with the kernel's own result for a
-         * stranger instead of a stale guest identity. */
+        /* fd may be reused; answer with kernel result for a stranger instead of stale identity. */
         uint64_t dev = 0, ino = 0;
         if (vdir_fd_identity(fd, &dev, &ino, NULL) != 0 || dev != slot_dev || ino != slot_ino) {
             vdir_clear(fd);
             if (fd >= 0 && fd < FP_DIRFD_SAFE_SZ && g_cfg->overlay_lower[0])
                 __atomic_store_n(&g_vdir_probed[fd], 0, __ATOMIC_RELAXED);
-            /* Re-probe in the same call: the whole directory may fit in
-             * this buffer, so deferring to the next call would lose the
-             * merged view for this listing. */
+            /* Re-probe now: whole directory may fit in this buffer, else merged view is lost. */
             dir_guest[0] = '\0'; /* reprobe must not inherit the stale identity */
             have_slot = 0;
             if (!fp_in_vfork_child())
@@ -379,10 +347,7 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
         }
     }
     if (!is_syn && (kernel_eof || already_done)) {
-        /* A seek/rewind moves f_pos away from the position where the kernel
-         * reported EOF; restart the whole listing then.  Kernels that reset a
-         * directory's f_pos to 0 at EOF make this indistinguishable from a
-         * rewind, so a second pass may still come back empty there. */
+        /* Seek/rewind moves f_pos; restart listing (kernels that reset f_pos at EOF look same). */
         long pos = fp_sc3(FP_NR_lseek, fd, 0, FP_SEEK_CUR);
         if (pos >= 0 && (uint64_t)pos != eof_pos) {
             emitted = 0;
@@ -411,12 +376,8 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
 
     uint32_t idx = 0, cursor = emitted;
     int truncated = 0;
-    /* Synthetic entries are built in s->dent_stage and published one by
-     * one with copy_to_guest (see emit_dirent_to_guest): no up-front
-     * zero-fill probe of the guest buffer, and a buffer that faults
-     * part-way answers -EFAULT or a partial count, never a loader
-     * SIGSEGV.  The slot is taken before the dots loop for the same
-     * reason. */
+    /* Synthetic entries are published one by one: no zero-fill probe; faults give
+     * -EFAULT/partial. Slot taken before dots loop for the same reason. */
     FpScratch *sprev = NULL;
     FpScratch *s = fp_scratch_acquire_save(&sprev);
     if (!s) return -FP_ENOMEM;
@@ -521,10 +482,7 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
         if (oer < 0) { fp_scratch_release_restore(s, sprev); return oer; }
     }
 
-    /* /dev is a whitelist zone unless an explicit -b SRC:/dev was supplied:
-     * the rootfs (or the synthetic fallback) owns the directory, and entries
-     * that exist only as compat path-resolution overlays are spliced in at
-     * EOF.  Names already present in the rootfs are skipped below. */
+    /* /dev whitelist zone unless explicit -b SRC:/dev; compat-only entries spliced at EOF. */
     if (!truncated && g_cfg->android_compat && dlen == 4 &&
         fp_memcmp(dir_guest, "/dev", 4) == 0 && !dev_has_explicit_bind()) {
         char *hostbuf = s->ov_tmp1;
@@ -563,8 +521,7 @@ static long handle_getdents64_buf(int fd, void *buf, size_t sz, char *dir_guest)
                 }
                 if (present) continue;
             } else if (!is_syn) {
-                /* A real rootfs /dev entry is listed by the kernel already;
-                 * only absent names are spliced in. */
+                /* Only names absent from the rootfs are spliced in. */
                 struct fp_stat rst;
                 int present = 0;
                 if (g_cfg->rootfs_len == 1 && g_cfg->rootfs[0] == '/') {

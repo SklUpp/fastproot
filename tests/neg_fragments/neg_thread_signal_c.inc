@@ -1,8 +1,5 @@
-# ---------------------------------------------------------- overlay vfork child
-# A vfork child shares the parent's mm: after the real clone it must resume
-# the guest straight from the saved sigframe instead of unwinding through the
-# parent's frozen handler/dispatch stack (a helper spilling there corrupted
-# the parent's saved return address and killed the parent after exec).
+# vfork child shares parent mm: after clone it resumes guest from saved sigframe,
+# not parent's frozen handler/dispatch stack (spill corrupted parent return addr).
 cat > "$TD/neg_r11_vfork.c" <<EOF
 $PRELUDE
 static char p[]="/neg_r11_child";

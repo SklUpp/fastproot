@@ -1,7 +1,5 @@
-# ---------------------------------------------------------------- neg_statx
-# P0-3: with statx filtered to ENOSYS by the guest's own seccomp, the
-# handler synthesis must publish via copy_to_guest: a bad buffer is
-# -EFAULT, never a loader SIGSEGV from a direct fallback memcpy.
+# With guest seccomp forcing statx ENOSYS, synthesis publishes via copy_to_guest:
+# bad buffer -> -EFAULT, never loader SIGSEGV.
 cat > "$TD/neg_statx.c" <<EOF
 $PRELUDE
 struct sfilter { unsigned short code; unsigned char jt, jf; unsigned int k; };
@@ -28,11 +26,8 @@ cp "$TD/neg_statx" "$LOWER/neg_statx"
 expect_rc "statx filtered fallback EFAULT" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot -r "$LOWER" /neg_statx
 
-# ---------------------------------------------------------------- neg_badptr
-# Wave-11: handlers must never dereference guest pointers directly.
-# A bad pointer is -EFAULT (kernel and fake-id0 paths alike), a NULL
-# getresuid/gid argument is legal, and the process must survive every
-# case (a loader SIGSEGV here exits 139 and fails the run).
+# Handlers never dereference guest pointers: bad pointer -EFAULT (kernel and
+# fake-id0), NULL getresuid/gid legal, process survives.
 cat > "$TD/neg_badptr.c" <<EOF
 $PRELUDE
 static unsigned char g_buf[512];

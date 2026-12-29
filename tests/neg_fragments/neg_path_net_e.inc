@@ -1,7 +1,5 @@
-# ------------------------------------------------ wave-1 dircache fork isolation
-# Parent caches guest /work/dir and evicts its pin slot; a fork child swaps
-# /work/dir for a symlink to a host canary dir outside the rootfs.  The
-# parent's next open must not follow the host canary through stale caches.
+# Parent caches /work/dir and evicts pin; fork child swaps it for symlink to host
+# canary; parent open must not follow canary through stale caches.
 DCROOT="$TD/dircache_root"
 DCCANARY="$TD/dircache_host_canary"
 mkdir -p "$DCROOT/etc" "$DCROOT/work/dir" "$DCROOT/work/c60" "$DCCANARY"
@@ -15,9 +13,8 @@ expect_rc "wave1 dircache/fdcache_pin fork isolation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$DCROOT" \
     /w1_dircache_probe "$DCCANARY"
 
-# Warm fdcache pin (open+getdents64): a fork child swaps /work/dir for a
-# fresh directory with NEW content; the parent must observe NEW through the
-# warm pin via the shared dir-epoch bump, with no c60 eviction pressure.
+# Warm fdcache pin; fork child swaps dir with NEW content; parent sees NEW via
+# shared dir-epoch bump.
 WROOT="$TD/dircache_warm_root"
 mkdir -p "$WROOT/work/dir"
 printf 'ORIG\n' > "$WROOT/work/dir/passwd"
@@ -26,10 +23,8 @@ expect_rc "wave1 dircache warm-pin fork invalidation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$WROOT" \
     /w1_dircache_probe warm
 
-# Concurrent first-start race: N=8 processes start at once, each initializing
-# the directory epoch in its own fresh rt dir (per-process mkdtemp rt dirs,
-# so this exercises concurrent starts, not same-file init contention).
-# All must start without crash/SIGBUS and still invalidate cross-process.
+# Concurrent first-start: 8 processes init dir epoch in fresh rt dirs; no
+# crash/SIGBUS and cross-process invalidation still works.
 RACE_N=8
 RACE_PIDS=""
 ri=1

@@ -1,21 +1,9 @@
-/* Wave-2 overlay correction probes (freestanding, raw svc like other probes).
- * Build with:
- *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
- *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *      -mno-outline-atomics -Wl,-e,_start tests/w6_overlay_link_probe.c -o probe
- * Modes (argv[1]), run under --overlay=UPPER -r LOWER:
- *   otmp-open  - openat(lower_dir, ".", O_TMPFILE|O_RDWR, 0600) and write.
- *                Host check: upper/lower-dir materialized (copy-up parent).
- *   otmp-link  - otmp-open + linkat(tfd, "", ..., upper_dst, AT_EMPTY_PATH).
- *                Must not fail EROFS/EXDEV; succeeds where the host allows
- *                AT_EMPTY_PATH (CAP_DAC_READ_SEARCH, kernel < 6.9) or via the
- *                overlay materialization fallback.
- *   link-removed - open /removed/src, unlink it and a whiteouted lower
- *                destination /removed/dst, then linkat(srcfd, "",
- *                AT_EMPTY_PATH).  Must materialize DATA with mode 0640 at the
- *                destination, return EEXIST on a second link, keep the source
- *                removed, and allow a fresh destination.
- */
+/* Overlay link probes (freestanding, raw svc). Build: cc --target=aarch64-linux-gnu
+ * -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin
+ * -mgeneral-regs-only -mno-outline-atomics -Wl,-e,_start w6_overlay_link_probe.c.
+ * argv[1] under --overlay=UPPER -r LOWER: otmp-open (O_TMPFILE lower dir),
+ * otmp-link (linkat AT_EMPTY_PATH, must not EROFS/EXDEV), link-removed
+ * (materialize unlinked/whiteouted source with mode 0640; EEXIST on relink). */
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;

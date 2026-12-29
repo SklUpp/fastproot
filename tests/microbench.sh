@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Syscall dispatch cost: native vs fastproot variants (ns/call, lower is better).
+# Syscall dispatch cost: native vs fastproot variants (ns/call, lower better);
 # Usage: tests/microbench.sh [rootfs]
 set -u
 STARTDIR=$PWD

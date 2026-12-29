@@ -42,10 +42,8 @@ static void forward_signal(int sig, siginfo_t *info, void *uctx) {
     (void)uctx;
     pid_t p = (pid_t)g_child_pid;
     if (p > 0) {
-        /* A kernel-generated signal addressed to our own process
-         * group (e.g. terminal SIGINT) already reaches the child
-         * directly when it shares the group; forwarding would
-         * deliver it twice. */
+        /* Kernel-generated signal to our process group (e.g. terminal SIGINT)
+         * already reaches a child sharing the group; forwarding would double it. */
         if (info && info->si_code == SI_KERNEL && getpgid(p) == getpgrp())
             return;
         kill(p, sig);
@@ -56,12 +54,10 @@ static void die(const char *msg) {
     exit(127);
 }
 
-/* 0: no adopted children, 1: zombie/unsettled adopted children only,
- * 2: a live (State != Z) adopted descendant. */
+/* 0 none, 1 unreaped adopted zombies only, 2 live adopted descendant. */
 static int adopted_descendants_state(void) {
     pid_t me = getpid();
-    /* Reap adopted zombies first: they are dead, and counting them
-     * as alive blocks --diff/--ephemeral cleanup forever. */
+    /* Reap adopted zombies first so they don't block cleanup. */
     int zst;
     pid_t zw;
     while ((zw = waitpid(-1, &zst, WNOHANG)) > 0) {}
@@ -198,8 +194,7 @@ static int cmp_bind_desc(const void *a, const void *b) {
     if (ba->glen != bb->glen)
         return (bb->glen > ba->glen) ? 1 : -1;
     int g = strcmp(ba->guest, bb->guest);
-    /* Deterministic order for duplicate guests without an FpBind
-     * index field (adding one would bump FP_LAUNCH_ABI). */
+    /* Deterministic order for duplicate guests without an FpBind index. */
     return g != 0 ? g : strcmp(ba->host, bb->host);
 }
 
@@ -283,8 +278,7 @@ find_loader_and_preload(const char *cli_loader, const char *cli_preload,
 }
 
 
-/* Header + config payload shared by FP_CFG_FD and FP_CFG_FILE.  The loader
- * rejects the run unless this header's ABI/version/size match its own. */
+/* Header + config payload shared by FP_CFG_FD/FP_CFG_FILE; loader validates ABI/version/size. */
 int write_cfg_payload(int fd, const FpConfig *cfg) {
     if (cfg->nbinds > FP_MAX_BINDS) return -1;
     FpCfgHeader h = {
@@ -355,9 +349,7 @@ static void cleanup_launcher_temp(FpConfig *cfg) {
     if (cfg->linkerconfig_file[0]) unlink(cfg->linkerconfig_file);
     if (cfg->resolv_file[0]) unlink(cfg->resolv_file);
     if (cfg->shm_dir[0]) {
-        /* Never follow a guest-planted symlink: remove_tree() walks with lstat
-         * and only unlinks a final symlink.  The directory itself lives in the
-         * private runtime tree, so a guest cannot replace it by host path. */
+        /* Never follow a guest-planted symlink: dir lives in the private runtime tree. */
         struct stat sst;
         if (lstat(cfg->shm_dir, &sst) == 0) {
             if (S_ISLNK(sst.st_mode)) (void)unlink(cfg->shm_dir);
@@ -389,8 +381,7 @@ static int dir_is_empty(const char *path) {
     return empty;
 }
 
-/* Canonicalize a destination that may not exist yet: resolve the parent and
- * append the final component.  Returns 0 on success, -1 with errno on error. */
+/* Canonicalize a destination that may not exist yet (resolve parent + final component). */
 static int canonicalize_new_path(const char *in, char *out, size_t out_sz) {
     if (!in || !in[0]) { errno = EINVAL; return -1; }
     char buf[PATH_MAX];
@@ -443,10 +434,8 @@ static int path_in_excluded(const char *dir, const char *const *excl, int n) {
     return 0;
 }
 
-/* The long AF_UNIX alias directory must not be reachable by guest path
- * translation: guest processes share our uid and could otherwise replace an
- * alias symlink between validation and bind/connect.  A rootfs of "/" has no
- * containment boundary to escape, so it may use the ordinary tmp tree. */
+/* Long AF_UNIX alias dir must not be guest-reachable (shared uid could swap an
+ * alias symlink between validation and bind/connect); rootfs "/" uses tmp_dir. */
 static int path_guest_exposed(const char *dir, const FpConfig *cfg,
                               const char *orig_rootfs) {
     if (strcmp(cfg->rootfs, "/") == 0) return 0;
@@ -459,15 +448,9 @@ static int path_guest_exposed(const char *dir, const FpConfig *cfg,
     return 0;
 }
 
-/* Launcher-internal files (config, LinkerConfig, resolv.conf, /dev/shm,
- * synthetic /proc scratch, RO-inode registry, snapshots) must not live in a
- * directory a guest can address through its rootfs or a bind.  Walk from the
- * configured tmp_dir toward / until we find a non-exposed base and create a
- * fresh 0700 directory there.  For rootfs "/" there is no containment
- * boundary, so the ordinary tmp_dir is acceptable. */
-/* A guest daemon can outlive its launcher (subreaper handoff); the runtime
- * directory is then intentionally kept alive.  On the next launch remove
- * .fp-rt-* and .fp-ux-* trees that no live process still references. */
+/* Internal files must not live in a guest-addressable dir: walk tmp_dir up to
+ * a non-exposed base and create fresh 0700 dir; rootfs "/" uses tmp_dir. */
+/* Guest daemon may outlive launcher: next launch prunes unreferenced .fp-rt-* and .fp-ux-* trees. */
 #define FP_PRUNE_MAX_CANDS 256
 struct prune_cand {
     char path[PATH_MAX];
@@ -475,8 +458,7 @@ struct prune_cand {
     int active;
 };
 
-/* Read the private unix alias directory out of a launcher config payload.
- * Returns 1 and copies it into out when the file parses. */
+/* Read private unix alias dir from a launcher config payload (1 = parsed). */
 static int cfg_file_unix_dir(const char *cfg_path, char *out, size_t cap) {
     int fd = open(cfg_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return 0;
@@ -488,10 +470,8 @@ static int cfg_file_unix_dir(const char *cfg_path, char *out, size_t cap) {
     return 1;
 }
 
-/* Mark every still-unresolved candidate referenced by one FP_CFG_FILE=
- * entry.  .fp-rt-* match the "<dir>/" prefix of the config path; .fp-ux-*
- * live in the config payload's unix_dir.  Returns how many candidates were
- * newly marked active. */
+/* Mark unresolved candidates referenced by an FP_CFG_FILE entry (.fp-rt-* by
+ * prefix, .fp-ux-* via config unix_dir); returns newly marked count. */
 static int prune_entry_marks(struct prune_cand *cands, int ncand,
                              const char *cfg_path) {
     int have_ux = 0;
@@ -519,9 +499,7 @@ static int prune_entry_marks(struct prune_cand *cands, int ncand,
     return marked;
 }
 
-/* One /proc pass marks all live candidates.  Returns early as soon as every
- * candidate is resolved active; when /proc cannot be opened nothing is
- * marked (cannot verify: keep). */
+/* One /proc pass marks live candidates; keep on /proc open failure. */
 static void prune_mark_active(struct prune_cand *cands, int ncand) {
     DIR *p = opendir("/proc");
     if (!p) {
@@ -577,8 +555,7 @@ static void prune_stale_runtime_dirs(const char *base) {
     int ncand = 0;
     DIR *d = opendir(base);
     if (!d) return;
-    /* Gated diagnostics (FP_PRUNE_DEBUG): CI-only prune regressions are
-     * otherwise invisible because removal is best-effort. */
+    /* Gated diagnostics (FP_PRUNE_DEBUG): prune regressions are otherwise invisible. */
     int dbg = getenv("FP_PRUNE_DEBUG") != NULL;
     struct dirent *de;
     time_t now = time(NULL);
@@ -624,9 +601,7 @@ setup_private_runtime_dir(FpConfig *cfg, const char *upper_dir,
                           const char *overlay_dir) {
     if (cfg->rt_dir[0]) return 0;
     if (!cfg->tmp_dir[0]) return -1;
-    /* --upper/--overlay replace cfg.rootfs later in main; keep the private
-     * runtime directory out of those trees from the start so it neither
-     * pollutes a snapshot nor becomes guest-visible in the new rootfs. */
+    /* --upper/--overlay replace cfg.rootfs later: keep runtime dir out of those trees. */
     static char excl_buf[2][PATH_MAX];
     const char *excl[2] = { NULL, NULL };
     int nexcl = 0;
@@ -655,9 +630,7 @@ setup_private_runtime_dir(FpConfig *cfg, const char *upper_dir,
                 atexit(cleanup_rt_atexit);
                 return 0;
             }
-            /* Creation failed (EACCES on a read-only parent, quota, ...):
-             * climb to the parent instead of failing outright.  The
-             * last resort below is the system /tmp. */
+            /* Creation failed (EACCES, quota): climb to parent; last resort /tmp. */
         }
         if (strcmp(resolved, "/") == 0) {
             /* rootfs "/" has no boundary; reuse tmp_dir only for that mode. */
@@ -803,13 +776,11 @@ run_child_exec(FpConfig *cfg, int cfd, int argc, char **argv, int cmd_idx,
     sigaction(SIGWINCH, &sa_dfl, NULL);
     sigaction(SIGTTOU, &sa_dfl, NULL);
     sigaction(SIGTTIN, &sa_dfl, NULL);
-    /* The launcher may be started by a runner/pipeline that inherited
-     * SIG_IGN for SIGPIPE; guests expect the normal default disposition. */
+    /* Clear inherited SIG_IGN on SIGPIPE so guests get the default disposition. */
     sigaction(SIGPIPE, &sa_dfl, NULL);
     (void)sigprocmask(SIG_SETMASK, old_mask, NULL);
     prctl(PR_SET_PDEATHSIG, SIGKILL);
-    /* __FP_PROBE is launcher-internal: a value inherited from the caller
-     * must never turn a real launch into the loader's measurement mode. */
+    /* __FP_PROBE is launcher-internal; never let an inherited value enable probe mode. */
     {
         static const char *const internal_env[] = {
             FP_PROBE_ENV, "__FP_MASK", "__FP_EXE", "__FP_EXE_FD",
@@ -839,7 +810,7 @@ run_child_exec(FpConfig *cfg, int cfd, int argc, char **argv, int cmd_idx,
     if (clean_env) {
         size_t eoff = 0;
         int ec = 0;
-        /* Allowlist only: host LD_*, PREFIX, TMPDIR etc. never leak in. */
+        /* Allowlist only: host LD_*, PREFIX, TMPDIR never leak in. */
 #define FP_EADD(key, val) do { \
         int r_ = snprintf(envbuf + eoff, sizeof(envbuf) - eoff, \
                           "%s=%s", (key), (val)); \
@@ -890,10 +861,8 @@ run_child_exec(FpConfig *cfg, int cfd, int argc, char **argv, int cmd_idx,
         }
     }
     if (chdir(host_cwd) != 0 && cfg->overlay_lower[0]) {
-        /* With --overlay=DIR the -w /cwd directory may exist only in
-         * the lower tree (not yet copied up into upper).  Fall back to
-         * the lower-mapped path so the loader's host cwd matches the
-         * guest cwd instead of silently staying on the launch dir. */
+        /* With --overlay, guest cwd may exist only in the lower tree; fall back
+         * to lower-mapped path so loader host cwd matches guest cwd. */
         char ovcwd[PATH_MAX];
         int n = (strcmp(init_cwd, "/") == 0)
                     ? snprintf(ovcwd, sizeof(ovcwd), "%s", cfg->overlay_lower)
@@ -970,9 +939,7 @@ int main(int argc, char **argv) {
     struct rlimit rlim = {0, 0};
     if (getrlimit(RLIMIT_NOFILE, &rlim) == 0)
         cfg.rlim_nofile = (uint32_t)rlim.rlim_cur;
-    /* Fail cleanly instead of faulting deep in launcher setup when
-     * the stack rlimit cannot hold our frames (mirrors the loader's
-     * own floor; the guest exec path needs this much too). */
+    /* Fail cleanly if stack rlimit can't hold our frames (mirrors loader floor). */
     if (getrlimit(RLIMIT_STACK, &rlim) == 0 &&
         rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur < 128u * 1024u) {
         fprintf(stderr, "fastproot: stack rlimit too small (need >= 128 KiB)\n");
@@ -1074,12 +1041,9 @@ int main(int argc, char **argv) {
             if (arg[10] == '\0') overlay_temp = 1;
             else overlay_dir = arg + 10;
         } else if (strcmp(arg, "--overlay") == 0) {
-            /* Bare --overlay: temporary ephemeral upper in rt_dir when
-             * the next token is a flag, the command separator, or not an
-             * existing host directory (the command itself, as in
-             * `--overlay /bin/sh` -- on Termux the guest path does not
-             * stat at all).  An existing directory is taken as DIR; an
-             * explicit --overlay=DIR always names the directory. */
+            /* Bare --overlay: temp upper in rt_dir when next token is a flag/
+             * separator or not an existing host dir (e.g. `--overlay /bin/sh`);
+             * an existing dir is DIR; --overlay=DIR always names the dir. */
             int take_dir = 0;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 struct stat ost;
@@ -1127,8 +1091,7 @@ int main(int argc, char **argv) {
             if (!val) { usage(stderr); return 2; }
             cfg.compat_uname = 1;
             if (val[0] == '\\') {
-                /* proot-distro passes \sysname\nodename\release\...\; keep
-                 * the release field for uname(2). */
+                /* proot-distro passes \sysname\nodename\release\...\; keep release for uname(2). */
                 char buf[256];
                 snprintf(buf, sizeof(buf), "%s", val);
                 char *comps[8] = {0};
@@ -1178,13 +1141,11 @@ int main(int argc, char **argv) {
             FpBind *b = &cfg.binds[cfg.nbinds++];
             size_t grawlen = strlen(graw);
             if (col && (strcmp(graw, "ro") == 0 || strcmp(graw, "rw") == 0)) {
-                /* HOST:ro / HOST:rw shorthand: the guest path is the host
-                 * path (a literal guest "/ro" is spelled HOST:/ro). */
+                /* HOST:ro/rw shorthand: guest path is host path (literal "/ro" needs HOST:/ro). */
                 if (strcmp(graw, "ro") == 0) b->ro = 1;
                 snprintf(graw, sizeof(graw), "%s", hraw);
             } else if (grawlen >= 3 && strcmp(graw + grawlen - 3, ":ro") == 0) {
-                /* HOST::ro (empty guest = host path) included: strip to
-                 * "", normalize_guest_path maps "" to the host path. */
+                /* HOST::ro (empty guest) strips to "", which maps to the host path. */
                 graw[grawlen - 3] = '\0';
                 b->ro = 1;
                 if (graw[0] == '\0') snprintf(graw, sizeof(graw), "%s", hraw);
@@ -1272,10 +1233,8 @@ int main(int argc, char **argv) {
             snprintf(init_cwd, sizeof(init_cwd), "%s", "/root");
     }
 
-    /* FASTPROOT_SVC_STATS=1 opts into cache-hit stats writes without
-     * enabling verbose diagnostics.  The existing svc_patch config byte
-     * carries it as value 2 (0=off, 1=patch, 2=patch+stats); the loader
-     * only tests it for truthiness, keeping ABI 9 compatible. */
+    /* FASTPROOT_SVC_STATS=1 selects svc_patch value 2 (patch+stats) without
+     * verbose diagnostics; loader only tests truthiness (ABI 9 compatible). */
     {
         const char *svc_stats = getenv("FASTPROOT_SVC_STATS");
         if (cfg.svc_patch && svc_stats && strcmp(svc_stats, "1") == 0)
@@ -1339,10 +1298,8 @@ int main(int argc, char **argv) {
     sigaction(SIGTTOU, &sa_ign, NULL);
     sigaction(SIGTTIN, &sa_ign, NULL);
 
-    /* --ephemeral/--upper are launcher-side full-tree snapshots.  They keep
-     * the trap path engine single-rootfs while still giving copy-on-run
-     * isolation and cheap reflink/copy_file_range initialization where the
-     * host filesystem supports it. */
+    /* --ephemeral/--upper are launcher-side full-tree snapshots, keeping the
+     * trap path engine single-rootfs while giving copy-on-run isolation. */
     static char orig_rootfs[PATH_MAX] = "";
     static char snapshot_root[PATH_MAX] = "";
     int snapshot_ephemeral = 0;
@@ -1426,9 +1383,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        /* Reject overlap in both directions before creating a directory or
-         * copying anything; a snapshot inside (or containing) the rootfs would
-         * otherwise recursively copy itself and mutate the source tree. */
+        /* Reject overlap both directions before copying: snapshot inside rootfs recurses. */
         if (path_within(snapshot_root, orig_rootfs) || path_within(orig_rootfs, snapshot_root)) {
             fprintf(stderr, "fastproot: snapshot directory must not overlap rootfs: %s\n",
                     snapshot_root);
@@ -1452,8 +1407,7 @@ int main(int argc, char **argv) {
             int e = errno;
             if (snapshot_ephemeral || !upper_existed) (void)remove_tree(snapshot_root);
             else {
-                /* Keep the caller's pre-existing directory (and its xattrs)
-                 * but empty it and restore the metadata copy_tree() changed. */
+                /* Keep caller's pre-existing dir (and xattrs) but empty it. */
                 (void)chmod(snapshot_root, 0700);
                 (void)clear_directory_children(snapshot_root);
                 (void)chmod(snapshot_root, (mode_t)(upper_orig.st_mode & 07777));
@@ -1484,8 +1438,7 @@ int main(int argc, char **argv) {
         static char overlay_root[PATH_MAX];
         int overlay_created = 0;
         if (overlay_temp) {
-            /* Ephemeral overlay: fresh temp upper in the private runtime
-             * dir, discarded on exit like the snapshot ephemeral. */
+            /* Ephemeral overlay: fresh temp upper in private runtime dir, discarded on exit. */
             if (snprintf(overlay_root, sizeof(overlay_root), "%s/.fp-ephemeral-XXXXXX",
                          cfg.rt_dir) >= (int)sizeof(overlay_root) ||
                 !mkdtemp(overlay_root)) {
@@ -1596,9 +1549,7 @@ int main(int argc, char **argv) {
                 }
                 int hfd = open(src_path, O_RDONLY);
                 if (hfd >= 0) {
-                    /* Stream the host resolver config up to 16 KiB instead of
-                     * truncating at one 1 KiB read; retry EINTR on both read
-                     * and write so a signal cannot drop nameserver entries. */
+                    /* Stream resolver config up to 16 KiB; retry EINTR on read and write. */
                     static char rbuf[4096];
                     const size_t max_bytes = 16U * 1024U;
                     size_t total = 0;
@@ -1647,8 +1598,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (!user_bound_resolv) {
-                /* Explicit FP_DNS/FP_RESOLV_CONF always wins over the
-                 * guest's own resolv.conf. */
+                /* Explicit FP_DNS/FP_RESOLV_CONF always wins over guest resolv.conf. */
                 const char *fp_dns = getenv("FP_DNS");
                 const char *rc_env2 = getenv("FP_RESOLV_CONF");
                 if ((fp_dns && fp_dns[0]) || (rc_env2 && rc_env2[0]))
@@ -1748,11 +1698,8 @@ int main(int argc, char **argv) {
     }
     g_child_pid = -1;
     if (kill_on_exit) kill_adopted_descendants();
-    /* Adopted zombies parented to us while the child ran are not
-     * reaped until now (waitpid above targeted only the child).  Give
-     * unsettled zombie entries at most 6 * 25 ms to be reaped; a live
-     * (State != Z) descendant ends the poll immediately because the
-     * final check below preserves its runtime tree anyway. */
+    /* Adopted zombies parented to us are reaped now; give unsettled zombies
+     * up to 6*25ms, but a live descendant ends the poll (runtime tree kept). */
     if (!kill_on_exit) {
         for (int i = 0; i < 6 && adopted_descendants_state() == 1; i++) {
             struct timespec ts = {0, 25 * 1000 * 1000};
@@ -1760,10 +1707,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!kill_on_exit && adopted_descendants_alive()) {
-        /* A background guest descendant still owns runtime state (cwd/fds,
-         * possibly an ephemeral snapshot).  Removing it now would corrupt the
-         * live process; leave the private runtime tree for reclamation rather
-         * than deleting files out from under it. */
+        /* Live descendant still owns runtime state: leave tree for later reclamation. */
         g_rt_cleanup[0] = '\0';
         g_unix_cleanup[0] = '\0';
         g_ephemeral_cleanup[0] = '\0';

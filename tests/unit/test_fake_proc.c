@@ -1,11 +1,5 @@
-/* Logic-level unit tests for src/fake_proc.c.
- *
- * src/fake_proc.c is #included so fake_proc_open()/meta/stat synthesis is
- * driven directly.  tests/unit/stubs.c supplies g_cfg/g_state/fp_snprintf;
- * this file installs a small in-memory gate that implements only the
- * syscalls the synthesis path uses (clock_gettime, getpid, openat, read,
- * write, close, fchmod, unlinkat) and records the synthesized file bytes.
- */
+/* Logic-level tests for src/fake_proc.c (#included for statics; small gate
+ * implementing only the syscalls the synthesis path uses). */
 #include "unit.h"
 #include "stubs.h"
 
@@ -25,9 +19,8 @@ int g_proc_pid;
 long fp_copy_guest_safe(void *dst, const void *src, size_t len, int to_guest)
 {
     (void)to_guest;
-    /* Pointer-word copies (argv slot reads) are binary: a NUL byte inside
-     * the address must not truncate them.  String-chunk copies keep the
-     * NUL-stop below, which also avoids ASan redzones past string globals. */
+    /* Pointer-word copies (argv slots) are binary (NUL bytes must not truncate);
+     * string chunks keep NUL-stop, avoiding ASan redzones past globals. */
     if (len == sizeof(uintptr_t)) {
         memcpy(dst, src, len);
         return 0;

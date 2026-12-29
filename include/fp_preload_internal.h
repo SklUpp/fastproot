@@ -1,6 +1,4 @@
-/* Cross-file declarations shared by the preload shared library TUs:
- * preload.c and preload_shm.c.  Behavior-preserving split: only linkage
- * changed, no semantics. */
+/* Cross-file declarations shared by preload.c and preload_shm.c. */
 #ifndef FP_PRELOAD_INTERNAL_H
 #define FP_PRELOAD_INTERNAL_H
 
@@ -17,8 +15,7 @@ static inline long fp_call(long nr, long a0, long a1, long a2, long a3, long a4,
     return fn(a0, a1, a2, a3, a4, a5, nr);
 }
 
-/* Tier-0 syscalls never need path/credential translation: enter the raw
- * gate stub directly (mov x8,x6; svc #0) and skip dispatch_syscall. */
+/* Tier-0 syscalls enter the raw gate stub directly (mov x8,x6; svc #0). */
 static inline long raw_sc(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     fp_dispatch_fn raw = (fp_dispatch_fn)(uintptr_t)FP_GATE_ADDR;
     return raw(a0, a1, a2, a3, a4, a5, nr);

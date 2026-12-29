@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# Launch-ABI gate + `--probe` JSON contract.
-#
-# Proves three things the launcher/loader pair must keep invariant:
-#   1. `fastproot --probe` prints one line of valid JSON that still carries all
-#      legacy fields plus cfg_abi, tiers{bpf,preload,svc} and the loader-measured
-#      feature table as "name=0/1" tokens.
-#   2. A launcher/loader disagreement (wrong __FP_ABI, wrong header ABI,
-#      version, size or magic, truncated payload) is rejected with exec-style
-#      status 126 and a loud diagnostic - never a crash or a half-trusted run.
-#   3. The FP_CFG_FILE fallback still loads the same versioned payload.
+# Launch-ABI gate + `--probe` JSON contract: --probe prints one JSON line with
+# legacy fields, cfg_abi, tiers{bpf,preload,svc} and loader feature table;
+# ABI mismatches reject with status 126 and loud diagnostic; FP_CFG_FILE fallback works.
 #
 # Self-contained: builds a tiny payload writer against include/fp_config.h.
 # Exit 0 = PASS, 1 = FAIL, 77 = SKIP (no compiler / not aarch64).
@@ -219,8 +212,7 @@ expect_reject "file fallback with bad header" "header ABI" \
 expect_reject "file fallback truncated" "truncated" \
     env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/short_config.bin" __FP_PROBE=1 "$LOADER"
 
-# A malformed full-size FD payload must be rejected outright: a valid
-# FP_CFG_FILE alongside it may not mask the mismatch.
+# Malformed full-size FD payload rejected; valid FP_CFG_FILE must not mask mismatch.
 expect_reject "malformed FD with valid file available" "header ABI" \
     env -i __FP_ABI="$ABI" FP_CFG_FD=3 FP_CFG_FILE="$TD/valid.bin" \
     "$LOADER" 3<"$TD/bad_header_abi.bin"
@@ -239,9 +231,7 @@ for short in short_header short_config; do
 done
 
 # --- 4. Launcher/probe argv shape -------------------------------------------
-# The probe child execs the loader as [loader, "probe", NULL]; a 2-word argv
-# (argc == 2) must still enter probe mode instead of tripping the argc < 3
-# guest guard.
+# Probe child execs loader as [loader, "probe", NULL]; argc==2 must enter probe mode.
 env -i __FP_ABI="$ABI" FP_CFG_FILE="$TD/valid.bin" __FP_PROBE=1 \
     "$LOADER" probe >"$TD/argv.out" 2>"$TD/argv.err" ||
     fail "loader rejected the launcher's 2-word probe argv: $(cat "$TD/argv.err")"

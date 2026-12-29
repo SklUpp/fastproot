@@ -1,29 +1,11 @@
-/* Wave 1 P0 probe: cross-process dircache / fdcache_pin isolation.
- *
- * Mode evict (default, arg is a host canary path):
- * Parent populates the clean-path fast caches for guest /work/dir (and
- * evicts its pin slot with a colliding guest directory, /work/c60, so the
- * next pin lookup is a cache miss).  A fork child then removes /work/dir
- * from the guest rootfs and replaces it with a symlink to a host canary
- * directory outside the rootfs.  The parent's next open of
- * /work/dir/passwd must resolve through the guest view: guest /etc/passwd
- * content or ENOENT, never the host canary file.
- *
- * Mode warm / race (no extra argument):
- * Parent warms the fdcache pin for /work/dir with open+getdents64 (no
- * eviction pressure).  A fork child renames /work/dir aside, creates a
- * fresh /work/dir and writes a NEW entry there (bumping the shared dir
- * epoch).  The parent must observe NEW through that warm pin.
- *
- * Build (same flags as tests/negative_runtime.sh build_probe) and run:
- *   fastproot --clean-env -0 -k 6.6.0-fastproot -r <root> \
- *     /w1_dircache_probe <host-canary-dir> | warm | race
- * Fixtures evict: <root>/etc/passwd (GUESTCANARY),
- *                 <root>/work/dir/passwd (ORIG),
- *                 <root>/work/c60/passwd (ORIG2),
- *                 <canary-dir>/passwd (HOSTCANARY).
- * Fixtures warm/race: <root>/work/dir/passwd (ORIG), /work exists.
- */
+/* Cross-process dircache / fdcache_pin isolation probe (freestanding aarch64).
+ * Modes: evict <host-canary-dir> (default; parent caches /work/dir, child swaps
+ * it for a host-canary symlink, parent must see guest /etc/passwd or ENOENT);
+ * warm | race (child swaps dir, parent must observe NEW via shared epoch bump).
+ * Fixtures evict: <root>/etc/passwd=GUESTCANARY, <root>/work/dir/passwd=ORIG,
+ * <root>/work/c60/passwd=ORIG2, <canary-dir>/passwd=HOSTCANARY.
+ * warm/race: <root>/work/dir/passwd=ORIG, /work exists.
+ * Run: fastproot --clean-env -0 -k 6.6.0-fastproot -r <root> /w1_dircache_probe ... */
 typedef unsigned long usize;
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -69,9 +51,8 @@ static long read_file(const char *path, char *buf, long cap) {
     return n;
 }
 
-/* FNV-1a of "/work/dir" has low 6 bits 27; "/work/c60" hashes to the same
- * fdcache slot (FP_FD_CACHE_SZ = 64), forcing fdcache_pin to reopen the
- * cached /work/dir host path instead of returning the old pin. */
+/* FNV-1a("/work/dir") low 6 bits = 27; "/work/c60" hits the same fdcache slot
+ * (FP_FD_CACHE_SZ=64), forcing fdcache_pin to reopen instead of returning the pin. */
 static const char *coll_path = "/work/c60/passwd";
 static const char *target_path = "/work/dir/passwd";
 static const char *canary_dir = 0;
@@ -94,10 +75,8 @@ static int write_file(const char *path, const char *data) {
     return w == n ? 0 : -1;
 }
 
-/* Warm-pin cross-process invalidation.  No c60 eviction pressure: the
- * parent pins /work/dir with open+getdents64, the fork child swaps the
- * guest directory, and the parent must see the new directory contents
- * through the shared epoch bump. */
+/* Warm-pin cross-process invalidation: parent pins /work/dir; fork child
+ * swaps it; parent must see new contents through the shared epoch bump. */
 static void warm_main(const char *tag) {
     char buf[128];
     long n = read_file(target_path, buf, sizeof(buf));
@@ -187,7 +166,6 @@ void probe_main(long *stack) {
         sc6(94, 4, 0, 0, 0, 0, 0);
     }
 
-    /* fork-like child: clone(SIGCHLD) */
     long pid = sc6(220, 17, 0, 0, 0, 0, 0);
     if (pid < 0) {
         putstr("FAIL w1-dircache: clone failed\n");

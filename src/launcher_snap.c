@@ -21,14 +21,10 @@
 #define FICLONE 0x40049409UL
 #endif
 
-/* Snapshot helpers for --ephemeral/--upper/--diff.  A snapshot is a full
- * filesystem tree, not a kernel mount: regular files try FICLONE and
- * copy_file_range before a portable read/write fallback.  This gives cheap
- * copy-on-run isolation on filesystems that support reflinks without adding a
- * second path engine to the trap layer. */
+/* Snapshot helpers for --ephemeral/--upper/--diff: full tree copy using
+ * FICLONE/copy_file_range before read/write; no kernel mounts involved. */
 static void copy_snapshot_owner(const char *dst, const struct stat *st, int symlink) {
-    /* Ownership is identity metadata but often unprivileged: rootfs trees may
-     * contain ids the launcher cannot set.  Preserve it when permitted. */
+    /* Preserve ownership when permitted (unprivileged rootfs ids may fail). */
     int r = symlink ? lchown(dst, st->st_uid, st->st_gid)
                     : chown(dst, st->st_uid, st->st_gid);
     (void)r;
@@ -56,8 +52,7 @@ static void copy_snapshot_xattrs(const char *src, const char *dst) {
             if (!val) continue;
             if (lgetxattr(src, name, val, (size_t)vs) != vs) { free(val); continue; }
         }
-        /* ACLs/security labels are best-effort; unsupported filesystems or
-         * unprivileged ids must not make a snapshot unusable. */
+        /* ACLs/security labels are best-effort; unsupported filesystems must not fail snapshot. */
         (void)lsetxattr(dst, name, val, (size_t)vs, 0);
         free(val);
     }
@@ -122,7 +117,7 @@ static int snap_hardlink_try(const struct stat *st, const char *dst) {
         if (!e->dst) return 0;
         if (e->dev == st->st_dev && e->ino == st->st_ino) {
             if (link(e->dst, dst) == 0) return 1;
-            return 0;   /* unsupported/failed hardlink: copy the file */
+            return 0;
         }
         idx = (idx + 1) & mask;
     }
@@ -154,11 +149,8 @@ static void snap_hardlink_remember(const struct stat *st, const char *dst) {
     }
 }
 
-/* Rootfs trees built as an unprivileged user can contain execute-only files
- * (e.g. distro helpers left at 0110 with the setuid bit stripped).  The host
- * cannot read their bytes, so an ephemeral/upper snapshot preserves the path,
- * size, mode, owner and timestamps as an empty placeholder instead of making
- * every snapshot of that rootfs fail with EACCES. */
+/* Execute-only rootfs files (e.g. 0110 helpers) can't be read by host: preserve
+ * path, size, mode, owner, timestamps as empty placeholder instead of EACCES. */
 static int copy_unreadable_placeholder(const char *src, const char *dst,
                                        const struct stat *st) {
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -232,13 +224,10 @@ static int copy_file_fast(const char *src, const char *dst, const struct stat *s
             (void)lseek(in, 0, SEEK_SET);
         }
 #endif
-            /* The read/write fallback must report its own errno (e.g.
-             * ENOSPC), not the copy_file_range errno that triggered it
-             * (e.g. EXDEV/ENOSYS). */
+            /* Report rw-fallback errno (e.g. ENOSPC), not copy_file_range's. */
             saved = 0;
         if (!ok) {
-            /* Heap copy buffer: a 64 KiB stack frame here compounds with
-             * copy_tree recursion depth under small ulimits. */
+            /* Heap copy buffer: stack frame compounds with recursion depth. */
             char *buf = malloc(65536);
             if (!buf) {
                 if (!saved) saved = ENOMEM;
@@ -303,16 +292,13 @@ int copy_tree(const char *src, const char *dst) {
     struct stat st;
     if (lstat(src, &st) != 0) return -1;
     if (S_ISDIR(st.st_mode)) {
-        /* Keep the destination writable while copying children: rootfs trees
-         * legitimately contain 0555/0500 directories with files inside, and
-         * chmod-ing to the final mode before traversal would fail with EACCES. */
+        /* Keep dest writable while copying: rootfs may contain 0555/0500 dirs. */
         if (mkdir(dst, 0700) != 0 && errno != EEXIST)
             return -1;
         if (chmod(dst, 0700) != 0) return -1;
         DIR *d = opendir(src);
         if (!d) return -1;
-        /* Heap path buffers: stack arrays here cost 8 KiB per recursion
-         * level and overflow small ulimits on deep trees. */
+        /* Heap path buffers: stack arrays overflow small ulimits on deep trees. */
         char *sp = malloc(PATH_MAX), *dp = malloc(PATH_MAX);
         if (!sp || !dp) {
             free(sp); free(dp); closedir(d); errno = ENOMEM; return -1;
@@ -377,21 +363,18 @@ int copy_tree(const char *src, const char *dst) {
         (void)utimensat(AT_FDCWD, dst, ts, 0);
         return 0;
     }
-    return 0; /* sockets/devices are runtime-only nodes */
+    return 0;
 }
 
 int remove_tree(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 ? 0 : -1;
-    /* A guest under fake-id0 (or a hostile rootfs) can leave directories with
-     * mode 000.  Restore owner rwx before descending so ephemeral cleanup
-     * cannot silently leak the snapshot. */
+    /* Mode-000 dirs (fake-id0/hostile rootfs): restore owner rwx before cleanup. */
     (void)chmod(path, 0700);
     DIR *d = opendir(path);
     if (!d) return -1;
-    /* Heap path buffer: PATH_MAX on the stack per level overflows small
-     * ulimits on deep trees. */
+    /* Heap path buffer: PATH_MAX on stack overflows small ulimits. */
     char *p = malloc(PATH_MAX);
     if (!p) { closedir(d); return -1; }
     int failed = 0;
@@ -420,9 +403,8 @@ static int same_symlink_target(const char *op, const char *sp) {
     return memcmp(a, b, (size_t)an) == 0;
 }
 
-/* Report changed paths between the original rootfs and a snapshot.  The
- * comparison is metadata-first (type/mode/size/mtime); changed regular files
- * are reported as M, added entries as A, removed entries as D. */
+/* Report changed paths between rootfs and snapshot, metadata-first:
+ * regular files M, added entries A, removed entries D. */
 static int path_join3(const char *root, const char *rel, const char *name,
                       char *out, size_t osz) {
     int n;
@@ -438,9 +420,7 @@ static int path_join3(const char *root, const char *rel, const char *name,
 }
 
 static void diff_list_side(const char *root, const char *rel, const char *tag) {
-    /* Heap buffers: three PATH_MAX stack arrays cost ~12 KiB per
-     * recursion level and overflow small ulimits on deep trees
-     * (90+ levels); depth is bounded by allocation, not stack. */
+    /* Heap buffers: stack arrays overflow small ulimits on deep trees. */
     char *rp = malloc(PATH_MAX), *nr = malloc(PATH_MAX), *child = malloc(PATH_MAX);
     if (!rp || !nr || !child) {
         free(rp); free(nr); free(child);
@@ -475,8 +455,7 @@ static void diff_list_side(const char *root, const char *rel, const char *tag) {
 }
 
 void diff_tree(const char *rel, const char *orig, const char *snap) {
-    /* Heap path buffers: stack arrays cost 8-16 KiB per recursion level
-     * and overflow small ulimits on deep trees (same fix as copy_tree). */
+    /* Heap path buffers (same fix as copy_tree). */
     char *op = malloc(PATH_MAX), *sp = malloc(PATH_MAX);
     char *nr = malloc(PATH_MAX), *och = malloc(PATH_MAX);
     if (!op || !sp || !nr || !och) {
@@ -547,11 +526,8 @@ done:
     free(op); free(sp); free(nr); free(och);
 }
 
-/* Overlay --diff: effective tree (upper over lower) against the lower
- * tree alone.  Upper entries are A/M, whiteout-covered lower entries
- * are D, and an opaque upper dir makes every lower-only child D.
- * Marker paths mirror ov_marker_path() in src/overlay.c (the launcher
- * cannot link it): upper/.fp-wh/<percent-encoded guest path><suffix>. */
+/* Overlay --diff: upper over lower (A/M for upper, D for whiteout/opaque lower).
+ * Marker paths mirror ov_marker_path() in src/overlay.c. */
 
 static int ov_diff_marker(const char *upper, const char *rel, const char *suffix)
 {
@@ -589,7 +565,6 @@ void ov_diff_tree(const char *rel, const char *lower, const char *upper,
 static void ov_diff_children(const char *root, const char *rel, const char *lower,
                              const char *upper, int opaque, int upper_side)
 {
-    /* Heap buffers: see diff_tree (recursion depth vs ulimit). */
     char *rp = malloc(PATH_MAX), *nr = malloc(PATH_MAX);
     char *up = malloc(PATH_MAX), *lp = malloc(PATH_MAX);
     if (!rp || !nr || !up || !lp) {
@@ -618,7 +593,7 @@ static void ov_diff_children(const char *root, const char *rel, const char *lowe
         int uh = lstat(up, &ust) == 0;
         if (upper_side) {
             struct stat ll;
-            if (lstat(lp, &ll) == 0) continue; /* handled by the lower pass */
+            if (lstat(lp, &ll) == 0) continue;
         }
         if (opaque && !upper_side && !uh) {
             printf("D %s\n", nr);
@@ -635,9 +610,7 @@ done:
     free(rp); free(nr); free(up); free(lp);
 }
 
-/* Lower-only subtree under a directory that has no upper entry of its
- * own: deletions are posted per-file under upper/.fp-wh/<rel>/..., so
- * descend and print D only where a .wh marker actually stands. */
+/* Lower-only subtree: descend and print D only where a .wh marker stands. */
 static void ov_diff_wh_tree(const char *rel, const char *lower, const char *upper)
 {
     char *lp = malloc(PATH_MAX), *nr = malloc(PATH_MAX), *cp = malloc(PATH_MAX);
@@ -692,10 +665,7 @@ void ov_diff_tree(const char *rel, const char *lower, const char *upper,
         goto done;
     }
     if (!uh && lh) {
-        /* A lower-only entry is a deletion only when a whiteout posts
-         * it; otherwise it is an unchanged lower file visible through
-         * the overlay.  (Opaque-covered children are printed by the
-         * caller and never reach here.) */
+        /* Only whiteout-posted lower entries are deletions; else unchanged visible. */
         if (rel[0] && ov_diff_marker(upper, rel, ".wh")) {
             printf("D %s\n", rel);
             if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
@@ -704,8 +674,7 @@ void ov_diff_tree(const char *rel, const char *lower, const char *upper,
             if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
         } else if (rel[0] && S_ISDIR(ls.st_mode) &&
                    ov_diff_marker(upper, rel, "")) {
-            /* No upper/<rel>, but upper/.fp-wh/<rel>/ holds per-file
-             * whiteouts for deletions inside this untouched subtree. */
+            /* upper/.fp-wh/<rel>/ holds per-file whiteouts for this subtree. */
             ov_diff_wh_tree(rel, lower, upper);
         }
         goto done;
@@ -723,8 +692,7 @@ void ov_diff_tree(const char *rel, const char *lower, const char *upper,
         if (S_ISDIR(us.st_mode)) diff_list_side(upper, rel, "A");
         if (S_ISDIR(ls.st_mode)) diff_list_side(lower, rel, "D");
     } else if (S_ISDIR(ls.st_mode) && S_ISDIR(us.st_mode)) {
-        /* A shadowed .wh on an existing upper dir hides its lower
-         * children exactly like .opaque; parent coverage propagates. */
+        /* Shadowed .wh on an upper dir hides lower children like .opaque. */
         int opaque = parent_opaque ||
                      (rel[0] && (ov_diff_marker(upper, rel, ".opaque") ||
                                  ov_diff_marker(upper, rel, ".wh")));

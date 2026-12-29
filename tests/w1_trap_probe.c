@@ -1,21 +1,8 @@
-/* Wave-1 trap regression probe (freestanding, raw svc like the negative
- * runtime probes).  Build with:
- *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
- *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *      -mno-outline-atomics -Wl,-e,_start tests/w1_trap_probe.c -o probe
- * Run under fastproot with the mode name as argv[1]:
- *   cr    - close_range(2) must reach the syscall (never EINVAL from the
- *           loader's flag validation), flags bit0 must be EINVAL, and
- *           CLOSE_RANGE_UNSHARE|CLOEXEC (6) must validate too.
- *   vd    - 70 simultaneously open overlay dirs filter their whiteouted
- *           lower file (needs /vd/d00../vd/d69 with lower files a,b).
- *   thr   - 265 live CLONE_THREAD threads; the 264th invokes clone(SIGCHLD)
- *           and waits for a clean child exit 0 (its unpooled altstack must
- *           survive the fork child's thr_altstack_after_fork()).
- *   tight - 8 KiB guest altstack + guest SP only 2 KiB above a PROT_NONE
- *           page; a deep guest path open must complete on the loader's
- *           128 KiB scratch stack (needs /w1t/a/.../z/leaf in the root).
- */
+/* Trap regression probe (freestanding, raw svc). Build: cc --target=aarch64-linux-gnu
+ * -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin
+ * -mgeneral-regs-only -mno-outline-atomics -Wl,-e,_start w1_trap_probe.c -o probe.
+ * argv[1]: cr (close_range flags), vd (70 overlay dirs; needs /vd/d00..d69),
+ * thr (265 threads, fork at 264th), tight (8 KiB altstack/tiny SP; needs /w1t/...). */
 typedef unsigned short u16;
 typedef unsigned char u8;
 typedef unsigned int u32;
@@ -50,14 +37,12 @@ static void nap_us(long us) {
     sc6(101, (long)ts, 0, 0, 0, 0, 0);
 }
 
-/* ------------------------------------------------------------ close_range */
 static void run_close_range(void) {
     /* flags=2 (CLOSE_RANGE_UNSHARE): valid; old ~5L mask rejected it EINVAL.
-     * Kernel < 5.9 answers ENOSYS; either is acceptable, EINVAL is not. */
+     * Kernel < 5.9 answers ENOSYS; both ok, EINVAL is not. */
     long r = sc6(436, 100, 101, 2, 0, 0, 0);
     if (r == -22) ex(10);
-    /* flags=1 is not a defined close_range flag: must be EINVAL before
-     * reaching the kernel (kernel may be old and answer ENOSYS). */
+    /* flags=1 is undefined: EINVAL before reaching the kernel. */
     if (sc6(436, 100, 101, 1, 0, 0, 0) != -22) ex(11);
     /* flags=6 (UNSHARE|CLOEXEC): both valid bits, must not be EINVAL. */
     if (sc6(436, 100, 101, 6, 0, 0, 0) == -22) ex(12);
@@ -69,7 +54,6 @@ static void run_close_range(void) {
     ex(0);
 }
 
-/* ----------------------------------------------------------- 70 overlay dirs */
 struct de64 { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
 static char g_dbuf[4096];
 static void run_vdir70(void) {
@@ -129,10 +113,8 @@ void w1_thread_entry(long idx) {
     while (!__atomic_load_n(&g_go, __ATOMIC_ACQUIRE))
         __asm__ __volatile__("yield" ::: "memory");
     if (idx == 263) {
-        /* 264th live thread: its altstack is in g_unpooled_alts (256 pooled
-         * slots are occupied).  clone(SIGCHLD) forks a private-mm child that
-         * unwinds through thr_altstack_after_fork() while still on that
-         * mapping. */
+        /* 264th live thread: altstack is in g_unpooled_alts (256 pooled slots
+         * full); clone(SIGCHLD) child unwinds through thr_altstack_after_fork(). */
         long pid = sc6(220, 17, 0, 0, 0, 0, 0);
         if (pid == 0) {
             sc6(94, 0, 0, 0, 0, 0, 0);
@@ -194,7 +176,6 @@ static void run_thr(void) {
     ex(0);
 }
 
-/* ------------------------------------------- 8 KiB altstack + 2 KiB tiny SP */
 __asm__(
     ".text\n"
     ".globl w1_tiny_enter\n"

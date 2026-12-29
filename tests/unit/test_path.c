@@ -1,9 +1,5 @@
-/* Logic-level unit tests for src/path.c.
- *
- * The module is #included so pure helpers (compact_path, path_is_prefix,
- * pop_component, parse_proc_pid, fnv1a) are tested directly; the walker
- * (fp_translate_path_stat) runs against the stubs' in-memory filesystem.
- */
+/* Logic-level tests for src/path.c (#included for statics; walker runs
+ * against the stubs' in-memory filesystem). */
 #include "unit.h"
 #include "stubs.h"
 
@@ -13,10 +9,8 @@
 
 static FpScratch *ts;
 
-/* The stubs model no fstat/AT_EMPTY_PATH, but the walker now proves a
- * dot-leading dirfd operand with newfstatat(dirfd, "", AT_EMPTY_PATH).  Map
- * that onto the stub's fd->host table (readlink of /proc/self/fd/N) and a
- * normal path stat, so the walker sees the alias' real node type. */
+/* Stubs lack fstat/AT_EMPTY_PATH: map newfstatat(dirfd, "", AT_EMPTY_PATH)
+ * onto readlink(/proc/self/fd/N) + path stat so the walker sees the real node type. */
 static fp_gate_t base_gate;
 static long unit_gate(long a0, long a1, long a2, long a3, long a4, long a5,
                       long nr)
@@ -45,16 +39,14 @@ static void preset(void)
         g_fp_gate = unit_gate;
     }
     stubs_reset_cfg();
-    /* The unit gate has no syscall model for the runtime epoch file: model a
-     * successful MAP_SHARED epoch mapping so the shared-mode cache tests
-     * exercise the normal SHM path.  Local-mode fallback is covered by
-     * t_dir_epoch_local. */
+    /* Model a successful MAP_SHARED epoch mapping so shared-mode cache tests
+     * take the normal SHM path (local fallback: t_dir_epoch_local). */
     g_dir_epoch_shm = &test_epoch_word;
     g_dir_epoch_state = 2;
     fp_dircache_invalidate();
     stub_fd_alias(3, "/r/sub"); /* caller-held dirfd for relative tests */
-    stub_fd_alias(4, "/r/t");   /* caller-held non-directory dirfd */
-    stub_fd_alias(5, "/r/l");   /* O_PATH-style symlink descriptor */
+    stub_fd_alias(4, "/r/t");   /* non-directory dirfd */
+    stub_fd_alias(5, "/r/l");   /* O_PATH-style symlink */
     fp_dircache_drop_all_fds();
     fp_virtual_root_set("/");
     ts = fp_scratch_acquire();
@@ -91,13 +83,13 @@ static void t_compact(void)
     EXPECT_STREQ(out, "/a/b/c");
     EXPECT(compact_path(NULL, "/a//b/./c", out) > 0);
     EXPECT_STREQ(out, "/a/b/c");
-    EXPECT(compact_path(NULL, "/a/", out) == 0); /* trailing slash: walker */
-    EXPECT(compact_path(NULL, "/", out) == 0); /* nothing to compact */
+    EXPECT(compact_path(NULL, "/a/", out) == 0);
+    EXPECT(compact_path(NULL, "/", out) == 0);
     EXPECT(compact_path(NULL, "/a/b/", out) == 0);
-    EXPECT(compact_path(NULL, "/a/../b", out) == 0); /* ..: walker */
+    EXPECT(compact_path(NULL, "/a/../b", out) == 0);
     EXPECT(compact_path(NULL, "/../x", out) == 0);
-    EXPECT(compact_path(NULL, "/a/.", out) == 0); /* dot tail: walker */
-    EXPECT(compact_path(NULL, "/a/./", out) == 0); /* trailing slash after dot: walker */
+    EXPECT(compact_path(NULL, "/a/.", out) == 0);
+    EXPECT(compact_path(NULL, "/a/./", out) == 0);
     EXPECT(compact_path("/x/y", "a/b", out) > 0);
     EXPECT_STREQ(out, "/x/y/a/b");
     EXPECT(compact_path("/", "a", out) > 0);
@@ -224,7 +216,6 @@ static void t_guest_to_host(void)
     EXPECT_STREQ(host, "/r");
     EXPECT(fp_guest_to_host("/a", host) == 0);
     EXPECT_STREQ(host, "/r/a");
-    /* Identity rootfs. */
     fp_strcpy(g_cfg->rootfs, "/");
     g_cfg->rootfs_len = 1;
     EXPECT(fp_guest_to_host("/a", host) == 0);
@@ -255,7 +246,6 @@ static void t_guest_to_host(void)
     EXPECT_STREQ(host, "/h/data/sub/y");
     EXPECT(fp_guest_to_host("/data", host) == 0);
     EXPECT_STREQ(host, "/h/data");
-    /* Guest "/" bind: rest is the whole path. */
     g_cfg->nbinds = 1;
     fp_strcpy(g_cfg->binds[0].guest, "/");
     fp_strcpy(g_cfg->binds[0].host, "/hr");
@@ -263,7 +253,6 @@ static void t_guest_to_host(void)
     g_cfg->binds[0].hlen = 3;
     EXPECT(fp_guest_to_host("/x", host) == 0);
     EXPECT_STREQ(host, "/hr/x");
-    /* Host "/" bind. */
     fp_strcpy(g_cfg->binds[0].guest, "/g");
     fp_strcpy(g_cfg->binds[0].host, "/");
     g_cfg->binds[0].glen = 2;
@@ -294,7 +283,6 @@ static void t_detranslate(void)
     EXPECT(fp_detranslate_path("/r", guest) == 0);
     EXPECT_STREQ(guest, "/");
     EXPECT(fp_detranslate_path("/other", guest) == -FP_ENOENT);
-    /* Longest host prefix wins. */
     g_cfg->nbinds = 2;
     fp_strcpy(g_cfg->binds[0].guest, "/a");
     fp_strcpy(g_cfg->binds[0].host, "/ha");
@@ -306,14 +294,12 @@ static void t_detranslate(void)
     g_cfg->binds[1].hlen = 7;
     EXPECT(fp_detranslate_path("/ha/sub/z", guest) == 0);
     EXPECT_STREQ(guest, "/ab/z");
-    /* Rootfs ties a bind host: rootfs is preferred. */
     fp_strcpy(g_cfg->binds[1].guest, "/rr");
     fp_strcpy(g_cfg->binds[1].host, "/r");
     g_cfg->binds[1].glen = 3;
     g_cfg->binds[1].hlen = 2;
     EXPECT(fp_detranslate_path("/r/x", guest) == 0);
     EXPECT_STREQ(guest, "/x");
-    /* Overflow in the guest tail. */
     {
         g_cfg->nbinds = 1;
         fp_strcpy(g_cfg->binds[0].guest, "/data");
@@ -337,7 +323,7 @@ static void t_vroot(void)
     preset();
     fp_virtual_root_set("/ch/");
     fp_virtual_root_get(out, sizeof(out));
-    EXPECT_STREQ(out, "/ch"); /* trailing slash stripped */
+    EXPECT_STREQ(out, "/ch");
     fp_vroot_strip("/ch/a", out, sizeof(out));
     EXPECT_STREQ(out, "/a");
     fp_vroot_strip("/ch", out, sizeof(out));
@@ -408,9 +394,8 @@ static void t_basic_errors(void)
         EXPECT(r.rc == -FP_ENAMETOOLONG);
     }
     {
-        /* A 256-byte component is rejected by the walker. (Absolute clean
-         * paths take the fast path, which defers basename validation to
-         * the kernel at use time; dirfd-relative forces the walker.) */
+        /* 256-byte component rejected by walker (dirfd-relative forces it; the
+         * absolute fast path defers basename validation to the kernel). */
         char c[300];
         fp_memset(c, 'x', 256);
         c[256] = '\0';
@@ -462,7 +447,6 @@ static void t_normalize(void)
         EXPECT_STREQ(r.host, "/r/a/c");
     }
     {
-        /* ".." clamps at the guest root, never escapes above it. */
         struct TRes r = tx(FP_AT_FDCWD, "/../x", 0);
         EXPECT(r.rc == 0);
         EXPECT_STREQ(r.guest, "/x");
@@ -476,10 +460,9 @@ static void t_normalize(void)
     }
     {
         struct TRes r = tx(FP_AT_FDCWD, "/t/", 0);
-        EXPECT(r.rc == -FP_ENOTDIR); /* trailing slash on a file */
+        EXPECT(r.rc == -FP_ENOTDIR);
     }
     {
-        /* Trailing slash on a missing path still resolves (mkdir-style). */
         struct TRes r = tx(FP_AT_FDCWD, "/nope/", 0);
         EXPECT(r.rc == 0);
         EXPECT_STREQ(r.guest, "/nope");
@@ -502,9 +485,7 @@ static void t_symlink(void)
         EXPECT(ts->l2s_hit == 0);
     }
     {
-        /* readlinkat returns the byte count without terminating the buffer;
-         * the walker must terminate it. Poison the scratch so a missing
-         * terminator inherits stale bytes and breaks the guest result. */
+        /* readlinkat doesn't NUL-terminate; poison scratch to catch missing terminator. */
         memset(ts->scratch2, 0x5A, 64);
         struct TRes r = tx(FP_AT_FDCWD, "/l", 1);
         EXPECT(r.rc == 0);
@@ -528,7 +509,7 @@ static void t_symlink(void)
         EXPECT(r.rc == -FP_ELOOP);
     }
     {
-        /* follow=1, missing final: stat state is reported, rc stays 0. */
+        /* follow=1, missing final: stat state reported, rc stays 0. */
         struct fp_stat st;
         int valid = -1, s_rc = 0;
         char h[FP_PATH_MAX], g[FP_PATH_MAX];
@@ -559,14 +540,12 @@ static void t_dirfd(void)
     CASE("dirfd");
     preset();
     {
-        /* fd 3 -> fake readlink -> /r/sub -> detranslated to /sub. */
         struct TRes r = tx(3, "x", 0);
         EXPECT(r.rc == 0);
         EXPECT_STREQ(r.guest, "/sub/x");
         EXPECT_STREQ(r.host, "/r/sub/x");
     }
     {
-        /* Absolute paths ignore dirfd. */
         struct TRes r = tx(3, "/a", 0);
         EXPECT(r.rc == 0);
         EXPECT_STREQ(r.guest, "/a");
@@ -577,9 +556,8 @@ static void t_dirfd(void)
         EXPECT(r.rc == -FP_ENOENT);
     }
     {
-        /* A relative operand whose first component is "." or ".." is folded
-         * lexically, so the descriptor itself must be a directory: a regular
-         * file fd (or an O_PATH symlink fd) is ENOTDIR, as openat(2) says. */
+        /* Relative operand starting with "."/".." folds lexically, so a
+         * non-directory dirfd (regular or O_PATH symlink) is ENOTDIR. */
         EXPECT(tx(4, "..", 0).rc == -FP_ENOTDIR);
         EXPECT(tx(4, ".", 0).rc == -FP_ENOTDIR);
         EXPECT(tx(4, "./x", 0).rc == -FP_ENOTDIR);
@@ -589,8 +567,7 @@ static void t_dirfd(void)
         EXPECT(tx(99, "..", 0).rc == -FP_EBADF);
     }
     {
-        /* Directory dirfd positive controls: the validation must not disturb
-         * legitimate "." / ".." folding. */
+        /* Directory dirfd positive controls for "."/".." folding. */
         struct TRes r = tx(3, ".", 0);
         EXPECT(r.rc == 0);
         EXPECT_STREQ(r.guest, "/sub");
@@ -617,10 +594,8 @@ static void t_l2s(void)
     CASE("l2s-flag");
     preset();
     {
-        /* A followed link whose host target carries the -L shadow marker
-         * sets l2s_hit: trap.c keys its stat/dents hardening off this bit,
-         * so the shadow spelling never leaks into guest-visible results.
-         * (guest_out itself is internal plumbing, not guest-visible.) */
+        /* -L shadow-marker target sets l2s_hit, which trap.c keys stat/dents
+         * hardening off; the shadow spelling never leaks to guest. */
         struct TRes r = tx(FP_AT_FDCWD, "/sh", 1);
         EXPECT(r.rc == 0);
         EXPECT_STREQ(r.host, "/r/.fp.l2s.9");
@@ -879,8 +854,7 @@ static void t_proc_magic_scope(void)
     /* NO_MAGICLINKS still wins over the scope check. */
     EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
              host, guest, &special, FP_XLATE_NO_MAGICLINKS, ts, "/proc") == -FP_ELOOP);
-    /* Target exactly equal to the scope is allowed (also with a
-     * trailing-slash spelling of the scope). */
+    /* Target equal to the scope is allowed, with or without trailing slash. */
     fp_cwd_set("/proc");
     EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/cwd", 1,
              host, guest, &special, 0U, ts, "/proc") == 0);
@@ -891,8 +865,7 @@ static void t_proc_magic_scope(void)
     fp_strcpy(g_state.guest_exe, "/procX/prog");
     EXPECT(fp_translate_path_scoped_ex(FP_AT_FDCWD, "/proc/self/exe", 1,
              host, guest, &special, 0U, ts, "/proc") == -FP_EXDEV);
-    /* fd/N magic links share scope_magic_target; exercised at syscall
-     * level by compat_matrix open2b fd codes (54-56). */
+    /* fd/N magic links share scope_magic_target (syscall-level: compat_matrix open2b 54-56). */
     postset();
     ENDCASE();
 }
@@ -921,8 +894,7 @@ static void t_copy_scratch_scope(void)
 
     char h[FP_PATH_MAX], g[FP_PATH_MAX];
     int sp = -1;
-    /* Another slot's live buffer is not the current slot: must go through
-     * copy_from_guest, so an injected copy fault surfaces as -EFAULT. */
+    /* Another slot's buffer must take copy_from_guest (fault surfaces as -EFAULT). */
     fp_strcpy(foreign->scratch, "/a/x");
     stub_copy_from_guest_fail_range((uintptr_t)foreign->scratch,
                                     (uintptr_t)foreign->scratch + 5);
@@ -932,8 +904,7 @@ static void t_copy_scratch_scope(void)
     EXPECT(stub_copy_from_guest_calls() > 0);
     stub_copy_from_guest_fail_range(0, 0);
 
-    /* An address inside the old pool bounds but outside every current-slot
-     * buffer must also take copy_from_guest, not a direct memcpy. */
+    /* Address in old pool bounds but outside current slots must take copy_from_guest. */
     fp_memcpy(g_foreign_path, "/a/x", 5);
     int before = stub_copy_from_guest_calls();
     stub_copy_from_guest_fail_range((uintptr_t)g_foreign_path,
@@ -1042,8 +1013,7 @@ static void t_dir_open_base(void)
         EXPECT_STREQ(olog[1].path, "/r");
     }
 
-    /* Defensive tail rejection: "." and ".." are refused (normalized host
-     * paths never contain them). */
+    /* Defensive tail rejection: normalized host paths never contain "."/"..". */
     olog_n = 0;
     EXPECT(verified_dir_open("/r/./a") == -FP_EINVAL);
     EXPECT(olog_n == 1);
@@ -1051,7 +1021,7 @@ static void t_dir_open_base(void)
     EXPECT(verified_dir_open("/r/a/../b") == -FP_EINVAL);
     EXPECT(olog_n == 2);
 
-    /* Multiple separators are skipped as before. */
+    /* Multiple separators are skipped. */
     fd = verified_dir_open("/r//a");
     EXPECT(fd >= 0);
     if (fd >= 0) fp_sc1(FP_NR_close, fd);
@@ -1080,8 +1050,7 @@ static void t_dir_epoch_local(void)
     EXPECT(dircache_lookup("/a", 2, host) == 1);
     EXPECT_STREQ(host, "/r/a");
 
-    /* Local mode: pins are disabled; the caller keeps ownership of the
-     * borrowed verified fd (it must stay open). */
+    /* Local mode disables pins; caller owns the borrowed verified fd. */
     g_dir_epoch_shm = NULL;
     g_dir_epoch_state = 3;
     int pslot = -5;
@@ -1090,7 +1059,6 @@ static void t_dir_epoch_local(void)
     struct fp_stat st;
     EXPECT(fp_sc2(FP_NR_fstat, 3, (long)&st) == 0);
 
-    /* Translation stays correct through the non-pinned path. */
     char h[FP_PATH_MAX], g[FP_PATH_MAX];
     int pfd = -2;
     const char *base = "sentinel";

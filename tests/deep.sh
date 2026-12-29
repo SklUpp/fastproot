@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Deep combination/stress tests: threads, deep paths, many entries, sockets,
-# FIFOs, mmap, POSIX locks, signals, rlimits, exec ladders, svc-site cap.
-# Usage: tests/deep.sh [roots...]
-#   full set runs in admin mode (-0 -L); the heavy subset repeats in plain
-#   (no -0/-L) and --no-svc-patch modes for every known-libc root.
+# Deep combination/stress tests: threads, deep paths, entries, sockets, FIFOs,
+# mmap, locks, signals, rlimits, exec ladders, svc-site cap.
+# Usage: tests/deep.sh [roots...] (full in -0 -L; heavy subset in plain and --no-svc-patch).
 STARTDIR=$PWD
 set -u
 cd "$(dirname "$0")" && . ./lib.sh
@@ -312,13 +310,8 @@ sc_exec_ladder() {
 
 sc_shebang_argv0() {
     # Native Linux passes the interpreter the execve filename string, not the
-    # resolved target: a symlink keeps its spelling, a relative path stays
-    # relative, symlinked directory components stay spelled, PATH passes the
-    # candidate the shell opened, and a 2-level chain passes the parent's
-    # shebang interpreter path to the next level. The guest asserts each case
-    # against its own $d (pid-unique dir), so expected spellings are dynamic:
-    #   abs=$d/abs rel=./abs dir=$d/dlink/x.sh arg=$d/arg.sh
-    #   chain=$d/midlink.sh path=$d/pbin/p env=$d/envlink
+    # resolved target (symlink/relative/dir components keep spelling; 2-level chain
+    # passes parent shebang path). Guest asserts dynamic spellings: abs/rel/dir/arg/chain/path/env.
     check_eq shebang_argv0 ok \
         run_mode "$MODE" "$R" '
         d=$(mktemp -d /tmp/sb0.XXXXXX) || { echo mktemp-failed; exit 1; }; mkdir -p "$d/real" "$d/realbin"
@@ -380,8 +373,7 @@ sc_svc_cap() {
     if [ -z "$t" ]; then
         if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ]; then t=$PREFIX/tmp; else t=/tmp; fi
     fi
-    # fastproot picks tmp_dir from FP_TMP_DIR/PROOT_TMP_DIR/TMPDIR/hardcoded/rootfs/tmp;
-    # clear both the resolved host dir and the rootfs tmp fallback.
+    # Clear both the resolved host tmp dir and the rootfs /tmp fallback.
     rm -f "$t"/.fp-svc-* "$R/tmp"/.fp-svc-* 2>/dev/null
     check svc_cap_sites_warn run_mode "$MODE" "$R" \
         'cd /work/deep && gcc -O1 -static -nostdlib -fPIE -Wl,-pie -Wl,--no-dynamic-linker -o sc svccap.c &&

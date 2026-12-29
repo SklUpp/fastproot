@@ -1,11 +1,5 @@
-/* Unit-test stubs for fastproot's freestanding modules.
- *
- * The modules under test (svc_patch.c, path.c) issue raw syscalls through
- * g_fp_gate and use g_cfg / g_state / scratch slots. This file provides a
- * fake gate backed by an in-memory filesystem plus real anonymous mappings
- * for mmap (placement matters for branch range), so tests run natively
- * with no rootfs and no privileges.
- */
+/* Unit-test stubs for fastproot's freestanding modules: fake gate over an
+ * in-memory fs plus real anon mmap (placement matters for branch range). */
 #include "fp_runtime.h"
 #include "stubs.h"
 
@@ -17,8 +11,7 @@ FpConfig *g_cfg = &g_test_cfg;
 FpProcState g_state;
 uint64_t g_gate_addr = FP_GATE_ADDR;
 uint64_t g_page_size = 4096;
-/* Empty range: path_copy_user's pool fast path never triggers in unit
- * tests, matching the pre-existing copy_from_guest behavior. */
+/* Empty range: path_copy_user's pool fast path never triggers in unit tests. */
 uintptr_t g_scratch_lo = 0, g_scratch_hi = 0;
 void fp_svc_entry(void) { }
 int fp_in_vfork_child(void) { return 0; }
@@ -46,11 +39,9 @@ long copy_from_guest(void *dst, const void *src, size_t len)
         (uintptr_t)src >= copy_from_guest_fail_lo &&
         (uintptr_t)src < copy_from_guest_fail_hi)
         return -FP_EFAULT;
-    /* Bytewise to the NUL: path_copy_user requests page-bounded chunks
-     * that may extend past a short string literal; a bulk memcpy would
-     * read the ASan redzone past the literal.  Zero-fill the tail so
-     * the destination is fully defined over len, like a successful
-     * full copy (production copy_from_guest copies all len bytes). */
+    /* Bytewise to NUL: page-bounded chunks may extend past short string literals
+     * (bulk memcpy would hit ASan redzone); zero-fill tail so dst is defined over
+     * len, like production copy_from_guest. */
     unsigned char *d = dst;
     const unsigned char *p = src;
     size_t i = 0;
@@ -308,8 +299,7 @@ static int pwrite_fail_after = -1;
 static int pwrite_eintr_left;
 static int pwrite_short_once = -1; /* >=0: next kind-3 pwrite returns this count */
 
-/* ---- fixed /proc/self/stat: single-threaded (num_threads = 1) ----
- * Field 20 after ")" must read 1; the module parses it by counting tokens. */
+/* Fixed /proc/self/stat: single-threaded (field 20 after ")" == 1). */
 static const char proc_stat_str[] =
     "1234 (unit) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 1 0 0\n";
 
@@ -394,9 +384,8 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         const char *p = (const char *)a1;
         char *out = (char *)a2;
         size_t cap = (size_t)a3;
-        /* "/proc/self/fd/" is 14 chars including the slash. The stub
-         * NUL-terminates like a fresh mapping so stale scratch tails
-         * cannot corrupt the next lookup. */
+        /* "/proc/self/fd/" is 14 chars; NUL-terminate like a fresh mapping
+         * so stale scratch tails cannot corrupt the next lookup. */
         if (fp_strncmp(p, "/proc/self/fd/", 14) == 0) {
             long num = 0;
             const char *q = p + 14;
@@ -623,10 +612,9 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         fp_strcpy(n->path, f->path);
         return n->num;
     }
-    /* Relay placement must land near the site (±128 MiB branch range), so
-     * mmap really maps: exact hints via MAP_FIXED_NOREPLACE, anything else
-     * via the libc allocator. mprotect stays fake (logged only): the tests
-     * assert the coalesced ranges, and real PROT_EXEC is unnecessary. */
+    /* Relay placement must land within ±128 MiB of the site: mmap really maps
+     * (MAP_FIXED_NOREPLACE exact hints, else libc allocator); mprotect stays
+     * fake/logged since tests assert coalesced ranges, not real PROT_EXEC. */
     case FP_NR_mmap: {
         size_t len = ((size_t)a1 + 4095) & ~(size_t)4095;
         void *p;
@@ -679,8 +667,7 @@ static long fake_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         return 0;
     }
     case FP_NR_mkdirat:
-        /* Directory existence is not modeled; the svc stats subdir
-         * creation is best-effort in production code. */
+        /* Directory existence isn't modeled; svc stats subdir creation is best-effort. */
         return 0;
     default:
         unexpected_n++;

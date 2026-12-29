@@ -1,6 +1,5 @@
-/* W3.2 probe: svc stats land in the fixed <pid&31> bucket via temp+rename,
- * keeping the "hits misses evictions\n" format, with no per-pid file and no
- * leftover temp file. */
+/* Probe: svc stats land in the fixed <pid&31> bucket via temp+rename, keeping
+ * the "hits misses evictions\n" format, no per-pid file, no leftover temp. */
 #include <stdio.h>
 #include <stddef.h>
 #include "../unit/stubs.h"

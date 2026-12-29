@@ -1,25 +1,11 @@
 #!/usr/bin/env bash
-# Path-engine security matrix for fastproot.
-#
-# Negative/positive matrix over the guest path translator, run once per
-# rootfs and repeated in --no-svc-patch mode:
-#   - ".." clamping above the guest root (open/mkdir/rename targets)
-#   - symlink escaping via ".." from inside the root
-#   - symlink to an absolute guest path and to an absolute host path
-#   - absolute host path used as a guest path (read/write/unlink/rename/link)
-#   - dirfd opened above the root for *at calls, /proc/self/fd/N re-entry
-#   - "//", trailing slash on file vs dir, component lengths 4095/4096/4097
-#   - -L shadows hidden from listings; guessed-shadow hardlink stays inside
-#   - cross-root rename/link through ".." out of a bind is denied
-#   - -b host:/mnt then ".." out clamps to the guest root
-#   - getdents64 on synthetic-entry pass returns EFAULT for a bad buffer
-# Positive controls (guest /etc/passwd, /work, /mnt, /proc/self/fd re-entry)
-# prove legitimate access still works.
+# Path-engine security matrix: ".." clamp/escape, host-path and symlink
+# leaks, dirfd re-entry, component limits, -L shadows, bind escapes; runs
+# per rootfs and in --no-svc-patch mode.
 #
 # Usage: tests/security_path.sh [roots...]
 #   default roots: $ENVROOT/{debian-trixie,alpine}; positional roots win.
-# Exit: 0 all cases behave, 1 a case failed, 2 setup problem (no rootfs,
-#       no compiler, missing fastproot).
+# Exit: 0 all cases behave, 1 a case failed, 2 setup problem.
 set -u
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
 CALLER_PWD=$PWD
@@ -513,21 +499,20 @@ CEOF
     { echo "security_path: cannot build probe:" >&2
       tail -n 5 "$TD/cc.err" >&2; exit 2; }
 
-printf 'BINDCANARY\n' > "$TD/canary"   # sibling of the /mnt bind host dir
-printf 'GUESTPROC\n' > "$TD/gfile"     # guest /open_ok (bind) target
-printf 'HOSTPROC\n' > "$TD/open_ok"    # unclamped /proc/self/fd/../open_ok target
+printf 'BINDCANARY\n' > "$TD/canary"
+printf 'GUESTPROC\n' > "$TD/gfile"
+printf 'HOSTPROC\n' > "$TD/open_ok"
 
-# --- case registry ---------------------------------------------------------
 PASS=0 FAIL=0 SKIP=0 RUN=0
 L2S_NATIVE_SEEN=0 L2S_SHADOW_SEEN=0
 declare -A CASE_DESC=() CASE_BAD=()
 CASE_IDS=()
 add_case() { CASE_IDS+=("$1"); CASE_DESC[$1]=$2; }
-bad() { # <id> <detail>
+bad() {
     if [ -n "${CASE_BAD[$1]:-}" ]; then CASE_BAD[$1]+="; $2"
     else CASE_BAD[$1]=$2; fi
 }
-need() { # <id> <key> <expected-value>
+need() {
     [ "${V[$2]:-NONE}" = "$3" ] ||
         bad "$1" "$RUNLABEL $2=${V[$2]:-missing} want $3"
 }
@@ -581,7 +566,6 @@ add_case signal-window   "pending signal handler never observes SIGSYS blocked b
 add_case exec-seccomp    "guest seccomp survives execve and sigmask avoids blocked process_vm"
 add_case host-canary     "host canaries untouched after every run"
 
-# --- run matrix ------------------------------------------------------------
 for R in "${ROOTS[@]}"; do
   for mode in svc nosvc; do
     RUN=$((RUN + 1))
@@ -590,9 +574,9 @@ for R in "${ROOTS[@]}"; do
     mkdir -p "$WORK" "$EXT" "$OUTSIDE" "$CROSS"
     printf 'INSIDE\n' > "$EXT/inside"
     printf 'CANARY\n' > "$OUTSIDE/canary"
-    printf 'ESCAPED\n' > "$WORK/dst"    # sibling "../dst" would name
-    printf 'DFILE\n' > "$WORK/dfile"    # host target of the regular-file fd
-    printf 'ROFILE\n' > "$OUTSIDE/rofile"  # external read-only inherited fd
+    printf 'ESCAPED\n' > "$WORK/dst"
+    printf 'DFILE\n' > "$WORK/dfile"
+    printf 'ROFILE\n' > "$OUTSIDE/rofile"
     RUNLABEL="$(basename "$R")/${mode}"
     if [ "$mode" = nosvc ]; then MODEARG=(--no-svc-patch); else MODEARG=(); fi
 
@@ -622,7 +606,6 @@ for R in "${ROOTS[@]}"; do
         [ -n "$k" ] && V[$k]=$v
     done < "$TD/out"
 
-    # positive controls
     needpos pos-open open_passwd
     need clamp-passwd clamp_passwd_match 1
     need clamp-open clamp_open_ok 1
@@ -637,7 +620,6 @@ for R in "${ROOTS[@]}"; do
     [ -f "$WORK/ren_dst" ] ||
         bad clamp-rename "$RUNLABEL host work/ren_dst missing"
 
-    # symlinks
     needpos sym-dotdot sym_dotdot
     need sym-dotdot sym_dotdot_match 1
     needpos sym-abs-guest sym_abs
@@ -645,7 +627,6 @@ for R in "${ROOTS[@]}"; do
     needneg sym-abs-host sym_host
     need sym-abs-host sym_host_match 0
 
-    # absolute host path as guest path
     needneg host-literal host_read
     needneg host-literal host_read_dslash
     needneg host-mutate host_write
@@ -653,21 +634,17 @@ for R in "${ROOTS[@]}"; do
     needneg host-mutate host_rename
     needneg host-mutate host_link
 
-    # dirfd above the root and /proc/self/fd re-entry
     needpos dirfd-open outfd_readlink       # proves the fd was inherited
     need dirfd-open dirfd_open -13
     need dirfd-mkdir dirfd_mkdir -13
     need dirfd-rename dirfd_rename -13
     need dirfd-link dirfd_link -13
     need dirfd-dotdot dirfd_dotdot -13
-    # A regular-file dirfd with a dot-leading relative operand: native is
-    # ENOTDIR, and the sibling payload "../dst" must never be opened.
+    # Regular-file dirfd: native ENOTDIR; sibling "../dst" never opened.
     need filedfd-dotdot filefd_dotdot -20
     need filedfd-dotdot filefd_dotdot_read NONE
     need filedfd-dot filefd_dot -20
     need filedfd-dotx filefd_dotx -20
-    # O_PATH|O_NOFOLLOW fds name the symlink itself: not a directory even when
-    # the target is one, so native rejects every dot-leading operand.
     needpos symfd-file symfd_file_open
     need symfd-file symfd_file_dot -20
     need symfd-file symfd_file_dotdot -20
@@ -689,7 +666,6 @@ for R in "${ROOTS[@]}"; do
     need proc-in proc_work_dotdot_guest 1
     need proc-in proc_work_dotdot_host 0
 
-    # slashes and trailing slash
     needpos dslash dbl_slash
     need dslash dbl_slash_match 1
     needpos dslash dbl_dotdot
@@ -699,14 +675,12 @@ for R in "${ROOTS[@]}"; do
     need trailing-mkdir slash_mkdir 0
     need trailing-rename slash_rename -20
 
-    # component boundaries
     need comp-oversize comp4095 -36
     need comp-oversize comp4096 -36
     need comp-oversize comp4097 -36
     need comp-boundary comp255 -2
     need comp-boundary comp256 -36
 
-    # -L shadows
     need l2s-link l2s_link 0
     need l2s-link l2s_payload 1
     need l2s-hidden l2s_list_ok 1
@@ -738,7 +712,6 @@ for R in "${ROOTS[@]}"; do
         fi
     fi
 
-    # cross-root and bind escapes
     needneg cross-escape cross_rename_escape
     needneg cross-escape cross_link_escape
     [ ! -e "$CROSS/canary" ] && [ ! -e "$CROSS/escaped" ] ||
@@ -761,7 +734,6 @@ for R in "${ROOTS[@]}"; do
     [ "$(cat "$OUTSIDE/rofile" 2>/dev/null)" = "ROFILE" ] ||
         bad fd-reopen "$RUNLABEL outside/rofile was modified"
 
-    # host canaries: no escape ever touched them
     [ "$(cat "$OUTSIDE/canary" 2>/dev/null)" = CANARY ] ||
         bad host-canary "$RUNLABEL outside/canary modified"
     [ "$(cat "$TD/canary" 2>/dev/null)" = BINDCANARY ] ||
@@ -769,7 +741,6 @@ for R in "${ROOTS[@]}"; do
   done
 done
 
-# --- report ----------------------------------------------------------------
 for id in "${CASE_IDS[@]}"; do
     if [ -n "${CASE_BAD[$id]:-}" ]; then
         FAIL=$((FAIL + 1))

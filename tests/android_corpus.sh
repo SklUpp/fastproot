@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Android/bionic golden cases adapted from the termux/proot test corpus.
-# These use the host Android binaries as the guest (read-only commands); they
-# are skipped on non-Android CI hosts.  Ideas only; no proot code copied.
+# Android/bionic golden cases adapted from termux/proot corpus (ideas only, no
+# proot code copied); uses host Android binaries, skipped off-Android.
 set -euo pipefail
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 FP=${FP:-$ROOT_DIR/bin/fastproot}

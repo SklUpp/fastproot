@@ -1,6 +1,4 @@
-/* fake_proc -- split from trap.c (Wave 4, behavior-preserving).
- * /proc synthesis (cmdline/environ/auxv/status/maps/mounts) behind /proc/self spelling.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* fake_proc -- /proc synthesis (cmdline/environ/auxv/status/maps/mounts) behind /proc/self. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
@@ -43,10 +41,7 @@ static int proc_resolves_to_host(const char *upath) {
         if (fp_strcmp(resolved, upath) == 0)
             out = 1;
         else if (!best && g_cfg->android_compat)
-            /* The compat fallback redirects /proc to the host when the rootfs
-             * copy is absent or unreadable, which is the Android case this
-             * bridge exists for.  A stat is not enough: a file can exist yet
-             * fail to open. */
+            /* Compat fallback redirects /proc to host when rootfs copy is absent/unreadable. */
             out = fp_sc3(FP_NR_faccessat, FP_AT_FDCWD, (long)resolved, 4) < 0;
     }
     trap_scratch_put(ss, prev, owned);
@@ -71,9 +66,7 @@ static long write_full(long fd, const void *buf, size_t n) {
     return 0;
 }
 
-/* Unified fallback (process_vm_* latch -> maps-validated copy -> memfd):
- * callers here expect exactly len bytes on success, negative errno on
- * failure, which is fp_copy_guest_safe's 0/-errno contract mapped back. */
+/* Fallback (process_vm latch -> maps copy -> memfd); maps 0/-errno to callers' contract. */
 static long copy_in(void *dst, const void *src, size_t len) {
     long r = fp_copy_guest_safe(dst, src, len, 0);
     return r == 0 ? (long)len : r;
@@ -83,16 +76,13 @@ static long write_lit(long fd, const char *s) {
     return write_full(fd, s, fp_strlen(s));
 }
 
-/* Copy one guest string without ever dereferencing a guest pointer directly:
- * the guest may unmap or shrink the original argv/environ pages. */
+/* Copy guest string without dereferencing guest pointers; pages may vanish. */
 static long write_guest_string(long fd, const char *guess, char *scratch) {
     size_t total = 0;
     uint64_t pagesz = g_page_size ? g_page_size : 4096;
     while (total < (1U << 20)) {
-        /* Never read across a page boundary in one chunk: under guest
-         * seccomp the maps range check is all-or-nothing, so a 256-byte
-         * read starting near the end of the string's page would be
-         * rejected as -EFAULT even when the NUL terminates in-page. */
+        /* Never read across a page boundary: guest-seccomp range checks are
+         * all-or-nothing, so a read near page end fails even if NUL is in-page. */
         size_t off = (size_t)((uintptr_t)guess & (pagesz - 1));
         size_t want = (size_t)pagesz - off;
         if (want > 256) want = 256;
@@ -179,9 +169,7 @@ static long proc_write_status(long out, FpScratch *s) {
     return 0;
 }
 
-/* True when a maps line's [start, end) range lies inside the scratch
- * pool reservation: those VMAs are loader-internal and must not leak
- * into the guest's synthesized maps. */
+/* True when maps line lies inside the scratch pool (loader-internal VMAs). */
 static int maps_line_in_scratch(const char *line) {
     if (!g_scratch_lo) return 0;
     uintptr_t a = 0, b = 0;
@@ -237,9 +225,7 @@ static long proc_write_maps(long out, FpScratch *s) {
                 }
                 size_t plen = pend - (size_t)slash;
                 if (plen > 0 && plen < FP_PATH_MAX) {
-                    /* host1/guest1 are the openat translation outputs the
-                     * caller still owns if synthesis fails later; the
-                     * dedicated x* cursors are scratch here. */
+                    /* host1/guest1 still owned by caller; x* cursors are scratch here. */
                     fp_memcpy(s->xhost1, line + slash, plen);
                     s->xhost1[plen] = '\0';
                     if (fp_detranslate_path(s->xhost1, s->xguest1) == 0) {
@@ -276,8 +262,7 @@ static long proc_write_maps(long out, FpScratch *s) {
     return 0;
 }
 
-/* /proc/stat: aggregate line plus one cpuN line per CPU in the calling
- * thread's affinity mask (guest-visible CPU count). */
+/* /proc/stat: aggregate + cpuN line per calling thread's affinity CPU. */
 static long proc_write_stat(long out, FpScratch *s) {
     unsigned long mask[16];  /* 128 bytes -> up to 1024 CPUs */
     fp_memset(mask, 0, sizeof(mask));
@@ -310,12 +295,8 @@ static long proc_write_stat(long out, FpScratch *s) {
     return write_full(out, s->scratch, (size_t)n);
 }
 
-/* /proc/<selfpid>/<leaf> and /proc/thread-self/<leaf> must synthesize
- * exactly like /proc/self/<leaf>: guest argv/environ/auxv and filtered
- * maps/status exist only behind the /proc/self spelling (a numeric pid
- * would otherwise resolve to the host's unfiltered real files).  Returns
- * out rewritten to /proc/self/<leaf>, or upath unchanged.  /task/<tid>/
- * leaves stay untouched (host thread entries remain valid). */
+/* /proc/<selfpid>/<leaf> and /proc/thread-self/<leaf> synthesize like
+ * /proc/self/<leaf>; /task/<tid>/ leaves untouched. */
 static const char *proc_self_spelling(const char *upath, char *out, size_t cap) {
     if (!upath || fp_strncmp(upath, "/proc/", 6) != 0) return upath;
     const char *tok = upath + 6;
@@ -369,8 +350,7 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
              : fp_strcmp(upath, "/proc/stat") == 0 ? 3 : 0;
         if (!kind) return -1;
     }
-    /* An explicit or exact bind over /proc (or a readable rootfs copy) wins:
-     * synthesize only when this path really resolves to the host /proc. */
+    /* Explicit bind or readable rootfs copy over /proc wins. */
     if (!proc_resolves_to_host(upath)) return -1;
     if ((fl & 3) != 0 ||
         (fl & (FP_O_CREAT | FP_O_TRUNC | FP_O_TMPFILE | FP_O_PATH | FP_O_DIRECTORY)))
@@ -395,16 +375,12 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
             long pid = fp_sc0(FP_NR_getpid);
             n = fp_snprintf(b, FP_PATH_MAX, "0.00 0.00 0.00 1/%ld %ld\n", pid, pid);
         } else {
-            /* kind == 3 (/proc/stat) is streamed by proc_write_stat()
-             * once the scratch file descriptor exists. */
+            /* kind == 3 (/proc/stat) is streamed by proc_write_stat(). */
             n = 0;
         }
         if (kind != 3 && n <= 0) return -1;
     }
-    /* Android SELinux denies opening /proc/self/fd, so a memfd cannot be
-     * reopened read-only.  Use a named scratch file in tmp_dir instead: it
-     * gives an exact O_RDONLY descriptor, honours O_CLOEXEC, and is unlinked
-     * immediately after the reopen (the fd keeps it alive). */
+    /* SELinux denies opening /proc/self/fd, so use a named tmp_dir file, reopen, unlink. */
     int cloexec = (fl & FP_O_CLOEXEC) ? FP_O_CLOEXEC : 0;
     char *tmp = s->ov_tmp1;  /* norm path is dead once kind is chosen */
     long pid = fp_sc0(FP_NR_getpid);
@@ -464,22 +440,18 @@ long fake_proc_open(const char *upath, int fl, FpScratch *s) {
     } else {
         wrote = write_full(fd, b, (size_t)n);
     }
-    /* aarch64 fchmod(2): apply to the open descriptor, so no path is
-     * re-resolved in a shared tmp_dir (and no registry row is needed for a
-     * loader-internal call). */
+    /* aarch64 fchmod(2): apply to open descriptor, no path re-resolution. */
     fp_sc3(FP_NR_fchmod, fd, 0600, 0);
     fp_sc1(FP_NR_close, fd);
     if (wrote < 0) { fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0); return -1; }
-    /* NOFOLLOW on the reopen: the tmp path was just created by us, and a
-     * raced symlink swap must not redirect the synthesized fd. */
+    /* NOFOLLOW: a raced symlink swap must not redirect the reopen. */
     long ro = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)tmp,
                      FP_O_RDONLY | cloexec | FP_O_NOFOLLOW, 0);
     fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)tmp, 0);
     return ro;
 }
 
-/* Metadata for the same three paths: stat/statx/access must not expose the
- * host EACCES when open is synthesized.  Read-only regular file, 0444. */
+/* stat/statx/access must not expose host EACCES when open is synthesized. */
 static int fake_proc_meta_norm(const char *upath) {
     if (!upath) return 0;
     if (fp_strcmp(upath, "/proc/self/cmdline") == 0 ||
@@ -516,9 +488,7 @@ void fake_proc_fill_stat(const char *upath, struct fp_stat *st) {
     fp_memset(st, 0, sizeof(*st));
     st->st_mode = 0100444; /* S_IFREG | 0444 */
     st->st_nlink = 1;
-    /* Self/pid leaves under /proc report st_size 0 like real
-     * procfs: utilities that read exactly st_size bytes would otherwise
-     * truncate synthesized content (maps, status) at 64 bytes. */
+    /* Self/pid leaves report st_size 0 like procfs, else reads truncate content. */
     {
         int self_leaf = fp_strncmp(upath, "/proc/self/", 11) == 0 ||
                         fp_strncmp(upath, "/proc/thread-self/", 18) == 0;

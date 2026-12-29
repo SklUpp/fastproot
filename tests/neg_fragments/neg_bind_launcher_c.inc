@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- launcher
 set +e
 ( ulimit -s 1024; "$FP" --clean-env -r "$ROOT" /neg_tc 0 ) >"$TD/out.txt" 2>"$TD/err.txt"
 rc=$?
@@ -6,8 +5,8 @@ set +e
 [ "$rc" -eq 0 ] || fail "small-stack launch: rc=$rc"
 ok "launch under ulimit -s 1024"
 
-# Deep tree --diff recursion with heap path buffers: 90 levels must not
-# overflow a small stack, and a modified leaf must still be reported.
+# Deep tree --diff recursion with heap path buffers: 90 levels must not overflow
+# a small stack; modified leaf still reported.
 DL="$TD/deepdiff"
 mkdir -p "$DL/lower" "$DL/upper"
 _d="$DL/lower"
@@ -30,9 +29,8 @@ set +e
 grep -q "M .*d90/leaf" "$TD/deepdiff.out" || fail "deep --diff did not report modified leaf"
 ok "deep --diff under ulimit -s 512"
 
-# Runtime-dir prune must stream a long environ: a live process whose
-# FP_CFG_FILE sits past the first 8 KiB keeps its .fp-rt-* tree; an
-# unreferenced old tree is removed.
+# Runtime-dir prune streams long environ: live FP_CFG_FILE past 8 KiB keeps its
+# .fp-rt-* tree; old unreferenced tree removed.
 RBASE="$TD/rtbase"
 mkdir -p "$RBASE/.fp-rt-livex" "$RBASE/.fp-rt-deadx"
 touch -t 202001010000 "$RBASE/.fp-rt-livex" "$RBASE/.fp-rt-deadx"
@@ -49,9 +47,7 @@ import time; time.sleep(0.01)
 PY
 SLEEPER=$!
 sleep 0.6
-# FP_TMP_DIR/PROOT_TMP_DIR outrank TMPDIR in the launcher cascade and are
-# exported by tests/ci_android_44.sh: pin all three to RBASE or prune
-# would scan the suite base instead of this fixture tree.
+# Pin FP_TMP_DIR/PROOT_TMP_DIR/TMPDIR to RBASE or prune scans the suite base.
 FP_TMP_DIR="$RBASE" PROOT_TMP_DIR="$RBASE" TMPDIR="$RBASE" FP_PRUNE_DEBUG=1 "$FP" --clean-env -r "$TD/deepdiff/lower" /neg_tc 0 >/dev/null 2>"$TD/prune.err"
 rc=$?
 kill "$SLEEPER" 2>/dev/null || true
@@ -67,9 +63,7 @@ if [ -d "$RBASE/.fp-rt-deadx" ]; then
 fi
 ok "runtime-dir prune streams long environ"
 
-# When FP is a wrapper script (tests/ci_android_44.sh emu profiles) the
-# copy still execs the real binary with its sibling loader: the
-# lonely-binary premise cannot hold, skip cleanly.
+# If FP is a wrapper script, copy execs real binary with sibling loader; skip.
 if [ "$(head -c 2 "$FP" 2>/dev/null)" = "#!" ]; then
     ok "missing loader fails cleanly (skipped: FP is a wrapper script)"
 else

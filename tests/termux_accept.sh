@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# On-device acceptance for a real Termux install.  Runs the commands a user
-# would type, then prints a PASS/FAIL verdict suitable for pasting in a report.
-# Usage: tests/termux_accept.sh [path-to-fastproot]
+# On-device acceptance for real Termux install: runs user commands then prints
+# a PASS/FAIL verdict. Usage: tests/termux_accept.sh [path-to-fastproot]
 set -u
 
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"

@@ -1,4 +1,3 @@
-# ---------------------------------------------------------------- neg_ro
 cat > "$TD/neg_ro.c" <<EOF
 $PRELUDE
 __attribute__((naked)) void _start(void){
@@ -59,8 +58,7 @@ expect_rc "RO bind fake-id0" 0 \
     fail "RO bind content mutated"
 ok "RO bind host content untouched"
 
-# HOST:ro / HOST:rw shorthand: guest path equals the host path.  (A
-# literal guest "/ro" is spelled HOST:/ro.)
+# HOST:ro / HOST:rw shorthand: guest path equals host path ("/ro" guest is HOST:/ro).
 printf 'hx\n' > "$TD/rofile"
 printf 'rw\n' > "$TD/rwfile"
 cat > "$TD/neg_bsh.c" <<EOF
@@ -83,7 +81,6 @@ cp "$TD/neg_bsh" "$ROOT/neg_bsh"
 expect_rc "bind HOST:ro/HOST:rw shorthand" 0 \
     "$FP" --clean-env -r "$ROOT" -b "$TD/rofile:ro" -b "$TD/rwfile:rw" /neg_bsh
 
-# ---------------------------------------------------------------- neg_dev
 cat > "$TD/neg_dev.c" <<EOF
 $PRELUDE
 void _start(void){
@@ -120,7 +117,6 @@ expect_rc "/dev whitelist fast-path (no pin)" 0 \
 expect_rc "/dev covering bind wins" 0 \
     "$FP" --clean-env -r "$ROOT" -b "$ROOT/dev:/dev" /neg_dev
 
-# ---------------------------------------------------------------- neg_tc
 cat > "$TD/neg_tc.c" <<EOF
 $PRELUDE
 __attribute__((naked)) void _start(void){

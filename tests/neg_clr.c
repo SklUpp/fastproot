@@ -1,9 +1,5 @@
-/* Standalone extraction of the neg_clr probe from tests/negative_runtime.sh.
- * Build with the linker script in scripts/ci-qemu-test.sh (shared-page
- * PT_LOADs plus a PROT_NONE hole between .data and .farro) to exercise the
- * loader's per-segment I/D-cache flush without touching the hole.
- * Freestanding: raw svc #0, no libc.
- */
+/* neg_clr probe: link with the shared-page PT_LOADs + PROT_NONE hole script
+ * (scripts/ci-qemu-test.sh) to exercise per-segment I/D-cache flush. */
 typedef unsigned short u16; typedef unsigned char u8;
 static long sc6(long n,long a0,long a1,long a2,long a3,long a4,long a5){
  register long r8 __asm__("x8")=n; register long x0 __asm__("x0")=a0;

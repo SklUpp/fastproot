@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
-# Syscall coverage gate.
-#
-# Runs a small set of real guest programs under strace (inside a distro guest,
-# with --no-svc-patch so every guest syscall is visible to the tracer) and
-# asserts every distinct syscall number is classified:
-#   * known      - fastproot has an FP_NR_* entry or lies in FP's native tier
-#   * policy     - the explicit fail-closed ENOSYS table in src/trap.c
-#   * passthrough- baseline syscalls fastproot forwards untouched
-# Anything else is an unclassified syscall number: FAIL and list it, because
-# neither translation nor the documented policy covers it.
+# Syscall coverage gate: runs real guest programs under strace (--no-svc-patch)
+# and asserts every syscall nr is classified known/policy/passthrough; else FAIL.
 #
 # Usage: bash tests/syscall_coverage.sh [env...]     (default: debian-trixie alpine)
 # Env: FP=... FPK_ENVS="..." FPK_ROOTS=...
@@ -31,12 +23,10 @@ fi
 TD=$(mktemp -d "$TMPBASE/fp-syscov.XXXXXX") || exit 1
 trap 'rm -rf "$TD"' EXIT
 
-# Explicit fail-closed policy, mirrored from src/trap.c.  Verified against the
-# source below so this list cannot drift silently.
+# Explicit fail-closed policy mirrored from src/trap.c; verified below.
 POLICY="landlock_create_ruleset:444 landlock_add_rule:445 landlock_restrict_self:446
 memfd_secret:447 map_shadow_stack:453 statmount:457 listmount:458 fanotify_mark:263"
-# Baseline syscalls real programs issue that fastproot forwards natively
-# (Tier 0) and that have no FP_NR_* define.  Extend deliberately.
+# Baseline syscalls real programs issue (Tier 0, no FP_NR_*); extend deliberately.
 PASSTHROUGH="set_tid_address:96 getrandom:278 prlimit64:261 umask:166 getppid:173
 fadvise64:223 fstatfs:44 sendfile:71 writev:66 wait4:260"
 
@@ -46,9 +36,7 @@ printf '%s\n' $PASSTHROUGH | tr ':' ' ' > "$TD/passthrough"
 sed -n 's/^#define FP_NR_\([a-z0-9_]*\)[[:space:]]*\([0-9][0-9]*\).*/\1 \2/p' \
     "$REPO/include/fp_sys.h" > "$TD/known"
 
-# Drift guard: every FP_TIER_ENOSYS registry row must appear in POLICY (and
-# vice versa), so a new fail-closed syscall cannot be added and left out of
-# the strace classifier.
+# Drift guard: FP_TIER_ENOSYS rows and POLICY must match both ways.
 awk 'BEGIN { RS = "X\\(" }
      /FP_TIER_ENOSYS/ { if (match($0, /"[a-z0-9_]+"/)) print substr($0, RSTART + 1, RLENGTH - 2) }' \
     "$REPO/include/fp_nr_table.h" | sort -u > "$TD/registry_policy"
@@ -62,8 +50,7 @@ for name in $(cat "$TD/registry_policy"); do
     grep -qx "$name" <(cut -d' ' -f1 "$TD/policy") ||
         { echo "syscall_coverage: FAIL registry ENOSYS nr $name missing from POLICY" >&2; exit 1; }
 done
-# The fail-closed policy moved to the shared registry/policy TU; accept any
-# of the implementation homes, but require the ENOSYS tier to exist.
+# Policy lives in the shared registry/policy TU; accept any home, require ENOSYS tier.
 { grep -q "FP_TIER_ENOSYS" "$REPO/include/fp_nr_table.h" &&
   grep -q "enosys" "$REPO/src/nr_policy.c"; } ||
 grep -q "static int enosys_policy" "$REPO/src/trap.c" ||
@@ -100,8 +87,7 @@ for env in $ENVS; do
     script="echo x > /tmp/.fp_a.$$; cat /tmp/.fp_a.$$; ls -d /usr /etc >/dev/null; \
 mkdir -p /tmp/.fp_d.$$; mv /tmp/.fp_a.$$ /tmp/.fp_d.$$/a; \
 readlink /proc/self/exe >/dev/null 2>&1 || true; rm -rf /tmp/.fp_d.$$"
-    # Propagate the inner statuses: a missing trace or a failed cat must not
-    # be masked by a successful cleanup.
+    # Propagate inner statuses; missing trace/cat must not be masked by cleanup.
     if ! fp_guest "$root" --no-svc-patch /bin/sh -c \
         "strace -f -qq -o $trace /bin/sh -c '$script' >/dev/null 2>&1 || { rm -f $trace; exit 1; }; \
 cat $trace || { rm -f $trace; exit 1; }; rm -f $trace" \
@@ -112,8 +98,7 @@ cat $trace || { rm -f $trace; exit 1; }; rm -f $trace" \
         continue
     fi
 
-    # Names from normal syscall lines and from SIGSYS records; numbers from
-    # strace's undecoded "syscall_0x..." fallback.
+    # Names from normal lines and SIGSYS records; numbers from "syscall_0x..." fallback.
     {
         sed -n 's/^[0-9]*[[:space:]]*\([a-zA-Z_][a-zA-Z0-9_]*\)(.*/\1/p' "$TD/$env.raw"
         sed -n 's/.*si_syscall=__NR_\([a-z0-9_]*\).*/\1/p' "$TD/$env.raw"

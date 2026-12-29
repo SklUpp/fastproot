@@ -1,35 +1,8 @@
-/* External seccomp profiles for fastproot tests (W4.1).
- *
- * Installs one of two host seccomp filters on itself, then execs a target
- * command.  Every descendant inherits the filter, so wrapping a test script
- * makes the whole fastproot/guest run look like:
- *
- *   --profile=android-zygote
- *     SECCOMP_RET_TRAP (data 0, i.e. no FP_TRAP_TAG) for openat2, faccessat2,
- *     fchmodat2, clone3, futex_waitv, rseq, io_uring_{setup,enter,register},
- *     landlock_{create_ruleset,add_rule,restrict_self}, statmount, listmount,
- *     map_shadow_stack, memfd_secret, pkey_alloc and mbind; EPERM for linkat;
- *     EACCES for socket(AF_NETLINK, *, NETLINK_AUDIT).  Mirrors an Android
- *     app-zygote policy where blocked syscalls trap instead of returning
- *     ENOSYS.
- *
- *   --profile=linux-4.4
- *     ENOSYS for statx, copy_file_range, openat2, faccessat2, fchmodat2,
- *     close_range, clone3, futex_waitv, rseq, pidfd_open, memfd_create,
- *     process_vm_readv and process_vm_writev.  Mirrors a 4.4 arm64 kernel
- *     (asm-generic syscall numbers; process_vm_* are 270/271 on aarch64).
- *
- * Usage: android_emu_harness --profile <name> <command> [args...]
- *        android_emu_harness --profile=<name> -- <command> [args...]
- *        android_emu_harness --list
- *
- * The zygote profile also disables glibc's per-thread rseq registration for
- * the wrapped glibc runtime (GLIBC_TUNABLES=glibc.pthread.rseq=0).  The
- * profile is meant to model bionic/zygote processes; host glibc would
- * otherwise be killed by its own startup rseq() before any test runs.  Guest
- * code is unaffected: a guest rseq syscall is still trapped (and answered
- * with ENOSYS by the loader's foreign-trap path).
- */
+/* Host seccomp profile wrapper: installs a filter, then execs a target command
+ * so descendants inherit it. android-zygote TRAPs newer syscalls (data 0, no
+ * FP_TRAP_TAG), EPERM linkat, EACCES netlink audit, and disables glibc rseq via
+ * GLIBC_TUNABLES (bionic ignores it; guest rseq still traps => ENOSYS).
+ * linux-4.4 returns ENOSYS for newer syscalls (asm-generic numbers, aarch64). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/audit.h>

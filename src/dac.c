@@ -1,16 +1,13 @@
-/* dac -- split from trap.c (Wave 4, behavior-preserving).
- * Fake-id0 CAP_DAC_OVERRIDE emulation: eligibility, parent widening,
- * refcounted per-inode widen slots, and EACCES retry wrappers.
- * Cross-file declarations live in fp_trap_internal.h. */
+/* dac -- fake-id0 CAP_DAC_OVERRIDE emulation: eligibility, parent widening,
+ * refcounted per-inode widen slots, EACCES retry wrappers. */
 #include "fp_runtime.h"
 #include "fp_limits.h"
 #include "fp_diag.h"
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
-/* W5.1: CAP_DAC_OVERRIDE emulation under fake_id0 (-0).  Only host paths
- * inside the rootfs upper layer are considered; read-only binds,
- * overlay_lower and /proc, /sys, /dev stay untouched. */
+/* Under fake_id0 (-0), only host paths inside the rootfs upper layer are
+ * eligible; read-only binds, overlay_lower and /proc, /sys, /dev stay untouched. */
 static int dac_path_prefix(const char *prefix, const char *path) {
     size_t plen = fp_strlen(prefix);
     if (plen == 0) return 0;
@@ -34,35 +31,23 @@ int dac_override_eligible(const char *host, const char *guest) {
     return 1;
 }
 
-/* C4: per-inode refcount for temporary DAC-override widenings.  The
- * first thread to widen an inode records its true original mode;
- * concurrent threads on the same (dev,ino) bump refs and only the
- * last drop restores the original.  Without this, thread A's restore
- * clobbers thread B's in-flight widen (EACCES mid-retry) or B records
- * the already-widened mode as "original" and leaves 0755 behind.
- * Table overflow or lock self-reentry degrades to the legacy
- * widen/restore pair (best-effort, never deadlock: all syscalls run
- * outside the slot lock).  Reset wholesale after fork (clone child). */
+/* Per-inode refcount: first widener records the true original mode, only
+ * the last drop restores. Table overflow or lock self-reentry degrades to
+ * legacy widen/restore (best-effort, no deadlock: syscalls run unlocked).
+ * Reset wholesale after fork. */
 struct fp_dac_slot g_dac_slots[FP_DAC_SLOTS];
 volatile uint64_t g_dac_word;
 
-/* Owner token for the DAC slot lock: the real gettid, not
- * fp_thread_token().  Threads cloned without CLONE_SETTLS inherit
- * the parent's tpidr_el0 and would all present the same token,
- * making tid_lock_acquire report self-reentry and silently degrade
- * every widen to the racy legacy path. */
+/* Owner token is the real gettid, not fp_thread_token(): threads cloned
+ * without CLONE_SETTLS share tpidr_el0 and would look self-reentered. */
 static uint32_t dac_lock_token(void) {
     long tid = fp_sc0(FP_NR_gettid);
     return tid > 0 ? (uint32_t)tid : fp_thread_token();
 }
 
-/* Drop one widen reference by slot identity (dev,ino) handed back by
- * dac_widen_ref; host is only the final-restore chmod path.  Keyed by
- * identity, not by a fresh pathname stat: a concurrent rename/delete
- * of the parent must not leak the reference (slot exhaustion would
- * degrade every later widen to legacy).  Lock acquisition retries a
- * bounded number of times; persistent failure leaks the one
- * reference rather than corrupting a peer's count. */
+/* Drop one ref by stored (dev,ino) identity; host is only the final chmod.
+ * Identity (not a fresh stat) keeps concurrent rename/delete from leaking
+ * a ref; bounded lock retry leaks the ref rather than corrupting a peer. */
 static void dac_widen_unref_id(uint64_t dev, uint64_t ino, const char *host) {
     uint32_t tok = dac_lock_token();
     int locked = 0;
@@ -75,11 +60,8 @@ static void dac_widen_unref_id(uint64_t dev, uint64_t ino, const char *host) {
         if (sl->used && sl->dev == dev && sl->ino == ino) { hit = sl; break; }
     }
     if (hit && --hit->refs == 0) {
-        /* Restore while still holding the slot lock: releasing the
-         * slot first would expose a (no slot + still widened) window
-         * in which peers conclude "already widened" on a stale stat
-         * and skip their own widen, then fail EACCES after our
-         * restore lands.  fchmodat on a local dir does not block. */
+        /* Restore while still holding the slot lock: releasing first exposes
+         * a (no slot + still widened) window where peers skip their widen. */
         (void)fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)host,
                      (long)hit->orig, 0);
         hit->used = 0;
@@ -87,26 +69,20 @@ static void dac_widen_unref_id(uint64_t dev, uint64_t ino, const char *host) {
     tid_lock_release(&g_dac_word);
 }
 
-/* Take a widen reference on host for want_bits.  Returns 1 = ref held
- * (caller must dac_widen_unref_id(*dev_out, *ino_out, host)),
- * 0 = no widen needed (bits already present and no slot, or stat
- * failed), -1 = table full / lock contention (caller degrades to the
- * legacy widen/restore pair).  Decisions and the widen chmod run
- * under the slot lock on a fresh re-stat, so a peer's disjoint widen
- * bits are never clobbered by a stale chmod target and slot->orig
- * is never a peer's widened mode. */
+/* Widen host for want_bits. 1 = ref held (unref via dev/ino), 0 = nothing
+ * to do or stat failed, -1 = table full/contention (caller degrades).
+ * Decisions and chmod run under the slot lock on a fresh re-stat, so a
+ * peer's widen bits are never clobbered and slot->orig is never widened. */
 static int dac_widen_ref(const char *host, uint32_t want_bits,
                          uint64_t *dev_out, uint64_t *ino_out) {
-    /* Restat loop: a peer may widen+restore between our stat and lock,
-     * leaving bits-sufficient with no slot -- re-stat a few times
-     * before reporting "no widen needed" (0). */
+    /* Re-stat a few times: a peer widen+restore may leave bits sufficient. */
     for (int attempt = 0; attempt < 3; attempt++) {
         struct fp_stat st;
         if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0) != 0)
             return 0;
         uint32_t tok = dac_lock_token();
         if (!tid_lock_acquire(&g_dac_word, tok)) return -1;
-        /* Refresh under the lock: the pre-lock stat may be stale. */
+        /* Pre-lock stat may be stale. */
         if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0) != 0) {
             tid_lock_release(&g_dac_word);
             return 0;
@@ -142,9 +118,7 @@ static int dac_widen_ref(const char *host, uint32_t want_bits,
             if (--slot->refs == 0) slot->used = 0;
             tid_lock_release(&g_dac_word);
             /* Transient chmod failure (e.g. EINTR): re-stat and retry
-             * instead of reporting "no widen needed", which would send
-             * the caller down a bare retry that re-fails EACCES once a
-             * peer's restore lands in the window. */
+             * instead of reporting 0 and sending the caller into bare EACCES. */
             continue;
         }
         *dev_out = (uint64_t)st.st_dev;
@@ -155,13 +129,10 @@ static int dac_widen_ref(const char *host, uint32_t want_bits,
     return 0;
 }
 
-/* Temporarily add owner write+search bits to the parent directory of host
- * under -0 (CAP_DAC_OVERRIDE emulation for creations/deletions in 0555
- * directories).  Returns 2 = refcounted widen (restore via
- * dac_parent_restore_w with the dev/ino identity), 1 = legacy widen
- * (restore chmods *orig), 0 = nothing widened by us (caller retries
- * bare -- bits may be present via a peer).  Parent receives the
- * directory path and orig the pre-widen mode. */
+/* Add owner write+search to host's parent under -0 (0555 creations/deletions).
+ * Returns 2 = refcounted widen (restore with dev/ino), 1 = legacy widen
+ * (restore chmods *orig), 0 = not widened by us. parent gets the directory
+ * path, orig the pre-widen mode. */
 int dac_parent_widen(const char *host, char *parent, size_t cap,
                      uint32_t *orig, uint64_t *dev_out, uint64_t *ino_out) {
     const char *sl = fp_strrchr(host, '/');
@@ -182,27 +153,20 @@ int dac_parent_widen(const char *host, char *parent, size_t cap,
     if (!FP_S_ISDIR(st.st_mode)) return 0;
     uint32_t o = (uint32_t)st.st_mode & 07777U;
     uint32_t want = o | 0300U;
-    /* No want==o shortcut here: when another thread's widen is in
-     * flight the bits are already present, but the caller still needs
-     * a refcounted retry window -- dac_widen_ref decides (slot hit
-     * takes a ref even when bits are sufficient). */
+    /* No want==o shortcut: a peer widen in flight already has the bits but
+     * the caller still needs a refcounted retry window. */
     uint64_t dev = 0, ino = 0;
     int wr = dac_widen_ref(parent, 0300U, &dev, &ino);
-    /* Transient lock contention must not drop us into the legacy
-     * chmod/restore pair: a legacy restore can land inside a peer's
-     * refcounted retry window and re-deny its open.  Retry the
-     * refcounted path first; legacy remains the last resort. */
+    /* Lock contention must not fall into legacy restore, which can land
+     * inside a peer's refcounted window and re-deny its open. */
     for (int tries = 0; wr < 0 && tries < 8; tries++) {
         __asm__ __volatile__("yield" ::: "memory");
         wr = dac_widen_ref(parent, 0300U, &dev, &ino);
     }
     if (wr > 0) { *orig = o; *dev_out = dev; *ino_out = ino; return 2; }
     if (wr == 0) return 0;
-    /* Table full / lock contention: legacy widen/restore pair, but
-     * only when the bits are actually missing -- if a peer already
-     * widened, our recorded orig would be the widened mode and the
-     * legacy restore would leave the directory widened forever.
-     * Return 0 instead and let the caller's bare retry proceed. */
+    /* Legacy pair only when bits are actually missing; if a peer already
+     * widened, orig would be the widened mode and restore leaves it open. */
     if ((o & 0300U) == 0300U) return 0;
     if (fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)parent, (long)want, 0) != 0)
         return 0;
@@ -210,9 +174,8 @@ int dac_parent_widen(const char *host, char *parent, size_t cap,
     return 1;
 }
 
-/* Pairing-exact restore: the kind returned by dac_parent_widen (or
- * dac_widen_ref) decides ownership -- never guess via slot probing,
- * which could consume a peer's reference or chmod a stale orig. */
+/* Restore by the kind dac_parent_widen/dac_widen_ref returned: never guess
+ * via slot probing, which could consume a peer's ref or chmod a stale orig. */
 void dac_parent_restore_w(const char *parent, uint32_t orig, int w,
                           uint64_t dev, uint64_t ino) {
     if (w == 2) {
@@ -233,23 +196,19 @@ static long dac_open_retry(const char *host, int fl, long mode,
     return fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)host, fl, mode);
 }
 
-/* C4: exact-match helper for the security.capability xattr name.
- * Copies at most 23 bytes through the guest-safe path; a fault or a
- * longer name simply does not match. */
+/* Exact match for "security.capability"; copies <=23 bytes guest-safe, a
+ * fault or longer name simply does not match. */
 int guest_xattr_is_security_capability(long uname) {
     char nb[24];
     fp_memset(nb, 0, sizeof(nb));
-    /* 21 bytes = name + NUL: a name+terminator ending exactly at a
-     * page boundary must not fault the copy (C4-6). */
+    /* 21 bytes = name + NUL; may end exactly at a page boundary. */
     if (copy_from_guest(nb, (void *)uname, 21) != 0) return 0;
     return fp_strcmp(nb, "security.capability") == 0;
 }
 
-/* On -EACCES for an open-family call under -0, temporarily add the owner
- * permission bits the open needs, retry once, and unconditionally restore
- * the original mode.  The returned fd keeps the access it was granted.
- * O_CREAT also widens a parent directory lacking owner write/search (0555
- * etc.) and restores it after the retry. */
+/* On -EACCES under -0, temporarily add the owner bits the open needs (and
+ * parent write/search for O_CREAT), retry once, restore unconditionally.
+ * The returned fd keeps the access it was granted. */
 long dac_open_override(const char *host, const char *guest, int fl,
                               long mode, const struct fp_open_how *open2,
                               long res, FpScratch *s) {
@@ -267,8 +226,7 @@ long dac_open_override(const char *host, const char *guest, int fl,
         uint32_t orig = (uint32_t)st.st_mode & 07777U;
         uint32_t want = orig | need;
         if (need != 0) {
-            /* C4: refcounted widen -- concurrent threads on this inode
-             * share one recorded original; only the last drop restores. */
+            /* Refcounted widen: concurrent threads share one original. */
             uint64_t dev = 0, ino = 0;
             int wr = dac_widen_ref(host, need, &dev, &ino);
             if (wr > 0) {
@@ -277,12 +235,10 @@ long dac_open_override(const char *host, const char *guest, int fl,
                 return r2;
             }
             if (wr == 0) {
-                /* Bits already present (concurrent widen in flight):
-                 * retry once without touching modes. */
+                /* Bits already present (peer widen in flight): retry once. */
                 return dac_open_retry(host, fl, mode, open2);
             }
-            /* Table full / lock contention: legacy pair, best-effort --
-             * only when bits are actually missing (see parent widen). */
+            /* Table full/contention: legacy pair only if bits missing. */
             if ((orig & need) == need)
                 return dac_open_retry(host, fl, mode, open2);
             if (fp_sc4(FP_NR_fchmodat, FP_AT_FDCWD, (long)host, (long)want, 0) == 0) {
@@ -304,9 +260,8 @@ long dac_open_override(const char *host, const char *guest, int fl,
     return res;
 }
 
-/* Retry a rename after widening eligible parent directories, restoring both
- * modes unconditionally.  Host1/host2 stay untouched; parents live in the
- * overlay work buffers (dead at this point in the rename dispatch). */
+/* Retry rename after widening eligible parents; hosts untouched, parent
+ * paths live in ov_up/ov_lo and are restored unconditionally. */
 long dac_rename_override(long nr, long a4, FpScratch *s, long res) {
     if (res != -FP_EACCES) return res;
     int w1 = 0, w2 = 0;
@@ -316,9 +271,8 @@ long dac_rename_override(long nr, long a4, FpScratch *s, long res) {
         w1 = dac_parent_widen(s->host1, s->ov_up, FP_PATH_MAX, &o1, &d1, &i1);
     if (dac_override_eligible(s->host2, s->guest2))
         w2 = dac_parent_widen(s->host2, s->ov_lo, FP_PATH_MAX, &o2, &d2, &i2);
-    /* Attempt once even when neither parent needed widening (bits may
-     * be present via a peer's in-flight widen whose slot just freed);
-     * on a genuine EACCES this simply returns res again. */
+    /* Retry once even if no widen happened (a peer may hold bits); genuine
+     * EACCES simply returns res. */
     long r;
     if (nr == FP_NR_renameat2) {
         r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)s->host1,
@@ -397,10 +351,8 @@ long dac_link_override(FpScratch *s, long res, long src_fd,
     return r;
 }
 
-/* Link2symlink conversion creates backing files and symlinks in the
- * source/destination parents; under fake-id0 those parents may be 0555.
- * Parent paths live in ov_up/ov_lo (unused by l2s_convert_and_link) and
- * are restored on every return from the conversion. */
+/* -L conversion creates files in source/dest parents (may be 0555 under -0);
+ * parents live in ov_up/ov_lo and are restored on every return. */
 long dac_l2s_convert(FpScratch *s) {
     int w1 = 0, w2 = 0;
     uint32_t o1 = 0, o2 = 0;

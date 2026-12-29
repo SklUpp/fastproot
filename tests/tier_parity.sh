@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# D3: differential parity across the three interception tiers.
-# One raw-svc probe exercises openat/stat/lstat/fstat/statx/
-# getdents64/readlink/dup3/AF_UNIX/setresuid under -0 + --overlay +
-# :ro bind + -L, and prints deterministic key=value lines.  The
-# default (Tier A+B+C), --no-preload (B+C) and --no-preload
-# --no-svc-patch (C only) runs must produce byte-identical output
-# and exit codes.  Exit 77 = skip (missing clang/binary).
+# D3: differential parity across interception tiers. Raw-svc probe exercises
+# openat/stat/lstat/fstat/statx/getdents64/readlink/dup3/AF_UNIX/setresuid under
+# -0 + --overlay + :ro bind + -L; Tier A+B+C, --no-preload, --no-svc-patch outputs
+# must be byte-identical. Exit 77 = skip (missing clang/binary).
 set -uo pipefail
 if [ -z "${PREFIX:-}" ]; then
   if [ -d /data/data/com.termux/files/usr ]; then
@@ -37,9 +34,8 @@ mkdir -p "$ROOT/work" "$ROOT/mgd" "$UPPER/mgd" "$ROHOST"
 printf 'hello' > "$ROOT/work/data.txt"
 ln -s data.txt "$ROOT/work/link"
 printf 'hard' > "$ROOT/work/h1"
-# Real hardlink exercises the -L lstat conversion; some Android
-# storage stacks refuse link(2) outright -- fall back to a copy so
-# the parity comparison still covers the path (err line if absent).
+# Real hardlink exercises -L lstat conversion; Android storage may refuse link(2)
+# -> fall back to copy.
 ln "$ROOT/work/h1" "$ROOT/work/h2" 2>/dev/null ||
   cp "$ROOT/work/h1" "$ROOT/work/h2"
 printf 'x' > "$ROHOST/f"

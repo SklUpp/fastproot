@@ -1,34 +1,8 @@
-/* Wave-2 trap regression probe (freestanding, raw svc like the other probes).
- * Build with:
- *   cc --target=aarch64-linux-gnu -O1 -static -nostdlib -ffreestanding \
- *      -fno-stack-protector -fno-builtin -mgeneral-regs-only \
- *      -mno-outline-atomics -Wl,-e,_start tests/w2_trap_probe.c -o probe
- * Modes (argv[1]):
- *   l2s-rename  -L + linkat EPERM: rename dir with hardlinked names; both
- *               names must still read and stat as regular nlink>=2.
- *   l2s-gc      -L + linkat EPERM: after unlink of both names the hidden
- *               backing file must be gone.
- *   l2s-cross   -L + linkat EPERM: cross-directory links survive rmdir of the
- *               source directory (backing/marker not deleted).
- *   l2s-fstat   -L fstat(fd) through a link2symlink name reports nlink==2.
- *   l2s-empty-readlink
- *               -L readlinkat(fd,"") on a link2symlink name is EINVAL,
- *               matching the path form and never leaking .fp.l2s.*.
- *   l2s-0555    -L -0: repeated links onto an already-converted .fp.l2s.*
- *               symlink inside a 0555 directory succeed (same-dir and
- *               cross-dir marker creation) and restore the directory mode.
- *   dac         -0: EACCES on a rootfs file is bypassed by temporary owner
- *               bits; mode restored; bind/proc exclusions stay EACCES.
- *               Expects /work/w2d only; optional /mnt/locked and /ro/locked
- *               fixtures (mode 0000) to check exclusions.
- *   dac-neg     without -0: file mode 0000 stays EACCES and mode unchanged.
- *   brk-degrade seccomp denies mmap >=256 MiB: brk reservation degrades from
- *               2 GiB to 32 MiB; a 16 MiB growth works, 64 MiB clamps.
- *   pvm         run under wrap-pvm: guest copies work with process_vm_* ->
- *               ENOSYS and bad guest pointers still yield EFAULT.
- *   wrap-pvm    host wrapper: deny process_vm_readv/writev with ENOSYS, then
- *               execve argv[2..] (used to simulate a Linux 4.4 kernel).
- */
+/* Trap regression probe (freestanding, raw svc). Build: cc --target=aarch64-linux-gnu
+ * -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin
+ * -mgeneral-regs-only -mno-outline-atomics -Wl,-e,_start w2_trap_probe.c -o probe.
+ * argv[1]: l2s-{rename,gc,cross,fstat,empty-readlink,0555}, dac[-neg] (needs -0),
+ * brk-degrade, pvm (under wrap-pvm: process_vm_* ENOSYS), wrap-pvm. */
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -156,7 +130,6 @@ static void install_linkat_eperm(void) {
     if (sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p, 0, 0, 0) != 0) ex(12);
 }
 
-/* ------------------------------------------------------------------ W2.1 */
 static void run_l2s_rename(void) {
     mkdir_ok("/work/w2r");
     if (make_file("/work/w2r/a", "REN\n", 4) != 0) ex(11);
@@ -213,13 +186,9 @@ static void run_l2s_cross(void) {
     install_linkat_eperm();
     if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2c1/a",
             AT_FDCWD, (long)"/work/w2c2/b", 0, 0) != 0) ex(32);
-    /* The guest EPERM filter cannot reach the handler's own host linkat
-     * (gate-ip proxy exemption, by design): on filesystems that permit
-     * hardlinks the link stays native and rmdir succeeds; where the fs
-     * refuses (Android storage) the -L conversion leaves a cross-dir
-     * backing in w2c1 and rmdir fails ENOTEMPTY.  The guest cannot
-     * distinguish the forms (-L transparency), so accept both and
-     * assert the surviving link's content below. */
+    /* Guest EPERM filter cannot reach the handler's own host linkat (gate-ip
+     * proxy exemption): native link stays and rmdir succeeds; where the fs
+     * refuses links, converted cross-dir backing pins the dir (ENOTEMPTY). */
     if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c1/a", 0, 0, 0, 0) != 0) ex(33);
     long rm = sc6(SYS_unlinkat, AT_FDCWD, (long)"/work/w2c1", AT_REMOVEDIR, 0, 0, 0);
     if (rm != 0 && rm != -39) ex(35);
@@ -270,10 +239,8 @@ static void run_l2s_empty_readlink(void) {
     long rl = sc6(SYS_readlinkat, fd, (long)"", (long)g_io,
                   (long)sizeof(g_io), 0, 0);
     sc6(SYS_close, fd, 0, 0, 0, 0, 0);
-    /* Converted (-L) form: -EINVAL.  Native hardlink (fs permits it):
-     * fd-form result is fs/kernel dependent (own path, ENOENT or
-     * EINVAL) — acceptable iff it does not leak the internal
-     * .fp.l2s. marker.  The marker leak is the only hard fail. */
+    /* Converted (-L) form: -EINVAL. Native hardlink fd-form is fs-dependent
+     * (own path/ENOENT/EINVAL) but must never leak .fp.l2s. marker. */
     if (rl != -22 && rl > 0) {
         for (long i = 0; i + 8 <= rl; i++)
             if (g_io[i] == '.' && g_io[i+1] == 'f' && g_io[i+2] == 'p' &&
@@ -281,7 +248,6 @@ static void run_l2s_empty_readlink(void) {
                 g_io[i+6] == 's' && g_io[i+7] == '.')
                 ex(60);
     }
-    /* Path form keeps the same EINVAL answer. */
     if (sc6(SYS_readlinkat, AT_FDCWD, (long)"/work/w2e/a", (long)g_io,
             (long)sizeof(g_io), 0, 0) != -22) ex(61);
     ex(0);
@@ -294,11 +260,9 @@ static void run_l2s_0555(void) {
     if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2h", 0555, 0, 0, 0) != 0) ex(111);
     if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/work/w2h2", 0555, 0, 0, 0) != 0) ex(112);
     install_linkat_eperm();
-    /* First link converts a into an l2s symlink pair (a, b). */
     if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/a",
             AT_FDCWD, (long)"/work/w2h/b", 0, 0) != 0) ex(113);
-    /* Second and third links land on the converted .fp.l2s.* symlink
-     * inside the 0555 directory. */
+    /* Second and third links land on the converted .fp.l2s.* symlink in 0555 dir. */
     if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/b",
             AT_FDCWD, (long)"/work/w2h/c", 0, 0) != 0) ex(114);
     if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/c",
@@ -307,9 +271,8 @@ static void run_l2s_0555(void) {
     if (!read_eq("/work/w2h/b", "H5\n", 3)) ex(117);
     if (!read_eq("/work/w2h/c", "H5\n", 3)) ex(118);
     if (!read_eq("/work/w2h/d", "H5\n", 3)) ex(119);
-    /* Cross-directory link from the l2s symlink: marker creation in the
-     * source 0555 parent and symlink creation in the destination 0555
-     * parent must both widen and restore. */
+    /* Cross-directory link from the l2s symlink: both 0555 parents must
+     * widen and restore their mode. */
     if (sc6(SYS_linkat, AT_FDCWD, (long)"/work/w2h/d",
             AT_FDCWD, (long)"/work/w2h2/e", 0, 0) != 0) ex(120);
     if (!read_eq("/work/w2h2/e", "H5\n", 3)) ex(121);
@@ -319,7 +282,6 @@ static void run_l2s_0555(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W5.1 */
 static void run_dac(void) {
     mkdir_ok("/work");
     if (make_file("/work/w2d", "DAC\n", 4) != 0) ex(60);
@@ -368,7 +330,6 @@ static void run_dac_neg(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W3.5 */
 static void run_brk_degrade(void) {
     static struct sock_filter f[] = {
         { 0x20, 0, 0, 0 },                    /* ld nr */
@@ -392,7 +353,6 @@ static void run_brk_degrade(void) {
     ex(0);
 }
 
-/* ------------------------------------------------------------------ W2.2 */
 static void run_pvm(void) {
     long fd = open_rd("/work/w2p");
     if (fd < 0) ex(100);

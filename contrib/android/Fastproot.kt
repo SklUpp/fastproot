@@ -8,13 +8,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-/**
- * Thin, dependency-free wrapper for the fastproot binaries shipped in an APK's
- * `jniLibs/arm64-v8a` (see README: minSdk >= 26, targetSdk = 28,
- * `useLegacyPackaging = true`, `android:extractNativeLibs="true"`).
- *
- * Drop this file into an app as-is; it only needs the Android SDK.
- */
+/** Thin wrapper for the fastproot binaries in an APK's `jniLibs/arm64-v8a`
+ * (minSdk >= 26, targetSdk = 28, legacy packaging / extractNativeLibs). */
 
 private const val DEFAULT_PATH =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -44,23 +39,18 @@ fun probe(context: Context): ProbeResult {
         }.start()
         var timedOut = false
         try {
-            // Read on a separate thread with a deadline: a blocking
-            // readText() here could never be interrupted by the waitFor
-            // below if the probe wedged with stdout still open.
+            // Separate thread + deadline: blocking readText() cannot be interrupted by waitFor.
             val text = CompletableFuture.supplyAsync {
                 proc.inputStream.bufferedReader().use { it.readText() }
             }.get(10, TimeUnit.SECONDS)
             text.trim().lineSequence().last { it.startsWith("{") }
         } catch (e: TimeoutException) {
-            // Wedged probe: kill it now and skip the second 10s waitFor
-            // in finally; rethrowing maps to the unknown-probe result.
+            // Wedged probe: kill now and skip the finally waitFor.
             timedOut = true
             proc.destroyForcibly()
             throw e
         } finally {
-            // Never leak the probe process (or hang the caller on it):
-            // reap within a bound, forcibly destroy past it.  Destroying
-            // also closes the reader thread's stream on timeout.
+            // Bound the reap; destroyForcibly past it (also closes reader stream).
             if (!timedOut && !proc.waitFor(10, TimeUnit.SECONDS)) proc.destroyForcibly()
         }
     }.getOrNull() ?: return ProbeResult(false, "unknown", 0, "", "", false, false, "")
@@ -76,9 +66,7 @@ fun probe(context: Context): ProbeResult {
             gateOk = json.optBoolean("gate_ok"),
             seccompOk = json.optBoolean("seccomp_ok"),
             rawJson = raw,
-            // The launcher prints link2symlink as a JSON number (0/1);
-            // JSONObject.optBoolean does not convert Integer values and
-            // would always return the default true, even for 0.
+            // Launcher emits link2symlink as JSON 0/1; optBoolean would misread it.
             link2symlink = json.optInt("link2symlink", 1) != 0,
             dirEpoch = json.optString("dir_epoch", "unknown"),
         )
@@ -102,11 +90,7 @@ fun collectDns(context: Context): List<String> {
     return addrs.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
 }
 
-/**
- * Builds a fully configured [ProcessBuilder] for the guest command [argv].
- * Defaults: no fake root, adaptive link2symlink (fallback enabled, same as
- * fastproot's default), umask 022, `/` as cwd.
- */
+/** Builds a configured [ProcessBuilder] for guest [argv] (fake root off, umask 022, cwd `/`). */
 fun buildCommand(
     context: Context,
     rootfsDir: File,

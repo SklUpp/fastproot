@@ -1,8 +1,5 @@
-# ---------------------------------------------------------------- neg_clr
-# A binary whose PT_LOADs share a page (needs_copy path) with a PROT_NONE
-# hole between segments: the loader must flush I/D-cache per segment, not
-# over the whole span (DC CVAC into the hole faults — guaranteed SIGSEGV
-# on needs_copy images e.g. 16K-page kernels with packed layouts).
+# PT_LOADs sharing a page with PROT_NONE hole: loader flushes I/D-cache per
+# segment, not whole span (DC CVAC into hole faults on packed 16K-page images).
 cat > "$TD/neg_clr.c" <<EOF
 $PRELUDE
 static volatile int counter;
