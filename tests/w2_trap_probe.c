@@ -271,7 +271,7 @@ static void run_l2s_empty_readlink(void) {
      * trap fd-form may return the file's own path — acceptable iff it
      * does not leak the internal .fp.l2s. marker. */
     if (rl != -22) {
-        if (rl <= 0) ex(60);
+        if (rl <= 0) ex(70 - rl);   /* 70+errno: non-EINVAL error from fd form */
         for (long i = 0; i + 8 <= rl; i++)
             if (g_io[i] == '.' && g_io[i+1] == 'f' && g_io[i+2] == 'p' &&
                 g_io[i+3] == '.' && g_io[i+4] == 'l' && g_io[i+5] == '2' &&
