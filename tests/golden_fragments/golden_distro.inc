@@ -304,33 +304,34 @@ if debian_ready; then
     "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall -nostdlib \
       -o /opt/shmprobe/w6_shm_probe /opt/shmprobe/w6_shm_probe.c -lc ||
       fail "w6_shm_probe guest build failed"
-    # x11/pg are deterministic; mt (8-thread stress) is contention-flaky
-    # even on the pre-existing preload (EBUSY/nattch races under load),
-    # so it stays a standalone probe and is not gated here.
-    # An explicit /dev/shm bind keeps the SysV backing files in the probe
-    # dir regardless of the host /dev layout.
-    for sc in x11 pg; do
+    # mt (8-thread stress) is gated again after the SHM lock/table race
+    # fixes; it was 20x stable locally.  An explicit /dev/shm bind keeps
+    # the SysV backing files in the probe dir regardless of the host /dev
+    # layout.
+    for sc in mt x11 pg; do
       out=$("${HB[@]}" -b "$SHMD:/opt/shmprobe" \
             -b "$SHMD/shm:/dev/shm" \
             /opt/shmprobe/w6_shm_probe "$sc" 2>&1) ||
         fail "w6_shm_probe $sc failed: $out"
     done
-    pass "SysV SHM preload scenarios (x11/pg)"
+    pass "SysV SHM preload scenarios (mt/x11/pg)"
     # Wave 3 races: shmdt vs IPC_RMID (rmid), maker/observer st_size
     # window (get), dangling symlink on the backing path (symlink),
-    # positive shmget errnos (errno), child post-fork lock inheritance (fork).
-    # mt stays standalone (concurrency-flaky like w6_shm_probe mt).
+    # positive shmget errnos (errno), child post-fork lock inheritance
+    # (fork), removed-segment key reuse (deleted), IPC_SET invalid id (set),
+    # cross-process deleted recreate (xdeleted), cross-exec IPC_SET (setx),
+    # same-address shmdt contention (mt).
     cp "$ROOT_DIR/tests/w6_shm_recheck2.c" "$SHMD/w6_shm_recheck2.c"
     "${HB[@]}" -b "$SHMD:/opt/shmprobe" /usr/bin/gcc -O1 -Wall -nostdlib \
       -o /opt/shmprobe/w6_shm_recheck2 /opt/shmprobe/w6_shm_recheck2.c -lc -lgcc ||
       fail "w6_shm_recheck2 guest build failed"
-    for sc in rmid get symlink errno fork; do
+    for sc in mt rmid get symlink errno fork deleted set xdeleted setx; do
       out=$("${HB[@]}" -b "$SHMD:/opt/shmprobe" \
             -b "$SHMD/shm:/dev/shm" \
             /opt/shmprobe/w6_shm_recheck2 "$sc" 2>&1) ||
         fail "w6_shm_recheck2 $sc failed: $out"
     done
-    pass "SysV SHM race scenarios (rmid/get/symlink/errno/fork)"
+    pass "SysV SHM race scenarios (mt/rmid/get/symlink/errno/fork/deleted/set/xdeleted/setx)"
   else
     echo "  SKIP: SysV SHM scenarios (no Debian gcc)"
   fi

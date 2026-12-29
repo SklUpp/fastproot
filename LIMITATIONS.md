@@ -71,6 +71,9 @@ where it exists; `--` options are accepted only as documented.
   `shmget`/`shmat`/`shmdt`/`shmctl` wrappers with file-backed shared memory
   under the guest `/dev/shm` view ([ADR 0010](docs/adr/0010-file-backed-sysv-shm.md));
   static and bionic guests (or `--no-preload`) keep the kernel path.
+  A removed SysV key (`IPC_RMID`) may return `ENOENT` or, with `IPC_CREAT`,
+  `EBUSY` while an old attachment still pins the backing file; recreation
+  succeeds once the last detach reaps it (deterministic-id limitation).
   `--sysvipc` is a compatibility no-op. Use pipes or file-backed shared
   memory; `/dev/shm` is virtualized.
 - **Mount namespaces.** `mount`, `umount2`, `pivot_root`, `unshare`, `setns` and
