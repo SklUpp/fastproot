@@ -13,8 +13,9 @@
 # bin/fastproot, the loader/preload, and guest probes.  The QEMU console
 # log must contain FP_QEMU_PASS and must not contain FP_QEMU_FAIL.  Guest
 # checks cover --probe (ok + dir_epoch=shm), static guest/rootfs/pvm/
-# neg_clr probes, runtime ENOSYS fallbacks, dynamic Alpine /bin/sh in
-# full/preload-only/svc-patch-only tiers plus /sbin/apk, a compact
+# neg_clr probes, runtime ENOSYS fallbacks, dynamic Alpine /bin/sh
+# (combined, --no-svc-patch with LD_PRELOAD asserted, --no-preload with
+# svc-patch engagement asserted) plus dynamic /sbin/apk, a compact
 # --overlay smoke with host-side lower/upper/whiteout assertions, and the
 # W6 SysV SHM dynamic probes.
 # The Makefile has no static launcher target: bin/fastproot links the host C
@@ -28,7 +29,7 @@
 #   FP_BIN, LOADER_BIN, PRELOAD_BIN  fastproot artifacts (default bin/*)
 #   CC                        C compiler for guest/static/dynamic probes (default clang)
 #   QEMU_BIN                  qemu-system-aarch64
-#   QEMU_TIMEOUT              seconds per boot (default 180)
+#   QEMU_TIMEOUT              seconds per boot (default 240)
 #   WORK_DIR                  scratch dir (default mktemp -d)
 #
 # Usage: KERNEL_44=... KERNEL_612=... scripts/ci-qemu-test.sh
@@ -41,7 +42,12 @@ LOADER_BIN=${LOADER_BIN:-$ROOT/bin/fastproot-loader}
 PRELOAD_BIN=${PRELOAD_BIN:-$ROOT/bin/libfp_preload.so}
 CC=${CC:-$(command -v clang || command -v gcc || command -v cc || true)}
 QEMU_BIN=${QEMU_BIN:-qemu-system-aarch64}
-QEMU_TIMEOUT=${QEMU_TIMEOUT:-180}
+# QEMU_TIMEOUT is per kernel boot, not total.  The added dynamic Alpine
+# launches (sh x3, apk), fallback probes x2, overlay smoke and W6 SHM
+# probes (mt = 8 threads x 120 iterations inside w6_shm_probe) add an
+# estimated 20-60 s under TCG; 240 s fits the +1-2 min/kernel budget
+# (release.yml job timeout-minutes: 180 is far above two boots).
+QEMU_TIMEOUT=${QEMU_TIMEOUT:-240}
 ALPINE_TARBALL=${ALPINE_TARBALL:-}
 ALPINE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz
 
@@ -397,8 +403,12 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev 2>/dev/null || true
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /dev/shm /tmp/shm
+mkdir -p /tmp /dev/shm
+# tmpfs /tmp guarantees MAP_SHARED support for the --probe dir_epoch file
+# (dir_epoch=shm is asserted below) before any temp files are created.
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+mkdir -p /tmp/shm
 if ( : > /dev/shm/.wtest ) 2>/dev/null; then
     rm -f /dev/shm/.wtest
     shm_bind=/dev/shm
@@ -495,15 +505,47 @@ else
     fail=1
 fi
 # Runtime ENOSYS fallbacks (openat2/renameat2/statx/faccessat2/fchmodat2/
-# close_range) with process_vm_* denied, in both dispatch tiers.
+# close_range) with process_vm_* denied.  fallback_probe is static (no
+# interpreter, so Tier A preload is not applicable): the default run uses
+# the combined path (svc-patch where sites exist + SIGSYS fallback), and
+# --no-svc-patch forces/asserts the SIGSYS tier for the same checks.
 check_cmd fallback FALLBACK_OK /bin/fastproot --clean-env -r /rootfs /opt/fallback_probe
 check_cmd fallback_nosvc FALLBACK_OK /bin/fastproot --clean-env --no-svc-patch -r /rootfs /opt/fallback_probe
-# Dynamic Alpine userland: full tiers, preload-only (Tier A), svc-patch-only
-# (Tier B), plus a second dynamic C binary (/sbin/apk).
+# Dynamic Alpine userland.  /bin/sh is Alpine's dynamically linked busybox
+# (PT_INTERP /lib/ld-musl-aarch64.so.1); dynbin /sbin/apk (a separate
+# multi-library dynamic C binary) independently proves dynamic loading.
+# The SIGSYS Tier C filter always remains, so no run is single-tier; engage
+# the targeted tiers explicitly with the same chained-exec workload:
+#   dynsh_nosvc     --no-svc-patch: Tier A preload asserted by LD_PRELOAD
+#                   visible after a chained exec (loader injects
+#                   /.fp/libfp_preload.so), SIGSYS tier active.
+#   dynsh_nopreload --no-preload: same workload must show LD_PRELOAD absent,
+#                   and Tier B svc-patch engagement is asserted by fewer
+#                   SIGSYS trap lines than dynsh_nosvc (--diag=json writes
+#                   {"fastproot":"trap",...} lines to FASTPROOT_DIAG_FILE; no
+#                   per-run patched-site counter exists in the diag output).
+rm -f /tmp/diag_nosvc /tmp/diag_nopreload
 check_cmd dynsh QEMU_GUEST_OK /bin/fastproot --clean-env -r / /bin/sh -c 'echo QEMU_GUEST_OK'
-check_cmd dynsh_preload QEMU_GUEST_OK /bin/fastproot --clean-env --no-svc-patch -r / /bin/sh -c 'echo QEMU_GUEST_OK'
-check_cmd dynsh_svcpatch QEMU_GUEST_OK /bin/fastproot --clean-env --no-preload -r / /bin/sh -c 'echo QEMU_GUEST_OK'
+check_cmd dynsh_nosvc "QEMU_GUEST_OK:/.fp/libfp_preload.so" \
+    /usr/bin/env FASTPROOT_DIAG_FILE=/tmp/diag_nosvc \
+    /bin/fastproot --clean-env --diag=json --no-svc-patch -r / \
+    /bin/sh -c 'exec /bin/sh -c "echo QEMU_GUEST_OK:\$LD_PRELOAD"'
+check_cmd dynsh_nopreload "QEMU_GUEST_OK:" \
+    /usr/bin/env FASTPROOT_DIAG_FILE=/tmp/diag_nopreload \
+    /bin/fastproot --clean-env --diag=json --no-preload -r / \
+    /bin/sh -c 'exec /bin/sh -c "echo QEMU_GUEST_OK:\$LD_PRELOAD"'
 check_contains dynbin apk-tools /bin/fastproot --clean-env -r / /sbin/apk --version
+trap_nosvc=0
+[ -f /tmp/diag_nosvc ] && trap_nosvc=$(wc -l < /tmp/diag_nosvc | tr -d ' ')
+trap_nopreload=0
+[ -f /tmp/diag_nopreload ] && trap_nopreload=$(wc -l < /tmp/diag_nopreload | tr -d ' ')
+echo "FP_QEMU_TRAP_COUNTS nosvc=$trap_nosvc nopreload=$trap_nopreload"
+if [ "$trap_nosvc" -gt 0 ] && [ "$trap_nopreload" -lt "$trap_nosvc" ]; then
+    echo "FP_QEMU_PASS svc_patch_engagement"
+else
+    echo "FP_QEMU_CHECK_FAIL svc_patch_engagement nosvc=$trap_nosvc nopreload=$trap_nopreload"
+    fail=1
+fi
 # Compact --overlay smoke: create, lower copy-up/append, delete+recreate,
 # lower-directory rename; host-side assertions check lower/upper/whiteout.
 rm -rf /tmp/upper
