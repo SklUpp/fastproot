@@ -348,6 +348,13 @@ static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
                          patch_allow_jge, npatch_allow_jge);
 }
 
+#ifndef SECCOMP_FILTER_FLAG_SPEC_ALLOW
+#define SECCOMP_FILTER_FLAG_SPEC_ALLOW 4U
+#endif
+#ifndef __NR_seccomp
+#define __NR_seccomp 277 /* aarch64 */
+#endif
+
 static int install_seccomp(const FpConfig *cfg) {
     /* Tier 0 fast-allow and traced arrays derive from the single registry. */
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
@@ -609,6 +616,18 @@ static int install_seccomp(const FpConfig *cfg) {
         .len = (unsigned short)b.len,
         .filter = b.insns,
     };
+    /* Phase 0.1: request SPEC_ALLOW so the kernel does not apply the
+     * Spectre-v2 SSBD mitigation to this process; the BPF gate is a
+     * fixed check_gate block and predictor attacks on it are outside
+     * the threat model.  Kernels < 4.17 reject the flag with EINVAL
+     * (ENOSYS if seccomp(2) itself is missing): fall back to the
+     * classic prctl install, which is exactly flags=0. */
+    long sr = syscall(__NR_seccomp, 1L /* SECCOMP_SET_MODE_FILTER */,
+                      (unsigned int)SECCOMP_FILTER_FLAG_SPEC_ALLOW, &prog);
+    if (sr == 0)
+        return 0;
+    if (errno != EINVAL && errno != ENOSYS)
+        return -1;
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
         return -1;
     return 0;
