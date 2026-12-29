@@ -847,6 +847,42 @@ static void t_slot_exhaustion_mode(void)
     ENDCASE();
 }
 
+/* ---- B2b. claim migration: slotless mode+scratch move into the claimed slot ---- */
+static void t_slot_claim_migration(void)
+{
+    CASE("slot-claim-migration");
+    setup();
+    fp_strcpy(test_cfg.overlay_lower, "/l");
+    gate_tgkill_other = 0; /* occupiers look live */
+
+    for (int i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        g_ov_threads[i].key = 0x6000ULL + (uint64_t)i;
+        g_ov_threads[i].owner =
+            ((uint64_t)GATE_PID << 32) | (uint64_t)(2000 + i);
+    }
+    int idx = -1;
+    EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
+
+    /* Slotless: mode lands in the bound scratch only. */
+    fp_overlay_bind_scratch(&scratch_pool[0]);
+    fp_overlay_set_write(FP_OV_MODE_LOOKUP);
+    EXPECT(scratch_pool[0].ov_mode == FP_OV_MODE_LOOKUP);
+    EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
+
+    /* Free one slot; the next mode access must claim it and migrate both
+     * the mode value and the bound scratch pointer into the slot. */
+    g_ov_threads[0].owner = 0;
+    g_ov_threads[0].key = 0;
+    EXPECT(fp_overlay_mode() == FP_OV_MODE_LOOKUP);
+    EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 1);
+    EXPECT(g_ov_threads[idx].mode == FP_OV_MODE_LOOKUP);
+    EXPECT(fp_overlay_bound_scratch() == &scratch_pool[0]);
+
+    fp_overlay_bind_scratch(NULL);
+    fp_overlay_after_fork();
+    ENDCASE();
+}
+
 /* ---- C. marker / whiteout / opaque semantics ---- */
 static void make_lower(const char *guest, int dir)
 {
@@ -1252,6 +1288,7 @@ int main(void)
     t_owner_pack_dead();
     t_tls_key_invalidate();
     t_slot_exhaustion_mode();
+    t_slot_claim_migration();
     t_markers();
     t_map_modes();
     SUMMARY("overlay");
