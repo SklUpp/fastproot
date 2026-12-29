@@ -55,14 +55,28 @@ static struct {
 } g_scratch_state[FP_SCRATCH_SLOTS];
 static size_t g_scratch_slotbytes;
 static int g_scratch_guarded;
+/* Runtime slot count, <= FP_SCRATCH_SLOTS: degrades 1024 -> 256 -> 64 when
+ * the full reservation is refused with ENOMEM (tight RLIMIT_AS), like
+ * emulate_brk.  Always one of the candidate powers of two. */
+static size_t g_scratch_max_slots = FP_SCRATCH_SLOTS;
+_Static_assert(FP_SCRATCH_SLOTS >= 256,
+               "scratch degrade candidates must fit the state array");
 
 int fp_scratch_init(void) {
     size_t page = g_page_size ? (size_t)g_page_size : 4096U;
     size_t slot = (sizeof(FpScratch) + page - 1) & ~(page - 1);
     size_t stride = slot + page;   /* trailing guard for the NEXT slot */
-    size_t sz = (size_t)FP_SCRATCH_SLOTS * stride;
-    long p = fp_sc6(FP_NR_mmap, 0, (long)sz, FP_PROT_NONE,
-                    FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+    static const size_t counts[3] = { FP_SCRATCH_SLOTS, 256, 64 };
+    long p = -FP_ENOMEM;
+    size_t slots = 0, sz = 0;
+    for (int i = 0; i < 3; i++) {
+        slots = counts[i];
+        sz = slots * stride;
+        p = fp_sc6(FP_NR_mmap, 0, (long)sz, FP_PROT_NONE,
+                   FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
+        if (p >= 0) break;
+        if (p != -FP_ENOMEM) return (int)p;
+    }
     if (p < 0) return (int)p;
     g_scratch_lo = (uintptr_t)p;
     g_scratch_hi = (uintptr_t)p + sz;
@@ -75,11 +89,12 @@ int fp_scratch_init(void) {
         g_scratch_slotbytes = slot;
         g_scratch_stride = stride;
         g_scratch_pool = (FpScratch *)((char *)p + page);
+        g_scratch_max_slots = slots;
         g_scratch_state[0].mapped = 1;
         return 0;
     }
     /* Page-size mismatch: make the whole reservation usable, unpacked
-     * layout.  Slots still fit FP_SCRATCH_SLOTS times (sz is larger).
+     * layout.  Slots still fit `slots` times (sz is larger).
      * A failed mprotect leaves the pool PROT_NONE -- every later slot
      * touch would fault -- so fail init instead of ignoring it. */
     long mr = fp_sc3(FP_NR_mprotect, p, (long)sz, FP_PROT_READ | FP_PROT_WRITE);
@@ -87,6 +102,7 @@ int fp_scratch_init(void) {
         fp_sc2(FP_NR_munmap, p, (long)sz);
         return (int)mr;
     }
+    g_scratch_max_slots = slots;
     g_scratch_stride = sizeof(FpScratch);
     g_scratch_pool = (FpScratch *)p;
     return 0;
@@ -105,7 +121,7 @@ FpScratch *fp_scratch_from_sp(void) {
     uintptr_t base = (uintptr_t)g_scratch_pool;
     if (sp <= base || !g_scratch_stride) return NULL;
     size_t idx = (size_t)(sp - base) / g_scratch_stride;
-    if (idx >= FP_SCRATCH_SLOTS) return NULL;
+    if (idx >= g_scratch_max_slots) return NULL;
     uintptr_t lo = base + idx * g_scratch_stride;
     if (sp > lo && sp <= lo + pad) {
         /* The svc dispatcher owns this slot's stack, but its string/
@@ -127,7 +143,7 @@ void fp_scratch_unbusy(FpScratch *s) {
     if (!s || !g_scratch_pool) return;
     long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                       (long)g_scratch_stride);
-    if (idx >= 0 && idx < FP_SCRATCH_SLOTS)
+    if (idx >= 0 && (size_t)idx < g_scratch_max_slots)
         __atomic_store_n(&g_scratch_state[idx].data_busy, 0U, __ATOMIC_RELEASE);
 }
 
@@ -143,13 +159,14 @@ FpScratch *fp_scratch_acquire(void) {
      * Bounded retry: under heavy thread counts (160-300) with slow
      * fallbacks (no process_vm/memfd) every slot can be momentarily
      * held; a brief bounded wait beats a spurious ENOMEM to the guest. */
+    uint32_t nslots = (uint32_t)g_scratch_max_slots;
     uint32_t tok = fp_thread_token();
     uint32_t start =
-        (tok ^ (tok >> 8) ^ (tok >> 16) ^ (tok >> 24)) & (uint32_t)(FP_SCRATCH_SLOTS - 1);
+        (tok ^ (tok >> 8) ^ (tok >> 16) ^ (tok >> 24)) & (nslots - 1);
     for (int pass = 0; pass < 256; pass++) {
         if (pass) (void)fp_sc1(FP_NR_sched_yield, 0);
-        for (uint32_t k = 0; k < FP_SCRATCH_SLOTS; k++) {
-            uint32_t i = (start + k) & (uint32_t)(FP_SCRATCH_SLOTS - 1);
+        for (uint32_t k = 0; k < nslots; k++) {
+            uint32_t i = (start + k) & (nslots - 1);
             if (__atomic_load_n(&g_scratch_state[i].in_use, __ATOMIC_RELAXED)) continue;
             if (__atomic_exchange_n(&g_scratch_state[i].in_use, 1U, __ATOMIC_ACQUIRE) !=
                 0)
@@ -193,7 +210,7 @@ void fp_scratch_release(FpScratch *s) {
             fp_overlay_bind_scratch(NULL);
         long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                           (long)g_scratch_stride);
-        if (idx >= 0 && idx < FP_SCRATCH_SLOTS) {
+        if (idx >= 0 && (size_t)idx < g_scratch_max_slots) {
             __atomic_store_n(&g_scratch_state[idx].data_busy, 0U,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
@@ -220,7 +237,7 @@ void fp_scratch_release_restore(FpScratch *s, FpScratch *prev) {
     if (s) {
         long idx = (long)(((char *)s - (char *)g_scratch_pool) /
                           (long)g_scratch_stride);
-        if (idx >= 0 && idx < FP_SCRATCH_SLOTS) {
+        if (idx >= 0 && (size_t)idx < g_scratch_max_slots) {
             __atomic_store_n(&g_scratch_state[idx].data_busy, 0U,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&g_scratch_state[idx].in_use, 0U,
@@ -298,7 +315,7 @@ void tid_lock_release(volatile uint64_t *word) {
 
 void fp_scratch_reset_all(void) {
     if (!g_scratch_pool) return;
-    for (int i = 0; i < FP_SCRATCH_SLOTS; i++) {
+    for (size_t i = 0; i < g_scratch_max_slots; i++) {
         __atomic_store_n(&g_scratch_state[i].data_busy, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&g_scratch_state[i].in_use, 0U, __ATOMIC_RELEASE);
     }

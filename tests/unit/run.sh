@@ -64,6 +64,8 @@ run_one test_overlay "$ROOT/tests/unit/test_overlay.c"
 # Split-module smoke coverage (scratch pool, AF_UNIX abstract names,
 # /proc synthesis) so the sanitizer and coverage jobs exercise them too.
 run_one test_scratch "$ROOT/tests/unit/test_scratch.c"
+run_one test_l2s "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_l2s.c"
+run_one test_dac "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_dac.c"
 run_one test_sock_unix "$ROOT/tests/unit/stubs.c" "$ROOT/src/nr_policy.c" "$ROOT/tests/unit/test_sock_unix.c"
 run_one test_fake_proc "$ROOT/tests/unit/stubs.c" "$ROOT/tests/unit/test_fake_proc.c"
 

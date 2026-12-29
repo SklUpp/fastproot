@@ -467,95 +467,90 @@ static int path_guest_exposed(const char *dir, const FpConfig *cfg,
  * boundary, so the ordinary tmp_dir is acceptable. */
 /* A guest daemon can outlive its launcher (subreaper handoff); the runtime
  * directory is then intentionally kept alive.  On the next launch remove
- * .fp-rt-* trees that no live process still references. */
-static int runtime_dir_referenced(const char *dir) {
-    DIR *p = opendir("/proc");
-    if (!p) return 1; /* cannot verify: keep */
-    struct dirent *de;
-    char needle[PATH_MAX];
-    snprintf(needle, sizeof(needle), "FP_CFG_FILE=%s/", dir);
-    size_t nl = strlen(needle);
-    int used = 0;
-    while (!used && (de = readdir(p)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        char ep[64];
-        snprintf(ep, sizeof(ep), "/proc/%s/environ", de->d_name);
-        int fd = open(ep, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        /* Environ may exceed any fixed read window and FP_CFG_FILE may
-         * sit past it: stream in chunks, keeping an nl-byte tail so a
-         * needle split across reads (whose preceding NUL is then the
-         * tail's second byte at worst) is still matched at an entry
-         * boundary. */
-        char buf[4096 + PATH_MAX];
-        size_t carry = 0;
-        int first = 1;
-        for (;;) {
-            ssize_t n = read(fd, buf + carry, sizeof(buf) - carry - 1);
-            if (n <= 0) break;
-            size_t total = carry + (size_t)n;
-            buf[total] = '\0';
-            for (size_t i = 0; i + nl <= total && !used; i++) {
-                int at_start = (i == 0 && first);
-                int after_nul = (i > 0 && buf[i - 1] == '\0');
-                if ((at_start || after_nul) && memcmp(buf + i, needle, nl) == 0)
-                    used = 1;
-            }
-            if (used) break;
-            first = 0;
-            size_t keep = nl < total ? nl : total;
-            memmove(buf, buf + total - keep, keep);
-            carry = keep;
-        }
-        close(fd);
-    }
-    closedir(p);
-    return used;
-}
+ * .fp-rt-* and .fp-ux-* trees that no live process still references. */
+#define FP_PRUNE_MAX_CANDS 256
+struct prune_cand {
+    char path[PATH_MAX];
+    int is_rt;
+    int active;
+};
 
-/* Check whether a launcher config file names `dir` as its private unix
- * alias directory. */
-static int cfg_file_has_unix_dir(const char *cfg_path, const char *dir) {
+/* Read the private unix alias directory out of a launcher config payload.
+ * Returns 1 and copies it into out when the file parses. */
+static int cfg_file_unix_dir(const char *cfg_path, char *out, size_t cap) {
     int fd = open(cfg_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return 0;
-    char buf[FP_PATH_MAX];
     off_t off = (off_t)sizeof(FpCfgHeader) + (off_t)offsetof(FpConfig, unix_dir);
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, off);
+    ssize_t n = pread(fd, out, cap - 1, off);
     close(fd);
     if (n <= 0) return 0;
-    buf[n] = '\0';
-    return strcmp(buf, dir) == 0;
+    out[n] = '\0';
+    return 1;
 }
 
-/* A live/daemon process references its unix_dir only through FP_CFG_FILE's
- * payload, not through an environment marker (unlike .fp-rt-*).  Scan the
- * visible processes' environs and consult each config payload. */
-static int unix_dir_referenced(const char *dir) {
+/* Mark every still-unresolved candidate referenced by one FP_CFG_FILE=
+ * entry.  .fp-rt-* match the "<dir>/" prefix of the config path; .fp-ux-*
+ * live in the config payload's unix_dir.  Returns how many candidates were
+ * newly marked active. */
+static int prune_entry_marks(struct prune_cand *cands, int ncand,
+                             const char *cfg_path) {
+    int have_ux = 0;
+    for (int i = 0; i < ncand; i++)
+        if (!cands[i].active && !cands[i].is_rt) { have_ux = 1; break; }
+    char udir[FP_PATH_MAX];
+    int udir_ok = have_ux ? cfg_file_unix_dir(cfg_path, udir, sizeof(udir)) : 0;
+    size_t clen = strlen(cfg_path);
+    int marked = 0;
+    for (int i = 0; i < ncand; i++) {
+        if (cands[i].active) continue;
+        int hit;
+        if (cands[i].is_rt) {
+            size_t plen = strlen(cands[i].path);
+            hit = clen > plen && memcmp(cfg_path, cands[i].path, plen) == 0 &&
+                  cfg_path[plen] == '/';
+        } else {
+            hit = udir_ok && strcmp(udir, cands[i].path) == 0;
+        }
+        if (hit) {
+            cands[i].active = 1;
+            marked++;
+        }
+    }
+    return marked;
+}
+
+/* One /proc pass marks all live candidates.  Returns early as soon as every
+ * candidate is resolved active; when /proc cannot be opened nothing is
+ * marked (cannot verify: keep). */
+static void prune_mark_active(struct prune_cand *cands, int ncand) {
     DIR *p = opendir("/proc");
-    if (!p) return 1; /* cannot verify: keep */
+    if (!p) {
+        for (int i = 0; i < ncand; i++) cands[i].active = 1;
+        return;
+    }
+    int remaining = ncand;
     struct dirent *de;
-    int used = 0;
-    while (!used && (de = readdir(p)) != NULL) {
+    char entry[FP_PATH_MAX + 32];
+    char buf[4096];
+    while (remaining > 0 && (de = readdir(p)) != NULL) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
         char ep[64];
         snprintf(ep, sizeof(ep), "/proc/%s/environ", de->d_name);
         int fd = open(ep, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
-        char entry[FP_PATH_MAX];
-        char buf[4096];
         size_t elen = 0;
         int overflow = 0;
         for (;;) {
             ssize_t n = read(fd, buf, sizeof(buf));
             if (n <= 0) break;
-            for (ssize_t i = 0; i < n && !used; i++) {
+            for (ssize_t i = 0; i < n && remaining > 0; i++) {
                 char c = buf[i];
                 if (c == '\0') {
                     entry[elen] = '\0';
                     if (!overflow && elen > 12 &&
-                        memcmp(entry, "FP_CFG_FILE=", 12) == 0 &&
-                        cfg_file_has_unix_dir(entry + 12, dir))
-                        used = 1;
+                        memcmp(entry, "FP_CFG_FILE=", 12) == 0)
+                        remaining -= prune_entry_marks(cands, ncand,
+                                                       entry + 12);
                     elen = 0;
                     overflow = 0;
                 } else if (elen + 1 < sizeof(entry)) {
@@ -564,21 +559,22 @@ static int unix_dir_referenced(const char *dir) {
                     overflow = 1;
                 }
             }
-            if (used) break;
+            if (remaining == 0) break;
         }
-        if (!used && !overflow && elen > 12) {
+        /* Flush a final entry when the environ file ends without a NUL. */
+        if (remaining > 0 && elen > 12 && !overflow) {
             entry[elen] = '\0';
-            if (memcmp(entry, "FP_CFG_FILE=", 12) == 0 &&
-                cfg_file_has_unix_dir(entry + 12, dir))
-                used = 1;
+            if (memcmp(entry, "FP_CFG_FILE=", 12) == 0)
+                remaining -= prune_entry_marks(cands, ncand, entry + 12);
         }
         close(fd);
     }
     closedir(p);
-    return used;
 }
 
 static void prune_stale_runtime_dirs(const char *base) {
+    static struct prune_cand cands[FP_PRUNE_MAX_CANDS];
+    int ncand = 0;
     DIR *d = opendir(base);
     if (!d) return;
     /* Gated diagnostics (FP_PRUNE_DEBUG): CI-only prune regressions are
@@ -586,26 +582,41 @@ static void prune_stale_runtime_dirs(const char *base) {
     int dbg = getenv("FP_PRUNE_DEBUG") != NULL;
     struct dirent *de;
     time_t now = time(NULL);
-    while ((de = readdir(d)) != NULL) {
+    while (ncand < FP_PRUNE_MAX_CANDS && (de = readdir(d)) != NULL) {
         int is_rt = strncmp(de->d_name, ".fp-rt-", 7) == 0;
         int is_ux = strncmp(de->d_name, ".fp-ux-", 7) == 0;
         if (!is_rt && !is_ux) continue;
-        char p[PATH_MAX];
-        if (snprintf(p, sizeof(p), "%s/%s", base, de->d_name) >= (int)sizeof(p)) continue;
+        struct prune_cand *c = &cands[ncand];
+        if (snprintf(c->path, sizeof(c->path), "%s/%s", base, de->d_name) >=
+            (int)sizeof(c->path))
+            continue;
         struct stat st;
-        if (lstat(p, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) continue;
+        if (lstat(c->path, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            st.st_uid != getuid())
+            continue;
         if (now - st.st_mtime < 5) {
-            if (dbg) fprintf(stderr, "fp: prune keep young %s\n", p);
+            if (dbg) fprintf(stderr, "fp: prune keep young %s\n", c->path);
             continue;
         }
-        if (is_rt ? runtime_dir_referenced(p) : unix_dir_referenced(p)) {
-            if (dbg) fprintf(stderr, "fp: prune keep referenced %s\n", p);
-            continue;
-        }
-        int rr = remove_tree(p);
-        if (dbg) fprintf(stderr, "fp: prune %s %s rc=%d\n", rr ? "failed" : "removed", p, rr);
+        c->is_rt = is_rt;
+        c->active = 0;
+        ncand++;
     }
     closedir(d);
+    if (ncand == 0) return;
+    prune_mark_active(cands, ncand);
+    for (int i = 0; i < ncand; i++) {
+        if (cands[i].active) {
+            if (dbg)
+                fprintf(stderr, "fp: prune keep referenced %s\n",
+                        cands[i].path);
+            continue;
+        }
+        int rr = remove_tree(cands[i].path);
+        if (dbg)
+            fprintf(stderr, "fp: prune %s %s rc=%d\n",
+                    rr ? "failed" : "removed", cands[i].path, rr);
+    }
 }
 
 static int __attribute__((noinline))
