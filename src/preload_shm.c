@@ -208,6 +208,11 @@ static int sysv_is_deleted(const char *path) {
     return fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)m, (long)&st,
                    FP_AT_SYMLINK_NOFOLLOW, 0, 0) == 0;
 }
+static int sysv_path_exists(const char *path) {
+    struct fp_stat st;
+    return fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)path, (long)&st,
+                   FP_AT_SYMLINK_NOFOLLOW, 0, 0) == 0;
+}
 static void sysv_mark_deleted(const char *path) {
     char m[FP_SYSV_PATH_MAX];
     if (sysv_deleted_marker(path, m, sizeof(m)) != 0) return;
@@ -236,24 +241,32 @@ static FpShmSeg *sysv_seg_find(int shmid) {
 static FpShmSeg *sysv_seg_add(int shmid, int key, unsigned long size,
                               unsigned int mode, unsigned int uid,
                               unsigned int gid, int cpid) {
-    FpShmSeg *s = sysv_seg_find(shmid);
-    if (s) return s;
-    for (int i = 0; i < FP_SYSV_MAX_SEGS; i++) {
-        if (g_shm_segs[i].used) continue;
-        FpShmSeg *n = &g_shm_segs[i];
-        fp_memset(n, 0, sizeof(*n));
-        n->used = 1;
-        n->shmid = shmid;
-        n->key = key;
-        n->size = size;
-        n->mode = mode;
-        n->uid = uid;
-        n->gid = gid;
-        n->cpid = cpid;
-        n->ctime = sysv_now();
-        return n;
+    FpShmSeg *n = sysv_seg_find(shmid);
+    if (n) {
+        if (!n->deleted) return n;
+        /* A stale deleted record whose last attachment is gone must not
+         * wedge re-creation of the key (the backing file was reaped by
+         * another process): reinitialize it for the new generation. */
+        if (n->nattch != 0) return NULL;
+    } else {
+        for (int i = 0; i < FP_SYSV_MAX_SEGS; i++) {
+            if (g_shm_segs[i].used) continue;
+            n = &g_shm_segs[i];
+            break;
+        }
+        if (!n) return NULL;
     }
-    return NULL;
+    fp_memset(n, 0, sizeof(*n));
+    n->used = 1;
+    n->shmid = shmid;
+    n->key = key;
+    n->size = size;
+    n->mode = mode;
+    n->uid = uid;
+    n->gid = gid;
+    n->cpid = cpid;
+    n->ctime = sysv_now();
+    return n;
 }
 
 /* Named keys map deterministically to a positive shmid so separate
@@ -366,21 +379,29 @@ static void sysv_seg_retired(int shmid) {
  * marker is checked while holding a short EX flock, then re-checked after
  * release because IPC_RMID writes the marker before probing EX: an RMID
  * whose probe lost to our transient EX lock expects us to notice its mark. */
-static void sysv_reap_deleted(int shmid, const char *path) {
+/* Returns 1 only when the deleted backing path and its marker are gone. */
+static int sysv_reap_deleted(int shmid, const char *path) {
     for (int round = 0; round < 4; round++) {
-        if (!sysv_is_deleted(path)) return;
+        if (!sysv_is_deleted(path)) {
+            if (!sysv_path_exists(path)) {
+                sysv_seg_retired(shmid);
+                return 1;
+            }
+            return 0;
+        }
         long fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
         if (fd < 0) {
             if (-fd == FP_ENOENT) {
                 sysv_clear_deleted(path);
                 sysv_seg_retired(shmid);
+                return 1;
             }
-            return;
+            return 0;
         }
         long lr = shm_flock(fd, FP_SHM_LOCK_EX | FP_SHM_LOCK_NB);
         if (lr == -FP_EAGAIN) {
             sysv_close_fd(fd);
-            return;
+            return 0;
         }
         int marker = sysv_is_deleted(path);
         if (lr == 0) {
@@ -390,8 +411,9 @@ static void sysv_reap_deleted(int shmid, const char *path) {
                 if (ur == 0 || ur == -FP_ENOENT) {
                     sysv_clear_deleted(path);
                     sysv_seg_retired(shmid);
+                    return 1;
                 }
-                return;
+                return 0;
             }
             sysv_close_fd(fd);
             continue;
@@ -403,12 +425,14 @@ static void sysv_reap_deleted(int shmid, const char *path) {
             if (ur == 0 || ur == -FP_ENOENT) {
                 sysv_clear_deleted(path);
                 sysv_seg_retired(shmid);
+                return 1;
             }
-            return;
+            return 0;
         }
         sysv_close_fd(fd);
-        return;
+        return 0;
     }
+    return 0;
 }
 
 int shmget(int key, size_t size, int shmflg) {
@@ -456,35 +480,92 @@ int shmget(int key, size_t size, int shmflg) {
         return shm_fail(FP_ENAMETOOLONG);
     /* Bounded retry: a racing creator or a removed leaf must never recurse
      * through shmget() without limit (ELOOP for symlinked segment paths). */
+    int saw_deleted = 0;
     for (int tries = 0; tries < 8; tries++) {
         long fd = sysv_open(path, FP_O_RDWR | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
         if (fd >= 0) {
-            if ((shmflg & FP_SHM_IPC_CREAT) && (shmflg & FP_SHM_IPC_EXCL)) {
-                sysv_close_fd(fd);
-                return shm_fail(FP_EEXIST);
+            /* Pin the backing file shared while checking deletion and
+             * publishing the local record, mirroring shmat: a foreign
+             * IPC_RMID's exclusive probe then fails and defers the unlink
+             * instead of removing the file under a handed-out id. */
+            long lr = shm_flock(fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
+            for (int tries = 0; lr == -FP_EAGAIN && tries < 4096; tries++) {
+                (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
+                lr = shm_flock(fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
             }
+            (void)lr; /* flock unsupported: keep legacy unprotected check */
+
+            int marked = sysv_is_deleted(path);
+            int local_deleted = 0;
+            int unlinked = 0;
             struct fp_stat st;
-            long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+            long fr = 0;
+            if (!marked) {
+                fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+                if (fr != 0) {
+                    sysv_close_fd(fd);
+                    return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
+                }
+                struct fp_stat pst;
+                if (fp_call(FP_NR_newfstatat, FP_AT_FDCWD, (long)path,
+                            (long)&pst, FP_AT_SYMLINK_NOFOLLOW, 0, 0) != 0 ||
+                    pst.st_dev != st.st_dev || pst.st_ino != st.st_ino)
+                    unlinked = 1;
+            }
+            if (unlinked) {
+                sysv_close_fd(fd);
+                continue;
+            }
+            if (!marked) {
+                if ((shmflg & FP_SHM_IPC_CREAT) && (shmflg & FP_SHM_IPC_EXCL)) {
+                    sysv_close_fd(fd);
+                    return shm_fail(FP_EEXIST);
+                }
+                if (size != 0 && (unsigned long)size > (unsigned long)st.st_size) {
+                    sysv_close_fd(fd);
+                    return shm_fail(FP_EINVAL);
+                }
+                if (!shm_lock()) {
+                    sysv_close_fd(fd);
+                    return shm_fail(FP_EBUSY);
+                }
+                FpShmSeg *seg = sysv_seg_find(shmid);
+                if (seg && seg->deleted) {
+                    local_deleted = 1;
+                    shm_unlock();
+                } else {
+                    if (!seg)
+                        seg = sysv_seg_add(shmid, key, (unsigned long)st.st_size,
+                                           (unsigned int)st.st_mode & 0777U, st.st_uid,
+                                           st.st_gid, 0);
+                    int ok = seg != NULL;
+                    shm_unlock();
+                    sysv_close_fd(fd);
+                    if (!ok) return shm_fail(FP_ENOSPC);
+                    return shmid;
+                }
+            }
+            if (marked || local_deleted) {
+                sysv_close_fd(fd);
+                saw_deleted = 1;
+                /* A removed key must never be handed out again, even while
+                 * its backing file is still pinned by live attachments. */
+                if (!(shmflg & FP_SHM_IPC_CREAT)) return shm_fail(FP_ENOENT);
+                (void)sysv_reap_deleted(shmid, path);
+                if (sysv_is_deleted(path)) return shm_fail(FP_EBUSY);
+                continue;
+            }
             sysv_close_fd(fd);
-            if (fr != 0) return shm_fail(fr < 0 ? (int)-fr : FP_EIO);
-            if (size != 0 && (unsigned long)size > (unsigned long)st.st_size)
-                return shm_fail(FP_EINVAL);
-            if (!shm_lock()) return shm_fail(FP_EBUSY);
-            FpShmSeg *seg = sysv_seg_find(shmid);
-            if (!seg)
-                seg = sysv_seg_add(shmid, key, (unsigned long)st.st_size,
-                                   (unsigned int)st.st_mode & 0777U, st.st_uid, st.st_gid,
-                                   0);
-            int ok = seg != NULL;
-            shm_unlock();
-            if (!ok) return shm_fail(FP_ENOSPC);
-            return shmid;
+            continue;
         }
         int err = (int)-fd;
         if (err == FP_ELOOP) return shm_fail(FP_ELOOP);
         if (err != FP_ENOENT) return shm_fail(err);
         if (!(shmflg & FP_SHM_IPC_CREAT)) return shm_fail(FP_ENOENT);
         if (size == 0 || size > 0x7fffffffUL) return shm_fail(FP_EINVAL);
+        /* A stale deletion marker from a previous generation must not make
+         * the freshly published segment look removed. */
+        sysv_clear_deleted(path);
         long cr = sysv_create_published(path, (long)size, 0600);
         if (cr == 0) {
             long pid = raw_sc(FP_NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -514,13 +595,18 @@ int shmget(int key, size_t size, int shmflg) {
             return shm_fail((int)-pf);
         }
     }
-    return shm_fail(FP_EEXIST);
+    return shm_fail(saw_deleted ? FP_EBUSY : FP_EEXIST);
 }
 
 void *shmat(int shmid, const void *shmaddr, int shmflg) {
     (void)shmaddr;  /* requested address is accepted but not honoured */
     if (shmid < 0) {
         set_err_int(FP_EINVAL);
+        return (void *)(uintptr_t)-1;
+    }
+    char path[FP_SYSV_PATH_MAX];
+    if (sysv_path(shmid, path, sizeof(path)) != 0) {
+        set_err_int(FP_ENAMETOOLONG);
         return (void *)(uintptr_t)-1;
     }
     if (!shm_lock()) {
@@ -534,12 +620,8 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     int gone = seg && seg->deleted && seg->nattch == 0;
     shm_unlock();
     if (gone) {
+        (void)sysv_reap_deleted(shmid, path);
         set_err_int(FP_SHM_EIDRM);
-        return (void *)(uintptr_t)-1;
-    }
-    char path[FP_SYSV_PATH_MAX];
-    if (sysv_path(shmid, path, sizeof(path)) != 0) {
-        set_err_int(FP_ENAMETOOLONG);
         return (void *)(uintptr_t)-1;
     }
     int oflags = ((shmflg & FP_SHM_SHM_RDONLY) ? FP_O_RDONLY : FP_O_RDWR) |
@@ -563,9 +645,10 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     long lock_fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
     if (lock_fd >= 0) {
         long lr = shm_flock(lock_fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
-        /* A concurrent IPC_STAT probe holds LOCK_EX for a few instructions;
-         * retry briefly without ever blocking unboundedly. */
-        for (int tries = 0; lr == -FP_EAGAIN && tries < 32; tries++) {
+        /* A concurrent IPC_STAT/reap probe holds LOCK_EX for a few
+         * instructions; retry without blocking unboundedly so a transient
+         * probe cannot leave the attachment untracked by flock. */
+        for (int tries = 0; lr == -FP_EAGAIN && tries < 4096; tries++) {
             (void)raw_sc(FP_SHM_NR_YIELD, 0, 0, 0, 0, 0, 0);
             lr = shm_flock(lock_fd, FP_SHM_LOCK_SH | FP_SHM_LOCK_NB);
         }
@@ -596,8 +679,23 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         shm_unlock();
         (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
         if (lock_fd >= 0) sysv_close_fd(lock_fd);
+        (void)sysv_reap_deleted(shmid, path);
         set_err_int(FP_SHM_EIDRM);
         return (void *)(uintptr_t)-1;
+    }
+    if (!seg) {
+        /* A missing local record is valid only for a live backing file
+         * created by another process.  The last detach of a deleted segment
+         * retires its record before reaping the path; do not resurrect it
+         * from an in-flight open. */
+        if (sysv_is_deleted(path) || !sysv_path_exists(path)) {
+            shm_unlock();
+            (void)raw_sc(FP_NR_munmap, (long)(uintptr_t)addr, (long)len, 0, 0, 0, 0);
+            if (lock_fd >= 0) sysv_close_fd(lock_fd);
+            (void)sysv_reap_deleted(shmid, path);
+            set_err_int(FP_SHM_EIDRM);
+            return (void *)(uintptr_t)-1;
+        }
     }
     if (sysv_record_map(addr, len, shmid, lock_fd) != 0) {
         shm_unlock();
@@ -743,9 +841,38 @@ int shmctl(int shmid, int cmd, void *buf) {
     if (cmd == FP_SHM_IPC_SET) {
         if (!buf) return shm_fail(FP_EFAULT);
         const struct fp_shmid64_ds *ds = (const struct fp_shmid64_ds *)buf;
+        unsigned int want = ds->mode & 0777U;
         if (!shm_lock()) return shm_fail(FP_EBUSY);
         FpShmSeg *seg = sysv_seg_find(shmid);
-        if (seg) seg->mode = ds->mode & 0777U;
+        if (seg) {
+            seg->mode = want;
+            shm_unlock();
+            return 0;
+        }
+        shm_unlock();
+        /* Not in the local table: valid only if its backing file exists
+         * (a segment created by another process).  A nonexistent shmid is
+         * EINVAL per Linux shmctl(IPC_SET). */
+        long fd = sysv_open(path, FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);
+        if (fd < 0)
+            return shm_fail((int)-fd == FP_ENOENT ? FP_EINVAL : (int)-fd);
+        struct fp_stat st;
+        long fr = fp_call(FP_NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+        sysv_close_fd(fd);
+        if (fr != 0)
+            return shm_fail(fr < 0 && fr >= -4095 ? (int)-fr : FP_EIO);
+        if (!shm_lock()) return shm_fail(FP_EBUSY);
+        seg = sysv_seg_find(shmid);
+        if (seg) {
+            seg->mode = want;
+        } else {
+            seg = sysv_seg_add(shmid, shmid, (unsigned long)st.st_size, want, st.st_uid,
+                               st.st_gid, 0);
+            if (!seg) {
+                shm_unlock();
+                return shm_fail(FP_ENOSPC);
+            }
+        }
         shm_unlock();
         return 0;
     }

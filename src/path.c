@@ -155,19 +155,24 @@ static void dir_epoch_map_init(void) {
         return;
     }
     long pg = g_page_size ? (long)g_page_size : 4096L;
-    /* Another process may already have sized (and mapped) this file:
-     * truncating it under a live MAP_SHARED page would SIGBUS the owner.
-     * Size it only when still empty. */
+    /* Size a fresh/short file to at least one map page before mmap.  Only
+     * extension happens and every process grows to the same page-sized
+     * minimum, so no live MAP_SHARED mapping is ever truncated (which would
+     * SIGBUS its owner).  Re-stat to prove the size before mapping. */
     struct fp_stat est;
-    if (fp_sc4(FP_NR_newfstatat, fd, 0, (long)&est, FP_AT_EMPTY_PATH) != 0) {
+    if (fp_sc2(FP_NR_fstat, fd, (long)&est) != 0) {
         fp_sc1(FP_NR_close, fd);
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
         return;
     }
-    if (est.st_size == 0 && fp_sc2(FP_NR_ftruncate, fd, pg) != 0) {
-        fp_sc1(FP_NR_close, fd);
-        __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
-        return;
+    if (est.st_size < pg) {
+        if (fp_sc2(FP_NR_ftruncate, fd, pg) != 0 ||
+            fp_sc2(FP_NR_fstat, fd, (long)&est) != 0 ||
+            est.st_size < pg) {
+            fp_sc1(FP_NR_close, fd);
+            __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
+            return;
+        }
     }
     long p =
         fp_sc6(FP_NR_mmap, 0, pg, FP_PROT_READ | FP_PROT_WRITE, FP_MAP_SHARED, fd, 0);
@@ -176,7 +181,13 @@ static void dir_epoch_map_init(void) {
         __atomic_store_n(&g_dir_epoch_state, 3U, __ATOMIC_RELEASE);
         return;
     }
-    g_dir_epoch_shm = (volatile uint32_t *)p;
+    /* A fresh page word is zero, which also means "no epoch" in cache
+     * entries: publish 1 before exposing the shared mapping. */
+    volatile uint32_t *word = (volatile uint32_t *)p;
+    uint32_t expect = 0;
+    (void)__atomic_compare_exchange_n(word, &expect, 1U, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE);
+    g_dir_epoch_shm = word;
     __atomic_store_n(&g_dir_epoch_state, 2U, __ATOMIC_RELEASE);
 }
 
@@ -206,7 +217,16 @@ static inline uint32_t dir_epoch_load(void) {
 }
 
 void fp_dircache_invalidate(void) {
-    __atomic_add_fetch(dir_epoch_word(), 1, __ATOMIC_ACQ_REL);
+    /* Zero is the cache-entry "no epoch" sentinel: the CAS loop makes
+     * MAX -> 1 a single atomic transition (never exposes 0). */
+    volatile uint32_t *word = dir_epoch_word();
+    uint32_t cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t next = cur == 0xffffffffU ? 1U : cur + 1U;
+        if (__atomic_compare_exchange_n(word, &cur, next, 1, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            break;
+    }
 }
 
 void fp_locks_reset_after_fork(void) {
@@ -1221,6 +1241,20 @@ static int scope_after_pop(char *cur_guest, const char *scope_base_guest,
     return -FP_EXDEV;
 }
 
+/* BENEATH must reject a magic-link target outside the dirfd scope at
+ * resolution time, before later components can walk back inside.  IN_ROOT
+ * keeps its existing clamping/final-path behavior. */
+static int scope_magic_target(const char *target, const char *scope_base_guest,
+                              unsigned flags) {
+    if (!scope_base_guest || (flags & FP_XLATE_IN_ROOT)) return 0;
+    size_t bl = fp_strlen(scope_base_guest);
+    while (bl > 1 && scope_base_guest[bl - 1] == '/') bl--;
+    if (bl <= 1) return 0;
+    if (path_is_prefix(scope_base_guest, bl, target, fp_strlen(target)))
+        return 0;
+    return -FP_EXDEV;
+}
+
 /* Compact a clean-path candidate into `out`, appended to `prefix` (the guest
  * cwd, or NULL for an absolute input).  Returns the resulting length, or 0 when
  * the path is unusable (trailing '/', embedded "..", overflow): the caller then
@@ -1748,6 +1782,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                     }
                     /* Follow /proc/self/exe to g_state.guest_exe */
                     if (g_state.guest_exe[0]) {
+                        int smrc = scope_magic_target(g_state.guest_exe,
+                                                      scope_base_guest, flags);
+                        if (smrc < 0) return smrc;
                         if (++symlinks > 40) return -FP_ELOOP;
                         cur_guest[0] = '/';
                         cur_guest[1] = '\0';
@@ -1789,6 +1826,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                     fp_cwd_get(cur_guest, FP_PATH_MAX);
                     if (vroot_len > 0 && fp_strlen(cur_guest) < vroot_len)
                         fp_strcpy(cur_guest, vroot);
+                    int smrc = scope_magic_target(cur_guest,
+                                                  scope_base_guest, flags);
+                    if (smrc < 0) return smrc;
                     continue;
                 } else if (same && fp_strncmp(what, "fd/", 3) == 0) {
                     if (flags & FP_XLATE_NO_SYMLINKS) return -FP_ELOOP;
@@ -1818,6 +1858,9 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                      * when its host target is a scratch dir. */
                     if (fp_vdir_guest((int)fdnum, s->guest1, FP_PATH_MAX)) {
                         fp_strcpy(cur_guest, s->guest1);
+                        int smrc = scope_magic_target(cur_guest,
+                                                      scope_base_guest, flags);
+                        if (smrc < 0) return smrc;
                         continue;
                     }
                     if (fp_guest_to_host_lookup(cur_guest, cur_host) < 0)
@@ -1856,6 +1899,11 @@ static int translate_path_stat_impl(int dirfd, const char *user_path, int follow
                             }
                             return -FP_EACCES;
                         }
+                    }
+                    {
+                        int smrc = scope_magic_target(cur_guest,
+                                                      scope_base_guest, flags);
+                        if (smrc < 0) return smrc;
                     }
                     if (was_deleted) {
                         /* The descriptor names an unlinked inode: the

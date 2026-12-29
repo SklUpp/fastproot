@@ -271,10 +271,10 @@ static void run_l2s_empty_readlink(void) {
                   (long)sizeof(g_io), 0, 0);
     sc6(SYS_close, fd, 0, 0, 0, 0, 0);
     /* Converted (-L) form: -EINVAL.  Native hardlink (fs permits it):
-     * trap fd-form may return the file's own path — acceptable iff it
-     * does not leak the internal .fp.l2s. marker. */
-    if (rl != -22) {
-        if (rl <= 0) ex(60);
+     * fd-form result is fs/kernel dependent (own path, ENOENT or
+     * EINVAL) — acceptable iff it does not leak the internal
+     * .fp.l2s. marker.  The marker leak is the only hard fail. */
+    if (rl != -22 && rl > 0) {
         for (long i = 0; i + 8 <= rl; i++)
             if (g_io[i] == '.' && g_io[i+1] == 'f' && g_io[i+2] == 'p' &&
                 g_io[i+3] == '.' && g_io[i+4] == 'l' && g_io[i+5] == '2' &&

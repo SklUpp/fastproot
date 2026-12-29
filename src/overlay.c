@@ -1891,6 +1891,11 @@ int fp_overlay_tmp_fd(void) {
  * modified. */
 static int ov_mode12_temp(const char *lower, const struct fp_stat *st,
                           int have_lower, char *host_out, FpScratch *s) {
+    /* Detached temps only copy regular files; a non-regular lower object
+     * must not materialize as an empty regular temp (pre-P1-3 behaviour
+     * for whiteout-hidden paths was -ENOENT). */
+    if (have_lower && st && (st->st_mode & 0170000U) != 0100000U)
+        return -FP_ENOENT;
     int fd = ov_tmp_fd_get(s);
     if (fd < 0) return fd;
     if (have_lower && st && (st->st_mode & 0170000U) == 0100000U) {
@@ -2036,13 +2041,18 @@ int fp_overlay_map_guest(const char *guest, char *host_out, FpScratch *s) {
      * /a renamed over /b leaves .fp-wh/b/f.wh behind while upper/b/f
      * is the moved file): markers only hide lower-only objects. */
     int anc = ov_ancestor_state(guest);
-    if (!ue && anc == ANC_WHITEOUT)
+    /* fd-based mutations (mode 12) act on the open descriptor's inode even
+     * when the pathname is hidden or replaced: the detached copy-up must
+     * still read the real lower object (le), never ENOENT or an empty temp. */
+    if (mode != FP_OV_MODE_FD_MUTATE && !ue && anc == ANC_WHITEOUT)
         return -FP_ENOENT;
     int le = ov_stat(lo, &sl, 0);
     /* An opaque or whiteout-shadowed ancestor hides the whole lower
      * subtree, but the upper parent may exist (recreated/moved dir):
      * creations proceed in upper. */
-    if (anc == ANC_OPAQUE || anc == ANC_SHADOWED) le = 0;
+    if (mode != FP_OV_MODE_FD_MUTATE &&
+        (anc == ANC_OPAQUE || anc == ANC_SHADOWED))
+        le = 0;
     int had_wh = 0;
     if (!ue && ov_marker_exists(guest)) {
         /* Never drop a whiteout during translation: a later failing syscall

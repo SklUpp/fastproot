@@ -64,6 +64,22 @@ static int bytes_eq(const char *a, const char *b, long n) {
         if (a[i] != b[i]) return 0;
     return 1;
 }
+static long rd_all(const char *p, char *out, long cap) {
+    long fd = sc6(56, -100, (long)p, 0, 0, 0, 0);
+    if (fd < 0) return fd;
+    long total = 0;
+    while (total < cap) {
+        long n = sc6(63, fd, (long)(out + total), cap - total, 0, 0, 0);
+        if (n < 0) {
+            sc6(57, fd, 0, 0, 0, 0, 0);
+            return n;
+        }
+        if (n == 0) break;
+        total += n;
+    }
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    return total;
+}
 void _start(void) {
     char small[8];
     /* (p2-3) lower-only overlay dir opened by fd BEFORE any getdents64:
@@ -132,6 +148,55 @@ void _start(void) {
     if (rd1(longn) != 'o') ex(33);
     if (sc6(35, -100, (long)longn, 0, 0, 0, 0) != 0) ex(34);
     if (st_mode(longn) != -2) ex(35);
+
+    /* (c1) mode-12 fd mutation after rmdir of the parent (ANC_WHITEOUT):
+     * fchmod/utimensat/linkat on the still-open lower fd must succeed via a
+     * detached copy-up with the full content, and the removed parent/name
+     * must not be resurrected in upper. */
+    long ts[4] = {100000000, 0, 100000000, 0};
+    char cbuf[16];
+    fd = sc6(56, -100, (long)"/work/wdir/f", 0, 0, 0, 0);
+    if (fd < 0) ex(40);
+    if (sc6(35, -100, (long)"/work/wdir/f", 0, 0, 0, 0) != 0) ex(41);
+    if (sc6(35, -100, (long)"/work/wdir", 0x200, 0, 0, 0) != 0) ex(42);
+    if (st_mode("/work/wdir/f") != -2) ex(43);
+    if (st_mode("/work/wdir") != -2) ex(44);
+    if (sc6(52, fd, 0600, 0, 0, 0, 0) != 0) ex(45);              /* fchmod */
+    if (sc6(88, fd, 0, (long)ts, 0, 0, 0) != 0) ex(46);          /* futimens */
+    {
+        long xr = sc6(7, fd, (long)"user.w1ov", (long)"V", 1, 0, 0);
+        if (xr == -2) ex(47); /* ENOENT from translation, not fs policy */
+    }
+    if (sc6(37, fd, (long)"", -100, (long)"/work/wlink", 0x1000, 0) != 0)
+        ex(48); /* linkat AT_EMPTY_PATH */
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    if (rd_all("/work/wlink", cbuf, 16) != 6 ||
+        !bytes_eq(cbuf, "wkeep\n", 6)) ex(49);
+    if (st_mode("/work/wdir/f") != -2) ex(50);
+    if (st_mode("/work/wdir") != -2) ex(51);
+
+    /* (c2) mode-12 fd mutation after rmdir + mkdir of the parent (ANC_OPAQUE):
+     * the recreated dir hides lower children, but the open fd still carries
+     * the lower content; linkat must materialize that content (not an empty
+     * temp) and the lower name must stay hidden. */
+    fd = sc6(56, -100, (long)"/work/odir/g", 0, 0, 0, 0);
+    if (fd < 0) ex(60);
+    if (sc6(35, -100, (long)"/work/odir/g", 0, 0, 0, 0) != 0) ex(61);
+    if (sc6(35, -100, (long)"/work/odir", 0x200, 0, 0, 0) != 0) ex(62);
+    if (sc6(34, -100, (long)"/work/odir", 0755, 0, 0, 0) != 0) ex(63);
+    if (st_mode("/work/odir/g") != -2) ex(64);
+    if (sc6(52, fd, 0600, 0, 0, 0, 0) != 0) ex(65);              /* fchmod */
+    if (sc6(88, fd, 0, (long)ts, 0, 0, 0) != 0) ex(66);          /* futimens */
+    {
+        long xr = sc6(7, fd, (long)"user.w1ov", (long)"V", 1, 0, 0);
+        if (xr == -2) ex(67);
+    }
+    if (sc6(37, fd, (long)"", -100, (long)"/work/olink", 0x1000, 0) != 0)
+        ex(68); /* linkat AT_EMPTY_PATH */
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    if (rd_all("/work/olink", cbuf, 16) != 6 ||
+        !bytes_eq(cbuf, "okeep\n", 6)) ex(69);
+    if (st_mode("/work/odir/g") != -2) ex(70);
 
     ex(0);
 }

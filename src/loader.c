@@ -1167,12 +1167,17 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
         eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
         eh.e_ident[EI_CLASS] != ELFCLASS64 ||
         eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_machine != EM_AARCH64 ||
+        (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
         eh.e_phnum == 0 || eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
         fp_sc1(FP_NR_close, fd);
         return -FP_ENOEXEC;
     }
 
     size_t ph_sz = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    if (eh.e_phoff > UINT64_MAX - ph_sz) {
+        fp_sc1(FP_NR_close, fd);
+        return -FP_ENOEXEC;
+    }
     /* Whole table in one pread into the mmap'd LoadedElf: the per-entry
      * pread64 version was O(phnum^2) syscalls in the needs_copy check
      * and O(pages*phnum) in load_prot_for_page. */
@@ -1194,12 +1199,19 @@ static int __attribute__((noinline)) map_elf_fd(long fd, LoadedElf *out) {
     uint64_t min_va = UINT64_MAX, max_va = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr ph = out->phdrs[i];
-        if (ph.p_type == PT_INTERP && ph.p_filesz > 0 && ph.p_filesz < sizeof(out->interp)) {
-            long rn = fp_sc4(FP_NR_pread64, fd, (long)out->interp, (long)ph.p_filesz, (long)ph.p_offset);
-            if (rn > 0 && rn == (long)ph.p_filesz) {
-                out->interp[rn] = '\0';
-                out->has_interp = 1;
+        if (ph.p_type == PT_INTERP) {
+            if (ph.p_filesz == 0 || ph.p_filesz >= sizeof(out->interp) ||
+                ph.p_offset > st_size || ph.p_filesz > st_size - ph.p_offset) {
+                fp_sc1(FP_NR_close, fd);
+                return -FP_ENOEXEC;
             }
+            long rn = fp_sc4(FP_NR_pread64, fd, (long)out->interp, (long)ph.p_filesz, (long)ph.p_offset);
+            if (rn <= 0 || rn != (long)ph.p_filesz) {
+                fp_sc1(FP_NR_close, fd);
+                return -FP_ENOEXEC;
+            }
+            out->interp[rn] = '\0';
+            out->has_interp = 1;
         }
         if (ph.p_type == PT_LOAD) {
             if (ph.p_filesz > ph.p_memsz ||
@@ -2048,30 +2060,14 @@ void fp_loader_main(uintptr_t *orig_sp, uintptr_t self_bias, const Elf64_Dyn *se
         }
         interp_base = interp_elf.load_bias;
         entry_pc = interp_elf.entry;
-        if (g_cfg->svc_patch && interp_elf.phdr_vaddr &&
-            interp_elf.phdr_vaddr >= interp_elf.ehdr_copy.e_phoff) {
-            uintptr_t eh_addr = interp_elf.phdr_vaddr - interp_elf.ehdr_copy.e_phoff;
-            if (eh_addr >= interp_elf.min_va &&
-                eh_addr <= interp_elf.end_va &&
-                eh_addr + sizeof(Elf64_Ehdr) >= eh_addr &&
-                eh_addr + sizeof(Elf64_Ehdr) <= interp_elf.end_va)
-                fp_svc_patch_elf(interp_elf.load_bias, (void *)eh_addr,
-                                 host_interp, interp_elf.end_va);
-        }
+        if (g_cfg->svc_patch)
+            fp_svc_patch_elf(interp_elf.load_bias, &interp_elf.ehdr_copy,
+                             interp_elf.phdrs, host_interp, interp_elf.end_va);
     }
 
-    if (g_cfg->svc_patch && main_elf.phdr_vaddr &&
-        main_elf.phdr_vaddr >= main_elf.ehdr_copy.e_phoff) {
-        uintptr_t main_hdr_base = main_elf.load_bias;
-        uintptr_t eh_addr = main_elf.phdr_vaddr - main_elf.ehdr_copy.e_phoff;
-        if (eh_addr >= main_elf.min_va && eh_addr <= main_elf.end_va &&
-            eh_addr + sizeof(Elf64_Ehdr) >= eh_addr &&
-            eh_addr + sizeof(Elf64_Ehdr) <= main_elf.end_va) {
-            const Elf64_Ehdr *eh_mapped = (const Elf64_Ehdr *)eh_addr;
-            if (eh_mapped->e_ident[0] == 0x7f && eh_mapped->e_ident[1] == 'E')
-                fp_svc_patch_elf(main_hdr_base, eh_mapped, host_target, main_elf.end_va);
-        }
-    }
+    if (g_cfg->svc_patch)
+        fp_svc_patch_elf(main_elf.load_bias, &main_elf.ehdr_copy,
+                         main_elf.phdrs, host_target, main_elf.end_va);
 
     /* Place guest stack on the real kernel [stack] VMA safely below
      * loader frames.  The reserve covers the pointer arrays built below

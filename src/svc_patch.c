@@ -1,10 +1,15 @@
 #include "fp_runtime.h"
 #include "fp_nr_table.h"
 #include "fp_limits.h"
+#include "fp_icache.h"
 #include <elf.h>
 
 #define AARCH64_SVC_0       0xd4000001U
 #define AARCH64_B_RANGE     0x08000000LL
+#define RELAY_SLOT_WORDS    10U
+#define RELAY_SLOT_BYTES    40U
+#define RELAY_GATE_GUARD    0x100000ULL
+#define RELAY_MAX_PAGES     16U
 #define MAX_SVC_SITES       FP_SVC_MAX_SITES
 #define SVC_CACHE_MAGIC     0x354356535046ULL
 /* Bumped whenever the set of sites or their encoding changes; a cache written
@@ -319,9 +324,45 @@ static int svc_site_nr(const uint32_t *text, size_t at) {
     return -1;
 }
 
+typedef struct {
+    uintptr_t base;
+    size_t page;
+    size_t used;
+} FpRelayPage;
+
+static FpRelayPage g_relay_pages[RELAY_MAX_PAGES];
+static size_t g_relay_page_count;
+
+/* AArch64 B/BL imm26 encodes a signed word offset: [-128 MiB, +128 MiB). */
+static int relay_branch_ok(uintptr_t from, uintptr_t to) {
+    if (to >= from)
+        return (to - from) < (uintptr_t)AARCH64_B_RANGE;
+    return (from - to) <= (uintptr_t)AARCH64_B_RANGE;
+}
+
+/* Pure address predicate for a candidate relay page [cand, cand + page):
+ * excludes only the gate window [g_gate_addr, g_gate_addr + 1 MiB), saturating
+ * the interval without uint64 wrap, and requires the trampoline to be inside
+ * B/BL reach of the patched site. */
+static int relay_candidate_ok(uintptr_t cand, uintptr_t near_addr, size_t page) {
+    if (page == 0 || cand < 0x100000ULL)
+        return 0;
+    const uintptr_t umax = ~(uintptr_t)0;
+    if (cand > umax - page)
+        return 0;
+    const uintptr_t gate = (uintptr_t)g_gate_addr;
+    const uintptr_t gate_end =
+        (gate > umax - RELAY_GATE_GUARD) ? umax : gate + RELAY_GATE_GUARD;
+    if (cand < gate_end && cand + page > gate)
+        return 0;
+    return relay_branch_ok(near_addr, cand);
+}
+
 static int encode_b(uintptr_t from, uintptr_t to, uint32_t *out) {
-    int64_t delta = (int64_t)to - (int64_t)from;
-    if ((delta & 3) || delta < -AARCH64_B_RANGE || delta >= AARCH64_B_RANGE)
+    if (!relay_branch_ok(from, to))
+        return 0;
+    int64_t delta = (to >= from) ? (int64_t)(to - from) : -(int64_t)(from - to);
+    if (delta & 3)
         return 0;
     *out = 0x14000000U | ((uint32_t)(delta >> 2) & 0x03ffffffU);
     return 1;
@@ -361,9 +402,12 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
     if (min_addr < 0x100000ULL) min_addr = 0x100000ULL;
     uintptr_t max_addr = base + 0x7800000ULL;
 
-    if (relay_hint >= min_addr && relay_hint + page <= max_addr) {
-        uint32_t *r = try_map_relay(relay_hint & ~(uintptr_t)(page - 1), page);
-        if (r) return r;
+    if (relay_hint >= min_addr && relay_hint <= max_addr - page) {
+        uintptr_t hint = relay_hint & ~(uintptr_t)(page - 1);
+        if (relay_candidate_ok(hint, near_addr, page)) {
+            uint32_t *r = try_map_relay(hint, page);
+            if (r) return r;
+        }
     }
 
     /* The hint often lands on a just-mapped segment. A plain mmap usually
@@ -373,7 +417,9 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
                       FP_PROT_READ | FP_PROT_WRITE,
                       FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
     if (any > 0) {
-        if ((uintptr_t)any >= min_addr && (uintptr_t)any + page <= max_addr)
+        uintptr_t a = (uintptr_t)any;
+        if (a >= min_addr && a <= max_addr - page &&
+            relay_candidate_ok(a, near_addr, page))
             return (uint32_t *)any;
         fp_sc2(FP_NR_munmap, any, (long)page);
     }
@@ -399,7 +445,8 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
                         uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
                         cand = (cand + page - 1) & ~(uintptr_t)(page - 1);
                         if (cand >= min_addr && cand + page <= lo &&
-                            cand + page <= max_addr) {
+                            cand + page <= max_addr &&
+                            relay_candidate_ok(cand, near_addr, page)) {
                             uint32_t *r = try_map_relay(cand, page);
                             if (r) { fp_sc1(FP_NR_close, mfd); return r; }
                         }
@@ -429,21 +476,50 @@ static uint32_t *alloc_relay_page(uintptr_t near_addr, size_t page, uintptr_t re
         fp_sc1(FP_NR_close, mfd);
         uintptr_t cand = (prev_end > min_addr) ? prev_end : min_addr;
         cand = (cand + page - 1) & ~(uintptr_t)(page - 1);
-        if (cand >= min_addr && cand + page <= max_addr) {
+        if (cand >= min_addr && cand + page <= max_addr &&
+            relay_candidate_ok(cand, near_addr, page)) {
             uint32_t *r = try_map_relay(cand, page);
             if (r) return r;
         }
     }
 
     for (uintptr_t off = page; off < 0x7000000ULL; off += 0x10000ULL) {
-        if (base + off > g_gate_addr + 0x100000ULL) {
-            uint32_t *r = try_map_relay(base + off, page);
-            if (r) return r;
+        if (base <= ~(uintptr_t)0 - off) {
+            uintptr_t cand = base + off;
+            if (relay_candidate_ok(cand, near_addr, page)) {
+                uint32_t *r = try_map_relay(cand, page);
+                if (r) return r;
+            }
         }
-        if (base > off + 0x100000ULL) {
-            uint32_t *r = try_map_relay(base - off, page);
-            if (r) return r;
+        if (base >= off) {
+            uintptr_t cand = base - off;
+            if (relay_candidate_ok(cand, near_addr, page)) {
+                uint32_t *r = try_map_relay(cand, page);
+                if (r) return r;
+            }
         }
+    }
+    return NULL;
+}
+
+/* Reserve space in a relay page already mapped within B/BL reach.  The page
+ * is switched RX->RW before returning so the caller can write new relays;
+ * the caller always restores RX and never unmaps a page holding old relays. */
+static uint32_t *relay_page_reuse(uintptr_t near_addr, size_t page,
+                                  size_t *slots_out, size_t *index_out) {
+    for (size_t i = 0; i < g_relay_page_count; i++) {
+        FpRelayPage *rp = &g_relay_pages[i];
+        if (rp->page != page || rp->used + RELAY_SLOT_BYTES > page)
+            continue;
+        uintptr_t code = rp->base + rp->used;
+        if (!relay_branch_ok(near_addr, code))
+            continue;
+        if (fp_sc3(FP_NR_mprotect, (long)rp->base, (long)page,
+                   FP_PROT_READ | FP_PROT_WRITE) < 0)
+            continue;
+        *slots_out = (page - rp->used) / RELAY_SLOT_BYTES;
+        *index_out = i;
+        return (uint32_t *)code;
     }
     return NULL;
 }
@@ -523,20 +599,45 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, 
     uintptr_t hint = relay_hint;
 
     for (size_t first = 0; first < n;) {
-        uint32_t *relay = alloc_relay_page((uintptr_t)sites[first].site, page, hint);
+        uintptr_t near_addr = (uintptr_t)sites[first].site;
+        uintptr_t use_hint = hint;
         hint = 0;
-        if (!relay) { first++; continue; }
+
+        uint32_t *relay = NULL;
+        uint32_t *page_base = NULL;
+        size_t slot_cap = 0;
+        int reused = 0;
+        size_t rp_index = 0;
+
+        relay = relay_page_reuse(near_addr, page, &slot_cap, &rp_index);
+        if (relay) {
+            page_base = (uint32_t *)g_relay_pages[rp_index].base;
+            reused = 1;
+        } else {
+            page_base = alloc_relay_page(near_addr, page, use_hint);
+            if (!page_base) { first++; continue; }
+            relay = page_base;
+            slot_cap = page / RELAY_SLOT_BYTES;
+        }
 
         size_t end = first;
-        for (; end < n && (end - first + 1) * 40 <= page; end++) {
-            uint32_t *code = relay + (end - first) * 10;
+        for (; end < n && (end - first) < slot_cap; end++) {
+            uint32_t *code = relay + (end - first) * RELAY_SLOT_WORDS;
             if (!emit_relay(code, sites[end].site, &sites[end].branch))
                 break;
         }
-        __builtin___clear_cache((char *)relay, (char *)relay + page);
-        if (end == first || fp_sc3(FP_NR_mprotect, (long)relay, (long)page,
+        if (end > first)
+            fp_icache_flush((char *)relay, (char *)relay +
+                            (end - first) * RELAY_SLOT_BYTES);
+        if (end == first || fp_sc3(FP_NR_mprotect, (long)page_base, (long)page,
                                    FP_PROT_READ | FP_PROT_EXEC) < 0) {
-            fp_sc2(FP_NR_munmap, (long)relay, (long)page);
+            if (reused) {
+                /* Existing relays stay live; new slots are simply unused. */
+                fp_sc3(FP_NR_mprotect, (long)page_base, (long)page,
+                       FP_PROT_READ | FP_PROT_EXEC);
+            } else {
+                fp_sc2(FP_NR_munmap, (long)page_base, (long)page);
+            }
             first++;
             continue;
         }
@@ -566,7 +667,7 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, 
                        FP_PROT_READ | FP_PROT_WRITE | FP_PROT_EXEC) == 0) {
                 for (size_t k = i; k < j; k++)
                     *sites[k].site = sites[k].branch;
-                __builtin___clear_cache((char *)pg, (char *)run_end);
+                fp_icache_flush((char *)pg, (char *)run_end);
                 fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
                 patched += (j - i);
             } else {
@@ -580,8 +681,8 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, 
                         long w = fp_sc4(FP_NR_pwrite64, mem, (long)&sites[k].branch,
                                         sizeof(uint32_t), (long)(uintptr_t)sites[k].site);
                         if (w == sizeof(uint32_t)) {
-                            __builtin___clear_cache((char *)sites[k].site,
-                                                    (char *)(sites[k].site + 1));
+                            fp_icache_flush((char *)sites[k].site,
+                                            (char *)(sites[k].site + 1));
                             patched++;
                         }
                     }
@@ -589,8 +690,18 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, 
             }
             i = j;
         }
-        if (patched == 0)
-            fp_sc2(FP_NR_munmap, (long)relay, (long)page);
+        if (reused) {
+            if (patched > 0)
+                g_relay_pages[rp_index].used +=
+                    (end - first) * RELAY_SLOT_BYTES;
+        } else if (patched == 0) {
+            fp_sc2(FP_NR_munmap, (long)page_base, (long)page);
+        } else if (g_relay_page_count < RELAY_MAX_PAGES) {
+            FpRelayPage *rp = &g_relay_pages[g_relay_page_count++];
+            rp->base = (uintptr_t)page_base;
+            rp->page = page;
+            rp->used = (end - first) * RELAY_SLOT_BYTES;
+        }
         first = end;
     }
 
@@ -599,9 +710,9 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n, 
 }
 
 static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
+                               const Elf64_Phdr *ph,
                                char *out, size_t out_sz) {
     if (!g_cfg || !g_cfg->tmp_dir[0]) return 0;
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_NOTE) continue;
         /* Non-allocatable PT_NOTE is not mapped at load_bias + p_vaddr. */
@@ -649,7 +760,9 @@ static int build_id_cache_path(uintptr_t load_bias, const Elf64_Ehdr *eh,
     return 0;
 }
 
-void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *path_hint, uintptr_t relay_hint) {
+void fp_svc_patch_elf(uintptr_t load_bias, const Elf64_Ehdr *ehdr,
+                      const Elf64_Phdr *phdrs, const char *path_hint,
+                      uintptr_t relay_hint) {
     if (!g_cfg || !g_cfg->svc_patch) return;
     FpScratch *prev = NULL;
     int owned = 0;
@@ -671,16 +784,16 @@ void fp_svc_patch_elf(uintptr_t load_bias, const void *ehdr_ptr, const char *pat
     FpSvcSite *sites = (FpSvcSite *)tables;
     uint64_t *svc_offsets = (uint64_t *)(tables + sites_bytes);
 
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)ehdr_ptr;
+    const Elf64_Ehdr *eh = ehdr;
     static FpSvcCacheHdr cache_hdr;
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
+    const Elf64_Phdr *ph = phdrs;
     size_t nsites = 0;
     uint32_t cache_flags = (g_cfg->fake_id0 ? 1U : 0U) |
                            (g_cfg->compat_uname ? 2U : 0U) |
                            ((uint32_t)FP_VERSION << 8);
 
     int has_cache = cache_path &&
-        build_id_cache_path(load_bias, eh, cache_path, FP_PATH_MAX);
+        build_id_cache_path(load_bias, eh, ph, cache_path, FP_PATH_MAX);
     if (has_cache) {
         long cfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)cache_path,
                           FP_O_RDONLY | FP_O_NOFOLLOW | FP_O_CLOEXEC, 0);

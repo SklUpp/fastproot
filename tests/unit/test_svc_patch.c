@@ -282,6 +282,47 @@ static void t_encode_b(void)
     }
     ENDCASE();
 }
+static void t_relay_candidate_ok(void)
+{
+    CASE("relay-candidate-ok");
+    const size_t page = 4096;
+    const uintptr_t G = (uintptr_t)g_gate_addr;
+    const uintptr_t N = G - 0x2000000ULL; /* 32 MiB below the gate */
+
+    /* Only [G, G + 1 MiB) is excluded; pages before and after are usable. */
+    EXPECT(relay_candidate_ok(G - 2 * page, N, page) == 1);
+    EXPECT(relay_candidate_ok(G - page, N, page) == 1);
+    EXPECT(relay_candidate_ok(G - 1, N, page) == 0); /* overlaps window */
+    EXPECT(relay_candidate_ok(G, N, page) == 0);
+    EXPECT(relay_candidate_ok(G + 0xFF000ULL, N, page) == 0);
+    EXPECT(relay_candidate_ok(G + 0x100000ULL, N, page) == 1);
+    EXPECT(relay_candidate_ok(G + 0x200000ULL, N, page) == 1);
+
+    /* Explicit -128 MiB..+128 MiB B/BL reachability. */
+    const uintptr_t A = 0x10000000ULL;
+    EXPECT(relay_candidate_ok(A + 0x7FFF000ULL, A, page) == 1);
+    EXPECT(relay_candidate_ok(A + 0x8000000ULL, A, page) == 0);
+    EXPECT(relay_candidate_ok(A - 0x8000000ULL, A, page) == 1);
+    EXPECT(relay_candidate_ok(A - 0x8001000ULL, A, page) == 0);
+
+    /* Page-range overflow at the top of the address space is rejected. */
+    const uintptr_t UMAX = ~(uintptr_t)0;
+    const uintptr_t top_wrap = UMAX - (page - 1);
+    const uintptr_t top_ok = top_wrap - page;
+    EXPECT(relay_candidate_ok(top_wrap, top_wrap, page) == 0);
+    EXPECT(relay_candidate_ok(top_ok, top_ok, page) == 1);
+
+    /* A gate window whose +1 MiB end would wrap still excludes the tail. */
+    const uint64_t saved_gate = g_gate_addr;
+    const uintptr_t wrap_gate = UMAX - 0x80000ULL;
+    g_gate_addr = (uint64_t)wrap_gate;
+    EXPECT(relay_candidate_ok(wrap_gate - page, wrap_gate - page, page) == 1);
+    EXPECT(relay_candidate_ok(wrap_gate, wrap_gate, page) == 0);
+    EXPECT(relay_candidate_ok(wrap_gate + 0x10000ULL, wrap_gate, page) == 0);
+    g_gate_addr = saved_gate;
+    ENDCASE();
+}
+
 static void t_emit_relay(void)
 {
     CASE("emit-relay");
@@ -353,6 +394,14 @@ static uint8_t *mkelf_note(uint32_t *text, uint8_t *desc20)
     return e;
 }
 
+/* Drive the patcher with the same safe ehdr/phdr split the loader uses. */
+static void patch_synth(uintptr_t bias, uint8_t *elf, const char *hint)
+{
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + eh->e_phoff);
+    fp_svc_patch_elf(bias, eh, ph, hint, 0);
+}
+
 /* Cache path the module derives from the note descriptor. */
 static void cache_path_for(const uint8_t *desc20, char *out, size_t out_sz)
 {
@@ -398,7 +447,7 @@ static void t_cache_roundtrip(void)
     uint32_t textA[3] = { MOVZ(56), SVCW, NOPW };
     uint8_t *elfA = mkelf_note(textA, desc);
     uintptr_t biasA = (uintptr_t)elfA;
-    fp_svc_patch_elf(biasA, elfA, "unit-a", 0);
+    patch_synth(biasA, elfA, "unit-a");
     {
         uint32_t *w = (uint32_t *)(biasA + TEXT_OFF);
         EXPECT(w[0] == MOVZ(56));
@@ -415,7 +464,7 @@ static void t_cache_roundtrip(void)
     uint32_t textB[3] = { MOVZ(221), SVCW, NOPW };
     uint8_t *elfB = mkelf_note(textB, desc);
     uintptr_t biasB = (uintptr_t)elfB;
-    fp_svc_patch_elf(biasB, elfB, "unit-b", 0);
+    patch_synth(biasB, elfB, "unit-b");
     {
         uint32_t *w = (uint32_t *)(biasB + TEXT_OFF);
         EXPECT((w[1] & 0xfc000000U) == 0x14000000U);
@@ -446,7 +495,7 @@ static int run_cache_variant(uint64_t magic, uint32_t gen, uint32_t count,
     uint8_t *elf = mkelf_note(text, (uint8_t *)desc);
     uintptr_t bias = (uintptr_t)elf;
     stub_mprot_reset();
-    fp_svc_patch_elf(bias, elf, "unit-v", 0);
+    patch_synth(bias, elf, "unit-v");
     uint32_t w = *(uint32_t *)(bias + TEXT_OFF + 4);
     int patched = (w & 0xfc000000U) == 0x14000000U;
     unit_unmap(elf, RO_OFF + 64);
@@ -532,7 +581,7 @@ static void t_scan_edges(void)
     fp_memset(desc, 0xab, sizeof(desc));
     uint8_t *elf = mkelf_note(text, desc);
     uintptr_t bias = (uintptr_t)elf;
-    fp_svc_patch_elf(bias, elf, "unit-edge", 0);
+    patch_synth(bias, elf, "unit-edge");
     {
         uint32_t *w = (uint32_t *)(bias + TEXT_OFF);
         EXPECT(w[0] == SVCW);
@@ -570,7 +619,7 @@ static void t_scan_limit_warn(void)
     }
     uintptr_t bias = (uintptr_t)(e + 120);
     stub_write_reset();
-    fp_svc_patch_elf(bias, e, "unit-limit", 0);
+    fp_svc_patch_elf(bias, eh, ph, "unit-limit", 0);
     EXPECT((text[1] & 0xfc000000U) == 0x14000000U);
     EXPECT(text[2 * MAX_SVC_SITES + 1] == SVCW); /* 8193rd site survives */
     EXPECT(stub_write_calls_fd(2) == 1);
@@ -581,10 +630,33 @@ static void t_scan_limit_warn(void)
         EXPECT(msg != 0 && strstr(msg, "unit-limit") != 0);
     }
     /* Second call: warn-once latch holds, no second write. */
-    fp_svc_patch_elf(bias, e, "unit-limit", 0);
+    fp_svc_patch_elf(bias, eh, ph, "unit-limit", 0);
     EXPECT(stub_write_calls_fd(2) == 1);
     EXPECT(stub_unexpected() == 0);
     unit_unmap(e, total);
+    ENDCASE();
+}
+
+static void t_safe_phdrs(void)
+{
+    CASE("safe-phdrs");
+    uint32_t text[3] = { MOVZ(56), SVCW, NOPW };
+    uint8_t desc[20];
+    for (int i = 0; i < 20; i++)
+        desc[i] = (uint8_t)(0xa0 + i);
+    uint8_t *elf = mkelf_note(text, desc);
+    Elf64_Ehdr eh;
+    fp_memcpy(&eh, elf, sizeof(eh));
+    Elf64_Phdr ph[4];
+    fp_memcpy(ph, elf + 64, sizeof(ph));
+    /* e_phoff no longer points at the passed table: the patcher must use
+     * the phdr argument, never fabricate phdrs from eh + e_phoff. */
+    eh.e_phoff = 0x7ffffff0ULL;
+    uintptr_t bias = (uintptr_t)elf;
+    fp_svc_patch_elf(bias, &eh, ph, "unit-safe", 0);
+    EXPECT((*(uint32_t *)(bias + TEXT_OFF + 4) & 0xfc000000U) == 0x14000000U);
+    EXPECT(stub_unexpected() == 0);
+    unit_unmap(elf, RO_OFF + 64);
     ENDCASE();
 }
 
@@ -685,6 +757,46 @@ static void t_shared_page_prot(void)
     ENDCASE();
 }
 
+static void t_relay_reuse(void)
+{
+    CASE("relay-reuse");
+    g_relay_page_count = 0;
+    uintptr_t P = (uintptr_t)sitemem;
+    FpSvcSite s1[1], s2[1];
+    s1[0].site = (uint32_t *)(P + 0x80);
+    stub_mprot_reset();
+    publish_sites(s1, 1, 0, NULL, 0, 0);
+    EXPECT(g_relay_page_count == 1);
+    EXPECT(g_relay_pages[0].used == RELAY_SLOT_BYTES);
+    uintptr_t rbase = g_relay_pages[0].base;
+    EXPECT(rbase != 0);
+    EXPECT((uintptr_t)s1[0].site + dec_b(s1[0].branch) == rbase);
+
+    s2[0].site = (uint32_t *)(P + 0x100);
+    publish_sites(s2, 1, 0, NULL, 0, 0);
+    EXPECT(g_relay_page_count == 1);
+    EXPECT(g_relay_pages[0].base == rbase);
+    EXPECT(g_relay_pages[0].used == 2 * RELAY_SLOT_BYTES);
+    EXPECT((uintptr_t)s2[0].site + dec_b(s2[0].branch) ==
+           rbase + RELAY_SLOT_BYTES);
+
+    int saw_rw = 0, saw_rx = 0;
+    for (int i = 0; i < stub_mprot_count(); i++) {
+        uintptr_t a;
+        size_t l;
+        long prot;
+        stub_mprot_get(i, &a, &l, &prot);
+        if (a == rbase && l == g_page_size) {
+            if (prot == (FP_PROT_READ | FP_PROT_WRITE)) saw_rw = 1;
+            if (prot == (FP_PROT_READ | FP_PROT_EXEC)) saw_rx = 1;
+        }
+    }
+    EXPECT(saw_rw == 1);
+    EXPECT(saw_rx == 1);
+    EXPECT(stub_unexpected() == 0);
+    ENDCASE();
+}
+
 int main(void)
 {
     stubs_reset_cfg();
@@ -696,14 +808,17 @@ int main(void)
     t_site_nr_clobber_stop();
     t_supported_nr();
     t_encode_b();
+    t_relay_candidate_ok();
     t_emit_relay();
     t_cache_roundtrip();
     t_cache_reject();
     t_cache_flags_fakeid0();
     t_scan_edges();
     t_scan_limit_warn();
+    t_safe_phdrs();
     t_group_runs();
     t_group_empty();
     t_shared_page_prot();
+    t_relay_reuse();
     SUMMARY("svc_patch");
 }
