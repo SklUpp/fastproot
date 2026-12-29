@@ -74,8 +74,13 @@ where it exists; `--` options are accepted only as documented.
   A removed SysV key (`IPC_RMID`) recreates immediately with a fresh
   generation id even while an old attachment still pins the previous
   generation; clients must not assume `shmid` stability across `IPC_RMID`.
-  `--sysvipc` is a compatibility no-op. Use pipes or file-backed shared
-  memory; `/dev/shm` is virtualized.
+  Guest credentials are virtual under `-0`/`-i`: `.meta` records the virtual
+  uid/gid, so a virtual `setresuid(1000)` caller sees `EACCES`/`EPERM` on a
+  virtual-uid-0 `0600` segment and can still attach a `0666` segment owned by
+  virtual 0. The `0600` backing file limits only differing *host* UIDs (it is
+  opened with the launcher's credentials); no helper process is used by
+  design. `--sysvipc` is a compatibility no-op. Use pipes or file-backed
+  shared memory; `/dev/shm` is virtualized.
 - **Mount namespaces.** `mount`, `umount2`, `pivot_root`, `unshare`, `setns` and
   `mount_setattr` return `ENOSYS`. Use explicit `-b` binds; profiles and
   `fp-rootfs` are not a security jail.

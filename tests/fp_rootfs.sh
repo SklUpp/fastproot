@@ -976,4 +976,89 @@ KILL_SCRIPT_CWD=''
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS kill_flag_parsing\n'
 
+# fp-rootfs ps must identify sessions through the rootfs flag value
+# (rootfs_flag_value + rootfs_under_rootdir), not whole-word argv matching:
+# -b values, guest arguments, and overridden -r values must not produce
+# false positives, -r outside ROOTDIR must not be listed, and -r/--distro
+# values resolving under ROOTDIR must list the session root name.
+PS_ROOTS="$TD/ps-roots"
+PS_PREFIX="$TD/ps-prefix"
+mkdir -p "$PS_ROOTS/demo/etc" "$PS_ROOTS/de" "$TD/ps-roots2/demo" \
+         "$TD/ps-outside" "$PS_PREFIX/var/lib/proot-distro" \
+         "$TD/ps-other-prefix/var/lib/proot-distro/installed-rootfs/demo" || exit 2
+ln -s "$PS_ROOTS" "$PS_PREFIX/var/lib/proot-distro/installed-rootfs" ||
+    lifecycle_fail "cannot create ps distro prefix fixture"
+FAKE_PREFIX="$PS_PREFIX"
+run_ps() {
+    env FP="$FP" FP_ROOTFS_DIR="$PS_ROOTS" FP_TMP_DIR="$TD/fp-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" ps "$@"
+}
+expect_ps_listed() { # <label> <want-root> <cwd> <args...>
+    local label=$1 want=$2 cwd=$3 out='' rc=0
+    shift 3
+    spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
+    out=$(run_ps 2>"$TD/ps.err") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        stop_fake
+        lifecycle_fail "$label: ps failed: $(cat "$TD/ps.err" 2>/dev/null)"
+    fi
+    printf '%s\n' "$out" | grep -q "^$FAKE_PID $want " ||
+        { stop_fake; lifecycle_fail "$label: ps missing '$FAKE_PID $want': $out"; }
+    stop_fake
+}
+expect_ps_absent() { # <label> <cwd> <args...>
+    local label=$1 cwd=$2 out='' rc=0
+    shift 2
+    spawn_fake "$cwd" "$@" || lifecycle_fail "$label: fake fastproot did not start"
+    out=$(run_ps 2>"$TD/ps.err") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        stop_fake
+        lifecycle_fail "$label: ps failed: $(cat "$TD/ps.err" 2>/dev/null)"
+    fi
+    printf '%s\n' "$out" | grep -q "^$FAKE_PID " &&
+        { stop_fake; lifecycle_fail "$label: ps falsely listed $FAKE_PID: $out"; }
+    stop_fake
+}
+expect_ps_listed "ps -r inside" demo "$TD" -r "$PS_ROOTS/demo" /bin/true
+expect_ps_listed "ps --rootfs= inside" demo "$TD" --rootfs="$PS_ROOTS/demo" /bin/true
+expect_ps_listed "ps -r trailing slash" demo "$TD" -r "$PS_ROOTS/demo/" /bin/true
+expect_ps_listed "ps relative -r" demo "$PS_ROOTS" -r demo /bin/true
+expect_ps_listed "ps wrapper flags before -r" demo "$TD" \
+    -0 -L --clean-env -b /dev -b /proc -r "$PS_ROOTS/demo" /bin/true
+expect_ps_listed "ps --distro default rootfs" demo "$TD" --distro demo /bin/true
+expect_ps_listed "ps --distro= default rootfs" demo "$TD" --distro=demo /bin/true
+expect_ps_absent "ps -b value under rootdir" "$TD" \
+    -b "$PS_ROOTS/demo" -r "$TD/ps-outside" /bin/true
+expect_ps_absent "ps guest arg under rootdir" "$TD" \
+    -r "$TD/ps-outside" /bin/echo "$PS_ROOTS/demo"
+expect_ps_absent "ps -r outside rootdir" "$TD" \
+    -r "$TD/ps-outside" /bin/true
+expect_ps_absent "ps overridden -r value" "$TD" \
+    -r "$PS_ROOTS/demo" -r "$TD/ps-outside" /bin/true
+expect_ps_absent "ps -r after --" "$TD" \
+    -r "$TD/ps-outside" -- /bin/true -r "$PS_ROOTS/demo"
+expect_ps_absent "ps -r after command" "$TD" \
+    -r "$TD/ps-outside" /bin/true --rootfs="$PS_ROOTS/demo"
+expect_ps_absent "ps sibling rootdir" "$TD" \
+    -r "$TD/ps-roots2/demo" /bin/true
+FAKE_PREFIX="$TD/ps-other-prefix"
+expect_ps_absent "ps --distro outside target prefix" "$TD" \
+    --distro demo /bin/true
+FAKE_PREFIX="$TD/ps-prefix-missing"
+expect_ps_absent "ps --distro missing target prefix" "$TD" \
+    --distro demo /bin/true
+FAKE_PREFIX="$PS_PREFIX"
+# ps filter arg matches the exact root name only.
+spawn_fake "$TD" -r "$PS_ROOTS/demo" /bin/true ||
+    lifecycle_fail "ps filter: fake fastproot did not start"
+out=$(run_ps demo 2>"$TD/ps.err") || lifecycle_fail "ps filter demo failed"
+printf '%s\n' "$out" | grep -q "^$FAKE_PID demo " ||
+    { stop_fake; lifecycle_fail "ps filter demo missing session: $out"; }
+out=$(run_ps de 2>"$TD/ps.err") || lifecycle_fail "ps filter de failed"
+printf '%s\n' "$out" | grep -q "^$FAKE_PID " &&
+    { stop_fake; lifecycle_fail "ps filter de matched demo session: $out"; }
+stop_fake
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS ps_flag_parsing\n'
+
 printf '\nFP_ROOTFS_SUMMARY pass=%d fail=0\n' "$FP_PASS"
