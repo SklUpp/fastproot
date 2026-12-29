@@ -295,11 +295,16 @@ INITRAMFS="$WORK/initramfs.cpio.gz"
 # --- boot each kernel ------------------------------------------------------
 
 run_kernel() { # <label> <kernel>
-    local label=$1 kernel=$2 log rc
+    local label=$1 kernel=$2 log rc cpu
     log="$WORK/qemu-$label.log"
+    # 6.12 arm64 defconfig will not bring up a bare cortex-a53 (missing
+    # optional extensions it now probes for); the maximal feature set
+    # boots.  4.4 is kept on cortex-a53, its contemporary core.
+    cpu=cortex-a53
+    case "$label" in 6.12*) cpu=max ;; esac
     note "booting Linux $label"
     if timeout "$QEMU_TIMEOUT" "$QEMU_BIN" \
-        -M virt -cpu cortex-a53 -m 1024 -smp 1 \
+        -M virt -cpu "$cpu" -m 1024 -smp 1 \
         -kernel "$kernel" -initrd "$INITRAMFS" \
         -append "console=ttyAMA0 rdinit=/init panic=-1" \
         -nographic -no-reboot -monitor none \
