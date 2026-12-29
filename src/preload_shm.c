@@ -1317,6 +1317,17 @@ int shmctl(int shmid, int cmd, void *buf) {
 
         struct fp_shmid64_ds ds;
         fp_memset(&ds, 0, sizeof(ds));
+        /* local is only fully populated on the have_seg path; zero the
+         * fields read below on the other paths (compiler-visible). */
+        if (!have_seg) {
+            local.ctime = 0;
+            local.key = 0;
+            local.uid = 0;
+            local.gid = 0;
+            local.mode = 0;
+            local.size = 0;
+            local.cpid = 0;
+        }
         ds.key = have_meta ? (uint32_t)meta.key
                            : (have_seg ? (uint32_t)local.key : (uint32_t)shmid);
         ds.uid = have_meta ? meta.uid
