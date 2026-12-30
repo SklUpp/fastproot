@@ -1079,6 +1079,12 @@ static int fdcache_pin(const char *guest_dir, size_t n, const char *host_dir,
     }
     fdcache_reclaim_poisoned(e);
     if (e->dirfd > 0 && e->epoch == epoch && e->hash == h && fp_strcmp(e->guest, guest_dir) == 0) {
+        /* Drain lock-timeout can poison after reclaim_poisoned above; never
+         * hand out a dirfd the in-flight close_range may have reclaimed. */
+        if (__atomic_load_n(&e->poisoned, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+            return -1;
+        }
         __atomic_add_fetch(&e->refs, 1, __ATOMIC_RELAXED);
         int fd = e->dirfd;
         __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);

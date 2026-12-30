@@ -137,8 +137,9 @@ across exec. *Loader restart* — the loader is entered again through
   self-reentry/timeout) and drains each slot lock and in-flight `refs` with a
   bounded spin. Mid-syscall protection is therefore best-effort: on a drain
   timeout the slot is poisoned while the kernel close may still reclaim an
-  in-flight borrowed dirfd, with correctness relying on the consumers'
-  `EBADF`/`ENOTDIR` fallbacks in `trap.c`. `close(2)` is Tier 0
+  in-flight borrowed dirfd, with correctness relying on the `EBADF`/`ENOTDIR`
+  fallbacks in the openat/fstatat consumers (`trap.c` and `try_fast_clean` in
+  `path.c`). `close(2)` is Tier 0
   unless `--track-close` (H5).
 - **Virtual directories.** `g_vdirs[64]` tracks directory fds on bind-parent,
   `/dev` synthetic, or `--overlay` paths, with `fp_vdir_*` serialized by
