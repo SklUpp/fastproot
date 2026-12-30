@@ -489,6 +489,157 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_cache_fallback_key\n'
 
+alpine_pin=ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea
+debian_pin=3834a11cbc6496935760bdc20cca7e2c25724d0cd8f5e4926da8fd5ca1857918
+alpine_pin_url="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz"
+debian_pin_url="https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-aarch64-pd-v4.29.0.tar.xz"
+run_pinned_shim() {
+    local roots=$1 src=$2 ok_url=$3
+    shift 3
+    env PATH="$curl_shim:$PATH" SHIM_CURL_LOG="$cache_curl_log" \
+        SHIM_CURL_OK_URL="$ok_url" SHIM_CURL_OK_SRC="$src" \
+        FP="$FP" FP_ROOTFS_DIR="$roots" FP_TMP_DIR="$TD/life-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+}
+
+pin_roots="$TD/pin-roots"
+: > "$cache_curl_log"
+if run_pinned_shim "$pin_roots" "$TD/life.tar.gz" "$alpine_pin_url" \
+    install alpine >"$TD/pin.alpine.out" 2>"$TD/pin.alpine.err"; then
+    lifecycle_fail "install accepted tampered archive for builtin-pinned alpine URL"
+fi
+if ! grep -q 'SHA-256 mismatch' "$TD/pin.alpine.err" ||
+   ! grep -q "$alpine_pin" "$TD/pin.alpine.err"; then
+    cat "$TD/pin.alpine.err" >&2
+    lifecycle_fail "missing builtin pin mismatch diagnostic for alpine"
+fi
+[ ! -e "$pin_roots/alpine" ] && [ ! -L "$pin_roots/alpine" ] ||
+    lifecycle_fail "builtin pin mismatch created rootfs"
+if find "$pin_roots" -maxdepth 1 \( -name '.install.*' -o -name '.download.*' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "builtin pin mismatch leaked temporary files"
+fi
+if [ -d "$pin_roots/.cache/downloads" ] &&
+   find "$pin_roots/.cache/downloads" -maxdepth 1 \
+       \( -name '.dl.*' -o -name '.side.*' \) -print -quit | grep -q .; then
+    lifecycle_fail "builtin pin mismatch leaked cache temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_builtin_pin_alpine\n'
+
+pin_roots2="$TD/pin-roots2"
+: > "$cache_curl_log"
+if run_pinned_shim "$pin_roots2" "$TD/life.tar.gz" "$debian_pin_url" \
+    install debian >"$TD/pin.debian.out" 2>"$TD/pin.debian.err"; then
+    lifecycle_fail "install accepted tampered archive for builtin-pinned debian URL"
+fi
+if ! grep -q 'SHA-256 mismatch' "$TD/pin.debian.err" ||
+   ! grep -q "$debian_pin" "$TD/pin.debian.err"; then
+    cat "$TD/pin.debian.err" >&2
+    lifecycle_fail "missing builtin pin mismatch diagnostic for debian"
+fi
+[ ! -e "$pin_roots2/debian" ] && [ ! -L "$pin_roots2/debian" ] ||
+    lifecycle_fail "builtin pin mismatch created debian rootfs"
+if find "$pin_roots2" -maxdepth 1 \( -name '.install.*' -o -name '.download.*' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "debian builtin pin mismatch leaked temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_builtin_pin_debian\n'
+
+hatch_roots="$TD/hatch-roots"
+: > "$cache_curl_log"
+if ! env PATH="$curl_shim:$PATH" SHIM_CURL_LOG="$cache_curl_log" \
+    SHIM_CURL_OK_URL="$alpine_pin_url" SHIM_CURL_OK_SRC="$TD/life.tar.gz" \
+    FP_ROOTFS_NO_BUILTIN_SHA256=1 \
+    FP="$FP" FP_ROOTFS_DIR="$hatch_roots" FP_TMP_DIR="$TD/life-tmp" \
+    HOME="$TD/home" TMPDIR="$TD/tmp" \
+    bash "$SCRIPT" install alpine >"$TD/hatch.out" 2>"$TD/hatch.err"; then
+    cat "$TD/hatch.err" >&2
+    lifecycle_fail "FP_ROOTFS_NO_BUILTIN_SHA256=1 did not bypass builtin pin"
+fi
+[ -f "$hatch_roots/alpine/etc/os-release" ] ||
+    lifecycle_fail "escape-hatch install is missing os-release"
+hatch_key=$(sha256_text "$alpine_pin_url")
+[ -f "$hatch_roots/.cache/downloads/$hatch_key.tarball" ] ||
+    lifecycle_fail "escape-hatch install did not use URL-keyed cache"
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_builtin_pin_escape_hatch\n'
+
+explicit_roots="$TD/explicit-roots"
+: > "$cache_curl_log"
+if ! run_pinned_shim "$explicit_roots" "$TD/life.tar.gz" "$alpine_pin_url" \
+    install alpine --sha256 "$life_hash" >"$TD/pin.explicit.out" 2>"$TD/pin.explicit.err"; then
+    cat "$TD/pin.explicit.err" >&2
+    lifecycle_fail "explicit --sha256 did not override builtin pin"
+fi
+[ -f "$explicit_roots/alpine/etc/os-release" ] ||
+    lifecycle_fail "explicit-pin install is missing os-release"
+[ -f "$explicit_roots/.cache/downloads/$life_hash.tarball" ] ||
+    lifecycle_fail "explicit --sha256 did not key the cache by its hash"
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_builtin_pin_explicit_precedence\n'
+
+arch_pin=08d74365213e647c558e561b0a2a7afb6fa3dfe345a1994c62ccac5af1a1cdc6
+arch_fb_url="https://github.com/termux/proot-distro/releases/download/v4.29.0/archlinux-aarch64-pd-v4.29.0.tar.xz"
+tamper_roots="$TD/tamper-fb-roots"
+tamper_dir="$tamper_roots/.cache/downloads"
+mkdir -p "$tamper_dir" || exit 2
+tamper_key=$(sha256_text "$arch_fb_url")
+cp "$TD/life.tar.gz" "$tamper_dir/$tamper_key.tarball" || exit 2
+printf '%s\n' "$life_hash" > "$tamper_dir/$tamper_key.sha256" || exit 2
+if env PATH="$curl_shim:$PATH" SHIM_CURL_LOG="$cache_curl_log" \
+    FP_PD_VER=v4.30.1 FP="$FP" FP_ROOTFS_DIR="$tamper_roots" \
+    FP_TMP_DIR="$TD/life-tmp" HOME="$TD/home" TMPDIR="$TD/tmp" \
+    bash "$SCRIPT" install archlinux --offline \
+    >"$TD/tamper-fb.out" 2>"$TD/tamper-fb.err"; then
+    lifecycle_fail "install accepted tampered URL-keyed cache for pinned v4.29.0 fallback"
+fi
+if ! grep -qi 'mismatch' "$TD/tamper-fb.err"; then
+    cat "$TD/tamper-fb.err" >&2
+    lifecycle_fail "missing mismatch diagnostic for tampered pinned fallback cache"
+fi
+[ ! -e "$tamper_roots/archlinux" ] && [ ! -L "$tamper_roots/archlinux" ] ||
+    lifecycle_fail "tampered pinned fallback cache entry was extracted"
+if find "$tamper_roots" -maxdepth 1 \( -name '.install.*' -o -name '.download.*' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "tampered pinned fallback cache leaked temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_builtin_pin_tampered_fallback_cache\n'
+
+ubuntu_pin=5ab35b90cd9a9f180656261ba400a135c4c01c2da4b74522118342f985c2d328
+ubuntu_fb_url="https://github.com/termux/proot-distro/releases/download/v4.29.0/ubuntu-questing-aarch64-pd-v4.29.0.tar.xz"
+ubuntu_roots="$TD/ubuntu-fb-roots"
+: > "$cache_curl_log"
+if ! run_pinned_shim "$ubuntu_roots" "$TD/life.tar.gz" "$ubuntu_fb_url" \
+    install ubuntu >"$TD/ubuntu-fb1.out" 2>"$TD/ubuntu-fb1.err"; then
+    cat "$TD/ubuntu-fb1.err" >&2
+    lifecycle_fail "ubuntu fallback install failed"
+fi
+[ -f "$ubuntu_roots/ubuntu/etc/os-release" ] ||
+    lifecycle_fail "ubuntu fallback install is missing os-release"
+ubuntu_fb_key=$(sha256_text "$ubuntu_fb_url")
+[ -f "$ubuntu_roots/.cache/downloads/$ubuntu_fb_key.tarball" ] ||
+    lifecycle_fail "ubuntu fallback download was not published under its URL key"
+[ ! -e "$ubuntu_roots/.cache/downloads/$ubuntu_pin.tarball" ] ||
+    lifecycle_fail "ubuntu fallback download was published under the primary pin key"
+: > "$cache_curl_log"
+if ! run_pinned_shim "$ubuntu_roots" "$TD/life.tar.gz" "$ubuntu_fb_url" \
+    install ubuntu --force --offline \
+    >"$TD/ubuntu-fb2.out" 2>"$TD/ubuntu-fb2.err"; then
+    cat "$TD/ubuntu-fb2.err" >&2
+    lifecycle_fail "offline repeat install did not reuse fallback URL cache entry"
+fi
+[ -f "$ubuntu_roots/ubuntu/etc/os-release" ] ||
+    lifecycle_fail "ubuntu offline repeat install is missing os-release"
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "ubuntu offline repeat install invoked curl"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_builtin_pin_fallback_cache_reuse\n'
+
 printf 'dev-only\n' > "$TD/life-roots/life/dev/marker"
 mkdir -p "$TD/life-roots/life/proc" "$TD/life-roots/life/sys"
 printf 'proc-only\n' > "$TD/life-roots/life/proc/marker"

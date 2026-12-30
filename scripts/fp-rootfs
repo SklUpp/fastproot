@@ -456,6 +456,8 @@ Commands:
   install NAME [URL] [--sha256 HEX] [--force] [--offline]
                        download/extract a rootfs (--force replaces;
                        --sha256 verifies SHA-256 before extraction;
+                       official catalog URLs carry built-in pins unless
+                       FP_ROOTFS_NO_BUILTIN_SHA256=1; --sha256 takes priority;
                        verified downloads are cached in FP_ROOTFS_CACHE_DIR
                        (default: ROOTDIR/.cache/downloads); --offline requires
                        a cache hit and never downloads)
@@ -524,6 +526,29 @@ fallback_url() {
     [ "$a" = alpine ] && return 0
     echo "https://github.com/termux/proot-distro/releases/download/v4.29.0/$a-aarch64-pd-v4.29.0.tar.xz"
 }
+# Built-in SHA-256 pins for official catalog archive URLs, matched by full URL.
+# Provenance: Alpine v3.21.3 minirootfs .sha256 sidecar from dl-cdn.alpinelinux.org;
+# GitHub release asset digests (sha256:) for termux/proot-distro v4.29.0/v4.30.1.
+# Unmatched URLs (custom, other FP_PD_VER, unpinned fallbacks) yield empty output.
+builtin_sha256_for_url() {
+    case $1 in
+        "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz")
+            printf '%s\n' ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea ;;
+        "https://github.com/termux/proot-distro/releases/download/v4.30.1/ubuntu-questing-aarch64-pd-v4.30.1.tar.xz")
+            printf '%s\n' 5ab35b90cd9a9f180656261ba400a135c4c01c2da4b74522118342f985c2d328 ;;
+        "https://github.com/termux/proot-distro/releases/download/v4.29.0/debian-trixie-aarch64-pd-v4.29.0.tar.xz")
+            printf '%s\n' 3834a11cbc6496935760bdc20cca7e2c25724d0cd8f5e4926da8fd5ca1857918 ;;
+        "https://github.com/termux/proot-distro/releases/download/v4.29.0/archlinux-aarch64-pd-v4.29.0.tar.xz")
+            printf '%s\n' 08d74365213e647c558e561b0a2a7afb6fa3dfe345a1994c62ccac5af1a1cdc6 ;;
+        "https://github.com/termux/proot-distro/releases/download/v4.29.0/fedora-aarch64-pd-v4.29.0.tar.xz")
+            printf '%s\n' 0f683e7c3b250660b490479f0c1c57e7450082f6ddc81375ddc863e611a76c65 ;;
+        "https://github.com/termux/proot-distro/releases/download/v4.29.0/opensuse-aarch64-pd-v4.29.0.tar.xz")
+            printf '%s\n' ef16b5c6d1c9abe86c36d752ff2b4617717b7d995fdb6fff04a1150a1fbbf279 ;;
+        "https://github.com/termux/proot-distro/releases/download/v4.29.0/void-aarch64-pd-v4.29.0.tar.xz")
+            printf '%s\n' 7a7c449b3efe504749e40f556d13812010bccc930a820a56973a0f5fc2f16997 ;;
+        *) : ;;
+    esac
+}
 
 cmd_list() {
     [ -d "$ROOTDIR" ] || return 0
@@ -563,7 +588,8 @@ extract_archive() { # <archive> <dest> <strip-components>: detect gzip/xz/bzip2/
 
 cmd_install() {
     local name=$1; shift
-    local url='' force=0 sha256='' have_sha256=0 offline=0
+    local url='' force=0 sha256='' offline=0 explicit_sha256=0
+    local hit_sha256='' have_hit_sha256=0
     while [ $# -gt 0 ]; do
         case $1 in
             --force) force=1 ;;
@@ -571,13 +597,13 @@ cmd_install() {
             --sha256)
                 [ $# -ge 2 ] || die "invalid --sha256 (expected 64 hex chars): missing value"
                 sha256=$2
-                have_sha256=1
+                explicit_sha256=1
                 shift ;;
             *) [ -z "$url" ] || die "install NAME [URL] [--sha256 HEX] [--force] [--offline]"; url=$1 ;;
         esac
         shift
     done
-    if [ "$have_sha256" = 1 ]; then
+    if [ "$explicit_sha256" = 1 ]; then
         case "$sha256" in
             *[!0-9a-fA-F]*) die "invalid --sha256 (expected 64 hex chars): $sha256" ;;
         esac
@@ -594,34 +620,66 @@ cmd_install() {
     local cache_dir=${FP_ROOTFS_CACHE_DIR:-$ROOTDIR/.cache/downloads}
     local cache_key cache_file cache_meta hit_file='' hit_meta='' file='' tmp copy=''
     mkdir -p -- "$cache_dir" || die "cannot create download cache: $cache_dir"
-    if [ "$have_sha256" = 1 ]; then
+    # Explicit --sha256 uses only its own hash-keyed entry, regardless of URL.
+    # Otherwise probe primary and fallback candidates: each candidate prefers
+    # its built-in pin-keyed entry when pinned (validated against the pin) and
+    # may reuse a URL-keyed entry only if it verifies against that same pin.
+    local alt_url cand_url cand_expected cand_key cand_file cand_meta check_state=0
+    if [ "$explicit_sha256" = 1 ]; then
         cache_key=$sha256
         cache_file="$cache_dir/$cache_key.tarball"
         cache_meta="$cache_dir/$cache_key.sha256"
-        local cache_state=0
-        cache_entry_state "$cache_file" "$cache_meta" "$sha256" || cache_state=$?
-        if [ "$cache_state" = 0 ]; then
+        check_state=0
+        cache_entry_state "$cache_file" "$cache_meta" "$sha256" || check_state=$?
+        if [ "$check_state" = 0 ]; then
             hit_file=$cache_file
             hit_meta=$cache_meta
-        elif [ "$cache_state" = 2 ]; then
+            hit_sha256=$sha256
+            have_hit_sha256=1
+        elif [ "$check_state" = 2 ]; then
             die "cache checksum mismatch for $url: $cache_file (remove it to re-download)"
         fi
     else
-        local alt_url cand_url cand_key cand_file cand_meta check_state=0
         local -a cand_urls=("$url")
         alt_url=$(fallback_url "$archive")
         if [ -n "$alt_url" ] && [ "$alt_url" != "$url" ]; then
             cand_urls+=("$alt_url")
         fi
         for cand_url in "${cand_urls[@]}"; do
+            cand_expected=''
+            if [ "${FP_ROOTFS_NO_BUILTIN_SHA256:-}" != 1 ]; then
+                cand_expected=$(builtin_sha256_for_url "$cand_url")
+            fi
+            if [ -n "$cand_expected" ]; then
+                cand_file="$cache_dir/$cand_expected.tarball"
+                cand_meta="$cache_dir/$cand_expected.sha256"
+                check_state=0
+                cache_entry_state "$cand_file" "$cand_meta" "$cand_expected" || check_state=$?
+                if [ "$check_state" = 0 ]; then
+                    hit_file=$cand_file
+                    hit_meta=$cand_meta
+                    hit_sha256=$cand_expected
+                    have_hit_sha256=1
+                    break
+                elif [ "$check_state" = 2 ]; then
+                    die "cache checksum mismatch for $cand_url: $cand_file (remove it to re-download)"
+                fi
+            fi
             cand_key=$(sha256_string "$cand_url") || die "cannot compute cache key for $cand_url"
             cand_file="$cache_dir/$cand_key.tarball"
             cand_meta="$cache_dir/$cand_key.sha256"
             check_state=0
-            cache_entry_state "$cand_file" "$cand_meta" "" || check_state=$?
+            cache_entry_state "$cand_file" "$cand_meta" "$cand_expected" || check_state=$?
             if [ "$check_state" = 0 ]; then
                 hit_file=$cand_file
                 hit_meta=$cand_meta
+                if [ -n "$cand_expected" ]; then
+                    hit_sha256=$cand_expected
+                    have_hit_sha256=1
+                else
+                    hit_sha256=''
+                    have_hit_sha256=0
+                fi
                 break
             elif [ "$check_state" = 2 ]; then
                 die "cache checksum mismatch for $cand_url: $cand_file (remove it to re-download)"
@@ -630,7 +688,7 @@ cmd_install() {
     fi
     if [ -z "$hit_file" ]; then
         [ "$offline" != 1 ] || die "offline: archive not cached: $url (cache: $cache_dir)"
-        local attempt dl side actual='' content effective_url
+        local attempt dl side actual='' content effective_url expected=''
         for attempt in 1 2; do
             effective_url=$url
             dl=$(mktemp "$cache_dir/.dl.XXXXXX") || die "cannot create download temp file"
@@ -642,22 +700,30 @@ cmd_install() {
                     die "download failed: $alt"
                 effective_url=$alt
             fi
+            # Explicit --sha256 applies to every downloaded URL; built-in pins
+            # apply only to the URL that actually served the bytes.
+            expected=''
+            if [ "$explicit_sha256" = 1 ]; then
+                expected=$sha256
+            elif [ "${FP_ROOTFS_NO_BUILTIN_SHA256:-}" != 1 ]; then
+                expected=$(builtin_sha256_for_url "$effective_url")
+            fi
             actual=''
-            if [ "$have_sha256" = 1 ]; then
-                actual=$(sha256_file "$dl") || die "cannot compute SHA-256 for $url"
-                if [ "$actual" != "$sha256" ]; then
-                    die "SHA-256 mismatch for $url: expected $sha256, got ${actual:0:12}..."
+            if [ -n "$expected" ]; then
+                actual=$(sha256_file "$dl") || die "cannot compute SHA-256 for $effective_url"
+                if [ "$actual" != "$expected" ]; then
+                    die "SHA-256 mismatch for $effective_url: expected $expected, got ${actual:0:12}..."
                 fi
             fi
             if [ -n "$actual" ]; then
                 content=$actual
             else
-                content=$(sha256_file "$dl") || die "cannot compute SHA-256 for $url"
+                content=$(sha256_file "$dl") || die "cannot compute SHA-256 for $effective_url"
             fi
-            # Provenance: publish under the URL that actually served the bytes,
-            # so fallback downloads never occupy the primary URL's cache key.
-            if [ "$have_sha256" = 1 ]; then
-                cache_key=$sha256
+            # Provenance: publish under the pin or URL that actually served the
+            # bytes, so fallback downloads never occupy the primary URL's key.
+            if [ -n "$expected" ]; then
+                cache_key=$expected
             else
                 cache_key=$(sha256_string "$effective_url") ||
                     die "cannot compute cache key for $effective_url"
@@ -666,17 +732,24 @@ cmd_install() {
             cache_meta="$cache_dir/$cache_key.sha256"
             side=$(mktemp "$cache_dir/.side.XXXXXX") || die "cannot create cache metadata temp file"
             INSTALL_DL_SIDE=$side
-            printf '%s\n' "$content" > "$side" || die "cannot write cache metadata for $url"
-            publish_cache_file "$side" "$cache_meta" || die "cannot publish cache metadata for $url"
+            printf '%s\n' "$content" > "$side" || die "cannot write cache metadata for $effective_url"
+            publish_cache_file "$side" "$cache_meta" || die "cannot publish cache metadata for $effective_url"
             INSTALL_DL_SIDE=''
-            publish_cache_file "$dl" "$cache_file" || die "cannot publish cache entry for $url"
+            publish_cache_file "$dl" "$cache_file" || die "cannot publish cache entry for $effective_url"
             INSTALL_DL=''
-            if cache_entry_state "$cache_file" "$cache_meta" "$sha256"; then
+            if cache_entry_state "$cache_file" "$cache_meta" "$expected"; then
                 hit_file=$cache_file
                 hit_meta=$cache_meta
+                if [ -n "$expected" ]; then
+                    hit_sha256=$expected
+                    have_hit_sha256=1
+                else
+                    hit_sha256=''
+                    have_hit_sha256=0
+                fi
                 break
             fi
-            [ "$attempt" = 1 ] || die "cache verification failed for $url: $cache_file"
+            [ "$attempt" = 1 ] || die "cache verification failed for $effective_url: $cache_file"
         done
     fi
     # Snapshot the resolved cache entry once and verify/extract the private copy
@@ -686,15 +759,14 @@ cmd_install() {
     cp -- "$hit_file" "$copy" || die "cannot copy cached archive: $hit_file"
     chmod 0600 -- "$copy" || die "cannot secure cached archive copy"
     local expected_hash copied_hash
-    if [ "$have_sha256" = 1 ]; then
-        expected_hash=$sha256
+    if [ "$have_hit_sha256" = 1 ]; then
+        expected_hash=$hit_sha256
     else
         IFS= read -r expected_hash < "$hit_meta" ||
             die "cannot read cache metadata: $hit_meta"
     fi
     copied_hash=$(sha256_file "$copy") || die "cannot compute SHA-256 for $url"
-    if [ "$copied_hash" != "$expected_hash" ] ||
-       { [ "$have_sha256" = 1 ] && [ "$copied_hash" != "$sha256" ]; }; then
+    if [ "$copied_hash" != "$expected_hash" ]; then
         die "cache checksum mismatch for $url: $hit_file (remove it to re-download)"
     fi
     file=$copy
