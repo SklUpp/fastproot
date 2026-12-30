@@ -86,6 +86,12 @@ where it exists; `--` options are accepted only as documented.
   `fp-rootfs` are not a security jail.
 - **Architectures.** Only `aarch64` guests are supported. There is no
   `armhf`/`x86_64` loader, 32-bit emulation, QEMU or built-in distribution.
+- **BTI policy.** fastproot's own binaries (`bin/fastproot`, loader,
+  `libfp_preload.so`) are built with `-mbranch-protection=none` on purpose:
+  no `pac-ret` because of hand-written asm transitions and Linux 4.4
+  compatibility. BTI-enabled guests (`-mbranch-protection=bti`) are supported
+  and tested on QEMU Linux 6.12 16 KiB (`-cpu max`); strict BTI enforcement
+  for the `LD_PRELOAD` library (`libfp_preload.so`) is not claimed.
 - **Android 12+ phantom processes.** The OS may kill many concurrent guest
   children. Limit fan-out; run daemons with `--clean-env` and explicit paths.
 - **`uptime`.** Android blocks it before fastproot is involved; report it as an

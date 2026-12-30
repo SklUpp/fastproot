@@ -174,6 +174,11 @@ build_probe() { # <name> <src> [extra link args...]
 }
 build_probe w2_trap_probe "$ROOT/tests/w2_trap_probe.c" \
     -Wl,-z,max-page-size=16384
+# BTI guest probe: -mbranch-protection=bti adds AARCH64_FEATURE_1_BTI and
+# bti landing pads so an indirect call through a function pointer is a real
+# BTI exercise.  fastproot's own binaries stay -mbranch-protection=none.
+build_probe bti_probe "$ROOT/tests/bti_probe.c" \
+    -mbranch-protection=bti -Wl,-z,max-page-size=16384
 cat > "$WORK/neg_clr.ld" <<'LDEOF'
 PHDRS { text PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); far PT_LOAD FLAGS(4); }
 SECTIONS {
@@ -327,6 +332,21 @@ build_dyn_probe() { # <name> <src> [extra link args...]
 }
 build_dyn_probe w6_shm_probe "$ROOT/tests/w6_shm_probe.c" -lgcc
 build_dyn_probe w6_shm_recheck2 "$ROOT/tests/w6_shm_recheck2.c" -lgcc
+# Optional dynamic musl BTI probe: Alpine's libc is not BTI-built, but the
+# probe object carries the BTI property.  Guarded: a toolchain that rejects
+# -mbranch-protection=bti leaves the static bti_probe as the sole BTI check.
+if "$CC" ${probe_target[@]+"${probe_target[@]}"} -O2 -fPIE -pie -nostdlib \
+    -mgeneral-regs-only -mno-outline-atomics -fno-builtin \
+    -fno-stack-protector -mbranch-protection=bti -Wl,-e,_start \
+    -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+    -Wl,-z,max-page-size=16384 \
+    -o "$INITROOT/opt/bti_probe_dyn" "$ROOT/tests/bti_probe.c" -lgcc \
+    -L"$INITROOT/lib" -Wl,-l:libc.musl-aarch64.so.1 2>/dev/null; then
+    chmod 755 "$INITROOT/opt/bti_probe_dyn"
+else
+    rm -f "$INITROOT/opt/bti_probe_dyn"
+    note "toolchain rejects -mbranch-protection=bti for dynamic probe; static BTI probe only"
+fi
 
 # Rootfs fixture for the -r, pvm, neg_clr, fallback and overlay checks.
 mkdir -p "$INITROOT/rootfs/etc" "$INITROOT/rootfs/opt" "$INITROOT/rootfs/work" ||
@@ -502,6 +522,67 @@ check_cmd dynsh_nopreload "QEMU_GUEST_OK:" \
     /bin/fastproot --clean-env --diag=json --no-preload -r / \
     /bin/sh -c 'exec /bin/sh -c "echo QEMU_GUEST_OK:\$LD_PRELOAD"'
 check_contains dynbin apk-tools /bin/fastproot --clean-env -r / /sbin/apk --version
+# BTI: 6.x kernels with -cpu max expose HWCAP2_BTI (bit 17 of AT_HWCAP2) and
+# support PROT_BTI mappings; the probe runs natively and through fastproot in
+# default/--no-svc-patch/--wx-so-fallback modes.  Linux 4.4 predates BTI, so
+# that profile prints SKIP instead of failing.  fastproot's own binaries are
+# built -mbranch-protection=none (KERNELS.md / LIMITATIONS.md policy).
+case $(uname -r) in
+6.*)
+    bti_hw=$(/opt/bti_probe 2>/tmp/bti_hw.err)
+    bti_rc=$?
+    echo "FP_QEMU_BTI hw rc=$bti_rc"
+    printf '%s\n' "$bti_hw"
+    if [ "$bti_rc" -eq 0 ] &&
+        printf '%s\n' "$bti_hw" | grep -qF 'HWCAP2_BTI=1' &&
+        printf '%s\n' "$bti_hw" | grep -qF 'QEMU_BTI_OK'; then
+        echo "FP_QEMU_PASS bti_hw"
+    else
+        echo "FP_QEMU_CHECK_FAIL bti_hw rc=$bti_rc"
+        cat /tmp/bti_hw.err
+        fail=1
+        bti_fail=1
+    fi
+    : "${bti_fail:=0}"
+    for bti_bin in bti_probe bti_probe_dyn; do
+        [ -x "/opt/$bti_bin" ] || continue
+        for bti_mode in default nosvc wx; do
+            case $bti_mode in
+            default) bti_extra=; bti_root= ;;
+            nosvc) bti_extra=--no-svc-patch; bti_root= ;;
+            wx) bti_extra=--wx-so-fallback; bti_root= ;;
+            esac
+            case $bti_bin in
+            bti_probe_dyn) bti_root='-r /'; bti_binds='' ;;
+            *) bti_binds='-b /proc' ;;
+            esac
+            bti_out=$(/bin/fastproot --clean-env $bti_extra $bti_root \
+                $bti_binds "/opt/$bti_bin" \
+                2>"/tmp/bti_${bti_bin}_${bti_mode}.err")
+            bti_rc=$?
+            echo "FP_QEMU_BTI $bti_bin $bti_mode rc=$bti_rc"
+            if [ "$bti_rc" -eq 0 ] &&
+                printf '%s\n' "$bti_out" | grep -qF 'QEMU_BTI_OK' &&
+                printf '%s\n' "$bti_out" | grep -qF 'HWCAP2_BTI=1'; then
+                echo "FP_QEMU_PASS bti_${bti_bin}_${bti_mode}"
+            else
+                echo "FP_QEMU_CHECK_FAIL bti_${bti_bin}_${bti_mode} rc=$bti_rc out=$bti_out"
+                cat "/tmp/bti_${bti_bin}_${bti_mode}.err"
+                bti_fail=1
+                fail=1
+            fi
+        done
+    done
+    if [ "$bti_fail" -eq 0 ]; then
+        echo "FP_QEMU_BTI_PASS $(uname -r)"
+    else
+        echo "FP_QEMU_BTI_FAIL $(uname -r)"
+    fi
+    ;;
+*)
+    echo "FP_QEMU_BTI_SKIP kernel=$(uname -r)"
+    ;;
+esac
 trap_nosvc=0
 [ -f /tmp/diag_nosvc ] && trap_nosvc=$(wc -l < /tmp/diag_nosvc | tr -d ' ')
 trap_nopreload=0
@@ -620,14 +701,17 @@ run_kernel() { # <label> <kernel>
     else
         rc=$?
     fi
+    bti_marker=FP_QEMU_BTI_SKIP
+    case "$label" in 6.12*) bti_marker=FP_QEMU_BTI_PASS ;; esac
     if [ "$rc" -ne 0 ] || grep -q 'FP_QEMU_FAIL' "$log" ||
-        ! grep -q 'FP_QEMU_PASS' "$log"; then
+        ! grep -q 'FP_QEMU_PASS' "$log" ||
+        ! grep -q "$bti_marker" "$log"; then
         echo "----- $log (tail) -----" >&2
         tail -n 80 "$log" >&2 || true
         echo "-----------------------" >&2
         fail "Linux $label: qemu rc=$rc, marker missing or failed"
     fi
-    grep -E 'FP_QEMU_BOOT|FP_QEMU_PASS' "$log" || true
+    grep -E 'FP_QEMU_BOOT|FP_QEMU_PASS|FP_QEMU_BTI' "$log" || true
     note "Linux $label: PASS"
 }
 

@@ -36,7 +36,7 @@ SELinux — в `getenforce` (или `/sys/fs/selinux/enforce`).
 | P2 | Zygote/seccomp: `openat2`, `clone3`, `futex_waitv` |  |  |
 | P3 | `/proc/uptime` = `EACCES` и синтез `--fake-proc-stat` |  |  |
 | P4 | noexec app-private exec → anon-copy |  |  |
-| P5 | FEAT_BTI (`AT_HWCAP`) и гость с BTI landing pads |  |  |
+| P5 | FEAT_BTI (`AT_HWCAP2`, бит 17) и гость с BTI landing pads |  |  |
 | P6 | 16 KiB: `PT_LOAD p_align >= 0x4000` |  |  |
 | P7 | Ядро 4.4: минимум, fallback и probe |  |  |
 | P8 | Phantom process killer (Android 12+) |  |  |
@@ -145,20 +145,23 @@ file-backed mapping, запустите долгоживущий гостево�
 `tests/negative_runtime.sh`; на физическом устройстве важна именно
 SELinux/noexec-причина `EACCES`.
 
-## P5. BTI: `AT_HWCAP`, landing pads и принудительная проверка
+## P5. BTI: `AT_HWCAP2`, landing pads и принудительная проверка
 
 Зафиксируйте, поддерживает ли устройство BTI и как ведёт себя гость:
 
-1. Прочитайте `AT_HWCAP` в native и в госте. `HWCAP_BTI` — бит 17
-   (`1 << 17`). Также сохраните строку `Features` из `/proc/cpuinfo`, если она
-   есть. Минимальный helper:
+1. Прочитайте `AT_HWCAP2` (и для полноты `AT_HWCAP`) в native и в госте.
+   `HWCAP2_BTI` — бит 17 (`1UL << 17`) именно в `AT_HWCAP2`; в `AT_HWCAP`
+   этого бита нет. Также сохраните строку `Features` из `/proc/cpuinfo`, если
+   она есть. Минимальный helper:
 
    ```c
    #include <stdio.h>
    #include <sys/auxv.h>
    int main(void) {
-       unsigned long h = getauxval(AT_HWCAP);
-       printf("AT_HWCAP=0x%lx HWCAP_BTI=%d\n", h, !!(h & (1UL << 17)));
+       unsigned long h1 = getauxval(AT_HWCAP);
+       unsigned long h2 = getauxval(AT_HWCAP2);
+       printf("AT_HWCAP=0x%lx AT_HWCAP2=0x%lx HWCAP2_BTI=%d\n",
+              h1, h2, !!(h2 & (1UL << 17)));
        return 0;
    }
    ```
@@ -168,14 +171,14 @@ SELinux/noexec-причина `EACCES`.
 
 2. Соберите гостевой ELF с BTI landing pads
    (`-mbranch-protection=bti` или `-mbranch-protection=standard`), проверьте
-   наличие свойства `AARCH64_FEATURE_1_BTI` через
+   наличие свойства `AARCH64_FEATURE_1_BTI` (`aarch64 feature: BTI`) через
    `readelf -n <binary>`, затем запустите его через fastproot.
 
-3. Запишите: `HWCAP_BTI` (0/1), наличие `bti` в `/proc/cpuinfo`, код возврата
+3. Запишите: `HWCAP2_BTI` (0/1), наличие `bti` в `/proc/cpuinfo`, код возврата
    или сигнал гостевого бинарника. Бинарники самого fastproot собираются с
    `-mbranch-protection=none`, поэтому при включённом BTI проверяется именно
    взаимодействие ядра, загрузчика и гостевого кода; не делайте вывод по
-   одному значению `HWCAP_BTI`.
+   одному значению `HWCAP2_BTI`.
 
 ## P6. 16 KiB: `PT_LOAD p_align >= 0x4000`
 
