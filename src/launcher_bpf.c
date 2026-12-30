@@ -77,6 +77,34 @@ static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
 #define __NR_seccomp 277 /* aarch64 */
 #endif
 
+/* Registry selection for seccomp: 1 when the row lands in the traced array.
+ * Conditional FAST_ALLOW rows stay native only while every condition is off;
+ * with one on they trap and swap into traced, preserving fast-allow layout. */
+static int bpf_traced_active(const FpNrDesc *d, const FpConfig *cfg) {
+    if (d->tiers & FP_TIER_FAST_ALLOW) {
+        if (d->nr == FP_NR_ioctl) return 0;
+        if (d->nr == FP_NR_close && cfg->track_close) return 1;
+        return ((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
+               ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
+               ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink) ||
+               ((d->tiers & FP_TIER_COND_OVERLAY) && cfg->overlay_lower[0]);
+    }
+    if (!(d->tiers & FP_TIER_BPF_TRACED)) return 0;
+    if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) return 0;
+    if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) return 0;
+    if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) return 0;
+    if ((d->tiers & FP_TIER_COND_OVERLAY) && !cfg->overlay_lower[0]) return 0;
+    return 1;
+}
+
+int fp_bpf_traced_count(const FpConfig *cfg) {
+    static const FpNrDesc rows[] = { FP_NR_TABLE_ROWS };
+    int n = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+        if (bpf_traced_active(&rows[i], cfg)) n++;
+    return n;
+}
+
 long fp_bpf_build(const FpConfig *cfg, struct sock_filter *out, size_t cap) {
     /* Tier 0 fast-allow and traced arrays derive from the single registry. */
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
@@ -88,32 +116,19 @@ long fp_bpf_build(const FpConfig *cfg, struct sock_filter *out, size_t cap) {
     for (size_t i = 0; i < sizeof(nr_table) / sizeof(nr_table[0]); i++) {
         const FpNrDesc *d = &nr_table[i];
         if (d->tiers & FP_TIER_FAST_ALLOW) {
+            if (bpf_traced_active(d, cfg)) {
+                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
+                    return -1;
+                traced[n_traced++] = d->nr;
+                continue;
+            }
             if (d->nr == FP_NR_ioctl) continue;
-            if (d->nr == FP_NR_close && cfg->track_close) {
-                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
-                    return -1;
-                traced[n_traced++] = d->nr;
-                continue;
-            }
-            /* Conditional fast-allow rows stay native only while condition is off;
-             * with it on they trap and swap into traced, preserving layout. */
-            if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
-                ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
-                ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink)) {
-                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
-                    return -1;
-                traced[n_traced++] = d->nr;
-                continue;
-            }
             if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0])))
                 return -1;
             fast_allow[n_fast_allow++] = d->nr;
             continue;
         }
-        if (!(d->tiers & FP_TIER_BPF_TRACED)) continue;
-        if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) continue;
-        if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) continue;
-        if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) continue;
+        if (!bpf_traced_active(d, cfg)) continue;
         if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
             return -1;
         traced[n_traced++] = d->nr;

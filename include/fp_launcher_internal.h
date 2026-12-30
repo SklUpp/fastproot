@@ -14,6 +14,7 @@ void json_escape(char *out, size_t out_sz, const char *in);
 
 /* BPF seccomp gate. */
 int install_seccomp(const FpConfig *cfg);
+int fp_bpf_traced_count(const FpConfig *cfg);
 /* Gate page and preflight probes. */
 void *map_gate_page(const FpConfig *cfg);
 int run_probe_mode(FpConfig *cfg);
