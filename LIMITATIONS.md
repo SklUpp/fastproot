@@ -154,13 +154,20 @@ where it exists; `--` options are accepted only as documented.
   alias in a private runtime directory outside rootfs and all bind sources
   (`<unix_dir>/u<11-char-base64url>/<basename>`, with the legacy
   `.fp-ux-<16hex>` inner spelling still accepted on readback), shared by
-  processes and pruned on exit. `getsockname`/`getpeername`/`recvmsg` validate
-  the alias hash and map it
-  back to the guest path. A fallback `O_PATH` pin (`/proc/self/fd/N/...`) is
-  used if the private directory cannot be created or the alias does not fit
-  108 bytes. The guest basename must still fit `sun_path`; without a private
-  directory, cross-process overlong connections need the caller's inherited bind
-  fd.
+  processes and pruned on exit. When alias-dir + basename would still exceed
+  108 bytes, bind uses a hashed short leaf (`<unix_dir>/u<phash>/l<leaf>`),
+  renames the socket to its real host name, and keeps a private sidecar
+  symlink (`<unix_dir>/s<phash><leaf>`) that connect and
+  `getsockname`/`getpeername`/`recvmsg` read back to the full host path.
+  Connect verifies the sidecar still points to the translated host path and
+  falls back to the `O_PATH` pin if it is missing or mismatched. Sidecars stay
+  until the runtime directory is pruned at exit, so readback after unlink still
+  maps to the guest path; all aliases validate their hashes before mapping
+  back to the guest path. A fallback
+  `O_PATH` pin (`/proc/self/fd/N/...`) is used if the private directory
+  cannot be created or the alias does not fit 108 bytes. Guest pathnames must
+  still fit `sun_path`; without a private directory, cross-process overlong
+  connections need the caller's inherited bind fd.
 - **Snapshots (`--ephemeral`, `--upper`).** These copy the complete tree
   (reflink/`copy_file_range` acceleration when available), preserving
   modes, mtimes, symlink targets, FIFOs and hardlink identity when `link()` is

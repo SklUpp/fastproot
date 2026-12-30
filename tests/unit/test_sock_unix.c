@@ -10,12 +10,28 @@
 #include "../../src/sock_unix.c"
 
 /* Path / RO / overlay functions referenced by the non-abstract branches. */
+static const char *g_test_host = NULL;
+static long g_test_bind_rc = 0;
+static int g_test_dircache_inv = 0;
+
 int fp_translate_path(int dirfd, const char *user_path, int follow_final,
                       char *host_out, char *guest_out, int *special_out,
                       FpScratch *s)
 {
-    (void)dirfd; (void)user_path; (void)follow_final;
-    (void)host_out; (void)guest_out; (void)special_out; (void)s;
+    (void)dirfd; (void)user_path; (void)follow_final; (void)special_out; (void)s;
+    if (!g_test_host) return -FP_ENOSYS;
+    fp_strcpy(host_out, g_test_host);
+    if (guest_out) fp_strcpy(guest_out, "/sock");
+    return 0;
+}
+
+void fp_dircache_invalidate(void) { g_test_dircache_inv++; }
+
+static long test_gate(long a0, long a1, long a2, long a3, long a4, long a5,
+                      long nr)
+{
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    if (nr == FP_NR_bind) return g_test_bind_rc;
     return -FP_ENOSYS;
 }
 
@@ -154,6 +170,60 @@ int main(void)
     char tag_b[FP_ABS_PREFIX_LEN + 1];
     abstract_prefix(tag_b);
     EXPECT(memcmp(tag_a, tag_b, FP_ABS_PREFIX_LEN) != 0);
+    ENDCASE();
+
+    CASE("bind invalidates dircache on success only");
+    setup();
+    g_cfg->isolate_abstract = 0;
+    g_test_host = "/r/sock";
+    g_test_bind_rc = 0;
+    g_test_dircache_inv = 0;
+    static FpScratch bsc;
+    memset(&bsc, 0, sizeof(bsc));
+    struct fp_sockaddr_un psa;
+    memset(&psa, 0, sizeof(psa));
+    psa.sun_family = FP_AF_UNIX;
+    memcpy(psa.sun_path, "/sock", 6);
+    long palen = 2 + 5 + 1;
+    fp_gate_t saved_gate = g_fp_gate;
+    g_fp_gate = test_gate;
+    EXPECT(handle_unix_sock_addr(FP_NR_bind, 7, &psa, palen, &bsc) == 0);
+    EXPECT(g_test_dircache_inv == 1);
+    g_test_dircache_inv = 0;
+    g_test_bind_rc = -FP_EADDRINUSE;
+    EXPECT(handle_unix_sock_addr(FP_NR_bind, 7, &psa, palen, &bsc) ==
+           -FP_EADDRINUSE);
+    EXPECT(g_test_dircache_inv == 0);
+    /* passthrough bind (no translation) also invalidates after success. */
+    g_test_bind_rc = 0;
+    g_test_dircache_inv = 0;
+    EXPECT(handle_unix_sock_addr(FP_NR_bind, 7, &psa, 2, &bsc) == 0);
+    EXPECT(g_test_dircache_inv == 1);
+    g_fp_gate = saved_gate;
+    g_test_host = NULL;
+    ENDCASE();
+
+    CASE("hashed leaf sidecar path layout");
+    setup();
+    fp_strcpy(g_cfg->unix_dir, "/tmp/.fp-ux-abc123");
+    char adir[64];
+    fp_strcpy(adir, "/tmp/.fp-ux-abc123/u0123456789a");
+    char leaf[13];
+    unix_leaf_name_new(unix_parent_hash("long-socket-basename"), leaf);
+    EXPECT(leaf[0] == 'l');
+    EXPECT(strlen(leaf) == 12);
+    char side[128];
+    EXPECT(unix_sidecar_path(adir, leaf, side, sizeof(side)) == 44);
+    char expect_side[64];
+    fp_strcpy(expect_side, "/tmp/.fp-ux-abc123/su0123456789a");
+    fp_strcpy(expect_side + fp_strlen(expect_side), leaf);
+    EXPECT(strcmp(side, expect_side) == 0);
+    /* Fits only when the alias path would also fit sun_path. */
+    memset(g_cfg->unix_dir, 'x', 82);
+    g_cfg->unix_dir[0] = '/';
+    g_cfg->unix_dir[82] = '\0';
+    EXPECT(unix_sidecar_path(adir, leaf, side, sizeof(side)) ==
+           -FP_ENAMETOOLONG);
     ENDCASE();
 
     SUMMARY("sock_unix");
