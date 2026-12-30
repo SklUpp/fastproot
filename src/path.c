@@ -25,6 +25,9 @@ typedef struct {
 
 static FpDirEntry g_dircache[FP_DIR_CACHE_SZ];
 static FpFdEntry g_fdcache[FP_FD_CACHE_SZ];
+/* Nonzero while a non-CLOEXEC close_range owns the fdcache sweep: pins refuse
+ * new lookups so no fd is created between the sweep and the kernel close. */
+static volatile uint32_t g_fdcache_blocks;
 /* Directory invalidation epoch: MAP_SHARED page lets siblings invalidate our
  * dircache/pins; local word is the fallback when unmappable. */
 #define FP_DIR_EPOCH_FILE ".fp-dir-epoch"
@@ -242,6 +245,7 @@ void fp_locks_reset_after_fork(void) {
         __atomic_store_n(&g_fdcache[i].refs, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fdcache[i].lock, 0U, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&g_fdcache_blocks, 0U, __ATOMIC_RELEASE);
     uint64_t cw = __atomic_load_n(&g_cwd_word, __ATOMIC_RELAXED);
     uint32_t cs = cwd_word_seq(cw);
     if (cs & 1U) {
@@ -1069,6 +1073,10 @@ static int fdcache_pin(const char *guest_dir, size_t n, const char *host_dir,
     if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) != 0)
         return -1;
 
+    if (__atomic_load_n(&g_fdcache_blocks, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+        return -1;
+    }
     fdcache_reclaim_poisoned(e);
     if (e->dirfd > 0 && e->epoch == epoch && e->hash == h && fp_strcmp(e->guest, guest_dir) == 0) {
         __atomic_add_fetch(&e->refs, 1, __ATOMIC_RELAXED);
@@ -1139,10 +1147,62 @@ void fp_dircache_drop_fd(const char *guest_dir) {
     fdcache_invalidate_slot((int)(h & (FP_FD_CACHE_SZ - 1)));
 }
 
+/* close_range sweep: unlike fdcache_invalidate_slot, never skip a busy slot.
+ * Pin lookups are blocked above, so waiting for the owner lock and in-flight
+ * refs lets the later kernel close reclaim the whole range without closing a
+ * dirfd that another thread is currently using. */
+static void fdcache_drain_slot(int slot) {
+    FpFdEntry *e = &g_fdcache[slot];
+    int locked = 0;
+    for (long spins = 0; spins < (1L << 22); spins++) {
+        if (__atomic_exchange_n(&e->lock, 1U, __ATOMIC_ACQUIRE) == 0) {
+            locked = 1;
+            break;
+        }
+        fp_cpu_relax();
+    }
+    if (!locked) {
+        /* Owner stuck (self re-entry/signal): never close its fd. */
+        __atomic_store_n(&e->poisoned, 1U, __ATOMIC_RELEASE);
+        return;
+    }
+    fdcache_reclaim_poisoned(e);
+    long spins = 0;
+    while (__atomic_load_n(&e->refs, __ATOMIC_ACQUIRE) != 0 &&
+           spins < (1L << 22)) {
+        fp_cpu_relax();
+        spins++;
+    }
+    if (__atomic_load_n(&e->refs, __ATOMIC_ACQUIRE) == 0) {
+        if (e->dirfd > 0) {
+            fp_sc1(FP_NR_close, e->dirfd);
+            e->dirfd = -1;
+        }
+        e->epoch = 0;
+        e->hash = 0;
+        __atomic_store_n(&e->poisoned, 0U, __ATOMIC_RELEASE);
+    } else {
+        /* Drain timed out: kernel close will reclaim the number; poison the
+         * slot so a later reclaim never closes a followed-by number. */
+        e->epoch = 0;
+        e->hash = 0;
+        __atomic_store_n(&e->poisoned, 1U, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+}
+
+void fp_dircache_close_range_begin(void) {
+    __atomic_add_fetch(&g_fdcache_blocks, 1U, __ATOMIC_ACQ_REL);
+}
+
+void fp_dircache_close_range_end(void) {
+    __atomic_sub_fetch(&g_fdcache_blocks, 1U, __ATOMIC_ACQ_REL);
+}
+
 void fp_dircache_drop_all_fds(void) {
     fp_dircache_invalidate();
     for (int i = 0; i < FP_FD_CACHE_SZ; i++)
-        fdcache_invalidate_slot(i);
+        fdcache_drain_slot(i);
 }
 
 void fp_vroot_strip(const char *in, char *out, size_t out_sz) {
