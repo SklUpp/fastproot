@@ -5,10 +5,14 @@
 #include "fp_nr_table.h"
 #include "fp_trap_internal.h"
 
+int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
+                              int *wh_dir_exists);
+
 /* dev/ino (and dir-ness) of an fd so a reused number is recognised; dirs only. */
 long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
     /* Markers hide lower entries only; an upper descriptor lists its real files. */
     int own_is_lower = 1;
+    int check_hidden = 1; /* per-entry fallback unless the precheck clears it */
     if (g_cfg->overlay_lower[0] && dir_guest && dir_guest[0]) {
         /* Identity probe uses bound scratch, not a 4 KiB stack path. */
         FpScratch *bs = fp_overlay_bound_scratch();
@@ -23,6 +27,13 @@ long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
                        FP_AT_SYMLINK_NOFOLLOW) == 0 &&
                 fst.st_dev == ust.st_dev && fst.st_ino == ust.st_ino)
                 own_is_lower = 0;
+            /* Ancestor/own markers and upper marker dir exist once per dir, not
+             * per entry: no marker dir and no hidden dir means no whiteout names. */
+            if (own_is_lower) {
+                int wh_dir_exists = 0;
+                int dir_hidden = fp_overlay_merge_precheck(dir_guest, bs, &wh_dir_exists);
+                check_hidden = dir_hidden || wh_dir_exists;
+            }
             if (bacq) fp_scratch_release(bs);
         }
     }
@@ -38,7 +49,7 @@ long read_dents_filtered(int fd, void *buf, size_t sz, const char *dir_guest) {
             int hide = (g_cfg->link2symlink && rl >= 28 && de->d_name[0] == '.' &&
                         fp_strncmp(de->d_name, ".fp.l2s.", 8) == 0) ||
                        (g_cfg->overlay_lower[0] && own_is_lower && dir_guest &&
-                        fp_overlay_hidden(dir_guest, de->d_name)) ||
+                        check_hidden && fp_overlay_hidden(dir_guest, de->d_name)) ||
                        (dir_guest && fp_strcmp(dir_guest, "/") == 0 &&
                         (fp_strcmp(de->d_name, ".fp-wh") == 0 ||
                          fp_strcmp(de->d_name, ".fp-cu") == 0));
@@ -135,8 +146,6 @@ static long emit_dirent_to_guest(void *buf, size_t off, FpScratch *s,
 struct fp_seen_ent { const char *p; size_t n; };
 
 /* Kept out of handle_getdents64's 32 KiB frame; only entered when --overlay active. */
-int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
-                              int *wh_dir_exists);
 static __attribute__((noinline)) long overlay_merge_dirents(
         int fd, char *buf, size_t sz, const char *dir_guest, size_t dlen,
         struct fp_seen_ent *seen, int nseen, uint32_t *idx, uint32_t emitted,
@@ -196,6 +205,8 @@ static __attribute__((noinline)) long overlay_merge_dirents(
             uint64_t cur_off = (uint64_t)d2->d_off;
             if (nlen == 0 || nlen >= 256 || fp_strcmp(nm, ".") == 0 ||
                 fp_strcmp(nm, "..") == 0 ||
+                (g_cfg->link2symlink && nlen >= 8 &&
+                 fp_strncmp(nm, ".fp.l2s.", 8) == 0) ||
                 (fp_strcmp(dir_guest, "/") == 0 &&
                  (fp_strcmp(nm, ".fp-wh") == 0 ||
                   fp_strcmp(nm, ".fp-cu") == 0)) ||

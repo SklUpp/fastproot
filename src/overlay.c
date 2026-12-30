@@ -779,15 +779,16 @@ int fp_overlay_merge_precheck(const char *dir_guest, FpScratch *s,
     char *wh = s->ov_tmp1;
     struct fp_stat st;
     int wd = 0;
+    /* Follow the final component like ov_marker_dir_exists_s_n(): per-entry
+     * ov_marker_exists follows a symlinked marker dir, so NOFOLLOW here
+     * would misreport wd=0 and leak whiteouted lower names. */
     if (dir_guest[1] == '\0') {
         if (ov_join(wh, FP_PATH_MAX, g_cfg->rootfs, "/.fp-wh") &&
-            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)wh, (long)&st,
-                   FP_AT_SYMLINK_NOFOLLOW) == 0)
+            fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)wh, (long)&st, 0) == 0)
             wd = (st.st_mode & 0170000U) == 0040000U;
     } else if (ov_marker_path_n(dir_guest, fp_strlen(dir_guest), wh,
                                 FP_PATH_MAX, "") &&
-               fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)wh, (long)&st,
-                      FP_AT_SYMLINK_NOFOLLOW) == 0) {
+               fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)wh, (long)&st, 0) == 0) {
         wd = (st.st_mode & 0170000U) == 0040000U;
     }
     if (wh_dir_exists) *wh_dir_exists = wd;
