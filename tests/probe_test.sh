@@ -36,8 +36,9 @@ PROBE_TMP="$TD/probe-tmp"
 mkdir -p "$PROBE_TMP" || fail "mkdir probe tmp"
 no_probe_rt_leftover() { # <label>
     local left
-    left=$(ls -A "$PROBE_TMP" 2>/dev/null | grep '^\.fp-probe-rt-' || true)
-    [ -z "$left" ] || fail "$1 left probe runtime dir behind: $left"
+    left=$(ls -A "$PROBE_TMP" 2>/dev/null |
+           grep -E '^\.fp-probe-(rt-|chmod-)' || true)
+    [ -z "$left" ] || fail "$1 left probe artifacts behind: $left"
 }
 
 ABI=$(sed -n 's/^#define[[:space:]][[:space:]]*FP_LAUNCH_ABI[[:space:]][[:space:]]*\([0-9][0-9]*\)U\{0,1\}.*/\1/p' \
@@ -137,6 +138,61 @@ printf '%s\n' "$out" |
 printf '%s\n' "$out" |
     grep -Eq '"dir_epoch":"(shm|local)"' ||
     fail "probe JSON lacks dir_epoch field: $out"
+# Additive launcher-direct probes: rlimits (soft; -1=infinity, -2=unavailable),
+# gate RX, tmp chmod round-trip, upper symlink, TCGETS2, NETLINK_AUDIT.
+printf '%s\n' "$out" |
+    grep -Eq '"rlimit_as":(-2|-1|[0-9]+)(,|\})' ||
+    fail "probe JSON lacks numeric rlimit_as: $out"
+printf '%s\n' "$out" |
+    grep -Eq '"rlimit_nofile":(-2|-1|[0-9]+)(,|\})' ||
+    fail "probe JSON lacks numeric rlimit_nofile: $out"
+printf '%s\n' "$out" |
+    grep -Eq '"gate_ok":true.*"prot_exec":true(,|\})' ||
+    fail "probe JSON lacks prot_exec matching gate_ok: $out"
+[ "$(printf '%s\n' "$out" | grep -Eo '"chmod_tmp":"[a-z]+"' || true)" = \
+  '"chmod_tmp":"ok"' ] ||
+    fail "probe JSON chmod_tmp not ok: $out"
+[ "$(printf '%s\n' "$out" | grep -Eo '"symlink_upper":"[a-z/]+"' || true)" = \
+  '"symlink_upper":"n/a"' ] ||
+    fail "probe JSON symlink_upper not n/a without upper: $out"
+printf '%s\n' "$out" |
+    grep -Eq '"tcgets2":"(native|enosys|eacces|fail:[0-9]+)"(,|\})' ||
+    fail "probe JSON lacks tcgets2 status: $out"
+printf '%s\n' "$out" |
+    grep -Eq '"netlink_audit":"(ok|eperm|enosys|fail:[0-9]+)"(,|\})' ||
+    fail "probe JSON lacks netlink_audit status: $out"
+# Overlay upper is wired into probe cfg without materializing anything:
+# symlink round-trip runs in the existing upper dir and leaves no artifact.
+mkdir -p "$TD/upper" || fail "mkdir probe upper"
+out_ov=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe --overlay="$TD/upper" \
+    2>"$TD/probe-ov.err") ||
+    fail "probe --overlay rc=$?: $(cat "$TD/probe-ov.err")"
+no_probe_rt_leftover "--probe --overlay"
+[ "$(printf '%s\n' "$out_ov" | grep -Eo '"symlink_upper":"[a-z/]+"' || true)" = \
+  '"symlink_upper":"ok"' ] ||
+    fail "probe --overlay symlink_upper not ok: $out_ov"
+[ -z "$(ls -A "$TD/upper" 2>/dev/null | grep '^\.fp-probe-link-' || true)" ] ||
+    fail "probe --overlay left symlink artifact in upper"
+# A nonexistent overlay path is probed as-is and never created as a side effect.
+out_ov_missing=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe \
+    --overlay="$TD/overlay-missing" 2>"$TD/probe-ovm.err") ||
+    fail "probe --overlay missing rc=$?: $(cat "$TD/probe-ovm.err")"
+no_probe_rt_leftover "--probe --overlay missing"
+[ ! -e "$TD/overlay-missing" ] ||
+    fail "probe --overlay created the missing upper directory"
+[ "$(printf '%s\n' "$out_ov_missing" |
+     grep -Eo '"symlink_upper":"[a-z/]+"' || true)" = '"symlink_upper":"fail"' ] ||
+    fail "probe --overlay missing symlink_upper not fail: $out_ov_missing"
+# Missing parent (canonicalize fails) must still report fail, not n/a.
+out_ov_mp=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe \
+    --overlay="$TD/no-parent/upper" 2>"$TD/probe-ovmp.err") ||
+    fail "probe --overlay missing-parent rc=$?: $(cat "$TD/probe-ovmp.err")"
+no_probe_rt_leftover "--probe --overlay missing-parent"
+[ ! -e "$TD/no-parent" ] ||
+    fail "probe --overlay missing-parent created parent directory"
+[ "$(printf '%s\n' "$out_ov_mp" |
+     grep -Eo '"symlink_upper":"[a-z/]+"' || true)" = '"symlink_upper":"fail"' ] ||
+    fail "probe --overlay missing-parent symlink_upper not fail: $out_ov_mp"
 out_nol2s=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe --no-link2symlink 2>"$TD/probe-nol2s.err") ||
     fail "probe --no-link2symlink rc=$?: $(cat "$TD/probe-nol2s.err")"
 no_probe_rt_leftover "--probe --no-link2symlink"
@@ -258,6 +314,18 @@ printf 'ID=probe\n' >"$TD/droot/etc/os-release"
 if FP_TMP_DIR="$PROBE_TMP" "$FP" --doctor -r "$TD/droot" >"$TD/doctor.out" 2>"$TD/doctor.err"; then
     grep -Eq '^dir-epoch: (shm|local)$' "$TD/doctor.out" ||
         fail "doctor does not report real dir_epoch: $(cat "$TD/doctor.out")"
+    for item in rlimit-as rlimit-nofile prot-exec chmod-tmp symlink-upper \
+                tcgets2 netlink-audit; do
+        grep -Eq "^${item}[[:space:]]+(ok|warn)[[:space:]]" "$TD/doctor.out" ||
+            fail "doctor missing optional item $item: $(cat "$TD/doctor.out")"
+    done
+    grep -Eq '^chmod-tmp[[:space:]]+ok[[:space:]]' "$TD/doctor.out" ||
+        fail "doctor chmod-tmp not ok: $(cat "$TD/doctor.out")"
+    grep -Eq '^prot-exec[[:space:]]+ok[[:space:]]' "$TD/doctor.out" ||
+        fail "doctor prot-exec not ok: $(cat "$TD/doctor.out")"
+    grep -Eq '^symlink-upper[[:space:]]+(ok[[:space:]]+n/a|warn)' \
+        "$TD/doctor.out" ||
+        fail "doctor symlink-upper unexpected: $(cat "$TD/doctor.out")"
     if grep -q 'unavailable (loader-private state)' "$TD/doctor.out"; then
         fail "doctor still prints the dir_epoch stub"
     fi
@@ -265,5 +333,20 @@ if FP_TMP_DIR="$PROBE_TMP" "$FP" --doctor -r "$TD/droot" >"$TD/doctor.out" 2>"$T
 else
     fail "doctor failed on minimal rootfs: $(cat "$TD/doctor.err")"
 fi
+# Doctor with an existing overlay upper probes symlink_upper there and still
+# validates the user rootfs baseline.
+mkdir -p "$TD/dupper" || fail "mkdir doctor upper"
+if FP_TMP_DIR="$PROBE_TMP" "$FP" --doctor -r "$TD/droot" \
+    --overlay="$TD/dupper" >"$TD/doctor-ov.out" 2>"$TD/doctor-ov.err"; then
+    grep -Eq '^symlink-upper[[:space:]]+ok[[:space:]]' "$TD/doctor-ov.out" ||
+        fail "doctor --overlay symlink-upper not ok: $(cat "$TD/doctor-ov.out")"
+    grep -Eq '^guest-shell[[:space:]]+ok[[:space:]]' "$TD/doctor-ov.out" ||
+        fail "doctor --overlay lost rootfs baseline: $(cat "$TD/doctor-ov.out")"
+    [ -z "$(ls -A "$TD/dupper" 2>/dev/null | grep '^\.fp-probe-link-' || true)" ] ||
+        fail "doctor --overlay left symlink artifact in upper"
+    no_probe_rt_leftover "--doctor --overlay"
+else
+    fail "doctor failed with overlay upper: $(cat "$TD/doctor-ov.err")"
+fi
 
-echo "probe_test: PASS (probe JSON shape, dir_epoch, svc metrics, $exp features, ABI mismatch rejection, file fallback, doctor)"
+echo "probe_test: PASS (probe JSON shape, dir_epoch, svc metrics, parent probes, $exp features, ABI mismatch rejection, file fallback, doctor)"
