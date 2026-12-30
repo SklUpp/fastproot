@@ -14,7 +14,7 @@ static void check_path(const char *p, long badmode){
  if(nlink_at(buf)!=1) ex(badmode+1);
  char xbuf[256];
  long i; for(i=0;i<256;i++) xbuf[i]=0;
- long sxr=sc6(332,-100,(long)p,0,0x7ff,(long)xbuf,0);
+ long sxr=sc6(291,-100,(long)p,0,0x7ff,(long)xbuf,0);
  if(sxr==-38) return; /* host without statx: newfstatat check above stands */
  if(sxr!=0) ex(badmode+2);
  if((*(unsigned short*)(xbuf+28)&0170000U)!=0040000U) ex(badmode+3);
