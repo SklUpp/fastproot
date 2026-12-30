@@ -50,8 +50,9 @@ static uint64_t g_scratch_bind_seq[FP_SCRATCH_SLOTS];
 static uint64_t g_scratch_bind_ctr;
 static size_t g_scratch_slotbytes;
 static int g_scratch_guarded;
-/* Runtime slot count degrades 1024 -> 256 -> 64 on ENOMEM (tight RLIMIT_AS);
- * always a power of two. */
+/* Runtime slot count degrades 1024 -> 256 -> 64 on ENOMEM (tight RLIMIT_AS),
+ * or starts from the largest of {1024, 256, 64, 16} whose reservation fits in
+ * a quarter of a finite RLIMIT_AS at init; always a power of two. */
 static size_t g_scratch_max_slots = FP_SCRATCH_SLOTS;
 _Static_assert(FP_SCRATCH_SLOTS >= 256,
                "scratch degrade candidates must fit the state array");
@@ -60,10 +61,33 @@ int fp_scratch_init(void) {
     size_t page = g_page_size ? (size_t)g_page_size : 4096U;
     size_t slot = (sizeof(FpScratch) + page - 1) & ~(page - 1);
     size_t stride = slot + page;   /* trailing guard for the NEXT slot */
-    static const size_t counts[3] = { FP_SCRATCH_SLOTS, 256, 64 };
+    static const size_t all[4] = { FP_SCRATCH_SLOTS, 256, 64, 16 };
+    size_t counts[4];
+    int ncounts = 0;
+    unsigned long as_rlim[2] = { 0, 0 };
+    int have_as = (fp_sc2(FP_NR_getrlimit, 9 /* RLIMIT_AS */,
+                          (long)as_rlim) == 0 &&
+                   as_rlim[0] != ~0UL);
+    if (have_as) {
+        /* Keep the pool well under the cap so loader/guest mappings fit. */
+        unsigned long budget = as_rlim[0] / 4U;
+        for (int i = 0; i < 4; i++) {
+            if (all[i] <= budget / stride)
+                counts[ncounts++] = all[i];
+        }
+        /* Tiny RLIMIT_AS: still try the smallest pool so init fails only on a
+         * real mmap ENOMEM, not on an empty candidate list. */
+        if (ncounts == 0)
+            counts[ncounts++] = 16;
+    } else {
+        /* getrlimit unavailable (e.g. -ENOSYS) or RLIMIT_AS infinite: legacy
+         * ladder unchanged (1024 -> 256 -> 64). */
+        for (int i = 0; i < 3; i++)
+            counts[ncounts++] = all[i];
+    }
     long p = -FP_ENOMEM;
     size_t slots = 0, sz = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < ncounts; i++) {
         slots = counts[i];
         sz = slots * stride;
         p = fp_sc6(FP_NR_mmap, 0, (long)sz, FP_PROT_NONE,

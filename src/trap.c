@@ -324,9 +324,17 @@ static long emulate_brk(uintptr_t req) {
     if (!brk_lock_acquire(my_tid))
         return (long)__atomic_load_n(&g_brk_cur, __ATOMIC_RELAXED);
     if (g_brk_base == 0) {
-        static const uintptr_t sizes[3] = { FP_BRK_MAX, FP_BRK_MID, FP_BRK_MIN };
+        static const uintptr_t sizes[4] = {
+            FP_BRK_MAX, FP_BRK_MID, FP_BRK_MIN, 4ULL * 1024ULL * 1024ULL
+        };
+        unsigned long as_rlim[2] = { 0, 0 };
+        int as_ok = (fp_sc2(FP_NR_getrlimit, 9 /* RLIMIT_AS */,
+                            (long)as_rlim) == 0 &&
+                     as_rlim[0] != ~0UL);
         long p = -1;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
+            /* Leave room for scratch/loader/guest; skip oversized candidates. */
+            if (as_ok && sizes[i] > as_rlim[0] / 4U) continue;
             p = fp_sc6(FP_NR_mmap, 0, (long)sizes[i],
                        FP_PROT_NONE, FP_MAP_PRIVATE | FP_MAP_ANONYMOUS, -1, 0);
             if (p >= 0) {

@@ -1456,6 +1456,50 @@ cp "$TD/neg_w3_brk" "$ROOT/neg_w3_brk"
 expect_rc "wave3 brk beyond 256MiB" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_w3_brk
 
+# RLIMIT_AS=128MiB and 96MiB: scratch pool capped to rlim/4 and brk ladder
+# skips oversized candidates so a 48MiB guest mmap after brk growth succeeds.
+# At 96MiB the budget is 24MiB: scratch takes 64 slots (~12.25MiB, since 256
+# slots ~49MiB > 24MiB) and brk skips 32MiB (FP_BRK_MIN) for the 4MiB
+# candidate. 12.25+4+48+loader(~7) ~= 71MiB fits; the old 32MiB reservation
+# gives ~99MiB and the mmap fails.
+cat > "$TD/neg_rlimit_as.c" <<EOF
+$PRELUDE
+void _start(void){
+ long b = sc6(214, 0, 0, 0, 0, 0, 0);
+ if (b <= 0) ex(4);
+ long want = b + 1024 * 1024;
+ if (sc6(214, want, 0, 0, 0, 0, 0) != want) ex(5);
+ *(volatile u8 *)b = 0x5a;
+ *(volatile u8 *)(want - 1) = 0x5b;
+ long n = 48L * 1024 * 1024;
+ long p = sc6(222, 0, n, 3, 0x22, -1, 0);
+ if (p < 0) ex(2);
+ for (long o = 0; o < n; o += 4096) *(volatile u8 *)(p + o) = 0xa5;
+ for (long o = 0; o < n; o += 4096)
+  if (*(volatile u8 *)(p + o) != 0xa5) ex(3);
+ sc6(215, p, n, 0, 0, 0, 0);
+ ex(0);
+}
+EOF
+build_probe neg_rlimit_as "$TD/neg_rlimit_as.c"
+cp "$TD/neg_rlimit_as" "$ROOT/neg_rlimit_as"
+# Some bionic hosts cannot map the dynamic launcher itself under these limits
+# (linker CFI shadow); skip there instead of reporting a launcher failure.
+for rlspec in 131072:128MiB 98304:96MiB; do
+    rllim=${rlspec%%:*}
+    rllabel=${rlspec#*:}
+    if ( ulimit -v "$rllim"; "$FP" --version ) >/dev/null 2>&1; then
+        rlrc=0
+        ( ulimit -v "$rllim"; exec "$FP" --clean-env -0 -k 6.6.0-fastproot \
+            -r "$ROOT" /neg_rlimit_as ) >/dev/null 2>&1 || rlrc=$?
+        [ "$rlrc" -eq 0 ] ||
+            fail "RLIMIT_AS $rllabel: 48MiB guest alloc after brk: rc=$rlrc"
+        ok "RLIMIT_AS $rllabel: scratch/brk bounded, 48MiB alloc succeeds"
+    else
+        echo "neg: skip RLIMIT_AS $rllabel probe (launcher cannot start under limit on this host)"
+    fi
+done
+
 # Symlink target ending in '/' mid-path must not apply trailing-slash ENOTDIR to descendants.
 cat > "$TD/neg_wa_symslash.c" <<EOF
 $PRELUDE

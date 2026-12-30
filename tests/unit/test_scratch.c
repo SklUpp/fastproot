@@ -18,6 +18,8 @@ void fp_overlay_bind_scratch(FpScratch *s) { bound_scratch = s; }
 static int scratch_mmap_calls;
 static int scratch_mmap_fail_n;
 static long scratch_mmap_fail_ret = -FP_ENOMEM;
+static long scratch_getrlimit_ret = -FP_ENOSYS;
+static unsigned long scratch_as_cur;
 
 static long scratch_gate(long a0, long a1, long a2, long a3, long a4, long a5,
                          long nr)
@@ -39,6 +41,14 @@ static long scratch_gate(long a0, long a1, long a2, long a3, long a4, long a5,
         return munmap((void *)a0, (size_t)a1) == 0 ? 0 : -errno;
     case FP_NR_getpid:
         return 4242;
+    case FP_NR_getrlimit:
+        if (scratch_getrlimit_ret != 0)
+            return scratch_getrlimit_ret;
+        if (a0 != 9 || !a1)
+            return -FP_EINVAL;
+        ((unsigned long *)a1)[0] = scratch_as_cur;
+        ((unsigned long *)a1)[1] = scratch_as_cur;
+        return 0;
     default:
         return -FP_ENOSYS;
     }
@@ -59,6 +69,8 @@ static void scratch_drop_pool(void)
     g_scratch_max_slots = FP_SCRATCH_SLOTS;
     memset(g_scratch_state, 0, sizeof(g_scratch_state));
     bound_scratch = NULL;
+    scratch_getrlimit_ret = -FP_ENOSYS;
+    scratch_as_cur = 0;
 }
 
 int main(void)
@@ -232,6 +244,80 @@ int main(void)
     EXPECT(scratch_mmap_calls == 3);
     EXPECT(g_scratch_pool == NULL);
     scratch_mmap_fail_n = 0;
+    ENDCASE();
+
+    CASE("rlimit-as-bounded-selects-64");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = 0;
+    scratch_as_cur = 128UL * 1024UL * 1024UL;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 64);
+    EXPECT(scratch_mmap_calls == 1);
+    EXPECT(g_scratch_lo != 0 && (g_scratch_lo & 4095U) == 0);
+    EXPECT(g_scratch_hi - g_scratch_lo == 64U * g_scratch_stride);
+    scratch_drop_pool();
+    ENDCASE();
+
+    CASE("rlimit-as-bounded-degrade-to-16");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = 0;
+    scratch_as_cur = 128UL * 1024UL * 1024UL;
+    scratch_mmap_fail_n = 1;
+    scratch_mmap_fail_ret = -FP_ENOMEM;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 16);
+    EXPECT(scratch_mmap_calls == 2);
+    EXPECT(g_scratch_hi - g_scratch_lo == 16U * g_scratch_stride);
+    scratch_mmap_fail_n = 0;
+    scratch_drop_pool();
+    ENDCASE();
+
+    CASE("rlimit-as-tiny-selects-16");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = 0;
+    scratch_as_cur = 16UL * 1024UL * 1024UL;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 16);
+    EXPECT(scratch_mmap_calls == 1);
+    EXPECT(g_scratch_hi - g_scratch_lo == 16U * g_scratch_stride);
+    scratch_drop_pool();
+    ENDCASE();
+
+    CASE("rlimit-as-forced-min-slots");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = 0;
+    /* budget = 2MiB; budget/stride ~= 10 < 16: filter selects nothing. */
+    scratch_as_cur = 8UL * 1024UL * 1024UL;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 16);
+    EXPECT(scratch_mmap_calls == 1);
+    EXPECT(g_scratch_hi - g_scratch_lo == 16U * g_scratch_stride);
+    scratch_drop_pool();
+    ENDCASE();
+
+    CASE("rlimit-as-infinite-keeps-legacy");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = 0;
+    scratch_as_cur = ~0UL;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == FP_SCRATCH_SLOTS);
+    EXPECT(scratch_mmap_calls == 1);
+    scratch_drop_pool();
+    ENDCASE();
+
+    CASE("rlimit-as-enosys-keeps-legacy");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = -FP_ENOSYS;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == FP_SCRATCH_SLOTS);
+    EXPECT(scratch_mmap_calls == 1);
+    scratch_drop_pool();
     ENDCASE();
 
     SUMMARY("scratch");
