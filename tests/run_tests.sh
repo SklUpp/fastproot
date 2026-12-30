@@ -113,7 +113,7 @@ void _start(void) {
     long nrs[7] = {425, 265, 40, 97, 268, 263, 457};
     for (long i = 0; i < 7; i++) {
         long r = sc(nrs[i], 0, 0, 0, 0, 0, 0);
-        if (r != -1 && r != -38) sc(94, 1, 0, 0, 0, 0, 0);
+        if (r != -38) sc(94, 1, 0, 0, 0, 0, 0);
     }
     sc(94, 0, 0, 0, 0, 0, 0);
 }
@@ -121,6 +121,34 @@ EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/blocked.c" -o "$TD/sroot/work/blocked"
 "$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
 "$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
+
+cat > "$TD/netlink.c" << 'EOF'
+static inline long sc(long nr, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5) : "memory","cc");
+    return x0;
+}
+void _start(void) {
+    /* NETLINK_AUDIT must reach the kernel first.  A raw socket may succeed or
+     * be denied (EACCES -> EPROTONOSUPPORT for shadow-utils); an invalid type
+     * bit pattern (negative int) must yield the kernel's EINVAL, not a
+     * synthetic EPROTONOSUPPORT. */
+    long fd = sc(198, 16, 3, 9, 0, 0, 0);
+    if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
+    long bad = sc(198, 16, 3 | 0xdead0000, 9, 0, 0, 0);
+    if (bad != -22) sc(94, 2, 0, 0, 0, 0, 0);
+    sc(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/netlink.c" -o "$TD/sroot/work/netlink"
+"$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/netlink
+"$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/netlink
 
 echo "[3/11] CLI flags, change-id credentials, relative PATH exec"
 check_rc2() {

@@ -1065,6 +1065,31 @@ static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, l
     } while (0);
     return res;
 }
+/* openat2 tail bytes beyond struct fp_open_how must be zero (E2BIG); an
+ * unreadable tail is EFAULT.  Chunks stay within aligned unsigned-long words
+ * in address order (kernel check_zeroed_user first word masking): the first
+ * chunk is clamped to the next word boundary, later chunks are word-sized and
+ * aligned.  Cost is bounded by size <= page size. */
+static long openat2_tail_ok(const char *uargs, unsigned long size,
+                            FpScratch *s) {
+    unsigned long off = (unsigned long)sizeof(struct fp_open_how);
+    while (off < size) {
+        unsigned long rem = size - off;
+        size_t bound = sizeof(long) -
+            (size_t)((uintptr_t)(uargs + off) & (sizeof(long) - 1));
+        size_t chunk = rem > (unsigned long)bound ? bound : (size_t)rem;
+        long cr;
+        do {
+            cr = copy_from_guest(s->scratch2, (const void *)(uargs + off), chunk);
+        } while (cr == -FP_EINTR);
+        if (cr < 0) return -FP_EFAULT;
+        for (size_t i = 0; i < chunk; i++) {
+            if (s->scratch2[i] != 0) return -FP_E2BIG;
+        }
+        off += chunk;
+    }
+    return 0;
+}
 static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, long a3,
                                                      FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -1074,8 +1099,16 @@ static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, 
         const struct fp_open_how *how_user = (const struct fp_open_how *)a2;
         struct fp_open_how how_copy;
         const struct fp_open_how *how = &how_copy;
+        long pgsz = (long)(g_page_size ? g_page_size : 4096);
         if (a3 < (long)sizeof(how_copy)) { res = -FP_EINVAL; break; }
-        if (!how_user || copy_from_guest(&how_copy, how_user, sizeof(how_copy)) != 0) {
+        if (a3 > pgsz) { res = -FP_E2BIG; break; }
+        if (!how_user) { res = -FP_EFAULT; break; }
+        if (a3 > (long)sizeof(how_copy)) {
+            long tr = openat2_tail_ok((const char *)how_user,
+                                      (unsigned long)a3, s);
+            if (tr < 0) { res = tr; break; }
+        }
+        if (copy_from_guest(&how_copy, how_user, sizeof(how_copy)) != 0) {
             res = -FP_EFAULT;
             break;
         }
@@ -3671,11 +3704,13 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_socket:
-        /* Android denies NETLINK_AUDIT to app uids; return no-audit errno so
-         * shadow-utils continues instead of aborting useradd on EACCES. */
+        /* Android denies NETLINK_AUDIT to app uids; retry the socket against
+         * the kernel and only translate its EACCES to no-audit EPROTONOSUPPORT
+         * so shadow-utils continues instead of aborting useradd. */
         if (a0 == FP_AF_NETLINK && (a1 & FP_SOCK_TYPE_MASK) == FP_SOCK_RAW &&
             a2 == FP_NETLINK_AUDIT) {
-            res = -FP_EPROTONOSUPPORT;
+            res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
+            if (res == -FP_EACCES) res = -FP_EPROTONOSUPPORT;
             break;
         }
         res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);

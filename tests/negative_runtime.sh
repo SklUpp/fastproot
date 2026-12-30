@@ -1581,6 +1581,84 @@ build_probe neg_wa_openat2mode "$TD/neg_wa_openat2mode.c"
 cp "$TD/neg_wa_openat2mode" "$ROOT/neg_wa_openat2mode"
 expect_rc "waveA openat2 mode with O_DIRECTORY" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_openat2mode
+# openat2 size/tail validation: nonzero tail -> E2BIG, size > page -> E2BIG
+# (mainline fs/open.c), unreadable tail -> EFAULT, zero tail up to page size
+# accepted; tail is checked before the struct copy.
+cat > "$TD/neg_wa_openat2tail.c" <<EOF
+$PRELUDE
+struct ohow { unsigned long long flags, mode, resolve; };
+static unsigned char big[65536];
+static long open2(const char *p, void *how, long sz) {
+    return sc6(437, -100, (long)p, (long)how, sz, 0, 0);
+}
+void probe_main(unsigned long *sp) {
+    unsigned long page = 4096;
+    unsigned long argc = sp[0];
+    unsigned long *av = sp + 1 + argc;
+    while (*av) av++;
+    av++;
+    while (*av) av++;
+    av++;
+    while (av[0]) {
+        if (av[0] == 6) { page = av[1]; break; }
+        av += 2;
+    }
+    if (page < 4096) page = 4096;
+    long fail = 0;
+    big[24] = 1;
+    if (open2("/work/w.txt", big, 32) != -7) fail |= 2;
+    big[24] = 0;
+    if (open2("/work/w.txt", big, (long)(page + 4096)) != -7) fail |= 4;
+    long fd = open2("/work/w.txt", big, (long)page);
+    if (fd < 0) fail |= 8;
+    else sc6(57, fd, 0, 0, 0, 0, 0);
+    if (page >= 4096 + 17) {
+        big[4096 + 8] = 1;
+        if (open2("/work/w.txt", big, 4096 + 16) != -7) fail |= 16;
+        big[4096 + 8] = 0;
+    }
+    long m = sc6(222, 0, (long)(page * 2), 3, 0x22, -1, 0); /* mmap RW private anon */
+    if (m < 0) fail |= 64;
+    else {
+        if (sc6(215, m + (long)page, (long)page, 0, 0, 0, 0) != 0) fail |= 64;
+        struct ohow *h = (struct ohow *)(m + (long)page - 24);
+        h->flags = 0; h->mode = 0; h->resolve = 0;
+        if (open2("/work/w.txt", h, 32) != -14) fail |= 32;
+        /* Nonzero tail word before a faulting tail word in the same scan:
+         * word-ordered validation yields E2BIG before the fault. */
+        struct ohow *h2 = (struct ohow *)(m + (long)page - 32);
+        h2->flags = 0; h2->mode = 0; h2->resolve = 0;
+        *(volatile unsigned char *)(m + (long)page - 8) = 1;
+        if (open2("/work/w.txt", h2, 40) != -7) fail |= 2048;
+        /* Misaligned how: tail starts at the last mapped byte and would
+         * cross into the unmapped page; word-aligned scan sees the nonzero
+         * byte first and returns E2BIG instead of EFAULT. */
+        for (int i = 0; i < 24; i++)
+            *(volatile unsigned char *)(m + (long)page - 25 + i) = 0;
+        *(volatile unsigned char *)(m + (long)page - 1) = 1;
+        if (open2("/work/w.txt", (void *)(m + (long)page - 25), 32) != -7)
+            fail |= 4096;
+    }
+    if (open2("/work/w.txt", 0, 24) != -14) fail |= 128;
+    if (open2("/work/w.txt", big, 23) != -22) fail |= 256;
+    /* Tail read succeeds and is nonzero while the 24-byte head is unmapped:
+     * tail is validated before the head copy, so E2BIG wins over EFAULT. */
+    long m2 = sc6(222, 0, (long)(page * 2), 3, 0x22, -1, 0);
+    if (m2 < 0) fail |= 1024;
+    else {
+        if (sc6(215, m2, (long)page, 0, 0, 0, 0) != 0) fail |= 1024;
+        *(volatile unsigned char *)(m2 + (long)page) = 1;
+        if (open2("/work/w.txt", (void *)(m2 + (long)page - 24), 32) != -7)
+            fail |= 512;
+    }
+    ex(fail);
+}
+__asm__(".global _start\n_start:\n mov x0, sp\n bl probe_main\n1: b 1b\n");
+EOF
+build_probe neg_wa_openat2tail "$TD/neg_wa_openat2tail.c"
+cp "$TD/neg_wa_openat2tail" "$ROOT/neg_wa_openat2tail"
+expect_rc "waveA openat2 size/tail validation" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$ROOT" /neg_wa_openat2tail
 
 # ~240 KiB envp at ulimit -s 8192 execs: loader stack budget counts bytes below sp_top only.
 python3 - "$FP" "$ROOT" <<'PYEOF' || { echo "neg: wave1.1 big-env exec failed" >&2; exit 1; }
