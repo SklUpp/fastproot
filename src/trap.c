@@ -2077,6 +2077,12 @@ static __attribute__((noinline)) long handle_openat2(long a0, long a1, long a2, 
         if (!upath) { res = -FP_EFAULT; break; }
         /* openat2 rejects flags openat ignores: keep validation on fallback. */
         if ((how->flags >> 32) != 0) { res = -FP_EINVAL; break; }
+        /* O_TMPFILE with O_RDONLY is EINVAL before any lookup. */
+        if ((how->flags & FP_O_TMPFILE) == FP_O_TMPFILE &&
+            (how->flags & FP_O_ACCMODE) == FP_O_RDONLY) {
+            res = -FP_EINVAL;
+            break;
+        }
         if (how->mode && !(how->flags & FP_O_CREAT) &&
             (how->flags & FP_O_TMPFILE) != FP_O_TMPFILE) {
             res = -FP_EINVAL;
