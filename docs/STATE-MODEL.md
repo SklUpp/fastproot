@@ -129,7 +129,18 @@ across exec. *Loader restart* — the loader is entered again through
   `guest_fd_forget`; it is bypassed in a vfork child.
   `g_fdcache` has 64 `O_PATH|O_DIRECTORY|O_CLOEXEC` pins at fds `>= 8192`
   (`F_DUPFD_CLOEXEC`), refcounted, non-blocking locks; poisoned slots are
-  orphaned, never closed. `close(2)` is Tier 0 unless `--track-close` (H5).
+  orphaned, never closed. A non-`CLOEXEC` `close_range` covering fds `>= 8192`
+  increments `g_fdcache_blocks` before the sweep and clears it after the
+  kernel/`/proc/self/fd` close: pin lookups check it under the slot lock and
+  the insert path rechecks `poisoned`, falling back when either is set. The
+  sweep attempts the owner-tagged safecopy/ro locks (acquire may return 0 on
+  self-reentry/timeout) and drains each slot lock and in-flight `refs` with a
+  bounded spin. Mid-syscall protection is therefore best-effort: on a drain
+  timeout the slot is poisoned while the kernel close may still reclaim an
+  in-flight borrowed dirfd, with correctness relying on the `EBADF`/`ENOTDIR`
+  fallbacks in the openat/fstatat consumers (`trap.c` and `try_fast_clean` in
+  `path.c`). `close(2)` is Tier 0
+  unless `--track-close` (H5).
 - **Virtual directories.** `g_vdirs[64]` tracks directory fds on bind-parent,
   `/dev` synthetic, or `--overlay` paths, with `fp_vdir_*` serialized by
   owner-tagged `g_vdir_word`; self-reentry/timeout skips mutation.
@@ -187,7 +198,8 @@ across exec. *Loader restart* — the loader is entered again through
   `vdir_after_fork()` (rebuild `g_vdir_mask`/`g_vdir_high_count`, drop
   half-written slots); `ro_global_after_fork()` (zero `g_ro_seen_n`/
   `g_ro_scan_off` and the `g_ro_hidx` index mirror); `fp_locks_reset_after_fork()`
-  (in-flight `g_dir_epoch_state` 1→0, clear `g_fdcache[].refs`/`.lock`, repair
+  (in-flight `g_dir_epoch_state` 1→0, clear `g_fdcache[].refs`/`.lock` and
+  `g_fdcache_blocks`, repair
   an interrupted `g_cwd_word` writer, clear `g_cwd_pending` and
   `g_cwd_pending_seq`, release an odd `g_vroot_word`, finish half-written
   `g_dircache` sequences); `fp_overlay_after_fork()` (clear the overlay
@@ -254,7 +266,8 @@ across exec. *Loader restart* — the loader is entered again through
 
 Signal safety: no unbounded blocking waits. Resolved locks: scratch CAS;
 `g_brk_word`, `g_sigact_word`, `g_vdir_word` (bounded owner-tagged spin;
-fail-closed/timeout); `g_fdcache[i].lock` non-blocking miss; `g_cwd_word`
+fail-closed/timeout); `g_fdcache[i].lock` non-blocking miss and bounded slot/ref
+drain in `close_range`; `g_cwd_word`
   wait/buffer ring (8 slots); `g_vroot_word` bounded and fail-closed;
   `g_ro_lock`, `g_proxy_lock` fail-closed. `SIGSYS` is unblocked in
   `fp_trap_init`; `SIGPIPE` is

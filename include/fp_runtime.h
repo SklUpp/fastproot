@@ -143,6 +143,9 @@ int fp_translate_clean_fd(int dirfd, const char *user_path,
 void fp_fdcache_release(int slot);
 void fp_dircache_drop_fd(const char *guest_dir);
 void fp_dircache_drop_all_fds(void);
+/* Block pin lookups across a non-CLOEXEC close_range sweep + kernel close. */
+void fp_dircache_close_range_begin(void);
+void fp_dircache_close_range_end(void);
 /* Drop (never close) a cached O_PATH dirfd that a guest dup/dup3/fcntl just replaced. */
 void fp_fdcache_drop_dirfd(int fd);
 /* Copy `in` with the chroot prefix (virtual root) stripped. */

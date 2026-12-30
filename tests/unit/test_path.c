@@ -663,6 +663,50 @@ static void t_clean_fd(void)
     ENDCASE();
 }
 
+static void t_fdcache_close_range(void)
+{
+    CASE("fdcache-close-range");
+    preset();
+    {
+        char h[FP_PATH_MAX], g[FP_PATH_MAX];
+        int pfd = -2, pslot = -2;
+        const char *base = 0;
+        EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd, &pslot,
+                                     &base, ts) == 1);
+        EXPECT(pfd > 0);
+        EXPECT(pslot >= 0);
+        fp_fdcache_release(pslot);
+        /* close_range blocks new pins across the sweep + kernel close; a
+         * concurrent resolve must fall back to the full host path. */
+        fp_dircache_close_range_begin();
+        fp_dircache_drop_all_fds();
+        pfd = -2; pslot = -2; base = "sentinel";
+        EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd, &pslot,
+                                     &base, ts) == 1);
+        EXPECT_STREQ(h, "/r/a/x");
+        EXPECT(pfd == -1);
+        EXPECT(pslot == -1);
+        EXPECT(base == NULL);
+        /* Nested begin/end keeps the block until the outer caller ends it. */
+        fp_dircache_close_range_begin();
+        fp_dircache_close_range_end();
+        int pslot_b = -5;
+        EXPECT(fdcache_pin("/a", 2, "/r/a", 3, &pslot_b) == -1);
+        EXPECT(pslot_b == -1);
+        fp_dircache_close_range_end();
+        /* Unblocked lookup reopens a fresh pin after the drained slot. */
+        pfd = -2; pslot = -2; base = 0;
+        EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd, &pslot,
+                                     &base, ts) == 1);
+        EXPECT(pfd > 0);
+        EXPECT(pslot >= 0);
+        fp_fdcache_release(pslot);
+    }
+    EXPECT(stub_unexpected() == 0);
+    postset();
+    ENDCASE();
+}
+
 static void t_bind_helpers(void)
 {
     CASE("bind-helpers");
@@ -1093,6 +1137,7 @@ int main(void)
     t_dirfd();
     t_l2s();
     t_clean_fd();
+    t_fdcache_close_range();
     t_dir_open_base();
     t_dir_epoch_local();
     t_bind_helpers();
