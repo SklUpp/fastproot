@@ -70,7 +70,7 @@ void trap_scratch_put(FpScratch *s, FpScratch *prev, int owned)
 struct PfFile {
     int used;
     char path[256];
-    char buf[2048];
+    char buf[8192];
     size_t len;
 };
 struct PfFd {
@@ -139,7 +139,10 @@ static long pf_gate(long a0, long a1, long a2, long a3, long a4, long a5,
     case FP_NR_openat: {
         const char *path = (const char *)a1;
         long flags = a2;
-        if (!path || strncmp(path, "/tmp/.fp-proc-", 14) != 0)
+        if (!path ||
+            (strncmp(path, "/tmp/.fp-proc-", 14) != 0 &&
+             strcmp(path, "/proc/self/maps") != 0 &&
+             strcmp(path, "/proc/self/status") != 0))
             return -FP_ENOENT;
         if (flags & FP_O_CREAT) {
             if (pf_file_find(path) >= 0)
@@ -224,6 +227,22 @@ static size_t read_all(long fd, char *out, size_t cap)
     return total;
 }
 
+/* Preload a readable source file for the synthesis path (e.g. /proc/self/maps). */
+static void pf_inject(const char *path, const char *data, size_t len)
+{
+    for (int i = 0; i < PF_MAX_FILES; i++) {
+        if (pf_files[i].used)
+            continue;
+        pf_files[i].used = 1;
+        snprintf(pf_files[i].path, sizeof(pf_files[i].path), "%s", path);
+        if (len > sizeof(pf_files[i].buf))
+            len = sizeof(pf_files[i].buf);
+        memcpy(pf_files[i].buf, data, len);
+        pf_files[i].len = len;
+        return;
+    }
+}
+
 static void open_env(void)
 {
     stubs_reset_cfg();
@@ -238,9 +257,18 @@ static void open_env(void)
     fp_guest_argc = fp_guest_envc = fp_guest_auxv_words = 0;
 }
 
+static size_t count_lines(const char *s, size_t n)
+{
+    size_t lines = 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] == '\n')
+            lines++;
+    return lines;
+}
+
 int main(void)
 {
-    char out[2048];
+    char out[8192];
 
     CASE("uptime and loadavg synthesis");
     open_env();
@@ -363,6 +391,62 @@ int main(void)
     EXPECT(sx.stx_blksize == 4096U);
     EXPECT(sx.stx_mode == 0100444);
     EXPECT(sx.stx_size == 180);
+    ENDCASE();
+
+    CASE("maps overflow preserves line count");
+    open_env();
+    {
+        char in[8192];
+        size_t n = 0;
+        const char *l1 = "1000-2000 r-xp 00000000 00:00 0 /short\n";
+        const char *pre = "2000-3000 r-xp 00000000 00:00 0 /";
+        const char *l3 = "4000-5000 r-xp 00000000 00:00 0 /tail\n";
+        memcpy(in + n, l1, strlen(l1));
+        n += strlen(l1);
+        memcpy(in + n, pre, strlen(pre));
+        n += strlen(pre);
+        memset(in + n, 'x', 5000);
+        n += 5000;
+        in[n++] = '\n';
+        memcpy(in + n, l3, strlen(l3));
+        n += strlen(l3);
+        pf_inject("/proc/self/maps", in, n);
+    }
+    fd = fake_proc_open("/proc/self/maps", FP_O_RDONLY, &fp_scratch);
+    EXPECT(fd >= 0);
+    if (fd >= 0) {
+        size_t n = read_all(fd, out, sizeof(out));
+        EXPECT(n > FP_PATH_MAX);
+        EXPECT(count_lines(out, n) == 3);
+    }
+    ENDCASE();
+
+    CASE("status overflow preserves line count");
+    open_env();
+    {
+        char in[8192];
+        size_t n = 0;
+        const char *l1 = "Threads:\t1\n";
+        const char *pre = "VmRSS:\t";
+        const char *l3 = "SigQ:\t0/1\n";
+        memcpy(in + n, l1, strlen(l1));
+        n += strlen(l1);
+        memcpy(in + n, pre, strlen(pre));
+        n += strlen(pre);
+        memset(in + n, '9', 5000);
+        n += 5000;
+        in[n++] = '\n';
+        memcpy(in + n, l3, strlen(l3));
+        n += strlen(l3);
+        pf_inject("/proc/self/status", in, n);
+    }
+    fd = fake_proc_open("/proc/self/status", FP_O_RDONLY, &fp_scratch);
+    EXPECT(fd >= 0);
+    if (fd >= 0) {
+        size_t n = read_all(fd, out, sizeof(out));
+        EXPECT(n > FP_PATH_MAX);
+        EXPECT(count_lines(out, n) == 3);
+    }
     ENDCASE();
 
     SUMMARY("fake_proc");

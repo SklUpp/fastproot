@@ -108,14 +108,23 @@ static long proc_write_status(long out, FpScratch *s) {
     char *inbuf = s->scratch;
     char *line = s->scratch2;
     size_t llen = 0;
+    int oflow = 0;
     for (;;) {
         long r = fp_sc3(FP_NR_read, hfd, (long)inbuf, FP_PATH_MAX);
         if (r < 0) { fp_sc1(FP_NR_close, hfd); return -1; }
         if (r == 0) break;
         for (long i = 0; i < r; i++) {
             char c = inbuf[i];
-            if (c != '\n' && llen + 1 < FP_PATH_MAX - 2) {
-                line[llen++] = c;
+            if (oflow) {
+                if (c != '\n') continue;
+            } else if (c != '\n') {
+                if (llen + 1 < FP_PATH_MAX - 2) {
+                    line[llen++] = c;
+                    continue;
+                }
+                /* Overlong line: drop the remainder through its real newline
+                 * so one host line never splits into bogus guest lines. */
+                oflow = 1;
                 continue;
             }
             line[llen] = '\0';
@@ -157,6 +166,7 @@ static long proc_write_status(long out, FpScratch *s) {
                 }
             }
             llen = 0;
+            oflow = 0;
             if (c == '\n') continue;
         }
     }
@@ -198,14 +208,23 @@ static long proc_write_maps(long out, FpScratch *s) {
     char *inbuf = s->scratch;
     char *line = s->scratch2;
     size_t llen = 0;
+    int oflow = 0;
     for (;;) {
         long r = fp_sc3(FP_NR_read, hfd, (long)inbuf, FP_PATH_MAX);
         if (r < 0) { fp_sc1(FP_NR_close, hfd); return -1; }
         if (r == 0) break;
         for (long i = 0; i < r; i++) {
             char c = inbuf[i];
-            if (c != '\n' && llen + 1 < FP_PATH_MAX - 2) {
-                line[llen++] = c;
+            if (oflow) {
+                if (c != '\n') continue;
+            } else if (c != '\n') {
+                if (llen + 1 < FP_PATH_MAX - 2) {
+                    line[llen++] = c;
+                    continue;
+                }
+                /* Overlong line: drop the remainder through its real newline
+                 * so one host line never splits into bogus guest lines. */
+                oflow = 1;
                 continue;
             }
             line[llen] = '\0';
@@ -248,6 +267,7 @@ static long proc_write_maps(long out, FpScratch *s) {
                 }
             }
             llen = 0;
+            oflow = 0;
             if (c == '\n') continue;
         }
     }

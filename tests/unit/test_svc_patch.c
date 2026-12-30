@@ -788,6 +788,63 @@ static void t_group_runs(void)
     ENDCASE();
 }
 
+static void t_publish_restore_fail(void)
+{
+    CASE("publish-restore-fail");
+    uintptr_t P = (uintptr_t)sitemem;
+    FpSvcSite sites[2];
+    sites[0].site = (uint32_t *)(P + 0);
+    sites[1].site = (uint32_t *)(P + 0x100);
+    sites[0].branch = 0x14000010U;
+    sites[1].branch = 0x14000020U;
+    for (int i = 0; i < 2; i++)
+        *sites[i].site = SVCW;
+    Elf64_Phdr ph;
+    memset(&ph, 0, sizeof(ph));
+    ph.p_type = PT_LOAD;
+    ph.p_flags = PF_R | PF_X;
+    ph.p_vaddr = 0;
+    ph.p_memsz = P + 0x2000;
+    stub_mprot_reset();
+    /* RW window succeeds, RX restore fails: branch must be reverted to SVC.
+     * Stub cannot model partial restore, so pin the guard/retry order too:
+     * RW (publish), RX fail, RW (re-acquire before revert), RX retry. */
+    stub_mprot_fail_prot(FP_PROT_READ | FP_PROT_EXEC);
+    publish_sites(sites, 2, &ph, 1, 0, 0);
+    stub_mprot_clear_fail();
+    EXPECT(*sites[0].site == SVCW);
+    EXPECT(*sites[1].site == SVCW);
+    EXPECT(mprot_count_exact(P, 0x1000, FP_PROT_READ | FP_PROT_WRITE) == 2);
+    EXPECT(mprot_count_exact(P, 0x1000, FP_PROT_READ | FP_PROT_EXEC) >= 2);
+    {
+        /* Order check: second RW call must sit between the failed RX restore
+         * and the retried RX restore. */
+        int rw_calls = 0, rw_second = -1, rx_first = -1, rx_second = -1;
+        for (int i = 0; i < stub_mprot_count(); i++) {
+            uintptr_t a;
+            size_t l;
+            long p;
+            stub_mprot_get(i, &a, &l, &p);
+            if (a != P || l != 0x1000)
+                continue;
+            if (p == (FP_PROT_READ | FP_PROT_WRITE)) {
+                rw_calls++;
+                if (rw_calls == 2)
+                    rw_second = i;
+            } else if (p == (FP_PROT_READ | FP_PROT_EXEC)) {
+                if (rx_first < 0)
+                    rx_first = i;
+                else if (rx_second < 0)
+                    rx_second = i;
+            }
+        }
+        EXPECT(rw_second > rx_first && rw_second < rx_second);
+    }
+    EXPECT(mprot_had_rwx() == 0);
+    EXPECT(stub_unexpected() == 0);
+    ENDCASE();
+}
+
 static void t_group_empty(void)
 {
     CASE("group-empty");
@@ -1257,6 +1314,7 @@ int main(void)
     t_scan_limit_warn();
     t_safe_phdrs();
     t_group_runs();
+    t_publish_restore_fail();
     t_group_empty();
     t_shared_page_prot();
     t_pipeline_prot();
