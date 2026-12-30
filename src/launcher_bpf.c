@@ -16,14 +16,16 @@
 
 /* Dynamic BPF builder so jump offsets stay exact */
 typedef struct {
-    struct sock_filter insns[512];
+    struct sock_filter *insns;
     size_t len;
+    size_t cap;
+    int overflow;
 } BpfBuilder;
 
 static void bpf_emit(BpfBuilder *b, uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
-    if (b->len >= 512) {
-        fprintf(stderr, "fastproot: BPF program overflow\n");
-        exit(127);
+    if (b->len >= b->cap) {
+        b->overflow = 1;
+        return;
     }
     b->insns[b->len++] = (struct sock_filter){ code, jt, jf, k };
 }
@@ -36,12 +38,14 @@ static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
                          int *patch, int *npatch,
                          int *patch_allow_jeq, int *npatch_allow_jeq,
                          int *patch_allow_jge, int *npatch_allow_jge) {
+    if (b->overflow) return -1;
     if (lo > hi) return 0;
     int mid = lo + (hi - lo) / 2;
     int jge_idx = (int)b->len;
     bpf_emit(b, BPF_JMP | BPF_JGE | BPF_K, 0, 1, (uint32_t)srt[mid]);
     int jeq_idx = (int)b->len;
     bpf_emit(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, (uint32_t)srt[mid]);
+    if (b->overflow) return -1;
     if (*npatch >= 128) return -1;
     patch[(*npatch)++] = jeq_idx;
     if (mid == lo) { /* empty left subtree: A < k misses via JGE jf */
@@ -56,6 +60,7 @@ static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
     if (emit_bt_range(b, srt, lo, mid - 1, patch, npatch,
                       patch_allow_jeq, npatch_allow_jeq,
                       patch_allow_jge, npatch_allow_jge) < 0) return -1;
+    if (b->overflow) return -1;
     int left_size = (int)b->len - left_start;
     if (left_size > 255) return -1;
     /* JEQ jf lands on first right-subtree insn: jeq_idx + 1 + jf. */
@@ -72,7 +77,7 @@ static int emit_bt_range(BpfBuilder *b, const int *srt, int lo, int hi,
 #define __NR_seccomp 277 /* aarch64 */
 #endif
 
-int install_seccomp(const FpConfig *cfg) {
+long fp_bpf_build(const FpConfig *cfg, struct sock_filter *out, size_t cap) {
     /* Tier 0 fast-allow and traced arrays derive from the single registry. */
     static const FpNrDesc nr_table[] = { FP_NR_TABLE_ROWS };
     int fast_allow[32];
@@ -85,10 +90,8 @@ int install_seccomp(const FpConfig *cfg) {
         if (d->tiers & FP_TIER_FAST_ALLOW) {
             if (d->nr == FP_NR_ioctl) continue;
             if (d->nr == FP_NR_close && cfg->track_close) {
-                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
-                    fprintf(stderr, "fastproot: traced syscall table overflow\n");
+                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
                     return -1;
-                }
                 traced[n_traced++] = d->nr;
                 continue;
             }
@@ -97,17 +100,13 @@ int install_seccomp(const FpConfig *cfg) {
             if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
                 ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
                 ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink)) {
-                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
-                    fprintf(stderr, "fastproot: traced syscall table overflow\n");
+                if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
                     return -1;
-                }
                 traced[n_traced++] = d->nr;
                 continue;
             }
-            if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0]))) {
-                fprintf(stderr, "fastproot: fast-allow syscall table overflow\n");
+            if (n_fast_allow >= (int)(sizeof(fast_allow) / sizeof(fast_allow[0])))
                 return -1;
-            }
             fast_allow[n_fast_allow++] = d->nr;
             continue;
         }
@@ -115,10 +114,8 @@ int install_seccomp(const FpConfig *cfg) {
         if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) continue;
         if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) continue;
         if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) continue;
-        if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0]))) {
-            fprintf(stderr, "fastproot: traced syscall table overflow\n");
+        if (n_traced >= (int)(sizeof(traced) / sizeof(traced[0])))
             return -1;
-        }
         traced[n_traced++] = d->nr;
     }
 
@@ -133,7 +130,12 @@ int install_seccomp(const FpConfig *cfg) {
         traced[j + 1] = v;
     }
 
-    BpfBuilder b = {0};
+    BpfBuilder b = {
+        .insns = out,
+        .len = 0,
+        .cap = cap,
+        .overflow = 0,
+    };
 
     /* 0..2: Check arch == AUDIT_ARCH_AARCH64 */
     bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, arch));
@@ -175,10 +177,7 @@ int install_seccomp(const FpConfig *cfg) {
         int to_gate = early_recvfrom_insns + early_clone_insns +
                       early_prctl_insns + early_fcntl_insns +
                       early_ioctl_insns + tramp_insns + dispatch_insns + 1;
-        if (to_allow > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
+        if (to_allow > 255) return -1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_sendto);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
@@ -193,10 +192,7 @@ int install_seccomp(const FpConfig *cfg) {
                        early_ioctl_insns + 1; /* skip tramp_gate */
         int to_gate = early_clone_insns + early_prctl_insns + early_fcntl_insns +
                       early_ioctl_insns + tramp_insns + dispatch_insns + 1;
-        if (to_allow > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
+        if (to_allow > 255) return -1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, FP_NR_recvfrom);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[4]) + 4);
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 2, 0);
@@ -209,10 +205,7 @@ int install_seccomp(const FpConfig *cfg) {
      * clone, corrupting shared SIGSYS frames). */
     {
         int to_gate = early_prctl_insns + early_fcntl_insns + early_ioctl_insns;
-        if (to_gate > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
+        if (to_gate > 255) return -1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_clone);
     }
     /* Early prctl (1 insn): all prctl go straight to check_gate. nr==167 skips
@@ -220,10 +213,7 @@ int install_seccomp(const FpConfig *cfg) {
      * virtualizes dumpable/seccomp for anything reaching the gate. */
     {
         int to_gate = early_fcntl_insns + early_ioctl_insns;
-        if (to_gate > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
+        if (to_gate > 255) return -1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate, 0, FP_NR_prctl);
     }
 
@@ -232,10 +222,7 @@ int install_seccomp(const FpConfig *cfg) {
         int to_allow = early_ioctl_insns + tramp_insns + dispatch_insns;
         int to_gate_dup = 2 + early_ioctl_insns;
         int to_gate_dup_cloexec = 1 + early_ioctl_insns;
-        if (to_gate_dup > 255) {
-            fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-            return -1;
-        }
+        if (to_gate_dup > 255) return -1;
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, FP_NR_fcntl);
         bpf_emit(&b, BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[1]));
         bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint8_t)to_gate_dup, 0, FP_F_DUPFD);
@@ -269,42 +256,32 @@ int install_seccomp(const FpConfig *cfg) {
     int n_bt_allow_jge = 0;
     if (emit_bt_range(&b, traced, 0, n_traced - 1, bt_patch, &n_bt_patch,
                       bt_allow_jeq, &n_bt_allow_jeq,
-                      bt_allow_jge, &n_bt_allow_jge) < 0) {
-        fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
+                      bt_allow_jge, &n_bt_allow_jge) < 0)
         return -1;
-    }
     {
         int gate_idx = (int)b.len + 1; /* first check_gate insn */
         int allow_idx = (int)b.len;    /* the RET_ALLOW emitted next */
         bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+        if (b.overflow) return -1;
         b.insns[tramp_gate_idx].k =
             (uint32_t)(gate_idx - (tramp_gate_idx + 1));
         b.insns[tramp_gate_idx + 1].k =
             (uint32_t)(allow_idx - (tramp_gate_idx + 2));
         for (int i = 0; i < n_bt_patch; i++) {
             int jt = gate_idx - bt_patch[i] - 1;
-            if (jt < 0 || jt > 255) {
-                fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-                return -1;
-            }
+            if (jt < 0 || jt > 255) return -1;
             b.insns[bt_patch[i]].jt = (uint8_t)jt;
         }
         /* Empty-subtree misses land straight on ret_allow. */
         int miss_idx = allow_idx;
         for (int i = 0; i < n_bt_allow_jeq; i++) {
             int jt = miss_idx - bt_allow_jeq[i] - 1;
-            if (jt < 0 || jt > 255) {
-                fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-                return -1;
-            }
+            if (jt < 0 || jt > 255) return -1;
             b.insns[bt_allow_jeq[i]].jf = (uint8_t)jt;
         }
         for (int i = 0; i < n_bt_allow_jge; i++) {
             int jt = miss_idx - bt_allow_jge[i] - 1;
-            if (jt < 0 || jt > 255) {
-                fprintf(stderr, "fastproot: seccomp jump offset overflow\n");
-                return -1;
-            }
+            if (jt < 0 || jt > 255) return -1;
             b.insns[bt_allow_jge[i]].jf = (uint8_t)jt;
         }
     }
@@ -319,12 +296,22 @@ int install_seccomp(const FpConfig *cfg) {
     bpf_emit(&b, BPF_JMP | BPF_JGE | BPF_K, 0, 1, lo + (uint32_t)cfg->page_size);
     bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_TRAP | cfg->trap_tag);
     bpf_emit(&b, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    if (b.overflow) return -1;
+    return (long)b.len;
+}
 
+int install_seccomp(const FpConfig *cfg) {
+    struct sock_filter insns[512];
+    long len = fp_bpf_build(cfg, insns, sizeof(insns) / sizeof(insns[0]));
+    if (len < 0) {
+        fprintf(stderr, "fastproot: BPF program overflow\n");
+        exit(127);
+    }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return -1;
     struct sock_fprog prog = {
-        .len = (unsigned short)b.len,
-        .filter = b.insns,
+        .len = (unsigned short)len,
+        .filter = insns,
     };
     /* Request SPEC_ALLOW (skip Spectre-v2 SSBD; predictor attacks outside threat
      * model). On any seccomp(2) failure (kernels < 4.17, ENOSYS) fall back to
