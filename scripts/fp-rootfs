@@ -145,7 +145,7 @@ LOCK_HELD=0
 LOCK_TIMEOUT=30
 release_mutation_lock() {
     [ "${#LOCK_DIRS[@]}" -gt 0 ] || { LOCK_HELD=0; return 0; }
-    local dirs=("${LOCK_DIRS[@]}") i dir owner=''
+    local dirs=("${LOCK_DIRS[@]}") i dir owner='' trash='' attempt=0 done=0
     LOCK_HELD=0
     LOCK_NAMES=()
     LOCK_DIRS=()
@@ -157,6 +157,26 @@ release_mutation_lock() {
         if [ -n "$owner" ] && [ "$owner" != "$$" ]; then
             continue
         fi
+        # Quarantine the predictable lock path before deletion to avoid racing
+        # a concurrent acquirer. Retry fresh trash names so a collision does not
+        # force the direct-rm fallback; skip retries when mv lacks -T.
+        done=0
+        if [ "$MV_NO_TARGET" = 1 ]; then
+            for ((attempt = 0; attempt < 8; attempt++)); do
+                trash="$dir.release.$$.$RANDOM.$attempt"
+                if mv -T -- "$dir" "$trash" 2>/dev/null; then
+                    rm -rf -- "$trash" || :
+                    done=1
+                    break
+                fi
+            done
+        fi
+        [ "$done" = 1 ] && continue
+        # Already moved/removed by another worker: deletion is success.
+        if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+            continue
+        fi
+        # Last resort (no mv -T or retries exhausted): remove in place.
         rm -rf -- "$dir"
     done
 }

@@ -938,7 +938,7 @@ int main(int argc, char **argv) {
     cfg.real_gid = (uint32_t)getgid();
     struct rlimit rlim = {0, 0};
     if (getrlimit(RLIMIT_NOFILE, &rlim) == 0)
-        cfg.rlim_nofile = (uint32_t)rlim.rlim_cur;
+        cfg.rlim_nofile = fp_clamp_u32((uint64_t)rlim.rlim_cur);
     /* Fail cleanly if stack rlimit can't hold our frames (mirrors loader floor). */
     if (getrlimit(RLIMIT_STACK, &rlim) == 0 &&
         rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur < 128u * 1024u) {

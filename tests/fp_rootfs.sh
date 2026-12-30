@@ -286,6 +286,60 @@ fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_backup\n'
 
+# Lock release must quarantine atomically (mv -T then rm the trash), never rm
+# the predictable .lock path directly: observe via PATH mv/rm shims.
+quarantine_shim="$TD/quarantine-shim"
+mkdir -p "$quarantine_shim" || exit 2
+real_mv=$(type -P mv)
+real_rm=$(type -P rm)
+cat > "$quarantine_shim/mv" <<'SHIM'
+#!/bin/sh
+{ printf 'mv'; printf ' %s' "$@"; printf '\n'; } >> "$SHIM_LOG"
+exec "$SHIM_REAL_MV" "$@"
+SHIM
+cat > "$quarantine_shim/rm" <<'SHIM'
+#!/bin/sh
+{ printf 'rm'; printf ' %s' "$@"; printf '\n'; } >> "$SHIM_LOG"
+exec "$SHIM_REAL_RM" "$@"
+SHIM
+chmod +x "$quarantine_shim/mv" "$quarantine_shim/rm" || exit 2
+quarantine_log="$TD/quarantine.log"
+quarantine_lock="$TD/life-roots/.lock.life"
+quarantine_bash=$(type -P bash)
+[ -n "$quarantine_bash" ] || quarantine_bash=bash
+if ! env PATH="$quarantine_shim:$PATH" SHIM_LOG="$quarantine_log" \
+    SHIM_REAL_MV="$real_mv" SHIM_REAL_RM="$real_rm" \
+    FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/fp-tmp" \
+    HOME="$TD/home" TMPDIR="$TD/tmp" \
+    "$quarantine_bash" "$SCRIPT" backup life "$TD/quarantine-backup.tar.gz" \
+    >"$TD/quarantine.out" 2>"$TD/quarantine.err"; then
+    cat "$TD/quarantine.err" >&2
+    lifecycle_fail "quarantine backup failed"
+fi
+quarantine_no_target=0
+case "$("$real_mv" --help 2>/dev/null || :)" in
+    *--no-target-directory*) quarantine_no_target=1 ;;
+esac
+if [ "$quarantine_no_target" = 1 ]; then
+    mv_line=$(grep -n -F -- "mv -T -- $quarantine_lock " "$quarantine_log" |
+        head -1 | cut -d: -f1)
+    rm_line=$(grep -n -F -- "rm -rf -- $quarantine_lock.release." "$quarantine_log" |
+        head -1 | cut -d: -f1)
+    [ -n "$mv_line" ] ||
+        lifecycle_fail "lock release did not quarantine lock with mv -T"
+    [ -n "$rm_line" ] ||
+        lifecycle_fail "lock release did not remove quarantined trash"
+    [ "$mv_line" -lt "$rm_line" ] ||
+        lifecycle_fail "lock release removed the lock before quarantining"
+    if grep -Fqx -- "rm -rf -- $quarantine_lock" "$quarantine_log"; then
+        lifecycle_fail "lock release removed the predictable lock path directly"
+    fi
+fi
+[ ! -e "$quarantine_lock" ] ||
+    lifecycle_fail "lock release left the mutation lock behind"
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lock_release_quarantine\n'
+
 printf 'changed\n' > "$TD/life-roots/life/etc/changed"
 if ! run_lifecycle restore life "$TD/life-backup.tar.gz" >"$TD/restore.out" 2>"$TD/restore.err"; then
     cat "$TD/restore.err" >&2
