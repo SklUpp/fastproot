@@ -2227,3 +2227,4 @@ fi
 . "$(dirname "$SELF")/neg_fragments/neg_thread_signal_e.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_arena.inc"
 . "$(dirname "$SELF")/neg_fragments/neg_bind_launcher_f.inc"
+. "$(dirname "$SELF")/neg_fragments/neg_sock_p18.inc"

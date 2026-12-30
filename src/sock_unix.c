@@ -25,9 +25,9 @@ static uint64_t unix_parent_hash(const char *parent) {
     return h;
 }
 
-/* Short alias: "u" + 11 base64url chars (64-bit hash), 12 bytes vs legacy 23. */
-static void unix_hash_name_new(uint64_t h, char out[13]) {
-    out[0] = 'u';
+/* Short alias: prefix + 11 base64url chars (64-bit hash), 12 bytes vs legacy 23. */
+static void unix_hash_name_pfx(uint64_t h, char pfx, char out[13]) {
+    out[0] = pfx;
     for (int i = 0; i < 11; i++) {
         int shift = 64 - 6 * (i + 1);
         unsigned v = shift >= 0 ? (unsigned)((h >> shift) & 63U)
@@ -35,6 +35,15 @@ static void unix_hash_name_new(uint64_t h, char out[13]) {
         out[1 + i] = unix_b64u[v];
     }
     out[12] = '\0';
+}
+
+static void unix_hash_name_new(uint64_t h, char out[13]) {
+    unix_hash_name_pfx(h, 'u', out);
+}
+
+/* Hashed leaf for overlong basenames: "l" + 11 base64url chars. */
+static void unix_leaf_name_new(uint64_t h, char out[13]) {
+    unix_hash_name_pfx(h, 'l', out);
 }
 
 /* Legacy alias component kept for older processes' directories. */
@@ -82,6 +91,26 @@ static int unix_parent_alias(const char *parent, FpScratch *s) {
             fp_memcmp(s->scratch2, parent, (size_t)rl) == 0) ? 0 : -FP_EEXIST;
 }
 
+/* Sidecar symlink in unix_dir mapping a hashed leaf back to its host path:
+ * <unix_dir>/s<phash12><leaf12> -> absolute host path. Its length matches
+ * aliasdir/<leaf> so it fits sun_path whenever the bind alias does. */
+static int unix_sidecar_path(const char *alias_dir, const char *leaf,
+                             char *out, size_t out_sz) {
+    size_t alen = fp_strlen(alias_dir);
+    if (alen < 12 || alias_dir[alen - 12] != 'u') return -FP_EINVAL;
+    int pn = unix_alias_dir_prefix(out, out_sz);
+    if (pn < 0) return pn;
+    size_t total = (size_t)pn + 25;
+    if (total >= sizeof(((struct fp_sockaddr_un *)0)->sun_path) ||
+        total >= out_sz)
+        return -FP_ENAMETOOLONG;
+    out[pn] = 's';
+    fp_memcpy(out + pn + 1, alias_dir + alen - 12, 12);
+    fp_memcpy(out + pn + 13, leaf, 12);
+    out[total] = '\0';
+    return (int)total;
+}
+
 /* Map a bound alias path back to the long host path; returns 0 on success. */
 static int unix_alias_to_host(const char *path, FpScratch *s) {
     int pn = unix_alias_dir_prefix(s->scratch, FP_PATH_MAX);
@@ -116,6 +145,31 @@ static int unix_alias_to_host(const char *path, FpScratch *s) {
         unix_hash_name_new(want, expect);
         if (fp_memcmp(q, expect, 12) != 0) return -1;
     }
+    /* Hashed leaf: aliasdir/<l<hash>> detranslates through the private sidecar. */
+    if (slash[1] == 'l' && fp_strlen(slash + 1) == 12) {
+        char leaf[13];
+        fp_memcpy(leaf, slash + 1, 13);
+        int sn = unix_sidecar_path(s->scratch, leaf, s->xguest1, FP_PATH_MAX);
+        if (sn > 0) {
+            long tl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                             (long)s->xguest1, (long)s->xhost1, FP_PATH_MAX - 1);
+            if (tl > 0) {
+                s->xhost1[tl] = '\0';
+                const char *tsl = fp_strrchr(s->xhost1, '/');
+                size_t plen = tsl ? (tsl == s->xhost1 ? 1U : (size_t)(tsl - s->xhost1)) : 0;
+                if (tsl && tsl[1] && fp_strcmp(tsl + 1, ".") != 0 &&
+                    fp_strcmp(tsl + 1, "..") != 0 && plen == (size_t)rl &&
+                    fp_memcmp(s->host2, s->xhost1, (size_t)rl) == 0) {
+                    char want[13];
+                    unix_leaf_name_new(unix_parent_hash(tsl + 1), want);
+                    if (fp_memcmp(want, leaf, 12) == 0) {
+                        fp_memcpy(s->host2, s->xhost1, (size_t)tl + 1);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
     size_t blen = (size_t)rl;
     size_t rest = fp_strlen(slash);
     if (blen + rest >= FP_PATH_MAX) return -1;
@@ -129,8 +183,10 @@ static int unix_alias_to_host(const char *path, FpScratch *s) {
 
 static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_len,
                                   struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
-                                  int *pin_fd_out, FpScratch *s, int is_bind) {
+                                  int *pin_fd_out, FpScratch *s, int is_bind,
+                                  int *hashed_out) {
     *pin_fd_out = -1;
+    if (hashed_out) *hashed_out = 0;
     /* Local copy: fp_translate_path() may use s->scratch for cwd lookup. */
     char sun_copy[sizeof(addr->sun_path)];
     size_t maxp = (size_t)path_len;
@@ -175,6 +231,48 @@ static int prepare_unix_sock_addr(const struct fp_sockaddr_un *addr, long path_l
             if (n > 0 && (size_t)n < sizeof(kaddr->sun_path)) {
                 *klen_out = (uint32_t)(2 + (size_t)n + 1);
                 return 0;
+            }
+            /* Basename itself overflows the alias path: bind through a hashed
+             * short leaf and keep a private sidecar symlink for connect/readback. */
+            char leaf[13];
+            unix_leaf_name_new(unix_parent_hash(sl + 1), leaf);
+            int hn = fp_snprintf(kaddr->sun_path, sizeof(kaddr->sun_path),
+                                 "%s/%s", s->scratch, leaf);
+            if (hn > 0 && (size_t)hn < sizeof(kaddr->sun_path)) {
+                int sn = unix_sidecar_path(s->scratch, leaf, s->scratch2,
+                                           FP_PATH_MAX);
+                if (sn > 0) {
+                    if (is_bind) {
+                        struct fp_stat pst;
+                        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD,
+                                         (long)s->host1, (long)&pst,
+                                         FP_AT_SYMLINK_NOFOLLOW);
+                        if (sr == 0) return -FP_EADDRINUSE;
+                        /* EACCES (no-x parent) must reach handle_unix_sock_addr
+                         * so the dac widen retry can bind and finalize. */
+                        if (sr != -FP_ENOENT && sr != -FP_EACCES)
+                            return (int)sr;
+                        if (hashed_out) *hashed_out = 1;
+                        *klen_out = (uint32_t)(2 + (size_t)hn + 1);
+                        return 0;
+                    }
+                    /* Only trust the sidecar when it resolves to this exact
+                     * host path; otherwise fall through to the O_PATH pin. */
+                    long tl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD,
+                                     (long)s->scratch2, (long)s->xhost1,
+                                     FP_PATH_MAX - 1);
+                    size_t hl = fp_strlen(s->host1);
+                    if (tl == (long)hl &&
+                        fp_memcmp(s->xhost1, s->host1, hl) == 0) {
+                        int cn = fp_snprintf(kaddr->sun_path,
+                                             sizeof(kaddr->sun_path), "%s",
+                                             s->scratch2);
+                        if (cn > 0 && (size_t)cn < sizeof(kaddr->sun_path)) {
+                            *klen_out = (uint32_t)(2 + (size_t)cn + 1);
+                            return 0;
+                        }
+                    }
+                }
             }
         }
         int pfd = (int)fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host2,
@@ -307,10 +405,11 @@ static long explicit_abstract_bind(long sockfd) {
     return abstract_autobind(sockfd);
 }
 
-/* Translate guest AF_UNIX address we own: 1 = kaddr, 0 = pass through, <0 = fail closed. */
-long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
-                                       struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
-                                       int *pin_fd_out, FpScratch *s, int is_bind) {
+static long prepare_unix_addr_common(const struct fp_sockaddr_un *addr, long addrlen,
+                                     struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
+                                     int *pin_fd_out, FpScratch *s, int is_bind,
+                                     int *hashed_out) {
+    if (hashed_out) *hashed_out = 0;
     *pin_fd_out = -1;
     if (!addr || addrlen <= 2) return 0;
     if (addr->sun_family == FP_AF_UNIX && addr->sun_path[0] == '\0') {
@@ -318,8 +417,94 @@ long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
     }
     long path_len = fp_sockaddr_guest_name_len(addr, addrlen);
     if (path_len < 0) return 0;
-    int rc = prepare_unix_sock_addr(addr, path_len, kaddr, klen_out, pin_fd_out, s, is_bind);
+    int rc = prepare_unix_sock_addr(addr, path_len, kaddr, klen_out, pin_fd_out, s,
+                                    is_bind, hashed_out);
     return rc < 0 ? rc : 1;
+}
+
+/* Translate guest AF_UNIX address we own: 1 = kaddr, 0 = pass through, <0 = fail closed. */
+long prepare_unix_sock_addr_any(const struct fp_sockaddr_un *addr, long addrlen,
+                                       struct fp_sockaddr_un *kaddr, uint32_t *klen_out,
+                                       int *pin_fd_out, FpScratch *s, int is_bind) {
+    return prepare_unix_addr_common(addr, addrlen, kaddr, klen_out, pin_fd_out, s,
+                                    is_bind, NULL);
+}
+
+static int unix_rename_noreplace(const char *oldp, const char *newp) {
+    long r = fp_sc5(FP_NR_renameat2, FP_AT_FDCWD, (long)oldp,
+                    FP_AT_FDCWD, (long)newp, 1 /* RENAME_NOREPLACE */);
+    if (r == -FP_ENOSYS || r == -FP_EINVAL || r == -FP_EOPNOTSUPP) {
+        /* 4.4 fallback: verify destination absent, then plain renameat. */
+        struct fp_stat st;
+        if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)newp,
+                   (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0)
+            return -FP_EEXIST;
+        r = fp_sc4(FP_NR_renameat, FP_AT_FDCWD, (long)oldp,
+                   FP_AT_FDCWD, (long)newp);
+    }
+    return (int)r;
+}
+
+/* After a hashed-leaf bind succeeds, move the socket node from aliasdir/<leaf>
+ * to the real host path and publish its private sidecar symlink. */
+static int unix_hash_bind_finalize(FpScratch *s) {
+    const char *base = fp_strrchr(s->host1, '/');
+    if (!base || !base[1]) return -FP_ENAMETOOLONG;
+    size_t plen = (size_t)(base - s->host1);
+    fp_memcpy(s->host2, s->host1, plen ? plen : 1);
+    s->host2[plen ? plen : 1] = '\0';
+    char leaf[13], phash[13];
+    unix_leaf_name_new(unix_parent_hash(base + 1), leaf);
+    unix_hash_name_new(unix_parent_hash(s->host2), phash);
+    int pn = unix_alias_dir_prefix(s->scratch, FP_PATH_MAX);
+    if (pn < 0) return pn;
+    if ((size_t)pn + 13 > FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    fp_memcpy(s->scratch + pn, phash, 13);
+    int tn = fp_snprintf(s->scratch2, FP_PATH_MAX, "%s/%s", s->scratch, leaf);
+    if (tn < 0 || tn >= FP_PATH_MAX) return -FP_ENAMETOOLONG;
+    int sn = unix_sidecar_path(s->scratch, leaf, s->xhost1, FP_PATH_MAX);
+    if (sn < 0) {
+        (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch2, 0);
+        return sn;
+    }
+    int created = 0;
+    long rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->xhost1,
+                     (long)s->xguest1, FP_PATH_MAX - 1);
+    if (rl > 0) {
+        if ((size_t)rl != fp_strlen(s->host1) ||
+            fp_memcmp(s->xguest1, s->host1, (size_t)rl) != 0) {
+            (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch2, 0);
+            return -FP_EEXIST;
+        }
+    } else if (rl == -FP_ENOENT) {
+        long slr = fp_sc3(FP_NR_symlinkat, (long)s->host1, FP_AT_FDCWD,
+                          (long)s->xhost1);
+        if (slr == 0) {
+            created = 1;
+        } else if (slr == -FP_EEXIST) {
+            rl = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->xhost1,
+                        (long)s->xguest1, FP_PATH_MAX - 1);
+            if (rl <= 0 || (size_t)rl != fp_strlen(s->host1) ||
+                fp_memcmp(s->xguest1, s->host1, (size_t)rl) != 0) {
+                (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch2, 0);
+                return -FP_EEXIST;
+            }
+        } else {
+            (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch2, 0);
+            return (int)slr;
+        }
+    } else {
+        (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch2, 0);
+        return (int)rl;
+    }
+    int rr = unix_rename_noreplace(s->scratch2, s->host1);
+    if (rr < 0) {
+        if (created)
+            (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->xhost1, 0);
+        (void)fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->scratch2, 0);
+        return rr == -FP_EEXIST ? -FP_EADDRINUSE : rr;
+    }
+    return 0;
 }
 
 /* Copy guest sockaddr local before reading; validates pointer even when
@@ -349,14 +534,18 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
     struct fp_sockaddr_un kaddr;
     uint32_t klen = 0;
     int pin_fd = -1;
-    long tr = prepare_unix_sock_addr_any(addr, addrlen, &kaddr, &klen, &pin_fd, s,
-                                         nr == FP_NR_bind);
+    int hashed = 0;
+    long tr = prepare_unix_addr_common(addr, addrlen, &kaddr, &klen, &pin_fd, s,
+                                       nr == FP_NR_bind, &hashed);
     if (tr < 0) return tr;
-    if (tr == 0)
-        return fp_sc3(nr, sockfd,
-                      (have_local && addrlen <= (long)sizeof(kua))
-                          ? (long)&kua : (long)orig,
-                      addrlen);
+    if (tr == 0) {
+        long r0 = fp_sc3(nr, sockfd,
+                         (have_local && addrlen <= (long)sizeof(kua))
+                             ? (long)&kua : (long)orig,
+                         addrlen);
+        if (r0 == 0 && nr == FP_NR_bind) fp_dircache_invalidate();
+        return r0;
+    }
     if (nr == FP_NR_connect) {
         long ab = abstract_autobind(sockfd);
         if (ab < 0) {
@@ -365,6 +554,7 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
         }
     }
     long r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
+    int finalized = 0;
     if (r == -FP_EACCES && nr == FP_NR_bind &&
         dac_override_eligible(s->host1, s->guest1)) {
         /* Retry bind even when widening was a no-op (peer may hold bits). */
@@ -373,11 +563,23 @@ long handle_unix_sock_addr(long nr, long sockfd, const struct fp_sockaddr_un *ad
         int w = dac_parent_widen(s->host1, s->scratch, FP_PATH_MAX, &orig,
                                  &dev, &ino);
         r = fp_sc3(nr, sockfd, (long)&kaddr, (long)klen);
+        if (r == 0 && nr == FP_NR_bind && hashed) {
+            /* rename/symlink also need the widened parent; save its path. */
+            fp_strcpy(s->guest2, s->scratch);
+            r = unix_hash_bind_finalize(s);
+            fp_strcpy(s->scratch, s->guest2);
+            finalized = 1;
+        }
         dac_parent_restore_w(s->scratch, orig, w, dev, ino);
     }
+    if (r == 0 && nr == FP_NR_bind && hashed && !finalized)
+        r = unix_hash_bind_finalize(s);
     if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
-    if (r == 0 && nr == FP_NR_bind && g_cfg->overlay_lower[0])
-        (void)fp_overlay_clear_whiteout(s->guest1);
+    if (r == 0 && nr == FP_NR_bind) {
+        if (g_cfg->overlay_lower[0])
+            (void)fp_overlay_clear_whiteout(s->guest1);
+        fp_dircache_invalidate();
+    }
     return r;
 }
 
@@ -493,6 +695,7 @@ long handle_recvfrom(long sockfd, long buf, long len, long flags, long uaddr,
     }
     return r;
 }
+
 
 /* SCM_RIGHTS fds inherit no guest identity; clear stale pins on reuse. */
 void sock_rights_forget(const struct fp_msghdr *msg, FpScratch *s) {
