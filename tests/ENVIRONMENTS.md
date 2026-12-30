@@ -53,6 +53,7 @@ bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot -r ROOT \
 | `tests/compat_matrix.sh` | proc magic links, RO-inode, removed cwd, `memfd` + `execveat` |
 | `tests/parallel_cache.sh` | гонки при создании svc-кэша |
 | `tests/exit_contract.sh` | коды выхода, сигналы, контракт `--` |
+| `tests/diff_oracle.sh [--selftest]` | дифференциальный оракул: static raw-svc probe (Tier B/C) + dynamic PLT probe (Tier A `LD_PRELOAD`); dyn-фаза требует glibc/musl хост либо glibc dev-rootfs в `ENVROOT` (иначе `SKIP dyn phase`) |
 | `tests/fuzz_args.sh` | оракул аргументов для `openat/renameat2/statx` |
 | `tests/workloads_matrix.sh` | POSIX-обязательные проверки + capability-gated git/make/cc/python, archives, sqlite3, interpreters |
 | `tests/golden_suite.sh` | golden/edge cases |
@@ -67,6 +68,44 @@ bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot -r ROOT \
 
 `run_all.sh` поддерживает `--tier fast|full|nightly`, `--scripts-only`,
 `--prepare`, `--install`; он останавливается на первом `FAIL`.
+
+## Дифференциальный оракул (`tests/diff_oracle.sh`)
+
+Две фазы, обе без `-0` (реальные uid/gid):
+
+- **static** (`tests/diff_oracle_probe.c`, freestanding raw-svc): нет
+  `PT_INTERP`, поэтому Tier A недостижим; покрывает Tier B (`default`,
+  `--no-preload`) и Tier C (`--no-preload --no-svc-patch`).
+- **dynamic** (`tests/diff_oracle_dyn_probe.c`, hosted libc, вызовы через
+  PLT): интерпретатор `ld-linux-aarch64`/`ld-musl-aarch64`, поэтому загрузчик
+  внедряет `libfp_preload.so` (Tier A). Запуски `native`, `dyn-tier-a`,
+  `dyn-no-preload`, `dyn-tier-c` идут с `--no-link2symlink` (результат
+  `link(2)` отражает хост-ядро без гостевой symlink-эмуляции) и сравниваются
+  байт-в-байт. Анти-вакуум: в сыром выводе `dyn-tier-a` обязательно
+  `meta.preload_present=1`, в `native`/`dyn-no-preload`/`dyn-tier-c` — `0`,
+  и каждый вывод завершается `meta.done=1`. Единственная строка,
+  исключаемая из diff, — `meta.preload_present`.
+
+Условия dynamic-фазы (если не выполнены, печатается `diff_oracle: SKIP dyn
+phase (...)` и код выхода определяет только static-фаза):
+
+- **glibc/musl хост** (CI `ubuntu-24.04-arm`): хост-сборка probe уже
+  динамическая (`ld-linux-aarch64`/`ld-musl-aarch64`); `/lib`, `/lib64`,
+  `/usr/lib`, `/usr/lib64` биндятся во временный fixture-rootfs, `ENVROOT`
+  не требуется.
+- **Android/bionic хост (Termux)**: нужен glibc dev-rootfs в `ENVROOT`
+  (по умолчанию `tests/envs/roots`) с `usr/include/stdio.h`, multiarch
+  заголовками `usr/include/aarch64-linux-gnu`, crt и `libc.so.6` (подходят
+  `debian-upgrade`, `ubuntu-questing`); probe кросс-собирается
+  `$CC --target=aarch64-linux-gnu --sysroot=ROOT` и биндится в этот rootfs
+  (`-b probe:/probe:ro`, `-b workdir:/work`).
+- **иначе**: `SKIP dyn phase` — покрытие Tier A в этом окружении не
+  выполняется.
+
+Hardlink happy-path зависит от хост-ФС/SELinux: на Termux в `/data` ядро
+отвечает `EACCES` (native и fastproot совпадают), на CI ext4 проверяется
+успешное создание. `--selftest` проверяет только static-фазу
+(детектирование дивергенции `-0`).
 
 ## Provisioning
 

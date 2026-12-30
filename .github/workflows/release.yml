@@ -585,7 +585,10 @@ jobs:
         run: make all
 
       - name: Differential oracle (native vs fastproot tiers)
-        run: bash tests/diff_oracle.sh
+        run: |
+          set -euo pipefail
+          bash tests/diff_oracle.sh | tee "$RUNNER_TEMP/diff_oracle.log"
+          grep -q 'DIFF_ORACLE_SUMMARY pass configs=[0-9]* dyn=pass' "$RUNNER_TEMP/diff_oracle.log"
 
   coverage:
     runs-on: ubuntu-24.04-arm
