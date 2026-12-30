@@ -56,6 +56,40 @@ static int bytes_eq(const char *a, const char *b, long n) {
         if (a[i] != b[i]) return 0;
     return 1;
 }
+static unsigned char gdbuf[4096];
+static int name_is_l2s(const char *n) {
+    const char *p = ".fp.l2s.";
+    for (int i = 0; i < 8; i++)
+        if (n[i] != p[i]) return 0;
+    return 1;
+}
+static long scan_dents_fd(long fd) {
+    long mask = 0;
+    for (;;) {
+        long r = sc6(61, fd, (long)gdbuf, sizeof(gdbuf), 0, 0, 0);
+        if (r < 0) return r;
+        if (r == 0) return mask;
+        long off = 0;
+        while (off + 20 <= r) {
+            unsigned short rl = *(unsigned short *)(gdbuf + off + 16);
+            if (rl < 20 || off + rl > r) break;
+            const char *nm = (const char *)(gdbuf + off + 19);
+            long nl = slen(nm);
+            if (name_is_l2s(nm)) mask |= 1;
+            if (nl == 7 && bytes_eq(nm, "lo_keep", 7)) mask |= 2;
+            if (nl == 7 && bytes_eq(nm, "up_keep", 7)) mask |= 4;
+            if (nl == 3 && bytes_eq(nm, "foo", 3)) mask |= 8;
+            off += rl;
+        }
+    }
+}
+static long scan_dents_path(const char *p) {
+    long fd = sc6(56, -100, (long)p, 040000, 0, 0, 0);
+    if (fd < 0) return fd;
+    long m = scan_dents_fd(fd);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    return m;
+}
 static long rd_all(const char *p, char *out, long cap) {
     long fd = sc6(56, -100, (long)p, 0, 0, 0, 0);
     if (fd < 0) return fd;
@@ -184,6 +218,33 @@ void _start(void) {
     if (rd_all("/work/olink", cbuf, 16) != 6 ||
         !bytes_eq(cbuf, "okeep\n", 6)) ex(69);
     if (st_mode("/work/odir/g") != -2) ex(70);
+
+    /* (d1) merged listing via upper dir fd: lower .fp.l2s.* must not leak. */
+    long m = scan_dents_path("/work/l2slo");
+    if (m < 0) ex(80);
+    if ((m & 6) != 6) ex(81);
+    if (m & 1) ex(82);
+    /* (d2) merged listing via lower dir fd (pre-copy-up): upper .fp.l2s.*
+     * must not leak after the parent dir is copied up. */
+    long dfd2 = sc6(56, -100, (long)"/work/l2sup", 040000, 0, 0, 0);
+    if (dfd2 < 0) ex(83);
+    if (sc6(53, -100, (long)"/work/l2sup", 0755, 0, 0, 0) != 0) ex(84);
+    if (write_file("/work/l2sup/.fp.l2s.222.1", 0x1 | 0x40 | 0x80, 0644,
+                   "x", 1) != 0) ex(85);
+    if (write_file("/work/l2sup/up_keep", 0x1 | 0x40 | 0x80, 0644,
+                   "u", 1) != 0) ex(86);
+    m = scan_dents_fd(dfd2);
+    sc6(57, dfd2, 0, 0, 0, 0, 0);
+    if (m < 0) ex(87);
+    if ((m & 6) != 6) ex(88);
+    if (m & 1) ex(89);
+    /* (d3) symlinked marker dir: upper/.fp-wh/<dir> is a symlink to the real
+     * marker dir, so the precheck must follow it and keep .wh-hidden names
+     * hidden on the own-fd lower listing. */
+    m = scan_dents_path("/work/l2ssym");
+    if (m < 0) ex(90);
+    if ((m & 2) == 0) ex(91);
+    if (m & 8) ex(92);
 
     ex(0);
 }

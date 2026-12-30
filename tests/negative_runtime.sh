@@ -1908,6 +1908,30 @@ for name, data in (('rofd', b'data\n'), ('repl', b'old\n'),
         f.write(data)
     os.chmod(p, 0o644)
 os.makedirs(os.path.join(td, 'w1ov-lower', 'ovdir'), exist_ok=True)
+# Merge-path .fp.l2s.* hiding: lower fixture for upper-fd listing, lower-only
+# dir for the lower-fd (pre-copy-up) direction; probe creates the upper files.
+for d in ('l2slo', 'l2sup'):
+    os.makedirs(os.path.join(lower, d), mode=0o755, exist_ok=True)
+os.makedirs(os.path.join(lower, 'l2ssym'), mode=0o755, exist_ok=True)
+for p, data in ((os.path.join(lower, 'l2slo', '.fp.l2s.111.1'), b'x'),
+                (os.path.join(lower, 'l2slo', 'lo_keep'), b'l'),
+                (os.path.join(lower, 'l2sup', 'lo_keep'), b'l'),
+                (os.path.join(lower, 'l2ssym', 'foo'), b'f'),
+                (os.path.join(lower, 'l2ssym', 'lo_keep'), b'l')):
+    with open(p, 'wb') as f:
+        f.write(data)
+    os.chmod(p, 0o644)
+# Symlinked marker dir: /work/l2ssym's marker dir is a symlink to a real dir
+# holding foo.wh; precheck must follow it so lower foo stays hidden.
+marker_work = os.path.join(upper, '.fp-wh', 'work')
+os.makedirs(os.path.join(marker_work, '.real-l2ssym'), mode=0o755, exist_ok=True)
+os.symlink('.real-l2ssym', os.path.join(marker_work, 'l2ssym'))
+with open(os.path.join(marker_work, '.real-l2ssym', 'foo.wh'), 'wb') as f:
+    f.write(b'')
+os.makedirs(os.path.join(upper, 'work', 'l2slo'), mode=0o755, exist_ok=True)
+with open(os.path.join(upper, 'work', 'l2slo', 'up_keep'), 'wb') as f:
+    f.write(b'u')
+os.chmod(os.path.join(upper, 'work', 'l2slo', 'up_keep'), 0o644)
 PYEOF
 build_probe w1_overlay_probe w1_overlay_probe.c
 cp "$TD/w1_overlay_probe" "$TD/w1ov-lower/w1_overlay_probe"
@@ -1937,6 +1961,11 @@ expect_rc "wave1.6 overlay mode12 identity + utf8 + long names" 0 \
 [ "$(cat "$TD/w1ov-lower/work/wdir/f")" = "wkeep" ] &&
 [ "$(cat "$TD/w1ov-lower/work/odir/g")" = "okeep" ] ||
     fail "wave1.6 overlay: lower content mutated by fd ops"
+[ -e "$TD/w1ov-upper/work/l2sup/.fp.l2s.222.1" ] &&
+[ -e "$TD/w1ov-upper/work/l2sup/up_keep" ] ||
+    fail "wave1.6 overlay: l2s lower-fd probe setup missing in upper"
+[ -L "$TD/w1ov-upper/.fp-wh/work/l2ssym" ] ||
+    fail "wave1.6 overlay: symlinked marker dir fixture missing"
 
 . "$(dirname "$SELF")/neg_fragments/neg_overlay_c.inc"
 build_probe w1_trap_probe w1_trap_probe.c
