@@ -321,3 +321,96 @@ expect_rc "fdmut upper lifecycle" 0 \
 [ ! -e "$LOWER/fdtest/file2" ] && [ "$(cat "$LOWER/fdtest/file")" = "L" ] \
   || { echo "FAIL: lower fdtest tree changed"; exit 1; }
 
+# P40: fake_id0 fchown/fchownat skip copy-up under --overlay; whiteout ENOENT
+# and ro-bind EROFS preserved; without -0 fchown still copy-ups.
+mkdir -p "$LOWER/p40own" "$TD/roown"
+printf 'L\n' > "$LOWER/p40own/lower"
+printf 'G\n' > "$LOWER/p40own/gone"
+printf 'N\n' > "$LOWER/p40own/norm"
+printf 'C\n' > "$LOWER/p40own/ucopy"
+printf 'R\n' > "$TD/roown/f"
+chmod 644 "$LOWER/p40own/lower" "$LOWER/p40own/gone" \
+          "$LOWER/p40own/norm" "$LOWER/p40own/ucopy" "$TD/roown/f"
+cat > "$TD/neg_p40own.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd;
+ fd=sc6(56,-100,(long)"/p40own/lower",0,0,0,0);
+ if(fd<0) ex(10);
+ if(sc6(55,fd,-1,-1,0,0,0)!=0) ex(11);              /* fchown */
+ sc6(57,fd,0,0,0,0,0);
+ if(sc6(54,-100,(long)"/p40own/lower",-1,-1,0,0)!=0) ex(12); /* fchownat path */
+ fd=sc6(56,-100,(long)"/p40own/lower",0,0,0,0);
+ if(fd<0) ex(13);
+ if(sc6(54,fd,(long)"",-1,-1,0x1000,0)!=0) ex(14);  /* AT_EMPTY_PATH */
+ sc6(57,fd,0,0,0,0,0);
+ fd=sc6(56,-100,(long)"/p40own/gone",0,0,0,0);
+ if(fd<0) ex(15);
+ if(sc6(35,-100,(long)"/p40own/gone",0,0,0,0)!=0) ex(16);
+ if(sc6(54,fd,(long)"",-1,-1,0x1000,0)!=-2) ex(17);
+ if(sc6(55,fd,-1,-1,0,0,0)!=-2) ex(18);
+ sc6(57,fd,0,0,0,0,0);
+ if(sc6(54,-100,(long)"/p40own/gone",-1,-1,0,0)!=-2) ex(19);
+ fd=sc6(56,-100,(long)"/roown/f",0,0,0,0);
+ if(fd<0) ex(20);
+ if(sc6(55,fd,0,0,0,0,0)!=-30) ex(21);
+ if(sc6(54,fd,(long)"",0,0,0x1000,0)!=-30) ex(22);
+ sc6(57,fd,0,0,0,0,0);
+ if(sc6(54,-100,(long)"/roown/f",0,0,0,0)!=-30) ex(23);
+ /* Upper-only file created in guest then unlinked: deleted fd -> ENOENT. */
+ fd=sc6(56,-100,(long)"/p40own/uup",0x241,0644,0,0);
+ if(fd<0) ex(24);
+ if(sc6(64,fd,(long)"U",1,0,0,0)!=1) ex(25);
+ if(sc6(35,-100,(long)"/p40own/uup",0,0,0,0)!=0) ex(26);
+ if(sc6(55,fd,-1,-1,0,0,0)!=-2) ex(27);
+ if(sc6(54,fd,(long)"",-1,-1,0x1000,0)!=-2) ex(28);
+ sc6(57,fd,0,0,0,0,0);
+ /* Copied-up upper-backed fd unlinked: strip " (deleted)" before marker check. */
+ fd=sc6(56,-100,(long)"/p40own/ucopy",1,0,0,0);
+ if(fd<0) ex(29);
+ sc6(57,fd,0,0,0,0,0);
+ fd=sc6(56,-100,(long)"/p40own/ucopy",0,0,0,0);
+ if(fd<0) ex(30);
+ if(sc6(35,-100,(long)"/p40own/ucopy",0,0,0,0)!=0) ex(31);
+ if(sc6(55,fd,-1,-1,0,0,0)!=-2) ex(32);
+ if(sc6(54,fd,(long)"",-1,-1,0x1000,0)!=-2) ex(33);
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_p40own "$TD/neg_p40own.c"
+cp "$TD/neg_p40own" "$LOWER/neg_p40own"
+expect_rc "P40 fchown fake_id0 no copy-up + whiteout ENOENT + ro EROFS" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -0 -k 6.6.0-fastproot \
+    -r "$LOWER" -b "$TD/roown:/roown:ro" /neg_p40own
+[ ! -e "$UPPER/p40own/lower" ] ||
+    fail "P40 -0 fchown(fd) copied up lower-only file"
+[ ! -e "$UPPER/p40own/gone" ] ||
+    fail "P40 -0 fchownat copied up whiteouted file"
+[ ! -e "$UPPER/p40own/uup" ] ||
+    fail "P40 -0 deleted upper file still present"
+[ ! -e "$UPPER/p40own/ucopy" ] ||
+    fail "P40 -0 deleted copied-up file still present"
+[ -f "$UPPER/.fp-wh/p40own/gone.wh" ] ||
+    fail "P40 whiteout marker missing after unlink"
+[ "$(stat -c %a "$LOWER/p40own/lower")" = "644" ] ||
+    fail "P40 -0 fchown mutated lower mode"
+
+cat > "$TD/neg_p40own_cu.c" <<EOF
+$PRELUDE
+void _start(void){
+ long fd=sc6(56,-100,(long)"/p40own/norm",0,0,0,0);
+ if(fd<0) ex(10);
+ if(sc6(55,fd,-1,-1,0,0,0)!=0) ex(11);
+ sc6(57,fd,0,0,0,0,0);
+ ex(0);
+}
+EOF
+build_probe neg_p40own_cu "$TD/neg_p40own_cu.c"
+cp "$TD/neg_p40own_cu" "$LOWER/neg_p40own_cu"
+expect_rc "P40 fchown without -0 still copy-ups" 0 \
+    "$FP" --clean-env --overlay="$UPPER" -k 6.6.0-fastproot \
+    -r "$LOWER" /neg_p40own_cu
+[ -f "$UPPER/p40own/norm" ] ||
+    fail "P40 fchown without -0 did not copy up lower-only file"
+

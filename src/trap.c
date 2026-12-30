@@ -1751,6 +1751,31 @@ static __attribute__((noinline, cold)) long handle_fchmodat(long nr, long a0, lo
     } while (0);
     return res;
 }
+/* fake_id0 fchown/fchownat empty-path skip copy-up; an open fd whose guest
+ * name is whiteouted/opaque-hidden still answers ENOENT like READ lookup.
+ * /proc/self/fd carries " (deleted)" for unlinked upper inodes: strip it on the
+ * helper-local copy, then fall back to merged visibility so an unlinked
+ * upper-only name (no whiteout marker) is still ENOENT unless recreated.
+ * Binds bypass the overlay view. */
+static int fd_guest_overlay_hidden(long fd, FpScratch *s) {
+    if (!g_cfg->overlay_lower[0] || fd < 0 || !s) return 0;
+    if (guest_dirfd_guest((int)fd, s->guest1, FP_PATH_MAX, s) != 0) return 0;
+    static const char del[] = " (deleted)";
+    size_t gl = fp_strlen(s->guest1), dl = sizeof(del) - 1;
+    int deleted = gl >= dl && fp_memcmp(s->guest1 + gl - dl, del, dl) == 0;
+    if (deleted) s->guest1[gl - dl] = '\0';
+    if (s->guest1[0] != '/') return 0;
+    if (fp_guest_has_covering_bind(s->guest1)) return 0;
+    if (fp_overlay_gone(s->guest1)) return 1;
+    if (!deleted) return 0;
+    /* Deleted upper inode without a whiteout marker: hidden unless the guest
+     * name was recreated in the merged READ view. */
+    int ov = fp_overlay_map_guest(s->guest1, s->host2, s);
+    if (ov < 0) return 1;
+    struct fp_stat st;
+    return fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host2, (long)&st,
+                  FP_AT_SYMLINK_NOFOLLOW) != 0;
+}
 static __attribute__((noinline, cold)) long handle_fchownat(long a0, long a1, long a2,
                                                             long a3, long a4,
                                                             FpScratch *s) {
@@ -1765,24 +1790,24 @@ static __attribute__((noinline, cold)) long handle_fchownat(long a0, long a1, lo
         }
         if (chown_empty) {
             if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            if (g_cfg->fake_id0) {
+                res = fd_guest_overlay_hidden(a0, s) ? -FP_ENOENT : fake_fchown(a0);
+                break;
+            }
             {
                 int ov = fd_overlay_upper_path(a0, s, 1);
                 if (ov < 0) { res = ov; break; }
                 if (ov >= 1) {
                     int tfd = fp_overlay_tmp_fd();
-                    if (tfd >= 0 && !g_cfg->fake_id0)
-                        res = fp_sc3(FP_NR_fchown, tfd, a2, a3);
-                    else
-                        res = g_cfg->fake_id0
-                                  ? fake_fchown(a0)
-                                  : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
-                                           a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
-                                                   (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
+                    res = tfd >= 0
+                              ? fp_sc3(FP_NR_fchown, tfd, a2, a3)
+                              : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
+                                       a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
+                                               (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
                     break;
                 }
             }
-            res = g_cfg->fake_id0 ? fake_fchown(a0)
-                                  : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
+            res = fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
             break;
         }
         int follow = !(a4 & FP_AT_SYMLINK_NOFOLLOW);
@@ -1853,18 +1878,21 @@ static __attribute__((noinline)) long handle_fchmod_fchown(long nr, long a0, lon
     FpScratch *fprev = NULL;
     FpScratch *fs = fp_scratch_acquire_save(&fprev);
     int ro = fd_guest_ro(a0, fs);
-    /* fd-only O_PATH keeps native EBADF; path-form fchownat has its own empty-path branch. */
-    int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, 0) : 0;
-    if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
     if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
+    if (nr == FP_NR_fchown && g_cfg->fake_id0) {
+        long r = fd_guest_overlay_hidden(a0, fs) ? -FP_ENOENT : fake_fchown(a0);
+        if (fs) fp_scratch_release_restore(fs, fprev);
+        return r;
+    }
+    /* fd-only O_PATH keeps native EBADF; path-form fchownat has its own empty-path branch. */
+    int ov = fs ? fd_overlay_upper_path(a0, fs, 0) : 0;
+    if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
     if (ov >= 1) {
         long r;
         int tfd = fp_overlay_tmp_fd();
         if (nr == FP_NR_fchmod)
             r = tfd >= 0 ? fp_sc3(FP_NR_fchmod, tfd, a1, 0)
                          : fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
-        else if (g_cfg->fake_id0)
-            r = fake_fchown(a0);
         else if (tfd >= 0)
             r = fp_sc3(FP_NR_fchown, tfd, a1, a2);
         else
@@ -1874,9 +1902,7 @@ static __attribute__((noinline)) long handle_fchmod_fchown(long nr, long a0, lon
         return r;
     }
     if (fs) fp_scratch_release_restore(fs, fprev);
-    return nr == FP_NR_fchmod
-               ? fp_sc3(nr, a0, a1, a2)
-               : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
+    return fp_sc3(nr, a0, a1, a2);
 }
 static __attribute__((noinline, cold)) long handle_unlinkat(long a0, long a1, long a2,
                                                             FpScratch *s) {
@@ -4017,13 +4043,16 @@ static int overlay_write_syscall(long nr, long a2)
     case FP_NR_linkat:
     case FP_NR_mknodat:
         return FP_OV_MODE_CREATE_DST;
+    case FP_NR_fchownat:
+    case FP_NR_fchown:
+        /* fake_id0 chown is validation-only: READ keeps lower objects
+         * uncopied and preserves whiteout ENOENT; real chown copy-ups. */
+        return g_cfg->fake_id0 ? FP_OV_MODE_READ : FP_OV_MODE_MUTATE;
     case FP_NR_fchmodat:
     case FP_NR_fchmodat2:
-    case FP_NR_fchownat:
     case FP_NR_utimensat:
     case FP_NR_truncate:
     case FP_NR_fchmod:
-    case FP_NR_fchown:
     case FP_NR_ftruncate:
     case FP_NR_setxattr:
     case FP_NR_lsetxattr:
