@@ -113,7 +113,7 @@ void _start(void) {
     long nrs[7] = {425, 265, 40, 97, 268, 263, 457};
     for (long i = 0; i < 7; i++) {
         long r = sc(nrs[i], 0, 0, 0, 0, 0, 0);
-        if (r != -1 && r != -38) sc(94, 1, 0, 0, 0, 0, 0);
+        if (r != -38) sc(94, 1, 0, 0, 0, 0, 0);
     }
     sc(94, 0, 0, 0, 0, 0, 0);
 }
@@ -121,6 +121,34 @@ EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/blocked.c" -o "$TD/sroot/work/blocked"
 "$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
 "$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/blocked
+
+cat > "$TD/netlink.c" << 'EOF'
+static inline long sc(long nr, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5) : "memory","cc");
+    return x0;
+}
+void _start(void) {
+    /* NETLINK_AUDIT must reach the kernel first.  A raw socket may succeed or
+     * be denied (EACCES -> EPROTONOSUPPORT for shadow-utils); an invalid type
+     * bit pattern (negative int) must yield the kernel's EINVAL, not a
+     * synthetic EPROTONOSUPPORT. */
+    long fd = sc(198, 16, 3, 9, 0, 0, 0);
+    if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
+    long bad = sc(198, 16, 3 | 0xdead0000, 9, 0, 0, 0);
+    if (bad != -22) sc(94, 2, 0, 0, 0, 0, 0);
+    sc(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/netlink.c" -o "$TD/sroot/work/netlink"
+"$FP" -0 -r "$TD/sroot" -b /dev -b /proc -w /work /work/netlink
+"$FP" -0 --no-svc-patch -r "$TD/sroot" -b /dev -b /proc -w /work /work/netlink
 
 echo "[3/11] CLI flags, change-id credentials, relative PATH exec"
 check_rc2() {
@@ -382,8 +410,9 @@ else
       # its lock with stat(lock).st_nlink == 2
       cd /root && rm -f hl hl2 && echo x > hl && ln hl hl2 && [ "$(stat -c %h hl2)" = 2 ] && echo "L2S_NLINK_OK"
       stat -c %h hl | grep -qx 2 && echo "L2S_NLINK_ORIG_OK"
-      # Android denies NETLINK_AUDIT; fastproot answers EPROTONOSUPPORT, which
-      # account management treats as "kernel without audit" and continues
+      # Android denies NETLINK_AUDIT with EACCES; fastproot tries the kernel
+      # first and maps only that EACCES to EPROTONOSUPPORT ("kernel without
+      # audit"), while permissive kernels allow the socket natively.
       useradd -r -M -s /usr/sbin/nologin fp_probe && getent passwd fp_probe | cut -d: -f1-3
       userdel fp_probe
       groupadd -r fp_probe_grp && getent group fp_probe_grp | cut -d: -f1-3
@@ -493,18 +522,26 @@ static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) 
 }
 struct sockaddr_nl { unsigned short nl_family; unsigned short nl_pad; unsigned int nl_pid; unsigned int nl_groups; };
 void _start(void) {
-    /* Android refuses NETLINK_AUDIT to app uids; the kernel-without-audit
-     * errno is what libaudit and shadow-utils expect. */
+    /* Native parity: permissive kernels allow NETLINK_AUDIT; auditless or
+     * SELinux-denied kernels surface the kernel-without-audit errno that
+     * libaudit and shadow-utils expect (EACCES mapped by trap). */
     long fd = sc6(198 /*socket*/, 16 /*AF_NETLINK*/, 3 /*SOCK_RAW*/, 9 /*NETLINK_AUDIT*/, 0, 0, 0);
-    if (fd != -93 /* EPROTONOSUPPORT */) sc6(94, 3, 0, 0, 0, 0, 0);
-    sc6(64 /*write*/, 1, (long)"AUDIT_SOCK_EPROTONOSUPPORT\n", 27, 0, 0, 0);
+    if (fd >= 0) {
+        sc6(57 /*close*/, fd, 0, 0, 0, 0, 0);
+        sc6(64 /*write*/, 1, (long)"AUDIT_SOCK_OK\n", 14, 0, 0, 0);
+    } else if (fd == -93 /* EPROTONOSUPPORT */) {
+        sc6(64 /*write*/, 1, (long)"AUDIT_SOCK_EPROTONOSUPPORT\n", 27, 0, 0, 0);
+    } else {
+        sc6(94, 3, 0, 0, 0, 0, 0);
+    }
     sc6(94, 0, 0, 0, 0, 0, 0);
     for (;;) {}
 }
 EOF
 clang -O2 -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker "$TD/audit.c" -o "$TD/sroot/work/audit_sock"
 out=$("$FP" -r "$TD/sroot" -b /dev -b /proc -w /work /work/audit_sock)
-[ "$out" = "AUDIT_SOCK_EPROTONOSUPPORT" ] || { echo "audit socket emulation got '$out'" >&2; exit 1; }
+[ "$out" = "AUDIT_SOCK_EPROTONOSUPPORT" ] || [ "$out" = "AUDIT_SOCK_OK" ] \
+  || { echo "audit socket emulation got '$out'" >&2; exit 1; }
 
 echo "[8b/11] Compatibility: ftruncate RO, removed cwd, openat2 scope, memfd execveat"
 out=$(bash "$ROOT_DIR/tests/compat_matrix.sh" "$FP") || { echo "compat_matrix failed: $out" >&2; exit 1; }
