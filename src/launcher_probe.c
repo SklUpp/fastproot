@@ -7,7 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -69,6 +72,142 @@ static void probe_rt_cleanup(const char *dir) {
     if (snprintf(p, sizeof(p), "%s/.fp-dir-epoch", dir) < (int)sizeof(p))
         unlink(p);
     rmdir(dir);
+}
+
+/* ---- Launcher-parent direct probes (unfiltered, libc allowed) -------------
+ * All probe failures here are diagnostic only and never change --probe's `ok`
+ * or --doctor's exit status. Semantics pinned by tests/probe_test.sh:
+ *   rlimit_as / rlimit_nofile: soft limit (rlim_cur); -1 encodes RLIM_INFINITY,
+ *     -2 reports getrlimit() failure (unreachable for valid resources).
+ *   prot_exec: gate page mapped and mprotect(PROT_READ|PROT_EXEC) succeeded;
+ *     mirrors gate_ok (no extra mmap).
+ *   chmod_tmp: mkstemp under tmp_dir, fchmod 0640 + fstat verify, chmod 0600 +
+ *     stat verify, then close+unlink; "ok" or "fail".
+ *   symlink_upper: if an upper tree is visible in cfg, symlink+readlink round
+ *     trip in it; "ok"/"fail", or "n/a" when no upper is set.
+ *   tcgets2: TCGETS2 on a fresh /dev/ptmx in the parent; "native" on success,
+ *     "enosys" (ENOSYS/EINVAL/ENOTTY/EOPNOTSUPP), "eacces" (EACCES/EPERM),
+ *     else "fail:<errno>".
+ *   netlink_audit: socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT) attempt;
+ *     "ok" (fd closed), "eperm" (EACCES/EPERM), "enosys" (EPROTONOSUPPORT/
+ *     EINVAL/ENOSYS/EAFNOSUPPORT), else "fail:<errno>".
+ * fastproot.c wires --overlay=DIR / --upper=DIR into cfg before the probe and
+ * doctor dispatch without materializing anything: cfg->rootfs carries the
+ * requested upper path and cfg->overlay_lower the user rootfs. Bare --overlay
+ * (temporary upper) and --ephemeral create their upper only after dispatch,
+ * so they report "n/a"; an upper path that does not exist yet (or cannot be
+ * canonicalized because its parent is missing) is still wired as requested,
+ * so the probe reports "fail" and never creates the directory. */
+
+static long long probe_rlimit_soft(int resource) {
+    struct rlimit rl;
+    if (getrlimit(resource, &rl) != 0) return -2;
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (rlim_t)LLONG_MAX)
+        return -1;
+    return (long long)rl.rlim_cur;
+}
+
+static const char *probe_chmod_tmp(const char *tmp_dir) {
+    if (!tmp_dir || !tmp_dir[0]) return "fail";
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/.fp-probe-chmod-XXXXXX", tmp_dir) >=
+        (int)sizeof(path))
+        return "fail";
+    int fd = mkstemp(path);
+    if (fd < 0) return "fail";
+    const char *res = "fail";
+    struct stat st;
+    if (fchmod(fd, 0640) != 0) goto out;
+    if (fstat(fd, &st) != 0 || (st.st_mode & 07777) != 0640) goto out;
+    if (chmod(path, 0600) != 0) goto out;
+    if (stat(path, &st) != 0 || (st.st_mode & 07777) != 0600) goto out;
+    res = "ok";
+out:
+    close(fd);
+    unlink(path);
+    return res;
+}
+
+static const char *probe_symlink_upper(const char *upper) {
+    if (!upper || !upper[0]) return "n/a";
+    char link[PATH_MAX], target[64], buf[PATH_MAX];
+    if (snprintf(target, sizeof(target), "fp-probe-target-%ld",
+                 (long)getpid()) >= (int)sizeof(target))
+        return "fail";
+    int created = 0;
+    for (unsigned i = 0; i < 16 && !created; i++) {
+        if (snprintf(link, sizeof(link), "%s/.fp-probe-link-%ld-%u", upper,
+                     (long)getpid(), i) >= (int)sizeof(link))
+            return "fail";
+        if (symlink(target, link) == 0) created = 1;
+        else if (errno != EEXIST) return "fail";
+    }
+    if (!created) return "fail";
+    ssize_t n = readlink(link, buf, sizeof(buf) - 1);
+    const char *res = "fail";
+    if (n > 0) {
+        buf[n] = '\0';
+        if (strcmp(buf, target) == 0) res = "ok";
+    }
+    unlink(link);
+    return res;
+}
+
+struct probe_termios2 {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+    uint32_t c_ispeed, c_ospeed;
+};
+_Static_assert(sizeof(struct probe_termios2) == 44,
+               "TCGETS2 expects the Linux 44-byte termios2 layout");
+
+static const char *probe_tcgets2(void) {
+    static char failbuf[32];
+    int e = 0;
+    int fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) {
+        e = errno;
+    } else {
+        struct probe_termios2 t2;
+        memset(&t2, 0, sizeof(t2));
+        if (ioctl(fd, FP_TCGETS2, &t2) == 0) {
+            close(fd);
+            return "native";
+        }
+        e = errno;
+        close(fd);
+    }
+    if (e == EACCES || e == EPERM) return "eacces";
+    if (e == ENOSYS || e == EINVAL || e == ENOTTY || e == EOPNOTSUPP)
+        return "enosys";
+    snprintf(failbuf, sizeof(failbuf), "fail:%d", e);
+    return failbuf;
+}
+
+#ifndef NETLINK_AUDIT
+#define NETLINK_AUDIT 9
+#endif
+
+static const char *probe_netlink_audit(void) {
+    static char failbuf[32];
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT);
+    if (fd >= 0) {
+        close(fd);
+        return "ok";
+    }
+    int e = errno;
+    if (e == EACCES || e == EPERM) return "eperm";
+    if (e == EPROTONOSUPPORT || e == EINVAL || e == ENOSYS ||
+        e == EAFNOSUPPORT)
+        return "enosys";
+    snprintf(failbuf, sizeof(failbuf), "fail:%d", e);
+    return failbuf;
+}
+
+/* Optional doctor lines: report ok/warn without affecting doctor's verdict. */
+static void doctor_note(const char *name, int ok, const char *detail) {
+    printf("%-18s %-4s %s\n", name, ok ? "ok" : "warn", detail ? detail : "");
 }
 
 /* Measure features in a real loader child (valid only under the installed
@@ -316,17 +455,22 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
         }
     }
 
-    doctor_item("rootfs", cfg->rootfs[0] && access(cfg->rootfs, R_OK | X_OK) == 0,
-                cfg->rootfs, &fail);
+    /* Pre-materialization probe/doctor wiring keeps the requested upper in
+     * cfg->rootfs and the user rootfs in cfg->overlay_lower; validate the user
+     * rootfs baseline, not the not-yet-populated upper. */
+    const char *rootfs_base =
+        cfg->overlay_lower[0] ? cfg->overlay_lower : cfg->rootfs;
+    doctor_item("rootfs", rootfs_base[0] && access(rootfs_base, R_OK | X_OK) == 0,
+                rootfs_base, &fail);
     const char *shell = "/bin/sh";
-    if (!doctor_shell_ok(cfg->rootfs, shell)) shell = "/usr/bin/sh";
-    snprintf(path, sizeof(path), "%s%s", cfg->rootfs, shell);
-    doctor_item("guest-shell", doctor_shell_ok(cfg->rootfs, shell), path, &fail);
-    snprintf(path, sizeof(path), "%s/etc/os-release", cfg->rootfs);
+    if (!doctor_shell_ok(rootfs_base, shell)) shell = "/usr/bin/sh";
+    snprintf(path, sizeof(path), "%s%s", rootfs_base, shell);
+    doctor_item("guest-shell", doctor_shell_ok(rootfs_base, shell), path, &fail);
+    snprintf(path, sizeof(path), "%s/etc/os-release", rootfs_base);
     if (access(path, R_OK) != 0) {
         char alpine[PATH_MAX];
         if (snprintf(alpine, sizeof(alpine), "%s/etc/alpine-release",
-                     cfg->rootfs) < (int)sizeof(alpine) &&
+                     rootfs_base) < (int)sizeof(alpine) &&
             access(alpine, R_OK) == 0)
             snprintf(path, sizeof(path), "%s", alpine);
     }
@@ -346,6 +490,34 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
     void *gp = map_gate_page(cfg);
     if (gp) { gate_ok = 1; munmap(gp, (size_t)cfg->page_size); }
     doctor_item("gate-page", gate_ok, "seccomp trampoline", &fail);
+    {
+        char det[64];
+        long long rl_as = probe_rlimit_soft(RLIMIT_AS);
+        if (rl_as == -1) snprintf(det, sizeof(det), "-1 (infinity)");
+        else if (rl_as == -2) snprintf(det, sizeof(det), "-2 (unavailable)");
+        else snprintf(det, sizeof(det), "%lld", rl_as);
+        doctor_note("rlimit-as", rl_as != -2, det);
+        long long rl_nofile = probe_rlimit_soft(RLIMIT_NOFILE);
+        if (rl_nofile == -1) snprintf(det, sizeof(det), "-1 (infinity)");
+        else if (rl_nofile == -2) snprintf(det, sizeof(det), "-2 (unavailable)");
+        else snprintf(det, sizeof(det), "%lld", rl_nofile);
+        doctor_note("rlimit-nofile", rl_nofile != -2, det);
+    }
+    doctor_note("prot-exec", gate_ok, gate_ok ? "gate page RX" : "gate page map failed");
+    const char *chmod_tmp = probe_chmod_tmp(cfg->tmp_dir);
+    doctor_note("chmod-tmp", strcmp(chmod_tmp, "ok") == 0, chmod_tmp);
+    const char *upper_dir =
+        (cfg->overlay_lower[0] && cfg->rootfs[0]) ? cfg->rootfs : NULL;
+    const char *symlink_upper = probe_symlink_upper(upper_dir);
+    doctor_note("symlink-upper",
+                strcmp(symlink_upper, "ok") == 0 ||
+                    strcmp(symlink_upper, "n/a") == 0,
+                symlink_upper);
+    const char *tcgets2 = probe_tcgets2();
+    doctor_note("tcgets2", strcmp(tcgets2, "native") == 0, tcgets2);
+    const char *netlink_audit = probe_netlink_audit();
+    doctor_note("netlink-audit", strcmp(netlink_audit, "ok") == 0,
+                netlink_audit);
 
     char feats[512], stats[96];
     int feat_ok = probe_measure_features(cfg, feats, sizeof(feats),
@@ -463,6 +635,14 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
         }
         closedir(cd);
     }
+    long long rl_as = probe_rlimit_soft(RLIMIT_AS);
+    long long rl_nofile = probe_rlimit_soft(RLIMIT_NOFILE);
+    const char *chmod_tmp = probe_chmod_tmp(cfg->tmp_dir);
+    const char *upper_dir =
+        (cfg->overlay_lower[0] && cfg->rootfs[0]) ? cfg->rootfs : NULL;
+    const char *symlink_upper = probe_symlink_upper(upper_dir);
+    const char *tcgets2 = probe_tcgets2();
+    const char *netlink_audit = probe_netlink_audit();
     char esc_loader[PATH_MAX * 2 + 1], esc_preload[PATH_MAX * 2 + 1];
     char esc_feats[1024];
     json_escape(esc_loader, sizeof(esc_loader), cfg->loader_path);
@@ -476,7 +656,10 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
            "\"svc\":{\"nrs\":%u,\"cache_gen\":%u},"
            "\"cache\":{\"hits\":%u,\"misses\":%u,\"evictions\":%u,"
            "\"files\":%u,\"limit\":%u},\"features\":\"%s\","
-           "\"dir_epoch\":\"%s\"}\n",
+           "\"dir_epoch\":\"%s\",\"rlimit_as\":%lld,"
+           "\"rlimit_nofile\":%lld,\"prot_exec\":%s,"
+           "\"chmod_tmp\":\"%s\",\"symlink_upper\":\"%s\","
+           "\"tcgets2\":\"%s\",\"netlink_audit\":\"%s\"}\n",
            ok ? "true" : "false",
            (unsigned)FP_LAUNCH_ABI,
            (unsigned long long)cfg->page_size,
@@ -490,6 +673,8 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
            cfg->svc_patch ? 1 : 0,
            svc_nrs, cache_gen,
            chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
-           esc_feats, dir_epoch);
+           esc_feats, dir_epoch,
+           rl_as, rl_nofile, gate_ok ? "true" : "false",
+           chmod_tmp, symlink_upper, tcgets2, netlink_audit);
     return ok ? 0 : 1;
 }

@@ -1281,6 +1281,29 @@ int main(int argc, char **argv) {
     if (access(tmp, W_OK | X_OK) != 0) tmp = "/tmp";
     normalize_path(tmp, cfg.tmp_dir, sizeof(cfg.tmp_dir));
 
+    /* --probe/--doctor run before snapshot/overlay materialization, but the
+     * parent probes need the CLI-requested upper. Fill the same cfg fields the
+     * real setup later writes (rootfs = upper, overlay_lower = user rootfs)
+     * without creating or writing any directory; normal launch skips this
+     * block entirely and later setup overwrites both fields idempotently.
+     * If canonicalization fails (e.g. the upper's parent is also missing),
+     * wire the raw requested path anyway so the symlink probe reports "fail"
+     * instead of masking a requested-but-unusable upper as "n/a". */
+    if ((do_doctor || do_probe) && (overlay_dir || upper_dir)) {
+        const char *req_upper = overlay_dir ? overlay_dir : upper_dir;
+        if (req_upper && req_upper[0]) {
+            char probe_upper[PATH_MAX];
+            if (canonicalize_new_path(req_upper, probe_upper,
+                                      sizeof(probe_upper)) != 0)
+                snprintf(probe_upper, sizeof(probe_upper), "%s", req_upper);
+            char orig_root[PATH_MAX];
+            snprintf(orig_root, sizeof(orig_root), "%s", cfg.rootfs);
+            snprintf(cfg.overlay_lower, sizeof(cfg.overlay_lower), "%s",
+                     orig_root);
+            snprintf(cfg.rootfs, sizeof(cfg.rootfs), "%s", probe_upper);
+            cfg.rootfs_len = (uint32_t)strlen(cfg.rootfs);
+        }
+    }
     if (do_doctor) return doctor_report(&cfg);
     if (do_probe) return run_probe_mode(&cfg);
 
