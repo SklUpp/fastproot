@@ -1612,6 +1612,349 @@ static __attribute__((noinline, cold)) long handle_socket(long a0, long a1, long
     }
     return fp_sc6(FP_NR_socket, a0, a1, a2, a3, a4, a5);
 }
+static __attribute__((noinline, cold)) long handle_mkdirat(long a0, long a1, long a2,
+                                                           FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0,
+                                   s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        /* Capture pre-mkdir whiteout state: gone() cannot see it after mkdir.
+         * Recreated dir over whiteout is opaque (old lower children stay deleted). */
+        int had_wh = g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1);
+        res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
+        res = dac_mkdir_override(s, res, a2);
+        if (res == 0) {
+            if (g_cfg->overlay_lower[0]) {
+                (void)fp_overlay_clear_whiteout(s->guest1);
+                if (had_wh) (void)fp_overlay_mark_opaque(s->guest1);
+            }
+            fp_dircache_invalidate();
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_mknodat(long a0, long a1, long a2,
+                                                           long a3, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0,
+                                   s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        res = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        res = dac_mknod_override(s, res, a2, a3);
+        if (res == 0) {
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1);
+            fp_dircache_invalidate();
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_symlinkat(long a0, long a1, long a2,
+                                                             FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path((int)a1, (const char *)a2, 0,
+                                   s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        res = fp_sc3(FP_NR_symlinkat, a0, FP_AT_FDCWD, (long)s->host1);
+        res = dac_symlink_override(a0, s, res);
+        if (res == 0) {
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1);
+            fp_dircache_invalidate();
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_fchmodat(long nr, long a0, long a1,
+                                                            long a2, long a3,
+                                                            FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int flags = (nr == FP_NR_fchmodat2) ? (int)a3 : 0;
+        const char *upath = (const char *)a1;
+        if (flags & ~(FP_AT_SYMLINK_NOFOLLOW | FP_AT_EMPTY_PATH)) {
+            res = -FP_EINVAL;
+            break;
+        }
+        if (!upath) { res = -FP_EFAULT; break; }
+        const char *supath = NULL;
+        {
+            long sgr = stage_guest_path(upath, s, &supath);
+            if (sgr) { res = sgr; break; }
+        }
+        if (supath[0] == '\0' && !(flags & FP_AT_EMPTY_PATH)) {
+            res = -FP_ENOENT;
+            break;
+        }
+        if ((flags & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
+            if (a0 < 0) { res = -FP_EBADF; break; }
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s, 1);
+                if (ov < 0) { res = ov; break; }
+                if (ov == 2) { res = -FP_EOPNOTSUPP; break; }
+                if (ov == 1) {
+                    int tfd = fp_overlay_tmp_fd();
+                    if (tfd >= 0) {
+                        res = fp_sc3(FP_NR_fchmod, tfd, a2, 0);
+                        break;
+                    }
+                    if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
+                        res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1,
+                                     a2, flags & FP_AT_SYMLINK_NOFOLLOW);
+                        if (res != -FP_ENOSYS) break;
+                    }
+                    /* Regular lower-backed file honours AT_EMPTY_PATH|NOFOLLOW without fchmodat2. */
+                    res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
+                    break;
+                }
+            }
+            if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
+                res = fp_sc4(FP_NR_fchmodat2, a0, a1, a2, a3);
+                if (res != -FP_ENOSYS) break;
+            }
+            res = fchmod_fd_fallback((int)a0, a2, flags);
+            break;
+        }
+        int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
+            /* Native fchmodat2 also owns the symlink EOPNOTSUPP case. */
+            res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1, a2, a3);
+            if (res != -FP_ENOSYS) break;
+        }
+        if (!follow) {
+            struct fp_stat st;
+            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st,
+                       FP_AT_SYMLINK_NOFOLLOW) == 0 &&
+                FP_S_ISLNK(st.st_mode)) {
+                res = -FP_EOPNOTSUPP;
+                break;
+            }
+        }
+        res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_fchownat(long a0, long a1, long a2,
+                                                            long a3, long a4,
+                                                            FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        const char *upath = (const char *)a1;
+        int chown_empty = 0;
+        if ((a4 & FP_AT_EMPTY_PATH) && upath) {
+            long ee = guest_path_empty(upath);
+            if (ee < 0) { res = (int)ee; break; }
+            chown_empty = ee != 0;
+        }
+        if (chown_empty) {
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                int ov = fd_overlay_upper_path(a0, s, 1);
+                if (ov < 0) { res = ov; break; }
+                if (ov >= 1) {
+                    int tfd = fp_overlay_tmp_fd();
+                    if (tfd >= 0 && !g_cfg->fake_id0)
+                        res = fp_sc3(FP_NR_fchown, tfd, a2, a3);
+                    else
+                        res = g_cfg->fake_id0
+                                  ? fake_fchown(a0)
+                                  : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
+                                           a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
+                                                   (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
+                    break;
+                }
+            }
+            res = g_cfg->fake_id0 ? fake_fchown(a0)
+                                  : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
+            break;
+        }
+        int follow = !(a4 & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        if (g_cfg->fake_id0) {
+            struct fp_stat st;
+            res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
+                         (long)&st, follow ? 0 : FP_AT_SYMLINK_NOFOLLOW);
+        } else {
+            res = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1, a2, a3, a4);
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_utimensat(long a0, long a1, long a2,
+                                                             long a3, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        const char *upath = (const char *)a1;
+        int utim_empty = 0;
+        if (upath && (a3 & FP_AT_EMPTY_PATH)) {
+            long ee = guest_path_empty(upath);
+            if (ee < 0) { res = (int)ee; break; }
+            utim_empty = ee != 0;
+        }
+        if (!upath || utim_empty) {
+            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+            {
+                /* futimens(fd) passes NULL: O_PATH stays native -EBADF; only explicit "" translates. */
+                int ov = fd_overlay_upper_path(a0, s, upath != NULL);
+                if (ov < 0) { res = ov; break; }
+                if (ov >= 1) {
+                    int tfd = fp_overlay_tmp_fd();
+                    if (tfd >= 0)
+                        res = fp_sc4(FP_NR_utimensat, tfd, 0, a2, 0);
+                    else
+                        res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
+                                     (a3 & ~FP_AT_EMPTY_PATH) |
+                                     (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
+                    break;
+                }
+            }
+            res = fp_sc4(FP_NR_utimensat, a0, a1, a2, a3);
+            break;
+        }
+        int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
+        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2, a3);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)fb, a2, a3);
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_fchmod_fchown(long nr, long a0, long a1,
+                                                           long a2) {
+    FpScratch *fprev = NULL;
+    FpScratch *fs = fp_scratch_acquire_save(&fprev);
+    int ro = fd_guest_ro(a0, fs);
+    /* fd-only O_PATH keeps native EBADF; path-form fchownat has its own empty-path branch. */
+    int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, 0) : 0;
+    if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
+    if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
+    if (ov >= 1) {
+        long r;
+        int tfd = fp_overlay_tmp_fd();
+        if (nr == FP_NR_fchmod)
+            r = tfd >= 0 ? fp_sc3(FP_NR_fchmod, tfd, a1, 0)
+                         : fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
+        else if (g_cfg->fake_id0)
+            r = fake_fchown(a0);
+        else if (tfd >= 0)
+            r = fp_sc3(FP_NR_fchown, tfd, a1, a2);
+        else
+            r = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)fs->host1, a1, a2,
+                       ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0);
+        fp_scratch_release_restore(fs, fprev);
+        return r;
+    }
+    if (fs) fp_scratch_release_restore(fs, fprev);
+    return nr == FP_NR_fchmod
+               ? fp_sc3(nr, a0, a1, a2)
+               : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
+}
+static __attribute__((noinline, cold)) long handle_unlinkat(long a0, long a1, long a2,
+                                                            FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path((int)a0, (const char *)a1, 0,
+                                   s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        if (g_cfg->overlay_lower[0]) {
+            int dr = fp_overlay_delete_lower(s->guest1, (int)a2);
+            if (dr > 0) { fp_dircache_invalidate(); res = 0; break; }
+            if (dr < 0) { res = dr; break; }
+        }
+        int l2s_rel = 0;
+        if (g_cfg->link2symlink && !(a2 & FP_AT_REMOVEDIR)) {
+            long tn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
+                             (long)s->host2, FP_PATH_MAX - 1);
+            if (tn > 0) {
+                s->host2[tn] = '\0';
+                if (l2s_local_base(s->host2)) l2s_rel = 1;
+            }
+        }
+        res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
+        res = dac_unlink_override(s, res, a2);
+        if (res == -FP_ENOTEMPTY && g_cfg->link2symlink && (a2 & FP_AT_REMOVEDIR)) {
+            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
+                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_NOFOLLOW, 0);
+            if (dfd >= 0) {
+                int only_l2s = 1, any_l2s = 0;
+                for (;;) {
+                    long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
+                    if (dn < 0) { only_l2s = 0; break; }
+                    if (dn == 0) break;
+                    size_t off = 0;
+                    while (off + 20 <= (size_t)dn) {
+                        struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
+                        size_t rl = de->d_reclen;
+                        if (rl < 20 || off + rl > (size_t)dn) { only_l2s = 0; break; }
+                        if (fp_strcmp(de->d_name, ".") != 0 && fp_strcmp(de->d_name, "..") != 0) {
+                            if (l2s_rmdir_removable(de->d_name)) any_l2s = 1;
+                            else { only_l2s = 0; break; }
+                        }
+                        off += rl;
+                    }
+                    if (!only_l2s) break;
+                }
+                if (only_l2s && any_l2s && fp_sc3(FP_NR_lseek, dfd, 0, FP_SEEK_SET) == 0) {
+                    for (;;) {
+                        long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
+                        if (dn <= 0) break;
+                        size_t off = 0;
+                        while (off + 20 <= (size_t)dn) {
+                            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
+                            size_t rl = de->d_reclen;
+                            if (rl < 20 || off + rl > (size_t)dn) break;
+                            if (l2s_rmdir_removable(de->d_name))
+                                fp_sc3(FP_NR_unlinkat, dfd, (long)de->d_name, 0);
+                            off += rl;
+                        }
+                    }
+                    res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
+                    res = dac_unlink_override(s, res, a2);
+                }
+                fp_sc1(FP_NR_close, dfd);
+            }
+        }
+        if (res == 0) {
+            if (l2s_rel) l2s_gc_after_unlink(s);
+            if (g_cfg->overlay_lower[0]) (void)fp_overlay_whiteout(s->guest1);
+            fp_dircache_invalidate();
+        }
+        break;
+    } while (0);
+    return res;
+}
 static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
                                                     FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -2973,35 +3316,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_setgroups:
         return handle_id_meta(nr, a0, a1, a2);
     case FP_NR_fchmod:
-    case FP_NR_fchown: {
-        FpScratch *fprev = NULL;
-        FpScratch *fs = fp_scratch_acquire_save(&fprev);
-        int ro = fd_guest_ro(a0, fs);
-        /* fd-only O_PATH keeps native EBADF; path-form fchownat has its own empty-path branch. */
-        int ov = (!ro && fs) ? fd_overlay_upper_path(a0, fs, 0) : 0;
-        if (ov < 0) { if (fs) fp_scratch_release_restore(fs, fprev); return ov; }
-        if (ro) { if (fs) fp_scratch_release_restore(fs, fprev); return -FP_EROFS; }
-        if (ov >= 1) {
-            long r;
-            int tfd = fp_overlay_tmp_fd();
-            if (nr == FP_NR_fchmod)
-                r = tfd >= 0 ? fp_sc3(FP_NR_fchmod, tfd, a1, 0)
-                             : fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)fs->host1, a1);
-            else if (g_cfg->fake_id0)
-                r = fake_fchown(a0);
-            else if (tfd >= 0)
-                r = fp_sc3(FP_NR_fchown, tfd, a1, a2);
-            else
-                r = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)fs->host1, a1, a2,
-                           ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0);
-            fp_scratch_release_restore(fs, fprev);
-            return r;
-        }
-        if (fs) fp_scratch_release_restore(fs, fprev);
-        return nr == FP_NR_fchmod
-                   ? fp_sc3(nr, a0, a1, a2)
-                   : (g_cfg->fake_id0 ? fake_fchown(a0) : fp_sc3(nr, a0, a1, a2));
-    }
+    case FP_NR_fchown:
+        return handle_fchmod_fchown(nr, a0, a1, a2);
     case FP_NR_fstat: {
         /* Local buffer + copy_to_guest: bad stat pointer must not fault the loader. */
         struct fp_stat stbuf;
@@ -3398,111 +3714,17 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         res = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1, a2, a3);
         break;
     }
-    case FP_NR_mkdirat: {
-        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        /* Capture pre-mkdir whiteout state: gone() cannot see it after mkdir.
-         * Recreated dir over whiteout is opaque (old lower children stay deleted). */
-        int had_wh = g_cfg->overlay_lower[0] && fp_overlay_gone(s->guest1);
-        res = fp_sc3(FP_NR_mkdirat, FP_AT_FDCWD, (long)s->host1, a2);
-        res = dac_mkdir_override(s, res, a2);
-        if (res == 0) {
-            if (g_cfg->overlay_lower[0]) {
-                (void)fp_overlay_clear_whiteout(s->guest1);
-                if (had_wh) (void)fp_overlay_mark_opaque(s->guest1);
-            }
-            fp_dircache_invalidate();
-        }
+    case FP_NR_mkdirat:
+        res = handle_mkdirat(a0, a1, a2, s);
         break;
-    }
 
-    case FP_NR_unlinkat: {
-        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        if (fp_is_mountpoint(s->guest1)) { res = -FP_EBUSY; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        if (g_cfg->overlay_lower[0]) {
-            int dr = fp_overlay_delete_lower(s->guest1, (int)a2);
-            if (dr > 0) { fp_dircache_invalidate(); res = 0; break; }
-            if (dr < 0) { res = dr; break; }
-        }
-        int l2s_rel = 0;
-        if (g_cfg->link2symlink && !(a2 & FP_AT_REMOVEDIR)) {
-            long tn = fp_sc4(FP_NR_readlinkat, FP_AT_FDCWD, (long)s->host1,
-                             (long)s->host2, FP_PATH_MAX - 1);
-            if (tn > 0) {
-                s->host2[tn] = '\0';
-                if (l2s_local_base(s->host2)) l2s_rel = 1;
-            }
-        }
-        res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
-        res = dac_unlink_override(s, res, a2);
-        if (res == -FP_ENOTEMPTY && g_cfg->link2symlink && (a2 & FP_AT_REMOVEDIR)) {
-            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)s->host1,
-                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_NOFOLLOW, 0);
-            if (dfd >= 0) {
-                int only_l2s = 1, any_l2s = 0;
-                for (;;) {
-                    long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
-                    if (dn < 0) { only_l2s = 0; break; }
-                    if (dn == 0) break;
-                    size_t off = 0;
-                    while (off + 20 <= (size_t)dn) {
-                        struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
-                        size_t rl = de->d_reclen;
-                        if (rl < 20 || off + rl > (size_t)dn) { only_l2s = 0; break; }
-                        if (fp_strcmp(de->d_name, ".") != 0 && fp_strcmp(de->d_name, "..") != 0) {
-                            if (l2s_rmdir_removable(de->d_name)) any_l2s = 1;
-                            else { only_l2s = 0; break; }
-                        }
-                        off += rl;
-                    }
-                    if (!only_l2s) break;
-                }
-                if (only_l2s && any_l2s && fp_sc3(FP_NR_lseek, dfd, 0, FP_SEEK_SET) == 0) {
-                    for (;;) {
-                        long dn = fp_sc3(FP_NR_getdents64, dfd, (long)s->scratch, FP_PATH_MAX);
-                        if (dn <= 0) break;
-                        size_t off = 0;
-                        while (off + 20 <= (size_t)dn) {
-                            struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(s->scratch + off);
-                            size_t rl = de->d_reclen;
-                            if (rl < 20 || off + rl > (size_t)dn) break;
-                            if (l2s_rmdir_removable(de->d_name))
-                                fp_sc3(FP_NR_unlinkat, dfd, (long)de->d_name, 0);
-                            off += rl;
-                        }
-                    }
-                    res = fp_sc3(FP_NR_unlinkat, FP_AT_FDCWD, (long)s->host1, a2);
-                    res = dac_unlink_override(s, res, a2);
-                }
-                fp_sc1(FP_NR_close, dfd);
-            }
-        }
-        if (res == 0) {
-            if (l2s_rel) l2s_gc_after_unlink(s);
-            if (g_cfg->overlay_lower[0]) (void)fp_overlay_whiteout(s->guest1);
-            fp_dircache_invalidate();
-        }
+    case FP_NR_unlinkat:
+        res = handle_unlinkat(a0, a1, a2, s);
         break;
-    }
 
-    case FP_NR_mknodat: {
-        int rc = fp_translate_path((int)a0, (const char *)a1, 0, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        res = fp_sc4(FP_NR_mknodat, FP_AT_FDCWD, (long)s->host1, a2, a3);
-        res = dac_mknod_override(s, res, a2, a3);
-        if (res == 0) {
-            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1);
-            fp_dircache_invalidate();
-        }
+    case FP_NR_mknodat:
+        res = handle_mknodat(a0, a1, a2, a3, s);
         break;
-    }
 
     case FP_NR_renameat:
     case FP_NR_renameat2: {
@@ -3510,19 +3732,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         break;
     }
 
-    case FP_NR_symlinkat: {
-        int rc = fp_translate_path((int)a1, (const char *)a2, 0, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        res = fp_sc3(FP_NR_symlinkat, a0, FP_AT_FDCWD, (long)s->host1);
-        res = dac_symlink_override(a0, s, res);
-        if (res == 0) {
-            if (g_cfg->overlay_lower[0]) (void)fp_overlay_clear_whiteout(s->guest1);
-            fp_dircache_invalidate();
-        }
+    case FP_NR_symlinkat:
+        res = handle_symlinkat(a0, a1, a2, s);
         break;
-    }
 
     case FP_NR_linkat: {
         res = handle_linkat(a0, a1, a2, a3, a4, s);
@@ -3530,159 +3742,16 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_fchmodat:
-    case FP_NR_fchmodat2: {
-        int flags = (nr == FP_NR_fchmodat2) ? (int)a3 : 0;
-        const char *upath = (const char *)a1;
-        if (flags & ~(FP_AT_SYMLINK_NOFOLLOW | FP_AT_EMPTY_PATH)) {
-            res = -FP_EINVAL;
-            break;
-        }
-        if (!upath) { res = -FP_EFAULT; break; }
-        const char *supath = NULL;
-        {
-            long sgr = stage_guest_path(upath, s, &supath);
-            if (sgr) { res = sgr; break; }
-        }
-        if (supath[0] == '\0' && !(flags & FP_AT_EMPTY_PATH)) {
-            res = -FP_ENOENT;
-            break;
-        }
-        if ((flags & FP_AT_EMPTY_PATH) && supath[0] == '\0') {
-            if (a0 < 0) { res = -FP_EBADF; break; }
-            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-            {
-                int ov = fd_overlay_upper_path(a0, s, 1);
-                if (ov < 0) { res = ov; break; }
-                if (ov == 2) { res = -FP_EOPNOTSUPP; break; }
-                if (ov == 1) {
-                    int tfd = fp_overlay_tmp_fd();
-                    if (tfd >= 0) {
-                        res = fp_sc3(FP_NR_fchmod, tfd, a2, 0);
-                        break;
-                    }
-                    if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
-                        res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1,
-                                     a2, flags & FP_AT_SYMLINK_NOFOLLOW);
-                        if (res != -FP_ENOSYS) break;
-                    }
-                    /* Regular lower-backed file honours AT_EMPTY_PATH|NOFOLLOW without fchmodat2. */
-                    res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
-                    break;
-                }
-            }
-            if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
-                res = fp_sc4(FP_NR_fchmodat2, a0, a1, a2, a3);
-                if (res != -FP_ENOSYS) break;
-            }
-            res = fchmod_fd_fallback((int)a0, a2, flags);
-            break;
-        }
-        int follow = !(flags & FP_AT_SYMLINK_NOFOLLOW);
-        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        if (nr == FP_NR_fchmodat2 && fp_have(FP_FEAT_FCHMODAT2)) {
-            /* Native fchmodat2 also owns the symlink EOPNOTSUPP case. */
-            res = fp_sc4(FP_NR_fchmodat2, FP_AT_FDCWD, (long)s->host1, a2, a3);
-            if (res != -FP_ENOSYS) break;
-        }
-        if (!follow) {
-            struct fp_stat st;
-            if (fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1, (long)&st, FP_AT_SYMLINK_NOFOLLOW) == 0 &&
-                FP_S_ISLNK(st.st_mode)) {
-                res = -FP_EOPNOTSUPP;
-                break;
-            }
-        }
-        res = fp_sc3(FP_NR_fchmodat, FP_AT_FDCWD, (long)s->host1, a2);
+    case FP_NR_fchmodat2:
+        res = handle_fchmodat(nr, a0, a1, a2, a3, s);
         break;
-    }
-    case FP_NR_fchownat: {
-        const char *upath = (const char *)a1;
-        int chown_empty = 0;
-        if ((a4 & FP_AT_EMPTY_PATH) && upath) {
-            long ee = guest_path_empty(upath);
-            if (ee < 0) { res = (int)ee; break; }
-            chown_empty = ee != 0;
-        }
-        if (chown_empty) {
-            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-            {
-                int ov = fd_overlay_upper_path(a0, s, 1);
-                if (ov < 0) { res = ov; break; }
-                if (ov >= 1) {
-                    int tfd = fp_overlay_tmp_fd();
-                    if (tfd >= 0 && !g_cfg->fake_id0)
-                        res = fp_sc3(FP_NR_fchown, tfd, a2, a3);
-                    else
-                        res = g_cfg->fake_id0
-                                  ? fake_fchown(a0)
-                                  : fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1,
-                                           a2, a3, (a4 & FP_AT_SYMLINK_NOFOLLOW) |
-                                                   (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
-                    break;
-                }
-            }
-            res = g_cfg->fake_id0 ? fake_fchown(a0)
-                                  : fp_sc5(FP_NR_fchownat, a0, a1, a2, a3, a4);
-            break;
-        }
-        int follow = !(a4 & FP_AT_SYMLINK_NOFOLLOW);
-        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        if (g_cfg->fake_id0) {
-            struct fp_stat st;
-            res = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)s->host1,
-                         (long)&st, follow ? 0 : FP_AT_SYMLINK_NOFOLLOW);
-        } else {
-            res = fp_sc5(FP_NR_fchownat, FP_AT_FDCWD, (long)s->host1, a2, a3, a4);
-        }
+    case FP_NR_fchownat:
+        res = handle_fchownat(a0, a1, a2, a3, a4, s);
         break;
-    }
 
-    case FP_NR_utimensat: {
-        const char *upath = (const char *)a1;
-        int utim_empty = 0;
-        if (upath && (a3 & FP_AT_EMPTY_PATH)) {
-            long ee = guest_path_empty(upath);
-            if (ee < 0) { res = (int)ee; break; }
-            utim_empty = ee != 0;
-        }
-        if (!upath || utim_empty) {
-            if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-            {
-                /* futimens(fd) passes NULL: O_PATH stays native -EBADF; only explicit "" translates. */
-                int ov = fd_overlay_upper_path(a0, s, upath != NULL);
-                if (ov < 0) { res = ov; break; }
-                if (ov >= 1) {
-                    int tfd = fp_overlay_tmp_fd();
-                    if (tfd >= 0)
-                        res = fp_sc4(FP_NR_utimensat, tfd, 0, a2, 0);
-                    else
-                        res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2,
-                                     (a3 & ~FP_AT_EMPTY_PATH) |
-                                     (ov == 2 ? FP_AT_SYMLINK_NOFOLLOW : 0));
-                    break;
-                }
-            }
-            res = fp_sc4(FP_NR_utimensat, a0, a1, a2, a3);
-            break;
-        }
-        int follow = !(a3 & FP_AT_SYMLINK_NOFOLLOW);
-        int rc = fp_translate_path((int)a0, upath, follow, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)s->host1, a2, a3);
-        if (res < 0) {
-            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
-            if (fb) res = fp_sc4(FP_NR_utimensat, FP_AT_FDCWD, (long)fb, a2, a3);
-        }
+    case FP_NR_utimensat:
+        res = handle_utimensat(a0, a1, a2, a3, s);
         break;
-    }
     case FP_NR_ftruncate: {
         if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
         /* Read-only descriptor (incl. O_PATH) can never truncate: answer
