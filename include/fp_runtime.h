@@ -42,6 +42,10 @@ typedef struct {
     char dent_stage[512];
     /* Overlay translation mode carried by slotless threads' dispatch scratch. */
     int ov_mode;
+    /* Mode-12 fd identity (fd_overlay_upper_path / detached temp). */
+    volatile int fd_id_valid;
+    volatile unsigned long fd_dev;
+    volatile unsigned long fd_ino;
 } FpScratch;
 _Static_assert(offsetof(FpScratch, stack_pad) % 16 == 0,
                "stack_pad (altstack ss_sp) must be 16-byte aligned");

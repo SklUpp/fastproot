@@ -8,7 +8,12 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Deterministic sweep-cooldown clock replaces overlay's weak default. */
+#define FP_OVERLAY_TEST_CLOCK 1
 #include "../../src/overlay.c"
+
+static uint64_t ov_fake_ticks;
+uint64_t fp_ov_now_ticks(void) { return ov_fake_ticks; }
 
 /* ---- shared runtime globals ---- */
 static FpConfig test_cfg;
@@ -107,6 +112,9 @@ struct Node {
     char path[NODE_PATH_MAX];
     unsigned int mode;
     char target[NODE_PATH_MAX];
+    /* File body for origin-marker round trips (write/read via gate). */
+    unsigned char body[128];
+    int body_len;
 };
 static struct Node nodes[NODES_MAX];
 
@@ -115,6 +123,7 @@ struct OpenFd {
     int used;
     int fd;
     int node; /* index into nodes[] */
+    int off;
 };
 static struct OpenFd ofds[OFDS_MAX];
 static int next_unit_fd = 300;
@@ -139,6 +148,7 @@ static int fs_add(const char *path, unsigned int mode)
             nodes[i].used = 1;
             snprintf(nodes[i].path, sizeof(nodes[i].path), "%s", path);
             nodes[i].mode = mode;
+            nodes[i].body_len = 0;
             return 0;
         }
     }
@@ -152,6 +162,7 @@ static int fs_del(const char *path)
     nodes[i].used = 0;
     nodes[i].path[0] = '\0';
     nodes[i].target[0] = '\0';
+    nodes[i].body_len = 0;
     return 0;
 }
 static int fs_mkdir(const char *path, unsigned int mode)
@@ -230,6 +241,7 @@ static int ofd_alloc(int node_idx)
             ofds[i].used = 1;
             ofds[i].fd = next_unit_fd++;
             ofds[i].node = node_idx;
+            ofds[i].off = 0;
             return ofds[i].fd;
         }
     }
@@ -317,6 +329,8 @@ static long overlay_gate(long a0, long a1, long a2, long a3, long a4,
             if ((flags & FP_O_DIRECTORY) &&
                 (nodes[idx].mode & 0170000U) != 0040000U)
                 return -FP_ENOTDIR;
+            if (flags & FP_O_TRUNC)
+                nodes[idx].body_len = 0;
             return ofd_alloc(idx);
         }
         if (!(flags & FP_O_CREAT))
@@ -328,14 +342,36 @@ static long overlay_gate(long a0, long a1, long a2, long a3, long a4,
         return ofd_alloc(fs_find(p));
     }
     case FP_NR_write: {
-        if (!ofd_find((int)a0))
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f)
             return -FP_EBADF;
-        return a2;
+        struct Node *nd = &nodes[f->node];
+        long n = a2;
+        if (n < 0 || (size_t)f->off + (size_t)n > sizeof(nd->body))
+            return -FP_ENOSPC;
+        memcpy(nd->body + f->off, (const void *)a1, (size_t)n);
+        f->off += (int)n;
+        if (f->off > nd->body_len)
+            nd->body_len = f->off;
+        return n;
     }
-    case FP_NR_read:
-        if (!ofd_find((int)a0))
+    case FP_NR_read: {
+        struct OpenFd *f = ofd_find((int)a0);
+        if (!f)
             return -FP_EBADF;
-        return 0;
+        struct Node *nd = &nodes[f->node];
+        long n = a2;
+        if (n < 0)
+            return -FP_EINVAL;
+        if (f->off >= nd->body_len)
+            return 0;
+        size_t avail = (size_t)(nd->body_len - f->off);
+        if ((size_t)n < avail)
+            avail = (size_t)n;
+        memcpy((void *)a1, nd->body + f->off, avail);
+        f->off += (int)avail;
+        return (long)avail;
+    }
     case FP_NR_close:
         ofd_close((int)a0);
         return 0;
@@ -426,6 +462,7 @@ static void setup(void)
     gate_tgkill_calls = 0;
     gate_tgkill_last_tgid = gate_tgkill_last_tid = 0;
     gate_gettid_ret = 7777;
+    ov_fake_ticks = 1000000ULL;
 }
 
 static int node_is(const char *path, unsigned int type)
@@ -809,6 +846,15 @@ static void t_tls_key_invalidate(void)
 }
 
 /* ---- B2. slot exhaustion: mode lives in dispatch scratch, never shared ---- */
+static void fill_slots_live(void)
+{
+    for (int i = 0; i < FP_OV_THREAD_SLOTS; i++) {
+        g_ov_threads[i].key = 0x5000ULL + (uint64_t)i;
+        g_ov_threads[i].owner =
+            ((uint64_t)GATE_PID << 32) | (uint64_t)(1000 + i);
+    }
+}
+
 static void t_slot_exhaustion_mode(void)
 {
     CASE("slot-exhaustion-mode");
@@ -816,11 +862,7 @@ static void t_slot_exhaustion_mode(void)
     fp_strcpy(test_cfg.overlay_lower, "/l");
     gate_tgkill_other = 0; /* every occupier looks live: no slot reclaim */
 
-    for (int i = 0; i < FP_OV_THREAD_SLOTS; i++) {
-        g_ov_threads[i].key = 0x5000ULL + (uint64_t)i;
-        g_ov_threads[i].owner =
-            ((uint64_t)GATE_PID << 32) | (uint64_t)(1000 + i);
-    }
+    fill_slots_live();
     int idx = -1;
     EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
 
@@ -843,6 +885,96 @@ static void t_slot_exhaustion_mode(void)
     fp_overlay_set_write(FP_OV_MODE_MUTATE);
     EXPECT(fp_overlay_mode() == FP_OV_MODE_READ);
 
+    /* B2a. Slotless unbind must not fall into the slot claim/sweep path. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_self = 0;
+    gate_tgkill_other = 0;
+    gate_tgkill_calls = 0;
+    uint64_t my_key = ov_thread_key();
+    fp_scratch_bind_key(&scratch_pool[0], my_key);
+    EXPECT(fp_scratch_find_bound(my_key) == &scratch_pool[0]);
+    fp_overlay_bind_scratch(NULL);
+    EXPECT(gate_tgkill_calls == 0);
+    EXPECT(count_slots_by_key(my_key, &idx) == 0);
+    EXPECT(fp_scratch_find_bound(my_key) == NULL);
+    EXPECT(fp_overlay_bound_scratch() == NULL);
+
+    /* B2b. Repeated failed all-slot sweeps back off within the cooldown. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_self = 0;
+    gate_tgkill_other = 0;
+    gate_tgkill_calls = 0;
+    ov_fake_ticks = 1000000ULL;
+    EXPECT(ov_mode_slot() == NULL);
+    int sweep_calls = gate_tgkill_calls;
+    EXPECT(sweep_calls > 0);
+    ov_fake_ticks += 1;
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls == sweep_calls);
+    /* Once the cooldown window elapses a fresh sweep is allowed. */
+    ov_fake_ticks += ov_tick_freq() * FP_OV_SWEEP_COOLDOWN_MS / 1000ULL + 1;
+    gate_tgkill_calls = 0;
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls > 0);
+    /* TLS-key invalidation resets the cooldown. */
+    gate_tgkill_calls = 0;
+    fp_overlay_invalidate_tls_key(0x123456789aULL);
+    EXPECT(gate_tgkill_calls == 0);
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls > 0);
+    /* Fork resets the cooldown too (same fake tick as prior failure). */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_calls = 0;
+    EXPECT(ov_mode_slot() == NULL);
+    EXPECT(gate_tgkill_calls > 0);
+
+    /* B2c. Slotless mode-12 fd identity lives in the bound FpScratch. */
+    fp_overlay_after_fork();
+    fill_slots_live();
+    gate_tgkill_self = 0;
+    gate_tgkill_other = 0;
+    gate_tgkill_calls = 0;
+    memset(&scratch_pool[0], 0, sizeof(scratch_pool[0]));
+    uint64_t ckey = ov_thread_key();
+    fp_scratch_bind_key(&scratch_pool[0], ckey);
+    fp_overlay_set_fd_identity(1, 0x1234UL, 0x5678UL);
+    EXPECT(gate_tgkill_calls == 0);
+    EXPECT(scratch_pool[0].fd_id_valid == 1);
+    EXPECT(scratch_pool[0].fd_dev == 0x1234UL);
+    EXPECT(scratch_pool[0].fd_ino == 0x5678UL);
+    fp_overlay_set_fd_identity(0, 0x9aUL, 0xbcUL);
+    EXPECT(scratch_pool[0].fd_id_valid == 0);
+    EXPECT(scratch_pool[0].fd_dev == 0x9aUL);
+    EXPECT(scratch_pool[0].fd_ino == 0xbcUL);
+    EXPECT(count_slots_by_key(ckey, &idx) == 0);
+
+    /* Mode-12 translation must consume the scratch identity: an existing
+     * upper object whose recorded copy-up origin matches the open inode maps
+     * to the upper path instead of falling into the detached-temp EMFILE. */
+    nodes_clear();
+    fs_add("/u", FP_S_IFDIR | 0755);
+    fs_add("/l", FP_S_IFDIR | 0755);
+    fs_add("/l/x", FP_S_IFREG | 0644);
+    fs_add("/u/x", FP_S_IFREG | 0644);
+    int lidx = fs_find("/l/x");
+    EXPECT(lidx >= 0);
+    fp_overlay_set_write(FP_OV_MODE_FD_MUTATE);
+    EXPECT(scratch_pool[0].ov_mode == FP_OV_MODE_FD_MUTATE);
+    fp_overlay_set_fd_identity(1, 1UL, (unsigned long)(lidx + 1));
+    struct fp_stat lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.st_dev = 1;
+    lst.st_ino = (unsigned long)(lidx + 1);
+    ov_record_copyup_origin("/l/x", "/u/x", &lst, &scratch_pool[0]);
+    char out[FP_PATH_MAX];
+    out[0] = '\0';
+    EXPECT(fp_overlay_map_guest("/x", out, &scratch_pool[0]) == 1);
+    EXPECT(strcmp(out, "/u/x") == 0);
+    EXPECT(count_slots_by_key(ckey, &idx) == 0);
+
     fp_overlay_after_fork();
     ENDCASE();
 }
@@ -863,19 +995,26 @@ static void t_slot_claim_migration(void)
     int idx = -1;
     EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
 
-    /* Slotless: mode lands in the bound scratch only. */
+    /* Slotless: mode and fd identity land in the bound scratch only. */
     fp_overlay_bind_scratch(&scratch_pool[0]);
     fp_overlay_set_write(FP_OV_MODE_LOOKUP);
+    fp_overlay_set_fd_identity(1, 0x12345UL, 0x6789aUL);
     EXPECT(scratch_pool[0].ov_mode == FP_OV_MODE_LOOKUP);
+    EXPECT(scratch_pool[0].fd_id_valid == 1);
+    EXPECT(scratch_pool[0].fd_dev == 0x12345UL);
+    EXPECT(scratch_pool[0].fd_ino == 0x6789aUL);
     EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 0);
 
-    /* Free one slot; the next mode access must claim it and migrate both
-     * the mode value and the bound scratch pointer into the slot. */
+    /* Free one slot; the next mode access must claim it and migrate the
+     * mode value, bound scratch pointer, and fd identity into the slot. */
     g_ov_threads[0].owner = 0;
     g_ov_threads[0].key = 0;
     EXPECT(fp_overlay_mode() == FP_OV_MODE_LOOKUP);
     EXPECT(count_slots_by_key(ov_thread_key(), &idx) == 1);
     EXPECT(g_ov_threads[idx].mode == FP_OV_MODE_LOOKUP);
+    EXPECT(g_ov_threads[idx].fd_id_valid == 1);
+    EXPECT(g_ov_threads[idx].fd_dev == 0x12345UL);
+    EXPECT(g_ov_threads[idx].fd_ino == 0x6789aUL);
     EXPECT(fp_overlay_bound_scratch() == &scratch_pool[0]);
 
     fp_overlay_bind_scratch(NULL);
