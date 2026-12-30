@@ -16,6 +16,7 @@ tutorial, how-to, reference, explanation; формулировки — в дух
 | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | Reference | сторонние лицензии, происхождение идей и границы заимствования |
 | [`docs/STATE-MODEL.md`](STATE-MODEL.md) | Reference | контракты владения разделяемым состоянием загрузчика и trap-слоя |
 | [`docs/how-to/rootfs-lifecycle.md`](how-to/rootfs-lifecycle.md) | How-to | `scripts/fp-rootfs`: install, login, backup, restore, copy, sync, rename, ps/kill |
+| [`docs/how-to/android-physical-checklist.md`](how-to/android-physical-checklist.md) | How-to | ручная проверка на физическом Android-устройстве: матрица устройств, probe, seccomp, `/proc`, noexec, BTI, 16 KiB |
 | [`docs/explanation/ecosystem.md`](explanation/ecosystem.md) | Explanation | сравнение с PRoot/chroot-ng/uProot/termux-exec/DroidDeck |
 | [`docs/adr/`](adr/) | Explanation | решения с контекстом, альтернативами и последствиями; процесс — [`adr/README.md`](adr/README.md) |
 | [`tests/ENVIRONMENTS.md`](../tests/ENVIRONMENTS.md) | How-to + reference | rootfs-образы, профили вызова, тестовые наборы |
