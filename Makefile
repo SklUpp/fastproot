@@ -4,16 +4,23 @@ BINDIR = $(DESTDIR)$(PREFIX)/bin
 LIBEXECDIR = $(DESTDIR)$(PREFIX)/libexec/fastproot
 CFLAGS ?= -O2 -Wall -Wextra -Iinclude
 FP_GIT_HASH := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
-LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -mbranch-protection=none
+# Reproducible builds (Phase 8.3): when SOURCE_DATE_EPOCH is set, remap the
+# build directory prefix so __FILE__/debug/macro paths do not depend on the
+# checkout location.  Unset SDE leaves every flag untouched.
+SDE_CFLAGS :=
+ifneq ($(SOURCE_DATE_EPOCH),)
+SDE_CFLAGS = -ffile-prefix-map=$(CURDIR)=.
+endif
+LAUNCHER_CFLAGS = -DFP_GIT_HASH='"$(FP_GIT_HASH)"' -mbranch-protection=none $(SDE_CFLAGS)
 LAUNCHER_LDFLAGS = -Wl,-z,max-page-size=16384
-LOADER_CFLAGS = -O2 -Wall -Wextra -Wframe-larger-than=2048 -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28 -mbranch-protection=none
+LOADER_CFLAGS = -O2 -Wall -Wextra -Wframe-larger-than=2048 -Iinclude -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -fPIE -mno-outline-atomics -mgeneral-regs-only -ffixed-x28 -mbranch-protection=none $(SDE_CFLAGS)
 LOADER_LDFLAGS = -nostdlib -static -fPIE -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 
 ALL_BINS = bin/fastproot bin/fastproot-loader bin/libfp_preload.so
 LAUNCHER_SRCS = src/fastproot.c src/launcher_bpf.c src/launcher_probe.c src/launcher_snap.c
 
 PRELOAD_SRCS = src/preload.c src/preload_shm.c
-PRELOAD_CFLAGS = -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -fno-stack-protector -fno-builtin -mno-outline-atomics -mgeneral-regs-only -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables -mbranch-protection=none -Iinclude
+PRELOAD_CFLAGS = -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -fno-stack-protector -fno-builtin -mno-outline-atomics -mgeneral-regs-only -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables -mbranch-protection=none -Iinclude $(SDE_CFLAGS)
 PRELOAD_LDFLAGS = -Wl,-soname,libfp_preload.so -Wl,--allow-shlib-undefined -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 # Android/Termux cross build: bionic has no link-time libc on non-Android hosts.
 # ANDROID_SYSROOT = Termux ndk-sysroot (headers + crt*.o), ANDROID_STUBDIR =
@@ -22,7 +29,7 @@ ANDROID_TARGET ?= aarch64-linux-android24
 ANDROID_STUBDIR ?=
 ANDROID_BUILTINS ?=
 ifneq ($(ANDROID_SYSROOT),)
-ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -nostdinc -isystem $(ANDROID_SYSROOT)/include -isystem $(ANDROID_SYSROOT)/include/aarch64-linux-android -isystem $(shell $(CC) -print-resource-dir)/include -fuse-ld=lld
+ANDROID_CFLAGS = --target=$(ANDROID_TARGET) -nostdinc -isystem $(ANDROID_SYSROOT)/include -isystem $(ANDROID_SYSROOT)/include/aarch64-linux-android -isystem $(shell $(CC) -print-resource-dir)/include -fuse-ld=lld $(SDE_CFLAGS)
 ANDROID_LDFLAGS = -Wl,-z,max-page-size=16384
 # The CI stub libc.so carries a SONAME only, so symbol resolution is
 # deferred to bionic at load time; ignore undefined symbols from object
@@ -76,7 +83,7 @@ uninstall:
 	-rmdir "$(LIBEXECDIR)" 2>/dev/null || true
 
 unit: bin/fastproot-loader bin/libfp_preload.so
-	bash tests/unit/run.sh
+	UNIT_CFLAGS="$(UNIT_CFLAGS) $(SDE_CFLAGS)" bash tests/unit/run.sh
 
 # libFuzzer harnesses (Phase 8.1): 3 isolated targets covering path
 # translation, ELF/SVC-site parsing and /proc synthesis.  FUZZ_MODE=local
@@ -85,7 +92,7 @@ unit: bin/fastproot-loader bin/libfp_preload.so
 # compiler-rt sanitizer libraries; CI uses the default libfuzzer mode.
 FUZZ_MODE ?= libfuzzer
 FUZZ_CC ?= clang
-FUZZ_CFLAGS = -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Iinclude -Itests/unit
+FUZZ_CFLAGS = -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Iinclude -Itests/unit $(SDE_CFLAGS)
 FUZZ_SMOKE_SECS ?= 60
 FUZZ_CORPUS_DIR = tests/fuzz/corpus
 FUZZ_DEPS = tests/unit/stubs.c tests/unit/stubs.h $(wildcard include/*.h) \
@@ -228,6 +235,42 @@ lint:
 	echo "lint: analyzer new findings=$$new, baselined=$$debt"; \
 	exit $$status
 
+# Phase 8.3: standalone clang analyzer gate for the hosted launcher sources
+# (src/fastproot.c + src/launcher_*.c), mirroring the real launcher compile
+# flags.  Artifacts stay in a temp dir; any warning fails the target.
+# clang-only (CC is clang; -fanalyzer is a GCC flag and not used here).
+analyze-launcher:
+	@set -e; \
+	if ! command -v clang >/dev/null 2>&1; then \
+		echo "analyze-launcher: clang not found"; \
+		exit 1; \
+	fi; \
+	out=$$(mktemp -d "$${TMPDIR:-$${PREFIX:-/tmp}/tmp}/fp-analyze-launcher.XXXXXX" 2>/dev/null \
+	     || mktemp -d "$${TMPDIR:-/tmp}/fp-analyze-launcher.XXXXXX" 2>/dev/null \
+	     || mktemp -d "$${PREFIX:-/tmp}/tmp/fp-analyze-launcher.XXXXXX") || exit 1; \
+	trap 'rm -rf "$$out"' EXIT INT TERM; \
+	findings=0; status=0; \
+	for f in $(LAUNCHER_SRCS); do \
+		base=$$(basename "$$f" .c); \
+		log="$$out/$$base.log"; \
+		if ! clang --analyze $(LAUNCHER_CFLAGS) $(CFLAGS) -o "$$out/$$base.plist" "$$f" 2>"$$log"; then \
+			echo "analyze-launcher: analyzer failed on $$f"; \
+			cat "$$log"; \
+			status=1; \
+			continue; \
+		fi; \
+		grep -E 'warning: .* \[[A-Za-z0-9._-]+\]$$' "$$log" > "$$out/$$base.findings" || true; \
+		n=$$(wc -l < "$$out/$$base.findings" | tr -d ' '); \
+		if [ "$$n" -gt 0 ]; then \
+			echo "analyze-launcher: $$f: $$n finding(s)"; \
+			cat "$$out/$$base.findings"; \
+			findings=$$((findings + n)); \
+		fi; \
+	done; \
+	echo "analyze-launcher: findings=$$findings"; \
+	[ "$$findings" -eq 0 ] || status=1; \
+	exit $$status
+
 perf-gate: all
 	bash tests/perf_gate.sh
 
@@ -275,4 +318,4 @@ check-fast:
 	git diff --check
 	git diff --cached --check
 
-.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate format-check repomix check-fast fuzz-build fuzz-regress fuzz-smoke
+.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint analyze-launcher perf-gate format-check repomix check-fast fuzz-build fuzz-regress fuzz-smoke
