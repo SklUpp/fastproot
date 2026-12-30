@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    needs: [lint, sanitizers, coverage, guest-tests, debian-tests, distro-matrix, android-44-emu]
+    needs: [lint, sanitizers, coverage, fuzz, guest-tests, debian-tests, distro-matrix, android-44-emu]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -520,6 +520,34 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
         run: bash tests/unit/run.sh clang
+
+  fuzz:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make
+
+      - name: Build libFuzzer harnesses (ASan+UBSan)
+        run: make fuzz-build
+
+      - name: Seed corpus regression
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make fuzz-regress
+
+      - name: Fuzz smoke (60s per harness)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          FUZZ_SMOKE_SECS: 60
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make fuzz-smoke
 
   coverage:
     runs-on: ubuntu-24.04-arm

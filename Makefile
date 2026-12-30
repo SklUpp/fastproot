@@ -78,6 +78,83 @@ uninstall:
 unit: bin/fastproot-loader bin/libfp_preload.so
 	bash tests/unit/run.sh
 
+# libFuzzer harnesses (Phase 8.1): 3 isolated targets covering path
+# translation, ELF/SVC-site parsing and /proc synthesis.  FUZZ_MODE=local
+# swaps the libFuzzer/ASan/UBSan runtime for the harnesses' thin file-reading
+# driver so the same TUs and corpora run on hosts whose clang ships no
+# compiler-rt sanitizer libraries; CI uses the default libfuzzer mode.
+FUZZ_MODE ?= libfuzzer
+FUZZ_CC ?= clang
+FUZZ_CFLAGS = -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Iinclude -Itests/unit
+FUZZ_SMOKE_SECS ?= 60
+FUZZ_CORPUS_DIR = tests/fuzz/corpus
+FUZZ_DEPS = tests/unit/stubs.c tests/unit/stubs.h $(wildcard include/*.h) \
+	src/path.c src/svc_patch.c src/fake_proc.c
+ifeq ($(FUZZ_MODE),libfuzzer)
+FUZZ_BIN_DIR = bin/fuzz
+FUZZ_MODE_FLAGS = -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
+else ifeq ($(FUZZ_MODE),local)
+FUZZ_BIN_DIR = bin/fuzz-local
+FUZZ_MODE_FLAGS = -DFP_FUZZ_LOCAL_MAIN
+else
+$(error FUZZ_MODE must be libfuzzer or local (got '$(FUZZ_MODE)'))
+endif
+FUZZ_HARNESSES = path elf fake_proc
+FUZZ_BINS = $(addprefix $(FUZZ_BIN_DIR)/fuzz_,$(FUZZ_HARNESSES))
+
+$(FUZZ_BIN_DIR):
+	mkdir -p $@
+
+$(FUZZ_BIN_DIR)/fuzz_%: tests/fuzz/fuzz_%.c $(FUZZ_DEPS) | $(FUZZ_BIN_DIR)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(FUZZ_MODE_FLAGS) -o $@ $< tests/unit/stubs.c
+
+fuzz-build: $(FUZZ_BINS)
+
+fuzz-regress: fuzz-build
+	@set -e; \
+	tmpbase=$${TMPDIR:-}; \
+	if [ -z "$$tmpbase" ]; then \
+		if [ -n "$${PREFIX:-}" ] && [ -d "$${PREFIX}/tmp" ]; then tmpbase="$${PREFIX}/tmp"; else tmpbase=/tmp; fi; \
+	fi; \
+	for h in $(FUZZ_HARNESSES); do \
+		tmp=$$(mktemp -d "$$tmpbase/fp-fuzz-reg.XXXXXX"); \
+		cp -R "$(FUZZ_CORPUS_DIR)/$$h/." "$$tmp/"; \
+		echo "fuzz-regress: $$h"; \
+		if [ "$(FUZZ_MODE)" = local ]; then \
+			for f in "$(FUZZ_CORPUS_DIR)/$$h"/*; do \
+				$(FUZZ_BIN_DIR)/fuzz_$$h "$$f"; \
+			done; \
+		else \
+			$(FUZZ_BIN_DIR)/fuzz_$$h -runs=1 -seed=1 -artifact_prefix="$$tmp/" "$$tmp"; \
+		fi; \
+		rm -rf "$$tmp"; \
+	done
+
+fuzz-smoke: fuzz-build
+	@set -e; \
+	tmpbase=$${TMPDIR:-}; \
+	if [ -z "$$tmpbase" ]; then \
+		if [ -n "$${PREFIX:-}" ] && [ -d "$${PREFIX}/tmp" ]; then tmpbase="$${PREFIX}/tmp"; else tmpbase=/tmp; fi; \
+	fi; \
+	for h in $(FUZZ_HARNESSES); do \
+		tmp=$$(mktemp -d "$$tmpbase/fp-fuzz-smoke.XXXXXX"); \
+		cp -R "$(FUZZ_CORPUS_DIR)/$$h/." "$$tmp/"; \
+		echo "fuzz-smoke: $$h ($(FUZZ_SMOKE_SECS)s)"; \
+		if [ "$(FUZZ_MODE)" = local ]; then \
+			start=$$(date +%s); \
+			while :; do \
+				for f in "$(FUZZ_CORPUS_DIR)/$$h"/*; do \
+					$(FUZZ_BIN_DIR)/fuzz_$$h "$$f"; \
+				done; \
+				now=$$(date +%s); \
+				[ $$((now - start)) -ge $(FUZZ_SMOKE_SECS) ] && break; \
+			done; \
+		else \
+			$(FUZZ_BIN_DIR)/fuzz_$$h -max_total_time=$(FUZZ_SMOKE_SECS) -seed=1 -artifact_prefix="$$tmp/" "$$tmp"; \
+		fi; \
+		rm -rf "$$tmp"; \
+	done
+
 docs-check: bin/fastproot
 	bash scripts/docs-check.sh
 
@@ -198,4 +275,4 @@ check-fast:
 	git diff --check
 	git diff --cached --check
 
-.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate format-check repomix check-fast
+.PHONY: all install uninstall unit docs-check test golden clean android-jnilibs lint perf-gate format-check repomix check-fast fuzz-build fuzz-regress fuzz-smoke
