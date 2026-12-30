@@ -277,11 +277,26 @@ where it exists; `--` options are accepted only as documented.
   `--distro`/`compat_uname`) `/proc/sys/kernel/osrelease` is synthesized from
   the emulated release. `/proc/self/mountinfo` and `--shared-proc` are not
   implemented.
+- **`-k`/`--kernel-release` is a `uname` compatibility shim, not a kernel
+  emulator.** Like the other compatibility shims it is default-off: only
+  `-k`/`--kernel-release` opts in (`--distro` auto-enables `6.6.0-fastproot`
+  when no `-k` is given; the deviation is documented here). It substitutes
+  only `utsname.release` and the synthesized `/proc/sys/kernel/osrelease` and
+  adds no syscall capability beyond the existing handlers: plain `clone3`
+  shapes still translate to legacy `clone`, `statx`/`close_range` still use
+  their handler fallbacks; untranslatable `clone3` shapes (pidfd/set_tid/
+  cgroup) fail closed with `ENOSYS` unconditionally, while host-dependent
+  shapes (e.g. `close_range` UNSHARE pre-5.9) follow the host feature probe.
+  None of these capabilities are emulated by the spoofed string. Guests must
+  keep their legacy fallbacks; loader policy decisions still use the host
+  `uname` internally.
 - **Runtime fallback coverage.** `tests/fallback_runtime.sh` installs a guest
   seccomp filter after the feature probe and verifies each documented fallback:
   `openat2` `ENOSYS` (plain/create/CACHED/BENEATH), `renameat2` `ENOSYS`
   (plain fallback; `RENAME_NOREPLACE` fail-closed), `statx`/`faccessat2`/
   `fchmodat2` `ENOSYS` (including `AT_EMPTY_PATH`/`O_PATH`), `close_range`
   `ENOSYS` (range, CLOEXEC, invalid range, >90 fds, propagated `getdents64`
-  error), `linkat` `EPERM` with adaptive link2symlink and `--no-link2symlink`,
-  and guest `process_vm_*` denial with memfd safe-copy/`EFAULT` validation.
+  error), `clone3` plain-shape translation, untranslatable-shape fail-closed
+  `ENOSYS` and legacy `clone` fallback under `-k 6.6.0-fastproot`, `linkat`
+  `EPERM` with adaptive link2symlink and `--no-link2symlink`, and guest
+  `process_vm_*` denial with memfd safe-copy/`EFAULT` validation.

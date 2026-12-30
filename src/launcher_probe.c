@@ -91,6 +91,8 @@ static void probe_rt_cleanup(const char *dir) {
  *   netlink_audit: socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT) attempt;
  *     "ok" (fd closed), "eperm" (EACCES/EPERM), "enosys" (EPROTONOSUPPORT/
  *     EINVAL/ENOSYS/EAFNOSUPPORT), else "fail:<errno>".
+ *   compat_uname/kernel_release: mirrors cfg->compat_uname and the JSON-escaped
+ *     cfg->uts_release (empty when the -k/--kernel-release shim is off).
  * fastproot.c wires --overlay=DIR / --upper=DIR into cfg before the probe and
  * doctor dispatch without materializing anything: cfg->rootfs carries the
  * requested upper path and cfg->overlay_lower the user rootfs. Bare --overlay
@@ -645,9 +647,11 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
     const char *netlink_audit = probe_netlink_audit();
     char esc_loader[PATH_MAX * 2 + 1], esc_preload[PATH_MAX * 2 + 1];
     char esc_feats[1024];
+    char esc_release[sizeof(cfg->uts_release) * 6];
     json_escape(esc_loader, sizeof(esc_loader), cfg->loader_path);
     json_escape(esc_preload, sizeof(esc_preload), cfg->preload_path);
     json_escape(esc_feats, sizeof(esc_feats), feats);
+    json_escape(esc_release, sizeof(esc_release), cfg->uts_release);
     printf("{\"ok\":%s,\"abi\":\"aarch64\",\"cfg_abi\":%u,\"page_size\":%llu,"
            "\"pid\":%ld,\"ppid\":%ld,"
            "\"loader\":\"%s\",\"preload\":\"%s\",\"gate_ok\":%s,"
@@ -659,7 +663,8 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
            "\"dir_epoch\":\"%s\",\"rlimit_as\":%lld,"
            "\"rlimit_nofile\":%lld,\"prot_exec\":%s,"
            "\"chmod_tmp\":\"%s\",\"symlink_upper\":\"%s\","
-           "\"tcgets2\":\"%s\",\"netlink_audit\":\"%s\"}\n",
+           "\"tcgets2\":\"%s\",\"netlink_audit\":\"%s\","
+           "\"compat_uname\":%d,\"kernel_release\":\"%s\"}\n",
            ok ? "true" : "false",
            (unsigned)FP_LAUNCH_ABI,
            (unsigned long long)cfg->page_size,
@@ -675,6 +680,7 @@ int __attribute__((noinline)) run_probe_mode(FpConfig *cfg) {
            chits, cmisses, cevict, cfiles, (unsigned)FP_SVC_CACHE_MAX_FILES,
            esc_feats, dir_epoch,
            rl_as, rl_nofile, gate_ok ? "true" : "false",
-           chmod_tmp, symlink_upper, tcgets2, netlink_audit);
+           chmod_tmp, symlink_upper, tcgets2, netlink_audit,
+           cfg->compat_uname ? 1 : 0, esc_release);
     return ok ? 0 : 1;
 }
