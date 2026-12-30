@@ -1100,6 +1100,204 @@ static __attribute__((noinline)) long handle_close_range(long a0, long a1, long 
     if (cache_lock) tid_lock_release(&g_safecopy_word);
     return res;
 }
+/* Path xattr ops: translate -> [ro_deny] -> syscall -> compat fallback. */
+static __attribute__((noinline, cold)) long handle_xattr_get(long nr, long a0, long a1,
+                                                             long a2, long a3,
+                                                             FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0,
+                                   nr == FP_NR_getxattr, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc4(nr, (long)s->host1, a1, a2, a3);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc4(nr, (long)fb, a1, a2, a3);
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_xattr_set(long nr, long a0, long a1,
+                                                             long a2, long a3, long a4,
+                                                             FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0,
+                                   nr == FP_NR_setxattr, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        res = fp_sc5(nr, (long)s->host1, a1, a2, a3, a4);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc5(nr, (long)fb, a1, a2, a3, a4);
+        }
+        /* Under -0 without CAP_SETFCAP, report EOPNOTSUPP instead of EPERM. */
+        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
+            guest_xattr_is_security_capability(a1))
+            res = -FP_EOPNOTSUPP;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_xattr_list(long nr, long a0, long a1,
+                                                              long a2, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0,
+                                   nr == FP_NR_listxattr, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        res = fp_sc3(nr, (long)s->host1, a1, a2);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc3(nr, (long)fb, a1, a2);
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_xattr_remove(long nr, long a0, long a1,
+                                                                FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0,
+                                   nr == FP_NR_removexattr, s->host1, s->guest1,
+                                   NULL, s);
+        if (rc < 0) { res = rc; break; }
+        long ro = ro_deny(s->guest1);
+        if (ro) { res = ro; break; }
+        res = fp_sc2(nr, (long)s->host1, a1);
+        if (res < 0) {
+            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
+            if (fb) res = fp_sc2(nr, (long)fb, a1);
+        }
+        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
+            guest_xattr_is_security_capability(a1))
+            res = -FP_EOPNOTSUPP;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_fsetxattr(long a0, long a1, long a2,
+                                                              long a3, long a4,
+                                                              FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        int ov = fd_overlay_upper_path(a0, s, 0);
+        if (ov < 0) { res = ov; break; }
+        if (ov == 1) {
+            int tfd = fp_overlay_tmp_fd();
+            res = tfd >= 0
+                      ? fp_sc5(FP_NR_fsetxattr, tfd, a1, a2, a3, a4)
+                      : fp_sc5(FP_NR_setxattr, (long)s->host1, a1, a2, a3, a4);
+        } else {
+            res = fp_sc5(FP_NR_fsetxattr, a0, a1, a2, a3, a4);
+        }
+        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
+            guest_xattr_is_security_capability(a1))
+            res = -FP_EOPNOTSUPP;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_fremovexattr(long a0, long a1,
+                                                                 FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
+        int ov = fd_overlay_upper_path(a0, s, 0);
+        if (ov < 0) { res = ov; break; }
+        if (ov == 1) {
+            int tfd = fp_overlay_tmp_fd();
+            res = tfd >= 0
+                      ? fp_sc2(FP_NR_fremovexattr, tfd, a1)
+                      : fp_sc2(FP_NR_removexattr, (long)s->host1, a1);
+        } else {
+            res = fp_sc2(FP_NR_fremovexattr, a0, a1);
+        }
+        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
+            guest_xattr_is_security_capability(a1))
+            res = -FP_EOPNOTSUPP;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_ioctl(long a0, long a1, long a2) {
+    uint32_t req = (uint32_t)a1;
+    void *arg = (void *)a2;
+    long res = -FP_ENOSYS;
+    do {
+        if (req == FP_TCGETS2 || req == FP_TCSETS2 ||
+            req == FP_TCSETSW2 || req == FP_TCSETSF2) {
+            res = ioctl_termios2(a0, req, arg);
+            break;
+        }
+        res = fp_sc3(FP_NR_ioctl, a0, (long)req, a2);
+        if (req == FP_TIOCGSID && res == -FP_EACCES && arg) {
+            long sid = fp_sc1(FP_NR_getsid, 0);
+            if (sid < 0) { res = sid; break; }
+            int v = (int)sid;
+            res = copy_to_guest(arg, &v, sizeof(v));
+        }
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_chroot(long a0, FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1,
+                                   s->host1, s->guest1, NULL, s);
+        if (rc < 0) { res = rc; break; }
+        struct fp_stat st;
+        const char *host = s->host1;
+        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
+        if (sr < 0) {
+            host = compat_fallback_host(sr, s->guest1, 1, s);
+            if (!host) { res = sr; break; }
+            sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
+            if (sr < 0) { res = sr; break; }
+        }
+        if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
+        if (!(g_cfg->fake_id0 && g_state.euid == 0)) { res = -FP_EPERM; break; }
+        fp_virtual_root_set(s->guest1);
+        fp_cwd_set(s->guest1);
+        fp_memset(g_dirfd_safe, 0, sizeof(g_dirfd_safe));
+        res = 0;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_execve(long a0, long a1, long a2,
+                                                    struct fp_ucontext *uc) {
+    /* Tight-altstack dispatch blocked maskable signals; carry the guest
+     * mask through the loader (unblocking here risks nested SA_ONSTACK overwrite). */
+    uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
+    l2s_fd_clear_all();
+    long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
+                                 (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
+    if (er == -FP_EFAULT) {
+        /* Registers only: dereferencing the refused guest argv would turn EFAULT into SIGSEGV. */
+        char d[96];
+        fp_snprintf(d, sizeof(d), "a0=%lx a1=%lx",
+                    (unsigned long)a0, (unsigned long)a1);
+        fp_diag_fatal("exec-efault", d);
+    }
+    return er;
+}
+static __attribute__((noinline)) long handle_execveat(long a0, long a1, long a2,
+                                                      long a3, long a4,
+                                                      struct fp_ucontext *uc) {
+    uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
+    l2s_fd_clear_all();
+    return fp_exec_in_process((const char *)a1, (char *const *)a2,
+                              (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
+}
 static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
                                                     FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -2863,29 +3061,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     case FP_NR_clone:
         return handle_clone(a0, a1, a2, a3, a4, uc);
 
-    case FP_NR_execve: {
-        /* Tight-altstack dispatch blocked maskable signals; carry the guest
-         * mask through the loader (unblocking here risks nested SA_ONSTACK overwrite). */
-        uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
-        l2s_fd_clear_all();
-        long er = fp_exec_in_process((const char *)a0, (char *const *)a1,
-                                     (char *const *)a2, FP_AT_FDCWD, 0, em, uc != NULL);
-        if (er == -FP_EFAULT) {
-            /* Registers only: dereferencing the refused guest argv would turn EFAULT into SIGSEGV. */
-            char d[96];
-            fp_snprintf(d, sizeof(d), "a0=%lx a1=%lx",
-                        (unsigned long)a0, (unsigned long)a1);
-            fp_diag_fatal("exec-efault", d);
-        }
-        return er;
-    }
+    case FP_NR_execve:
+        return handle_execve(a0, a1, a2, uc);
 
-    case FP_NR_execveat: {
-        uint64_t em = uc ? (uc->uc_sigmask[0] & ~(1ULL << (FP_SIGSYS - 1))) : 0;
-        l2s_fd_clear_all();
-        return fp_exec_in_process((const char *)a1, (char *const *)a2,
-                                  (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
-    }
+    case FP_NR_execveat:
+        return handle_execveat(a0, a1, a2, a3, a4, uc);
     }
     /* Reuse the altstack slot backing this dispatch stack (one slot per
      * in-flight syscall instead of two, avoiding pool exhaustion). */
@@ -3421,102 +3601,32 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
     }
 
     case FP_NR_getxattr:
-    case FP_NR_lgetxattr: {
-        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_getxattr, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        res = fp_sc4(nr, (long)s->host1, a1, a2, a3);
-        if (res < 0) {
-            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
-            if (fb) res = fp_sc4(nr, (long)fb, a1, a2, a3);
-        }
+    case FP_NR_lgetxattr:
+        res = handle_xattr_get(nr, a0, a1, a2, a3, s);
         break;
-    }
 
     case FP_NR_setxattr:
-    case FP_NR_lsetxattr: {
-        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_setxattr, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        res = fp_sc5(nr, (long)s->host1, a1, a2, a3, a4);
-        if (res < 0) {
-            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
-            if (fb) res = fp_sc5(nr, (long)fb, a1, a2, a3, a4);
-        }
-        /* Under -0 without CAP_SETFCAP, report EOPNOTSUPP instead of EPERM. */
-        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
-            guest_xattr_is_security_capability(a1))
-            res = -FP_EOPNOTSUPP;
+    case FP_NR_lsetxattr:
+        res = handle_xattr_set(nr, a0, a1, a2, a3, a4, s);
         break;
-    }
 
     case FP_NR_listxattr:
-    case FP_NR_llistxattr: {
-        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_listxattr, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        res = fp_sc3(nr, (long)s->host1, a1, a2);
-        if (res < 0) {
-            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
-            if (fb) res = fp_sc3(nr, (long)fb, a1, a2);
-        }
+    case FP_NR_llistxattr:
+        res = handle_xattr_list(nr, a0, a1, a2, s);
         break;
-    }
 
     case FP_NR_removexattr:
-    case FP_NR_lremovexattr: {
-        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, nr == FP_NR_removexattr, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        long ro = ro_deny(s->guest1);
-        if (ro) { res = ro; break; }
-        res = fp_sc2(nr, (long)s->host1, a1);
-        if (res < 0) {
-            const char *fb = compat_fallback_host(res, s->guest1, 0, s);
-            if (fb) res = fp_sc2(nr, (long)fb, a1);
-        }
-        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
-            guest_xattr_is_security_capability(a1))
-            res = -FP_EOPNOTSUPP;
+    case FP_NR_lremovexattr:
+        res = handle_xattr_remove(nr, a0, a1, s);
         break;
-    }
 
-    case FP_NR_fsetxattr: {
-        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-        {
-            int ov = fd_overlay_upper_path(a0, s, 0);
-            if (ov < 0) { res = ov; break; }
-            if (ov == 1) {
-                int tfd = fp_overlay_tmp_fd();
-                res = tfd >= 0
-                          ? fp_sc5(FP_NR_fsetxattr, tfd, a1, a2, a3, a4)
-                          : fp_sc5(FP_NR_setxattr, (long)s->host1, a1, a2, a3, a4);
-            } else {
-                res = fp_sc5(FP_NR_fsetxattr, a0, a1, a2, a3, a4);
-            }
-        }
-        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
-            guest_xattr_is_security_capability(a1))
-            res = -FP_EOPNOTSUPP;
+    case FP_NR_fsetxattr:
+        res = handle_fsetxattr(a0, a1, a2, a3, a4, s);
         break;
-    }
-    case FP_NR_fremovexattr: {
-        if (fd_guest_ro(a0, s)) { res = -FP_EROFS; break; }
-        {
-            int ov = fd_overlay_upper_path(a0, s, 0);
-            if (ov < 0) { res = ov; break; }
-            if (ov == 1) {
-                int tfd = fp_overlay_tmp_fd();
-                res = tfd >= 0
-                          ? fp_sc2(FP_NR_fremovexattr, tfd, a1)
-                          : fp_sc2(FP_NR_removexattr, (long)s->host1, a1);
-            } else {
-                res = fp_sc2(FP_NR_fremovexattr, a0, a1);
-            }
-        }
-        if (res == -FP_EPERM && g_cfg->fake_id0 && a1 &&
-            guest_xattr_is_security_capability(a1))
-            res = -FP_EOPNOTSUPP;
+
+    case FP_NR_fremovexattr:
+        res = handle_fremovexattr(a0, a1, s);
         break;
-    }
 
     case FP_NR_inotify_add_watch: {
         int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a1, 1, s->host1, s->guest1, NULL, s);
@@ -3585,26 +3695,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         break;
     }
 
-    case FP_NR_chroot: {
-        int rc = fp_translate_path(FP_AT_FDCWD, (const char *)a0, 1, s->host1, s->guest1, NULL, s);
-        if (rc < 0) { res = rc; break; }
-        struct fp_stat st;
-        const char *host = s->host1;
-        long sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
-        if (sr < 0) {
-            host = compat_fallback_host(sr, s->guest1, 1, s);
-            if (!host) { res = sr; break; }
-            sr = fp_sc4(FP_NR_newfstatat, FP_AT_FDCWD, (long)host, (long)&st, 0);
-            if (sr < 0) { res = sr; break; }
-        }
-        if (!FP_S_ISDIR(st.st_mode)) { res = -FP_ENOTDIR; break; }
-        if (!(g_cfg->fake_id0 && g_state.euid == 0)) { res = -FP_EPERM; break; }
-        fp_virtual_root_set(s->guest1);
-        fp_cwd_set(s->guest1);
-        fp_memset(g_dirfd_safe, 0, sizeof(g_dirfd_safe));
-        res = 0;
+    case FP_NR_chroot:
+        res = handle_chroot(a0, s);
         break;
-    }
     case FP_NR_bind:
     case FP_NR_connect:
         res = handle_unix_sock_addr(nr, a0, (const struct fp_sockaddr_un *)a1, a2, s);
@@ -3691,27 +3784,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         break;
     }
 
-    case FP_NR_ioctl: {
-        uint32_t req = (uint32_t)a1;
-        void *arg = (void *)a2;
-        if (req == FP_TCGETS2 || req == FP_TCSETS2 ||
-            req == FP_TCSETSW2 || req == FP_TCSETSF2) {
-            res = ioctl_termios2((long)a0, req, arg);
-            break;
-        }
-        if (req == FP_TIOCGSID) {
-            res = fp_sc3(FP_NR_ioctl, a0, (long)req, a2);
-            if (res == -FP_EACCES && arg) {
-                long sid = fp_sc1(FP_NR_getsid, 0);
-                if (sid < 0) { res = sid; break; }
-                int v = (int)sid;
-                res = copy_to_guest(arg, &v, sizeof(v));
-            }
-            break;
-        }
-        res = fp_sc3(FP_NR_ioctl, a0, (long)req, a2);
+    case FP_NR_ioctl:
+        res = handle_ioctl(a0, a1, a2);
         break;
-    }
 
     case FP_NR_socket:
         /* Android denies NETLINK_AUDIT to app uids; retry the socket against
