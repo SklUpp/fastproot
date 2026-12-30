@@ -993,6 +993,113 @@ static long guest_rt_sigprocmask(int how, long setp, long oldp, uint64_t *newmas
  * Helpers borrowing scratch/scratch2 must save via trap_scratch_get first;
  * ov_* fields belong to the overlay layer for the call. */
 /* Dispatch case helpers, defined before dispatch_syscall_inner. */
+/* close_range: the pre-5.9 fallback walks /proc/self/fd with a 512-byte dbuf
+ * kept in this frame (off the dispatcher). It stays stack-local because
+ * trap_scratch_get can fail under pool pressure and this run is rare. */
+static __attribute__((noinline)) long handle_close_range(long a0, long a1, long a2) {
+    uint32_t c_first = (uint32_t)a0;
+    uint32_t c_last = (uint32_t)a1;
+    int in_vfork = fp_in_vfork_child();
+    int fd_blocked = 0;
+    int cache_lock = 0;
+    int ro_lock = 0;
+    long res = -FP_ENOSYS;
+    do {
+        /* Validate range/flags before closing (EINVAL leaves fds and caches intact);
+         * supported flags are UNSHARE (2) and CLOEXEC (4). */
+        if ((a2 & ~6L) != 0 || c_first > c_last) { res = -FP_EINVAL; break; }
+        if (!(a2 & 4)) l2s_fd_clear_range(c_first, c_last);
+        /* CLOSE_RANGE_CLOEXEC only sets FD_CLOEXEC: tracking must survive. */
+        if (!in_vfork && !(a2 & 4)) {
+            if (c_last >= FP_FD_CACHE_MIN) {
+                fp_dircache_close_range_begin();
+                fd_blocked = 1;
+            }
+            for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
+                if ((uint32_t)i >= c_first && (uint32_t)i <= c_last) {
+                    __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_vdir_probed[i], 0, __ATOMIC_RELAXED);
+                }
+            }
+            vdir_clear_range(c_first, c_last);
+        }
+        if (!(a2 & 4) && c_last >= FP_FD_CACHE_MIN) {
+            if (!in_vfork) {
+                cache_lock = tid_lock_acquire(&g_safecopy_word,
+                                              fp_thread_token());
+                ro_lock = tid_lock_acquire(&g_ro_global_lock,
+                                           fp_thread_token());
+                fp_dircache_drop_all_fds();
+            }
+            int cfd = __atomic_load_n(&g_safecopy_fd, __ATOMIC_RELAXED);
+            if (cfd >= 0 && (uint32_t)cfd >= c_first &&
+                (uint32_t)cfd <= c_last)
+                __atomic_store_n(&g_safecopy_fd, -1, __ATOMIC_RELEASE);
+            ro_rd_fd_replaced_range((long)c_first, (long)c_last);
+        }
+        long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
+        if (r == -FP_ENOSYS && (a2 & 2)) {
+            res = -FP_ENOSYS;  /* no CLOSE_RANGE_UNSHARE before 5.9 */
+            break;
+        }
+        if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
+            uint32_t first = (uint32_t)a0;
+            uint32_t last = (uint32_t)a1;
+            if (first > last) { res = -FP_EINVAL; break; }
+            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                              (long)"/proc/self/fd",
+                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
+            if (dfd < 0) { res = -FP_ENOSYS; break; }
+            char dbuf[512];
+            long err = 0;
+            for (;;) {
+                long n = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf,
+                                sizeof(dbuf));
+                if (n == -FP_EINTR) continue;
+                if (n < 0) { err = n; break; }
+                if (n == 0) break;
+                long pos = 0;
+                while (pos < n) {
+                    struct fp_linux_dirent64 *de =
+                        (struct fp_linux_dirent64 *)(dbuf + pos);
+                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
+                        pos + (long)de->d_reclen > n) {
+                        err = -FP_EIO;
+                        break;
+                    }
+                    if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
+                        uint64_t fdnum = 0;
+                        const char *p = de->d_name;
+                        while (*p >= '0' && *p <= '9') {
+                            fdnum = fdnum * 10ULL + (uint64_t)(*p - '0');
+                            p++;
+                        }
+                        if (*p == '\0' && fdnum != (uint64_t)dfd &&
+                            fdnum >= (uint64_t)first &&
+                            fdnum <= (uint64_t)last) {
+                            if (a2 == 4)
+                                fp_sc3(FP_NR_fcntl, (long)fdnum, FP_F_SETFD,
+                                       FP_FD_CLOEXEC);
+                            else
+                                fp_sc1(FP_NR_close, (long)fdnum);
+                        }
+                    }
+                    pos += de->d_reclen;
+                }
+                if (err) break;
+            }
+            fp_sc1(FP_NR_close, dfd);
+            res = err;
+            break;
+        }
+        res = r;
+        break;
+    } while (0);
+    if (fd_blocked) fp_dircache_close_range_end();
+    if (ro_lock) tid_lock_release(&g_ro_global_lock);
+    if (cache_lock) tid_lock_release(&g_safecopy_word);
+    return res;
+}
 static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
                                                     FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -2296,114 +2403,8 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return r;
     }
 
-    case FP_NR_close_range: {
-        uint32_t c_first = (uint32_t)a0;
-        uint32_t c_last = (uint32_t)a1;
-        int in_vfork = fp_in_vfork_child();
-        int fd_blocked = 0;
-        /* Validate range/flags before closing (EINVAL leaves fds and caches intact);
-         * supported flags are UNSHARE (2) and CLOEXEC (4). */
-        if ((a2 & ~6L) != 0 || c_first > c_last) return -FP_EINVAL;
-        if (!(a2 & 4)) l2s_fd_clear_range(c_first, c_last);
-        /* CLOSE_RANGE_CLOEXEC only sets FD_CLOEXEC: tracking must survive. */
-        if (!in_vfork && !(a2 & 4)) {
-            if (c_last >= FP_FD_CACHE_MIN) {
-                fp_dircache_close_range_begin();
-                fd_blocked = 1;
-            }
-            for (int i = 0; i < FP_DIRFD_SAFE_SZ; i++) {
-                if ((uint32_t)i >= c_first && (uint32_t)i <= c_last) {
-                    __atomic_store_n(&g_dirfd_safe[i], 0, __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_vdir_probed[i], 0, __ATOMIC_RELAXED);
-                }
-            }
-            vdir_clear_range(c_first, c_last);
-        }
-        int cache_lock = 0;
-        int ro_lock = 0;
-        if (!(a2 & 4) && c_last >= FP_FD_CACHE_MIN) {
-            if (!in_vfork) {
-                cache_lock = tid_lock_acquire(&g_safecopy_word,
-                                              fp_thread_token());
-                ro_lock = tid_lock_acquire(&g_ro_global_lock,
-                                           fp_thread_token());
-                fp_dircache_drop_all_fds();
-            }
-            int cfd = __atomic_load_n(&g_safecopy_fd, __ATOMIC_RELAXED);
-            if (cfd >= 0 && (uint32_t)cfd >= c_first &&
-                (uint32_t)cfd <= c_last)
-                __atomic_store_n(&g_safecopy_fd, -1, __ATOMIC_RELEASE);
-            ro_rd_fd_replaced_range((long)c_first, (long)c_last);
-        }
-        long r = fp_sc3(FP_NR_close_range, a0, a1, a2);
-        if (r == -FP_ENOSYS && (a2 & 2)) {
-            if (fd_blocked) fp_dircache_close_range_end();
-            if (ro_lock) tid_lock_release(&g_ro_global_lock);
-            if (cache_lock) tid_lock_release(&g_safecopy_word);
-            return -FP_ENOSYS;  /* no CLOSE_RANGE_UNSHARE before 5.9 */
-        }
-        if (r == -FP_ENOSYS && (a2 == 0 || a2 == 4)) {
-            uint32_t first = (uint32_t)a0;
-            uint32_t last = (uint32_t)a1;
-            if (first > last) {
-                if (fd_blocked) fp_dircache_close_range_end();
-                if (ro_lock) tid_lock_release(&g_ro_global_lock);
-                if (cache_lock) tid_lock_release(&g_safecopy_word);
-                return -FP_EINVAL;
-            }
-            long dfd = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/fd",
-                              FP_O_RDONLY | FP_O_DIRECTORY | FP_O_CLOEXEC, 0);
-            if (dfd < 0) {
-                if (fd_blocked) fp_dircache_close_range_end();
-                if (ro_lock) tid_lock_release(&g_ro_global_lock);
-                if (cache_lock) tid_lock_release(&g_safecopy_word);
-                return -FP_ENOSYS;
-            }
-            char dbuf[512];
-            long err = 0;
-            for (;;) {
-                long n = fp_sc3(FP_NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
-                if (n == -FP_EINTR) continue;
-                if (n < 0) { err = n; break; }
-                if (n == 0) break;
-                long pos = 0;
-                while (pos < n) {
-                    struct fp_linux_dirent64 *de = (struct fp_linux_dirent64 *)(dbuf + pos);
-                    if (de->d_reclen < sizeof(struct fp_linux_dirent64) ||
-                        pos + (long)de->d_reclen > n) {
-                        err = -FP_EIO;
-                        break;
-                    }
-                    if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
-                        uint64_t fdnum = 0;
-                        const char *p = de->d_name;
-                        while (*p >= '0' && *p <= '9') {
-                            fdnum = fdnum * 10ULL + (uint64_t)(*p - '0');
-                            p++;
-                        }
-                        if (*p == '\0' && fdnum != (uint64_t)dfd &&
-                            fdnum >= (uint64_t)first && fdnum <= (uint64_t)last) {
-                            if (a2 == 4)
-                                fp_sc3(FP_NR_fcntl, (long)fdnum, FP_F_SETFD, FP_FD_CLOEXEC);
-                            else
-                                fp_sc1(FP_NR_close, (long)fdnum);
-                        }
-                    }
-                    pos += de->d_reclen;
-                }
-                if (err) break;
-            }
-            fp_sc1(FP_NR_close, dfd);
-            if (fd_blocked) fp_dircache_close_range_end();
-            if (ro_lock) tid_lock_release(&g_ro_global_lock);
-            if (cache_lock) tid_lock_release(&g_safecopy_word);
-            return err;
-        }
-        if (fd_blocked) fp_dircache_close_range_end();
-        if (ro_lock) tid_lock_release(&g_ro_global_lock);
-        if (cache_lock) tid_lock_release(&g_safecopy_word);
-        return r;
-    }
+    case FP_NR_close_range:
+        return handle_close_range(a0, a1, a2);
 
     case FP_NR_dup:
     case FP_NR_dup3: {
