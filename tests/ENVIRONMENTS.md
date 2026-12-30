@@ -45,7 +45,7 @@ bin/fastproot --clean-env -0 -L -k 6.6.0-fastproot -r ROOT \
 
 | Скрипт | Что проверяет |
 |---|---|
-| `tests/unit/run.sh` | C-модули: `tests/unit/test_abi.c`, `tests/unit/test_cred.c`, `tests/unit/test_dac.c`, `tests/unit/test_fake_proc.c`, `tests/unit/test_l2s.c`, `tests/unit/test_nr_policy.c`, `tests/unit/test_overlay.c`, `tests/unit/test_path.c`, `tests/unit/test_registry.c`, `tests/unit/test_ro_bind.c`, `tests/unit/test_scratch.c`, `tests/unit/test_sigframe.c`, `tests/unit/test_sock_unix.c`, `tests/unit/test_svc_patch.c`, `tests/unit/test_vdir.c` |
+| `tests/unit/run.sh` | C-модули: `tests/unit/test_abi.c`, `tests/unit/test_cred.c`, `tests/unit/test_dac.c`, `tests/unit/test_fake_proc.c`, `tests/unit/test_l2s.c`, `tests/unit/test_launcher_bpf.c`, `tests/unit/test_nr_policy.c`, `tests/unit/test_overlay.c`, `tests/unit/test_path.c`, `tests/unit/test_registry.c`, `tests/unit/test_ro_bind.c`, `tests/unit/test_scratch.c`, `tests/unit/test_sigframe.c`, `tests/unit/test_sock_unix.c`, `tests/unit/test_svc_patch.c`, `tests/unit/test_vdir.c` |
 | `tests/run_tests.sh` | legacy syscall/ELF, `fallback_runtime`, `features_test`, `compat_matrix`, `probe_test` |
 | `tests/fallback_runtime.sh` | гостевой seccomp: `ENOSYS`/`EPERM` fallback, `openat2`/`renameat2`/`statx`/`close_range`, `link2symlink`, memfd safe-copy |
 | `tests/fp_rootfs.sh` | lifecycle, профили `--isolated/--minimal`, архивы и lock-и |
