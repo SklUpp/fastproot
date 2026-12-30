@@ -1298,6 +1298,207 @@ static __attribute__((noinline)) long handle_execveat(long a0, long a1, long a2,
     return fp_exec_in_process((const char *)a1, (char *const *)a2,
                               (char *const *)a3, (int)a0, (int)a4, em, uc != NULL);
 }
+static __attribute__((noinline)) long handle_prctl(long nr, long a0, long a1, long a2,
+                                                   long a3, long a4) {
+    long res = -FP_ENOSYS;
+    do {
+        if (a0 == FP_PR_SET_DUMPABLE) {
+            g_state.dumpable = (uint8_t)(a1 != 0);
+            res = 0;
+            break;
+        }
+        if (a0 == FP_PR_GET_DUMPABLE) { res = g_state.dumpable; break; }
+        if (a0 == FP_PR_GET_SECCOMP) { res = 0; break; }
+        if (a0 == FP_PR_SET_SECCOMP) {
+            /* Classic filter install: route through seccomp(SET_MODE_FILTER)
+             * with the same pending/installed latch. */
+            if (a1 != 2) { res = -FP_EINVAL; break; }
+            if (!a2) { res = -FP_EFAULT; break; }
+            int has_trap = guest_fprog_has_trap((uintptr_t)a2);
+            __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+            long r;
+            {
+                FpScratch *prev = NULL, *ps = fp_scratch_acquire_save(&prev);
+                r = ps ? guest_seccomp_install_proxy(ps, (uintptr_t)a2, 0) : -FP_ENOMEM;
+                if (ps) fp_scratch_release_restore(ps, prev);
+            }
+            if (r >= 0) {
+                __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
+                /* Monotonic: a later non-TRAP filter must not erase an earlier TRAP. */
+                if (has_trap)
+                    __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
+                                     __ATOMIC_SEQ_CST);
+            }
+            __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+            res = r;
+            break;
+        }
+        res = fp_sc5(nr, a0, a1, a2, a3, a4);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_seccomp(long nr, long a0, long a1,
+                                                     long a2) {
+    long res = -FP_ENOSYS;
+    do {
+        /* Publish pending during install so handlers use the safe fallback;
+         * latch installed only on success. */
+        if (a0 == 0) { res = -FP_EINVAL; break; } /* SET_MODE_STRICT: never forward */
+        int installing = (a0 == 1);
+        /* SECCOMP_FILTER_FLAG_NEW_LISTENER (8): forward unproxied. */
+        int listener = installing && (a1 & 8L);
+        int has_trap = 0;
+        if (installing) {
+            has_trap = guest_fprog_has_trap((uintptr_t)a2);
+            __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+        }
+        long r;
+        if (installing && !listener) {
+            FpScratch *prev = NULL, *ps = fp_scratch_acquire_save(&prev);
+            r = ps ? guest_seccomp_install_proxy(ps, (uintptr_t)a2, a1) : -FP_ENOMEM;
+            if (ps) fp_scratch_release_restore(ps, prev);
+        } else {
+            r = fp_sc3(nr, a0, a1, a2);
+        }
+        if (installing) {
+            /* Success returns 0 or a listener fd; only negative is failure. */
+            if (r >= 0) {
+                __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
+                /* Monotonic: a later non-TRAP filter must not erase an earlier TRAP. */
+                if (has_trap)
+                    __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
+                                     __ATOMIC_SEQ_CST);
+            }
+            __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
+        }
+        res = r;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_uname(long a0) {
+    long res = -FP_ENOSYS;
+    do {
+        if (!a0 || !g_cfg->compat_uname) {
+            res = fp_sc1(FP_NR_uname, a0);
+            break;
+        }
+        /* Local buffer + copy_to_guest: bad guest pointer -> -EFAULT, never loader fault.
+         * Stack-local: this run is rare and Phase A scratch acquire can fail/consume a slot. */
+        struct fp_utsname buf;
+        long r = fp_sc1(FP_NR_uname, (long)&buf);
+        if (r != 0) { res = r; break; }
+        fp_memset(buf.release, 0, sizeof(buf.release));
+        fp_memcpy(buf.release, g_cfg->uts_release,
+                  fp_strnlen(g_cfg->uts_release, sizeof(buf.release) - 1));
+        res = copy_to_guest((void *)a0, &buf, sizeof(buf)) < 0 ? -FP_EFAULT : 0;
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_rt_sigaction(long a0, long a1, long a2,
+                                                          long a3) {
+    long res = -FP_ENOSYS;
+    do {
+        int sig = (int)a0;
+        const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
+        struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
+        if (sig == FP_SIGSYS) {
+            /* Validate act/oldact via copy helpers so bad pointers yield -EFAULT. */
+            struct fp_k_sigaction newact;
+            if (act && copy_from_guest(&newact, act, sizeof(newact)) < 0) {
+                res = -FP_EFAULT;
+                break;
+            }
+            uint32_t tid = fp_thread_token();
+            if (!tid_lock_acquire(&g_sigact_word, tid)) {
+                res = -FP_EBUSY;
+                break;
+            }
+            if (oldact && copy_to_guest(oldact, &g_guest_sigsys_act,
+                                        sizeof(g_guest_sigsys_act)) < 0) {
+                tid_lock_release(&g_sigact_word);
+                res = -FP_EFAULT;
+                break;
+            }
+            if (act) {
+                g_guest_sigsys_act = newact;
+                __atomic_store_n(&g_guest_sigsys_fn, (void *)newact.sa_handler_fn,
+                                 __ATOMIC_RELEASE);
+            }
+            tid_lock_release(&g_sigact_word);
+            res = 0;
+            break;
+        }
+        struct fp_k_sigaction clean_act;
+        if (act && a3 == 8) {
+            if (copy_from_guest(&clean_act, act, sizeof(clean_act)) < 0) {
+                res = -FP_EFAULT;
+                break;
+            }
+            clean_act.sa_mask &= ~(1ULL << (FP_SIGSYS - 1));
+            act = &clean_act;
+        }
+        res = fp_sc4(FP_NR_rt_sigaction, a0, (long)act, (long)oldact, a3);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline)) long handle_id_meta(long nr, long a0, long a1,
+                                                     long a2) {
+    switch (nr) {
+    case FP_NR_getuid:  return g_cfg->fake_id0 ? (long)g_state.uid  : fp_sc0(nr);
+    case FP_NR_geteuid: return g_cfg->fake_id0 ? (long)g_state.euid : fp_sc0(nr);
+    case FP_NR_getgid:  return g_cfg->fake_id0 ? (long)g_state.gid  : fp_sc0(nr);
+    case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
+    case FP_NR_getresuid:
+        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
+        /* put_user() semantics: NULL or bad pointer -> -EFAULT via copy_to_guest. */
+        if (!a0 || !a1 || !a2) return -FP_EFAULT;
+        if (copy_to_guest((void *)a0, &g_state.uid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a1, &g_state.euid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a2, &g_state.suid, 4) < 0) return -FP_EFAULT;
+        return 0;
+    case FP_NR_getresgid:
+        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
+        if (!a0 || !a1 || !a2) return -FP_EFAULT;
+        if (copy_to_guest((void *)a0, &g_state.gid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a1, &g_state.egid, 4) < 0) return -FP_EFAULT;
+        if (copy_to_guest((void *)a2, &g_state.sgid, 4) < 0) return -FP_EFAULT;
+        return 0;
+    case FP_NR_getgroups:
+        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
+        {
+            int gidsetsize = (int)a0;
+            if (gidsetsize < 0) return -FP_EINVAL;
+            if (gidsetsize == 0) return 1;
+        }
+        if (!a1) return -FP_EFAULT;
+        if (copy_to_guest((void *)a1, &g_state.gid, 4) < 0) return -FP_EFAULT;
+        return 1;
+    case FP_NR_setuid:
+        return g_cfg->fake_id0 ? fake_setuid(a0) : fp_sc1(nr, a0);
+    case FP_NR_setgid:
+        return g_cfg->fake_id0 ? fake_setgid(a0) : fp_sc1(nr, a0);
+    case FP_NR_setreuid:
+        return g_cfg->fake_id0 ? fake_setreuid(a0, a1) : fp_sc2(nr, a0, a1);
+    case FP_NR_setregid:
+        return g_cfg->fake_id0 ? fake_setregid(a0, a1) : fp_sc2(nr, a0, a1);
+    case FP_NR_setresuid:
+        return g_cfg->fake_id0 ? fake_setresuid(a0, a1, a2) : fp_sc3(nr, a0, a1, a2);
+    case FP_NR_setresgid:
+        return g_cfg->fake_id0 ? fake_setresgid(a0, a1, a2) : fp_sc3(nr, a0, a1, a2);
+    case FP_NR_setfsuid:
+        return g_cfg->fake_id0 ? fake_setfsuid(a0) : fp_sc1(nr, a0);
+    case FP_NR_setfsgid:
+        return g_cfg->fake_id0 ? fake_setfsgid(a0) : fp_sc1(nr, a0);
+    case FP_NR_setgroups:
+        return g_cfg->fake_id0 ? fake_setgroups() : fp_sc2(nr, a0, a1);
+    default:
+        return -FP_ENOSYS;
+    }
+}
 static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
                                                     FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -2658,173 +2859,39 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return emulate_brk((uintptr_t)a0);
 
     case FP_NR_prctl:
-        if (a0 == FP_PR_SET_DUMPABLE) {
-            g_state.dumpable = (uint8_t)(a1 != 0);
-            return 0;
-        }
-        if (a0 == FP_PR_GET_DUMPABLE)
-            return g_state.dumpable;
-        if (a0 == FP_PR_GET_SECCOMP)
-            return 0;
-        if (a0 == FP_PR_SET_SECCOMP) {
-            /* Classic filter install: route through seccomp(SET_MODE_FILTER)
-             * with the same pending/installed latch. */
-            if (a1 != 2) return -FP_EINVAL;
-            if (!a2) return -FP_EFAULT;
-            int has_trap = guest_fprog_has_trap((uintptr_t)a2);
-            __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
-            long r;
-            {
-                FpScratch *prev = NULL, *ps = fp_scratch_acquire_save(&prev);
-                r = ps ? guest_seccomp_install_proxy(ps, (uintptr_t)a2, 0) : -FP_ENOMEM;
-                if (ps) fp_scratch_release_restore(ps, prev);
-            }
-            if (r >= 0) {
-                __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
-                /* Monotonic: a later non-TRAP filter must not erase an earlier TRAP. */
-                if (has_trap)
-                    __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
-                                     __ATOMIC_SEQ_CST);
-            }
-            __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
-            return r;
-        }
-        return fp_sc5(nr, a0, a1, a2, a3, a4);
+        return handle_prctl(nr, a0, a1, a2, a3, a4);
 
-    case FP_NR_seccomp: {
-        /* Publish pending during install so handlers use the safe fallback;
-         * latch installed only on success. */
-        if (a0 == 0) return -FP_EINVAL; /* SET_MODE_STRICT: never forward */
-        int installing = (a0 == 1);
-        /* SECCOMP_FILTER_FLAG_NEW_LISTENER (8): forward unproxied. */
-        int listener = installing && (a1 & 8L);
-        int has_trap = 0;
-        if (installing) {
-            has_trap = guest_fprog_has_trap((uintptr_t)a2);
-            __atomic_add_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
-        }
-        long r;
-        if (installing && !listener) {
-            FpScratch *prev = NULL, *ps = fp_scratch_acquire_save(&prev);
-            r = ps ? guest_seccomp_install_proxy(ps, (uintptr_t)a2, a1) : -FP_ENOMEM;
-            if (ps) fp_scratch_release_restore(ps, prev);
-        } else {
-            r = fp_sc3(nr, a0, a1, a2);
-        }
-        if (installing) {
-            /* Success returns 0 or a listener fd; only negative is failure. */
-            if (r >= 0) {
-                __atomic_store_n(&g_guest_seccomp_installed, 1U, __ATOMIC_SEQ_CST);
-                /* Monotonic: a later non-TRAP filter must not erase an earlier TRAP. */
-                if (has_trap)
-                    __atomic_store_n(&g_guest_seccomp_has_trap, 1U,
-                                     __ATOMIC_SEQ_CST);
-            }
-            __atomic_sub_fetch(&g_guest_seccomp_pending, 1U, __ATOMIC_SEQ_CST);
-        }
-        return r;
-    }
+    case FP_NR_seccomp:
+        return handle_seccomp(nr, a0, a1, a2);
 
-    case FP_NR_uname: {
-        if (!a0) return fp_sc1(FP_NR_uname, a0);
-        if (!g_cfg->compat_uname) return fp_sc1(FP_NR_uname, a0);
-        /* Local buffer + copy_to_guest: bad guest pointer -> -EFAULT, never loader fault. */
-        struct fp_utsname buf;
-        long r = fp_sc1(FP_NR_uname, (long)&buf);
-        if (r != 0) return r;
-        fp_memset(buf.release, 0, sizeof(buf.release));
-        fp_memcpy(buf.release, g_cfg->uts_release,
-                  fp_strnlen(g_cfg->uts_release, sizeof(buf.release) - 1));
-        return copy_to_guest((void *)a0, &buf, sizeof(buf)) < 0 ? -FP_EFAULT : 0;
-    }
+    case FP_NR_uname:
+        return handle_uname(a0);
 
     case FP_NR_rt_sigprocmask:
         if (a3 != 8) return fp_sc4(FP_NR_rt_sigprocmask, a0, a1, a2, a3);
         return guest_rt_sigprocmask((int)a0, a1, a2, NULL);
 
-    case FP_NR_rt_sigaction: {
-        int sig = (int)a0;
-        const struct fp_k_sigaction *act = (const struct fp_k_sigaction *)a1;
-        struct fp_k_sigaction *oldact = (struct fp_k_sigaction *)a2;
-        if (sig == FP_SIGSYS) {
-            /* Validate act/oldact via copy helpers so bad pointers yield -EFAULT. */
-            struct fp_k_sigaction newact;
-            if (act && copy_from_guest(&newact, act, sizeof(newact)) < 0)
-                return -FP_EFAULT;
-            uint32_t tid = fp_thread_token();
-            if (!tid_lock_acquire(&g_sigact_word, tid))
-                return -FP_EBUSY;
-            if (oldact && copy_to_guest(oldact, &g_guest_sigsys_act,
-                                        sizeof(g_guest_sigsys_act)) < 0) {
-                tid_lock_release(&g_sigact_word);
-                return -FP_EFAULT;
-            }
-            if (act) {
-                g_guest_sigsys_act = newact;
-                __atomic_store_n(&g_guest_sigsys_fn, (void *)newact.sa_handler_fn,
-                                 __ATOMIC_RELEASE);
-            }
-            tid_lock_release(&g_sigact_word);
-            return 0;
-        }
-        struct fp_k_sigaction clean_act;
-        if (act && a3 == 8) {
-            if (copy_from_guest(&clean_act, act, sizeof(clean_act)) < 0)
-                return -FP_EFAULT;
-            clean_act.sa_mask &= ~(1ULL << (FP_SIGSYS - 1));
-            act = &clean_act;
-        }
-        return fp_sc4(FP_NR_rt_sigaction, a0, (long)act, (long)oldact, a3);
-    }
+    case FP_NR_rt_sigaction:
+        return handle_rt_sigaction(a0, a1, a2, a3);
 
     /* fake_id0 syscalls */
-    case FP_NR_getuid:  return g_cfg->fake_id0 ? (long)g_state.uid  : fp_sc0(nr);
-    case FP_NR_geteuid: return g_cfg->fake_id0 ? (long)g_state.euid : fp_sc0(nr);
-    case FP_NR_getgid:  return g_cfg->fake_id0 ? (long)g_state.gid  : fp_sc0(nr);
-    case FP_NR_getegid: return g_cfg->fake_id0 ? (long)g_state.egid : fp_sc0(nr);
+    case FP_NR_getuid:
+    case FP_NR_geteuid:
+    case FP_NR_getgid:
+    case FP_NR_getegid:
     case FP_NR_getresuid:
-        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        /* put_user() semantics: NULL or bad pointer -> -EFAULT via copy_to_guest. */
-        if (!a0 || !a1 || !a2) return -FP_EFAULT;
-        if (copy_to_guest((void *)a0, &g_state.uid, 4) < 0) return -FP_EFAULT;
-        if (copy_to_guest((void *)a1, &g_state.euid, 4) < 0) return -FP_EFAULT;
-        if (copy_to_guest((void *)a2, &g_state.suid, 4) < 0) return -FP_EFAULT;
-        return 0;
     case FP_NR_getresgid:
-        if (!g_cfg->fake_id0) return fp_sc3(nr, a0, a1, a2);
-        if (!a0 || !a1 || !a2) return -FP_EFAULT;
-        if (copy_to_guest((void *)a0, &g_state.gid, 4) < 0) return -FP_EFAULT;
-        if (copy_to_guest((void *)a1, &g_state.egid, 4) < 0) return -FP_EFAULT;
-        if (copy_to_guest((void *)a2, &g_state.sgid, 4) < 0) return -FP_EFAULT;
-        return 0;
     case FP_NR_getgroups:
-        if (!g_cfg->fake_id0) return fp_sc2(nr, a0, a1);
-        {
-            int gidsetsize = (int)a0;
-            if (gidsetsize < 0) return -FP_EINVAL;
-            if (gidsetsize == 0) return 1;
-        }
-        if (!a1) return -FP_EFAULT;
-        if (copy_to_guest((void *)a1, &g_state.gid, 4) < 0) return -FP_EFAULT;
-        return 1;
     case FP_NR_setuid:
-        return g_cfg->fake_id0 ? fake_setuid(a0) : fp_sc1(nr, a0);
     case FP_NR_setgid:
-        return g_cfg->fake_id0 ? fake_setgid(a0) : fp_sc1(nr, a0);
     case FP_NR_setreuid:
-        return g_cfg->fake_id0 ? fake_setreuid(a0, a1) : fp_sc2(nr, a0, a1);
     case FP_NR_setregid:
-        return g_cfg->fake_id0 ? fake_setregid(a0, a1) : fp_sc2(nr, a0, a1);
     case FP_NR_setresuid:
-        return g_cfg->fake_id0 ? fake_setresuid(a0, a1, a2) : fp_sc3(nr, a0, a1, a2);
     case FP_NR_setresgid:
-        return g_cfg->fake_id0 ? fake_setresgid(a0, a1, a2) : fp_sc3(nr, a0, a1, a2);
     case FP_NR_setfsuid:
-        return g_cfg->fake_id0 ? fake_setfsuid(a0) : fp_sc1(nr, a0);
     case FP_NR_setfsgid:
-        return g_cfg->fake_id0 ? fake_setfsgid(a0) : fp_sc1(nr, a0);
     case FP_NR_setgroups:
-        return g_cfg->fake_id0 ? fake_setgroups() : fp_sc2(nr, a0, a1);
+        return handle_id_meta(nr, a0, a1, a2);
     case FP_NR_fchmod:
     case FP_NR_fchown: {
         FpScratch *fprev = NULL;
