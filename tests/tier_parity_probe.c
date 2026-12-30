@@ -98,10 +98,10 @@ void _start_c(long *sp) {
         wstr("h2.nlink="); wnum(*(u32 *)(buf + 20)); wln();
       } else wkv("err.h2", r); }
 
-    /* statx on /work */
+    /* statx on /work (aarch64 nr 291; 332 is the x86_64 number) */
     for (int i = 0; i < 256; i++) xbuf[i] = 0;
     {
-        long r = sc6(332, -100, (long)"/work", 0, 0x7ff, (long)xbuf, 0);
+        long r = sc6(291, -100, (long)"/work", 0, 0x7ff, (long)xbuf, 0);
         if (r == 0) {
             wstr("statx.mode="); wnum(*(u16 *)(xbuf + 28)); wln();
             wstr("statx.nlink="); wnum(*(u32 *)(xbuf + 16)); wln();
@@ -112,7 +112,9 @@ void _start_c(long *sp) {
     /* getdents64 /work, names sorted in-probe (insertion sort) */
     {
         char db[8192];
-        long dfd = sc6(56, -100, (long)"/work", 65536, 0, 0, 0);
+        /* aarch64 O_DIRECTORY=040000 (16384), not x86 asm-generic 65536
+         * (= O_DIRECT on arm64, rejected by modern kernels with EINVAL). */
+        long dfd = sc6(56, -100, (long)"/work", 16384, 0, 0, 0);
         if (dfd < 0) wkv("err.dents.open", dfd);
         else {
             long n = sc6(61, dfd, (long)db, sizeof(db), 0, 0, 0);

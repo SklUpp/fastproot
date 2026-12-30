@@ -66,4 +66,16 @@ diff -u "$TD/out.default" "$TD/out.nopreload" >/dev/null ||
 diff -u "$TD/out.default" "$TD/out.tierc" >/dev/null ||
   fail "tier-C output differs from default"
 
+# Anti-vacuous: a probe that silently fails statx/getdents still yields
+# identical tier outputs. Require real success lines in every tier.
+for out in "$TD/out.default" "$TD/out.nopreload" "$TD/out.tierc"; do
+  if grep -qE '^(err\.|.*\.err=)' "$out"; then
+    fail "$(basename "$out") has error lines: $(grep -E '^(err\.|.*\.err=)' "$out" | tr '\n' ' ')"
+  fi
+  grep -qE '^statx\.mode=[1-9][0-9]*$' "$out" ||
+    fail "$(basename "$out") missing non-zero statx.mode= (statx vacuous)"
+  grep -qE '^dents=.+' "$out" ||
+    fail "$(basename "$out") missing non-empty dents= (getdents vacuous)"
+done
+
 echo "TIER_PARITY_SUMMARY pass"
