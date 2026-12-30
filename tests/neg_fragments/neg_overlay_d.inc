@@ -48,6 +48,9 @@ build_probe neg_nlinkfd "$TD/neg_nlinkfd.c"
 cp "$TD/neg_nlinkfd" "$LOWER/neg_nlinkfd"
 expect_rc "B2 overlay dir fstat nlink=1 (-L)" 0 \
     "$FP" --clean-env --overlay="$UPPER" -0 -L -k 6.6.0-fastproot -r "$LOWER" /neg_nlinkfd
+# Overlay alone must trap fstat: no -0 and no link2symlink fallback.
+expect_rc "B2 overlay dir fstat nlink=1 (--overlay, --no-link2symlink)" 0 \
+    "$FP" --clean-env --overlay="$UPPER" --no-link2symlink -k 6.6.0-fastproot -r "$LOWER" /neg_nlinkfd
 
 # Metadata-only copy-up for O_TRUNC write-opens; can_trunc safety: 0444 lower
 # without -0 fails EACCES, contents intact.

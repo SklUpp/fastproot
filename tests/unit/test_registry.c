@@ -25,7 +25,8 @@ static const FpNrDesc *lookup(int nr)
 }
 
 /* Count rows that make it into the seccomp traced array for a config. */
-static int traced_active(const FpNrDesc *d, int uname, int fake, int l2s)
+static int traced_active(const FpNrDesc *d, int uname, int fake, int l2s,
+                         int ov)
 {
     /* Mirror install_seccomp(): conditional FAST_ALLOW rows are native
      * while their condition is off and forwarded to traced when on. */
@@ -33,12 +34,14 @@ static int traced_active(const FpNrDesc *d, int uname, int fake, int l2s)
         if ((d->tiers & FP_TIER_COND_FAKE_ID0) && fake) return 1;
         if ((d->tiers & FP_TIER_COND_UNAME) && uname) return 1;
         if ((d->tiers & FP_TIER_COND_L2S) && l2s) return 1;
+        if ((d->tiers & FP_TIER_COND_OVERLAY) && ov) return 1;
         return 0;
     }
     if (!(d->tiers & FP_TIER_BPF_TRACED)) return 0;
     if ((d->tiers & FP_TIER_COND_UNAME) && !uname) return 0;
     if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !fake) return 0;
     if ((d->tiers & FP_TIER_COND_L2S) && !l2s) return 0;
+    if ((d->tiers & FP_TIER_COND_OVERLAY) && !ov) return 0;
     return 1;
 }
 
@@ -50,18 +53,18 @@ static int count_tier(uint16_t bit)
     return n;
 }
 
-static int count_traced(int uname, int fake, int l2s)
+static int count_traced(int uname, int fake, int l2s, int ov)
 {
     int n = 0;
     for (size_t i = 0; i < TABLE_N; i++)
-        if (traced_active(&table[i], uname, fake, l2s)) n++;
+        if (traced_active(&table[i], uname, fake, l2s, ov)) n++;
     return n;
 }
 
 /* Mirror install_seccomp()'s fast-allow set: rows that keep Tier-0 native
  * status under the same conditions (ioctl is skipped; close moves to traced
  * with --track-close). */
-static int count_fast(int uname, int fake, int l2s, int track_close)
+static int count_fast(int uname, int fake, int l2s, int ov, int track_close)
 {
     int n = 0;
     for (size_t i = 0; i < TABLE_N; i++) {
@@ -71,7 +74,8 @@ static int count_fast(int uname, int fake, int l2s, int track_close)
         if (d->nr == FP_NR_close && track_close) continue;
         if (((d->tiers & FP_TIER_COND_FAKE_ID0) && fake) ||
             ((d->tiers & FP_TIER_COND_UNAME) && uname) ||
-            ((d->tiers & FP_TIER_COND_L2S) && l2s))
+            ((d->tiers & FP_TIER_COND_L2S) && l2s) ||
+            ((d->tiers & FP_TIER_COND_OVERLAY) && ov))
             continue;
         n++;
     }
@@ -158,23 +162,33 @@ static void t_traced(void)
     };
     int emitted = 0;
     for (size_t i = 0; i < TABLE_N; i++) {
-        if (!traced_active(&table[i], 0, 0, 0)) continue;
+        if (!traced_active(&table[i], 0, 0, 0, 0)) continue;
         if (emitted < (int)(sizeof(base) / sizeof(base[0])))
             EXPECT(base[emitted] == table[i].nr);
         emitted++;
     }
     EXPECT(emitted == (int)(sizeof(base) / sizeof(base[0])));
-    EXPECT(count_traced(0, 0, 0) == 89);
-    EXPECT(count_traced(1, 0, 0) == 90);
-    EXPECT(count_traced(0, 1, 0) == 106);
-    EXPECT(count_traced(1, 1, 0) == 107);
-    EXPECT(count_traced(0, 0, 1) == 90);
-    EXPECT(count_traced(1, 0, 1) == 91);
-    EXPECT(count_traced(0, 1, 1) == 106);
-    EXPECT(count_traced(1, 1, 1) == 107);
+    EXPECT(count_traced(0, 0, 0, 0) == 89);
+    EXPECT(count_traced(1, 0, 0, 0) == 90);
+    EXPECT(count_traced(0, 1, 0, 0) == 106);
+    EXPECT(count_traced(1, 1, 0, 0) == 107);
+    EXPECT(count_traced(0, 0, 1, 0) == 90);
+    EXPECT(count_traced(1, 0, 1, 0) == 91);
+    EXPECT(count_traced(0, 1, 1, 0) == 106);
+    EXPECT(count_traced(1, 1, 1, 0) == 107);
+    EXPECT(count_traced(0, 0, 0, 1) == 90);
+    EXPECT(count_traced(1, 0, 0, 1) == 91);
+    EXPECT(count_traced(0, 1, 0, 1) == 106);
+    EXPECT(count_traced(1, 1, 0, 1) == 107);
+    EXPECT(count_traced(0, 0, 1, 1) == 90);
+    EXPECT(count_traced(1, 0, 1, 1) == 91);
+    EXPECT(count_traced(0, 1, 1, 1) == 106);
+    EXPECT(count_traced(1, 1, 1, 1) == 107);
     EXPECT(lookup(FP_NR_uname)->tiers & FP_TIER_COND_UNAME);
     EXPECT(lookup(FP_NR_setgroups)->tiers & FP_TIER_COND_FAKE_ID0);
     EXPECT(lookup(FP_NR_fstat)->tiers & FP_TIER_COND_L2S);
+    EXPECT(lookup(FP_NR_fstat)->tiers & FP_TIER_COND_OVERLAY);
+    EXPECT(count_tier(FP_TIER_COND_OVERLAY) == 1);
     ENDCASE();
 }
 
@@ -185,8 +199,8 @@ static void t_traced(void)
 static void t_bpf_budget(void)
 {
     CASE("registry-bpf-budget");
-    int n_traced = count_traced(1, 1, 1) + (lookup(FP_NR_close)->tiers & FP_TIER_FAST_ALLOW ? 1 : 0);
-    int n_fast = count_fast(1, 1, 1, 1);
+    int n_traced = count_traced(1, 1, 1, 1) + (lookup(FP_NR_close)->tiers & FP_TIER_FAST_ALLOW ? 1 : 0);
+    int n_fast = count_fast(1, 1, 1, 1, 1);
     int max_jt = 2 * n_traced - 1;
     int prog_len = 4 + (n_fast ? n_fast + 1 : 0) +
                    (6 + 6 + 1 + 1 + 5 + 8) + 2 + 2 * n_traced + 1 + 7;

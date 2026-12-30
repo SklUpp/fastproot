@@ -36,7 +36,8 @@ static int row_fast_native(const FpNrDesc *d, const FpConfig *cfg)
     if (d->nr == FP_NR_close && cfg->track_close) return 0;
     if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
         ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
-        ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink))
+        ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink) ||
+        ((d->tiers & FP_TIER_COND_OVERLAY) && cfg->overlay_lower[0]))
         return 0;
     return 1;
 }
@@ -49,7 +50,8 @@ static int row_traced(const FpNrDesc *d, const FpConfig *cfg)
         if (d->nr == FP_NR_close && cfg->track_close) return 1;
         if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
             ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
-            ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink))
+            ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink) ||
+            ((d->tiers & FP_TIER_COND_OVERLAY) && cfg->overlay_lower[0]))
             return 1;
         return 0;
     }
@@ -57,6 +59,7 @@ static int row_traced(const FpNrDesc *d, const FpConfig *cfg)
     if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) return 0;
     if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) return 0;
     if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) return 0;
+    if ((d->tiers & FP_TIER_COND_OVERLAY) && !cfg->overlay_lower[0]) return 0;
     return 1;
 }
 
@@ -202,10 +205,11 @@ static int check_verdict(const FpConfig *cfg, const struct sock_filter *p,
     uint32_t ret = sim_run(p, len, arch, nr, ip, args);
     int got = verdict_of(ret, cfg);
     if (got != exp) {
-        printf("  mismatch cfg(tc=%u f0=%u un=%u l2=%u) nr=%d arch=0x%x "
+        printf("  mismatch cfg(tc=%u f0=%u un=%u l2=%u ov=%u) nr=%d arch=0x%x "
                "ip=0x%llx: exp=%d got=%d ret=0x%x\n",
                cfg->track_close, cfg->fake_id0, cfg->compat_uname,
-               cfg->link2symlink, nr, arch, (unsigned long long)ip,
+               cfg->link2symlink, cfg->overlay_lower[0] != 0, nr, arch,
+               (unsigned long long)ip,
                exp, got, ret);
     }
     return got == exp;
@@ -221,6 +225,8 @@ static void cfg_init(FpConfig *cfg, int flags)
     cfg->fake_id0 = (uint8_t)((flags >> 1) & 1);
     cfg->compat_uname = (uint8_t)((flags >> 2) & 1);
     cfg->link2symlink = (uint8_t)((flags >> 3) & 1);
+    if (flags & 16)
+        strcpy(cfg->overlay_lower, "/lower");
 }
 
 static void t_matrix(void)
@@ -233,7 +239,7 @@ static void t_matrix(void)
     uint64_t args[6] = { 0, FP_F_GETFD, 0, 0, 0, 0 };
 
     int bad = 0, checked = 0;
-    for (int flags = 0; flags < 16; flags++) {
+    for (int flags = 0; flags < 32; flags++) {
         FpConfig cfg;
         cfg_init(&cfg, flags);
         struct sock_filter insns[512];
@@ -343,7 +349,7 @@ static void t_matrix(void)
         }
     }
     EXPECT(bad == 0);
-    EXPECT(checked == 16 * (513 * 3 + 5));
+    EXPECT(checked == 32 * (513 * 3 + 5));
     ENDCASE();
 }
 
@@ -351,7 +357,7 @@ static void t_early_paths(void)
 {
     CASE("bpf-early-paths");
     int bad = 0, checks = 0;
-    for (int flags = 0; flags < 16; flags++) {
+    for (int flags = 0; flags < 32; flags++) {
         FpConfig cfg;
         cfg_init(&cfg, flags);
         struct sock_filter insns[512];
@@ -474,7 +480,7 @@ static void t_early_paths(void)
         checks++;
     }
     EXPECT(bad == 0);
-    EXPECT(checks == 16 * 18);
+    EXPECT(checks == 32 * 18);
     ENDCASE();
 }
 
@@ -522,10 +528,40 @@ static void t_builder_contract(void)
     ENDCASE();
 }
 
+static void t_fstat_overlay(void)
+{
+    CASE("bpf-fstat-overlay");
+    uint64_t args[6] = { 0 };
+    uint64_t ip_guest = 0x100000ULL;
+    struct sock_filter insns[512];
+    FpConfig cfg;
+
+    /* Overlay active without fake_id0/link2symlink must trap fstat so the
+     * svc layer can enforce the overlay directory st_nlink=1 contract. */
+    cfg_init(&cfg, 16);
+    long len = fp_bpf_build(&cfg, insns, sizeof(insns) / sizeof(insns[0]));
+    EXPECT(len > 0 && len <= 512 && validate_prog(insns, len));
+    EXPECT(expected_verdict(&cfg, FP_NR_fstat, AUDIT_ARCH_AARCH64, ip_guest,
+                            args) == V_TRAP);
+    EXPECT(check_verdict(&cfg, insns, len, FP_NR_fstat,
+                         AUDIT_ARCH_AARCH64, ip_guest, args, V_TRAP));
+
+    /* No overlay and no other condition: fstat stays native. */
+    cfg_init(&cfg, 0);
+    len = fp_bpf_build(&cfg, insns, sizeof(insns) / sizeof(insns[0]));
+    EXPECT(len > 0 && len <= 512 && validate_prog(insns, len));
+    EXPECT(expected_verdict(&cfg, FP_NR_fstat, AUDIT_ARCH_AARCH64, ip_guest,
+                            args) == V_ALLOW);
+    EXPECT(check_verdict(&cfg, insns, len, FP_NR_fstat,
+                         AUDIT_ARCH_AARCH64, ip_guest, args, V_ALLOW));
+    ENDCASE();
+}
+
 int main(void)
 {
     t_builder_contract();
     t_matrix();
     t_early_paths();
+    t_fstat_overlay();
     SUMMARY("launcher_bpf");
 }

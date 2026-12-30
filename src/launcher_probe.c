@@ -330,36 +330,6 @@ static uint32_t doctor_feature_mask(const char *feats, unsigned *nbits) {
     return mask;
 }
 
-/* Mirror install_seccomp()'s traced count (launcher_bpf.c) for doctor's BPF
- * jump budget: deepest equality jt is root = 2 * n_traced - 1. */
-static int doctor_bpf_max_jt(const FpConfig *cfg, int *traced_out) {
-    static const FpNrDesc rows[] = { FP_NR_TABLE_ROWS };
-    int n_traced = 0;
-    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        const FpNrDesc *d = &rows[i];
-        if (d->tiers & FP_TIER_FAST_ALLOW) {
-            if (d->nr == FP_NR_ioctl) continue;
-            if (d->nr == FP_NR_close && cfg->track_close) {
-                n_traced++;
-                continue;
-            }
-            if (((d->tiers & FP_TIER_COND_FAKE_ID0) && cfg->fake_id0) ||
-                ((d->tiers & FP_TIER_COND_UNAME) && cfg->compat_uname) ||
-                ((d->tiers & FP_TIER_COND_L2S) && cfg->link2symlink)) {
-                n_traced++;
-            }
-            continue;
-        }
-        if (!(d->tiers & FP_TIER_BPF_TRACED)) continue;
-        if ((d->tiers & FP_TIER_COND_UNAME) && !cfg->compat_uname) continue;
-        if ((d->tiers & FP_TIER_COND_FAKE_ID0) && !cfg->fake_id0) continue;
-        if ((d->tiers & FP_TIER_COND_L2S) && !cfg->link2symlink) continue;
-        n_traced++;
-    }
-    if (traced_out) *traced_out = n_traced;
-    return n_traced > 0 ? 2 * n_traced - 1 : 0;
-}
-
 /* Human-readable preflight reusing the same gate/probe helpers as --probe. */
 static int doctor_item(const char *name, int ok, const char *detail, int *fail) {
     printf("%-18s %-4s %s\n", name, ok ? "ok" : "FAIL", detail ? detail : "");
@@ -564,8 +534,9 @@ int __attribute__((noinline)) doctor_report(FpConfig *cfg) {
             printf("dir-epoch: unavailable (loader-private state)\n");
     }
     {
-        int traced = 0;
-        int max_jt = doctor_bpf_max_jt(cfg, &traced);
+        /* Deepest equality jt is the root node: 2 * n_traced - 1. */
+        int traced = fp_bpf_traced_count(cfg);
+        int max_jt = traced > 0 ? 2 * traced - 1 : 0;
         printf("bpf-headroom: max_jt=%d/255 (traced=%d fake_id0=%d "
                "compat_uname=%d link2symlink=%d track_close=%d)\n",
                max_jt, traced, cfg->fake_id0, cfg->compat_uname,
