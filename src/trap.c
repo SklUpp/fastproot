@@ -1499,6 +1499,119 @@ static __attribute__((noinline)) long handle_id_meta(long nr, long a0, long a1,
         return -FP_ENOSYS;
     }
 }
+static __attribute__((noinline)) long handle_dup(long nr, long a0, long a1, long a2) {
+    long r;
+    if (nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN &&
+        !fp_in_vfork_child()) {
+        uint32_t tok = fp_thread_token();
+        int locked = tid_lock_acquire(&g_safecopy_word, tok);
+        int rlocked = tid_lock_acquire(&g_ro_global_lock, tok);
+        r = fp_sc3(nr, a0, a1, a2);
+        if (r >= 0) {
+            safecopy_fd_replaced(a1);
+            ro_rd_fd_replaced(a1);
+        }
+        if (rlocked) tid_lock_release(&g_ro_global_lock);
+        if (locked) tid_lock_release(&g_safecopy_word);
+    } else {
+        r = (nr == FP_NR_dup) ? fp_sc1(nr, a0) : fp_sc3(nr, a0, a1, a2);
+        if (r >= 0 && nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN) {
+            safecopy_fd_replaced(a1);
+            ro_rd_fd_replaced(a1);
+        }
+    }
+    if (r >= 0) l2s_fd_clear(r);
+    if (r >= 0 && !fp_in_vfork_child()) {
+        guest_fd_forget((int)r);
+        vdir_alias((int)a0, (int)r);
+    }
+    return r;
+}
+static __attribute__((noinline)) long handle_fcntl(long a0, long a1, long a2) {
+    long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
+    if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) &&
+        !fp_in_vfork_child()) {
+        l2s_fd_clear(r);
+        guest_fd_forget((int)r);
+        vdir_alias((int)a0, (int)r);
+    }
+    return r;
+}
+static __attribute__((noinline, cold)) long handle_sendto(long a0, long a1, long a2,
+                                                          long a3, long a4, long a5,
+                                                          FpScratch *s) {
+    long res = -FP_ENOSYS;
+    do {
+        /* kua/kaddr stay stack-local: prepare_unix_sock_addr_any borrows
+         * s->host1/host2/guest1/scratch/scratch2/xhost1 internally. */
+        const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
+        const struct fp_sockaddr_un *orig = ua;
+        struct fp_sockaddr_un kua;
+        int have_local = 0;
+        if (ua && a5 > 0) {
+            int cr = sock_addr_localize(ua, a5, &kua);
+            if (cr < 0) { res = cr; break; }
+            ua = &kua;
+            have_local = 1;
+        }
+        struct fp_sockaddr_un kaddr;
+        uint32_t klen = 0;
+        int pin_fd = -1;
+        long tr = prepare_unix_sock_addr_any(ua, a5, &kaddr, &klen, &pin_fd, s, 0);
+        if (tr < 0) { res = tr; break; }
+        if (tr == 0) {
+            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3,
+                         (have_local && a5 <= (long)sizeof(kua))
+                             ? (long)&kua : (long)orig, a5);
+            break;
+        }
+        long ab = abstract_autobind(a0);
+        if (ab < 0) {
+            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+            res = ab;
+            break;
+        }
+        res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
+        if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+        break;
+    } while (0);
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_sendmmsg(long a0, long a1, long a2,
+                                                            long a3, FpScratch *s) {
+    struct fp_mmsghdr *arr = (struct fp_mmsghdr *)a1;
+    uint32_t vlen = (uint32_t)a2;   /* kernel vlen is unsigned int */
+    long res = 0;
+    for (uint32_t i = 0; i < vlen; i++) {
+        struct fp_msghdr lh;
+        if (copy_from_guest(&lh, &arr[i].msg_hdr, sizeof(lh)) < 0) {
+            res = i ? (long)i : -FP_EFAULT;
+            break;
+        }
+        long r = sock_sendmsg_one(a0, (long)&lh, a3, s, 1);
+        if (r < 0) { if (i == 0) res = r; break; }
+        unsigned int ml = (unsigned int)r;
+        if (copy_to_guest(&arr[i].msg_len, &ml, sizeof(ml)) < 0) {
+            res = i ? (long)i : -FP_EFAULT;
+            break;
+        }
+        res = (long)i + 1;
+    }
+    return res;
+}
+static __attribute__((noinline, cold)) long handle_socket(long a0, long a1, long a2,
+                                                          long a3, long a4, long a5) {
+    /* Android denies NETLINK_AUDIT to app uids; retry the socket against
+     * the kernel and only translate its EACCES to no-audit EPROTONOSUPPORT
+     * so shadow-utils continues instead of aborting useradd. */
+    if (a0 == FP_AF_NETLINK && (a1 & FP_SOCK_TYPE_MASK) == FP_SOCK_RAW &&
+        a2 == FP_NETLINK_AUDIT) {
+        long r = fp_sc6(FP_NR_socket, a0, a1, a2, a3, a4, a5);
+        if (r == -FP_EACCES) r = -FP_EPROTONOSUPPORT;
+        return r;
+    }
+    return fp_sc6(FP_NR_socket, a0, a1, a2, a3, a4, a5);
+}
 static __attribute__((noinline)) long handle_openat(long a0, long a1, long a2, long a3,
                                                     FpScratch *s) {
     long res = -FP_ENOSYS;
@@ -2806,44 +2919,11 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         return handle_close_range(a0, a1, a2);
 
     case FP_NR_dup:
-    case FP_NR_dup3: {
-        long r;
-        if (nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN &&
-            !fp_in_vfork_child()) {
-            uint32_t tok = fp_thread_token();
-            int locked = tid_lock_acquire(&g_safecopy_word, tok);
-            int rlocked = tid_lock_acquire(&g_ro_global_lock, tok);
-            r = fp_sc3(nr, a0, a1, a2);
-            if (r >= 0) {
-                safecopy_fd_replaced(a1);
-                ro_rd_fd_replaced(a1);
-            }
-            if (rlocked) tid_lock_release(&g_ro_global_lock);
-            if (locked) tid_lock_release(&g_safecopy_word);
-        } else {
-            r = (nr == FP_NR_dup) ? fp_sc1(nr, a0) : fp_sc3(nr, a0, a1, a2);
-            if (r >= 0 && nr == FP_NR_dup3 && a1 >= (long)FP_FD_CACHE_MIN) {
-                safecopy_fd_replaced(a1);
-                ro_rd_fd_replaced(a1);
-            }
-        }
-        if (r >= 0) l2s_fd_clear(r);
-        if (r >= 0 && !fp_in_vfork_child()) {
-            guest_fd_forget((int)r);
-            vdir_alias((int)a0, (int)r);
-        }
-        return r;
-    }
+    case FP_NR_dup3:
+        return handle_dup(nr, a0, a1, a2);
 
-    case FP_NR_fcntl: {
-        long r = fp_sc3(FP_NR_fcntl, a0, a1, a2);
-        if (r >= 0 && (a1 == FP_F_DUPFD || a1 == FP_F_DUPFD_CLOEXEC) && !fp_in_vfork_child()) {
-            l2s_fd_clear(r);
-            guest_fd_forget((int)r);
-            vdir_alias((int)a0, (int)r);
-        }
-        return r;
-    }
+    case FP_NR_fcntl:
+        return handle_fcntl(a0, a1, a2);
     case FP_NR_getdents64:
         if ((a0 >= 0 && a0 < 64 &&
              (__atomic_load_n(&g_vdir_mask, __ATOMIC_RELAXED) & (1ULL << a0))) ||
@@ -3770,38 +3850,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         res = handle_unix_sock_addr(nr, a0, (const struct fp_sockaddr_un *)a1, a2, s);
         break;
 
-    case FP_NR_sendto: {
-        const struct fp_sockaddr_un *ua = (const struct fp_sockaddr_un *)a4;
-        const struct fp_sockaddr_un *orig = ua;
-        struct fp_sockaddr_un kua;
-        int have_local = 0;
-        if (ua && a5 > 0) {
-            int cr = sock_addr_localize(ua, a5, &kua);
-            if (cr < 0) { res = cr; break; }
-            ua = &kua;
-            have_local = 1;
-        }
-        struct fp_sockaddr_un kaddr;
-        uint32_t klen = 0;
-        int pin_fd = -1;
-        long tr = prepare_unix_sock_addr_any(ua, a5, &kaddr, &klen, &pin_fd, s, 0);
-        if (tr < 0) { res = tr; break; }
-        if (tr == 0) {
-            res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3,
-                         (have_local && a5 <= (long)sizeof(kua))
-                             ? (long)&kua : (long)orig, a5);
-            break;
-        }
-        long ab = abstract_autobind(a0);
-        if (ab < 0) {
-            if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
-            res = ab;
-            break;
-        }
-        res = fp_sc6(FP_NR_sendto, a0, a1, a2, a3, (long)&kaddr, (long)klen);
-        if (pin_fd >= 0) fp_sc1(FP_NR_close, pin_fd);
+    case FP_NR_sendto:
+        res = handle_sendto(a0, a1, a2, a3, a4, a5, s);
         break;
-    }
 
     case FP_NR_sendmsg:
         res = sock_sendmsg_one(a0, a1, a2, s, 0);
@@ -3824,27 +3875,9 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         res = sock_recvmsg_one(a0, a1, a2, s, 0);
         break;
 
-    case FP_NR_sendmmsg: {
-        struct fp_mmsghdr *arr = (struct fp_mmsghdr *)a1;
-        uint32_t vlen = (uint32_t)a2;   /* kernel vlen is unsigned int */
-        res = 0;
-        for (uint32_t i = 0; i < vlen; i++) {
-            struct fp_msghdr lh;
-            if (copy_from_guest(&lh, &arr[i].msg_hdr, sizeof(lh)) < 0) {
-                res = i ? (long)i : -FP_EFAULT;
-                break;
-            }
-            long r = sock_sendmsg_one(a0, (long)&lh, a3, s, 1);
-            if (r < 0) { if (i == 0) res = r; break; }
-            unsigned int ml = (unsigned int)r;
-            if (copy_to_guest(&arr[i].msg_len, &ml, sizeof(ml)) < 0) {
-                res = i ? (long)i : -FP_EFAULT;
-                break;
-            }
-            res = (long)i + 1;
-        }
+    case FP_NR_sendmmsg:
+        res = handle_sendmmsg(a0, a1, a2, a3, s);
         break;
-    }
 
     case FP_NR_recvmmsg: {
         res = handle_recvmmsg(a0, a1, a2, a3, a4, s);
@@ -3856,16 +3889,7 @@ static long dispatch_syscall_inner(long nr, long a0, long a1, long a2, long a3, 
         break;
 
     case FP_NR_socket:
-        /* Android denies NETLINK_AUDIT to app uids; retry the socket against
-         * the kernel and only translate its EACCES to no-audit EPROTONOSUPPORT
-         * so shadow-utils continues instead of aborting useradd. */
-        if (a0 == FP_AF_NETLINK && (a1 & FP_SOCK_TYPE_MASK) == FP_SOCK_RAW &&
-            a2 == FP_NETLINK_AUDIT) {
-            res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
-            if (res == -FP_EACCES) res = -FP_EPROTONOSUPPORT;
-            break;
-        }
-        res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
+        res = handle_socket(a0, a1, a2, a3, a4, a5);
         break;
     default:
         res = fp_sc6(nr, a0, a1, a2, a3, a4, a5);
