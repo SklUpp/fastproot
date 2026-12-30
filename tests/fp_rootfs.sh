@@ -243,6 +243,11 @@ if find "$TD/life-roots" -maxdepth 1 \( -name '.install.*' -o -name '.download.*
     -print -quit | grep -q .; then
     lifecycle_fail "wrong --sha256 leaked temporary files"
 fi
+if [ -d "$TD/life-roots/.cache/downloads" ] &&
+   find "$TD/life-roots/.cache/downloads" -maxdepth 1 \
+       \( -name '.dl.*' -o -name '.side.*' \) -print -quit | grep -q .; then
+    lifecycle_fail "wrong --sha256 leaked cache temporary files"
+fi
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_sha256_mismatch\n'
 
@@ -268,6 +273,221 @@ for malformed_hash in abcd "$nonhex_hash"; do
 done
 FP_PASS=$((FP_PASS + 1))
 printf 'PASS lifecycle_sha256_malformed\n'
+
+sha256_text() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+    else
+        echo "fp_rootfs: no SHA-256 tool" >&2
+        exit 2
+    fi
+}
+
+curl_shim="$TD/curl-shim"
+mkdir -p "$curl_shim" || exit 2
+cat > "$curl_shim/curl" <<'SHIM'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SHIM_CURL_LOG"
+out=''
+url=''
+prev=''
+for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$arg; fi
+    prev=$arg
+    url=$arg
+done
+if [ -n "${SHIM_CURL_OK_URL:-}" ] && [ "$url" = "$SHIM_CURL_OK_URL" ] &&
+   [ -n "${SHIM_CURL_OK_SRC:-}" ]; then
+    cp -- "$SHIM_CURL_OK_SRC" "$out" || exit 1
+    exit 0
+fi
+exit 1
+SHIM
+chmod +x "$curl_shim/curl" || exit 2
+cache_curl_log="$TD/cache-curl.log"
+: > "$cache_curl_log"
+run_lifecycle_nocurl() {
+    env PATH="$curl_shim:$PATH" SHIM_CURL_LOG="$cache_curl_log" \
+        FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/life-tmp" \
+        HOME="$TD/home" TMPDIR="$TD/tmp" bash "$SCRIPT" "$@"
+}
+
+cp "$TD/life.tar.gz" "$TD/cache-src.tar.gz" || exit 2
+cache_url="file://$TD/cache-src.tar.gz"
+cache_key=$(sha256_text "$cache_url")
+cache_dir="$TD/life-roots/.cache/downloads"
+cache_entry="$cache_dir/$cache_key.tarball"
+cache_meta="$cache_dir/$cache_key.sha256"
+if ! run_lifecycle install cache1 "$cache_url" >"$TD/cache1.out" 2>"$TD/cache1.err"; then
+    cat "$TD/cache1.err" >&2
+    lifecycle_fail "initial cached install failed"
+fi
+[ -f "$cache_entry" ] || lifecycle_fail "install did not publish cache entry"
+[ -f "$cache_meta" ] || lifecycle_fail "install did not publish cache metadata"
+[ "$(head -n1 "$cache_meta")" = "$(sha256_of "$TD/cache-src.tar.gz")" ] ||
+    lifecycle_fail "cache metadata does not match archive hash"
+rm -f "$TD/cache-src.tar.gz" || exit 2
+: > "$cache_curl_log"
+if ! run_lifecycle_nocurl install cache2 "$cache_url" \
+    >"$TD/cache2.out" 2>"$TD/cache2.err"; then
+    cat "$TD/cache2.err" >&2
+    lifecycle_fail "cache hit install failed without source"
+fi
+[ -f "$TD/life-roots/cache2/etc/os-release" ] ||
+    lifecycle_fail "cache hit install is missing os-release"
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "cache hit invoked curl"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_hit\n'
+
+: > "$cache_curl_log"
+if ! run_lifecycle_nocurl install cache3 "$cache_url" --offline \
+    >"$TD/cache-offline-warm.out" 2>"$TD/cache-offline-warm.err"; then
+    cat "$TD/cache-offline-warm.err" >&2
+    lifecycle_fail "offline install with warm cache failed"
+fi
+[ -f "$TD/life-roots/cache3/etc/os-release" ] ||
+    lifecycle_fail "offline warm install is missing os-release"
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "offline warm install invoked curl"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_offline_warm\n'
+
+: > "$cache_curl_log"
+if env PATH="$curl_shim:$PATH" SHIM_CURL_LOG="$cache_curl_log" \
+    FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/life-tmp" \
+    FP_ROOTFS_CACHE_DIR="$TD/empty-cache" \
+    HOME="$TD/home" TMPDIR="$TD/tmp" \
+    bash "$SCRIPT" install cache-offline-cold "file://$TD/never-downloaded.tar.gz" --offline \
+    >"$TD/cache-offline-cold.out" 2>"$TD/cache-offline-cold.err"; then
+    lifecycle_fail "offline install with empty cache succeeded"
+fi
+if ! grep -qi 'offline\|not cached' "$TD/cache-offline-cold.err"; then
+    cat "$TD/cache-offline-cold.err" >&2
+    lifecycle_fail "missing offline cache-miss diagnostic"
+fi
+if [ -e "$TD/life-roots/cache-offline-cold" ] || [ -L "$TD/life-roots/cache-offline-cold" ]; then
+    lifecycle_fail "offline cache miss created rootfs"
+fi
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "offline cache miss invoked curl"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_offline_cold\n'
+
+printf 'X' | dd of="$cache_entry" bs=1 seek=0 conv=notrunc 2>/dev/null || exit 2
+: > "$cache_curl_log"
+if run_lifecycle_nocurl install cache-corrupt "$cache_url" \
+    >"$TD/cache-corrupt.out" 2>"$TD/cache-corrupt.err"; then
+    lifecycle_fail "install accepted corrupted cache entry"
+fi
+if ! grep -qi 'mismatch' "$TD/cache-corrupt.err"; then
+    cat "$TD/cache-corrupt.err" >&2
+    lifecycle_fail "missing corrupt-cache mismatch diagnostic"
+fi
+if [ -e "$TD/life-roots/cache-corrupt" ] || [ -L "$TD/life-roots/cache-corrupt" ]; then
+    lifecycle_fail "corrupted cache entry was extracted"
+fi
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "corrupted cache entry silently triggered download"
+fi
+if find "$cache_dir" -maxdepth 1 \( -name '.dl.*' -o -name '.side.*' \) -print -quit | grep -q .; then
+    lifecycle_fail "cache operations leaked temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_corrupt\n'
+
+wrong_key=1111111111111111111111111111111111111111111111111111111111111111
+cp "$TD/life.tar.gz" "$cache_dir/$wrong_key.tarball" || exit 2
+printf '%s\n' "$life_hash" > "$cache_dir/$wrong_key.sha256" || exit 2
+: > "$cache_curl_log"
+if run_lifecycle_nocurl install cache-badsha "file://$TD/never-downloaded.tar.gz" \
+    --sha256 "$wrong_key" >"$TD/cache-badsha.out" 2>"$TD/cache-badsha.err"; then
+    lifecycle_fail "install accepted cache entry with mismatched --sha256"
+fi
+if ! grep -qi 'mismatch' "$TD/cache-badsha.err"; then
+    cat "$TD/cache-badsha.err" >&2
+    lifecycle_fail "missing cache --sha256 mismatch diagnostic"
+fi
+if [ -e "$TD/life-roots/cache-badsha" ] || [ -L "$TD/life-roots/cache-badsha" ]; then
+    lifecycle_fail "cache entry with mismatched --sha256 was extracted"
+fi
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "mismatched cache --sha256 triggered download"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_sha256_mismatch\n'
+
+: > "$cache_curl_log"
+if run_lifecycle_nocurl install cache-dlfail "file://$TD/missing-download.tar.gz" \
+    >"$TD/cache-dlfail.out" 2>"$TD/cache-dlfail.err"; then
+    lifecycle_fail "failing download unexpectedly succeeded"
+fi
+if ! grep -q 'download failed' "$TD/cache-dlfail.err"; then
+    cat "$TD/cache-dlfail.err" >&2
+    lifecycle_fail "missing failing-download diagnostic"
+fi
+if [ -e "$TD/life-roots/cache-dlfail" ] || [ -L "$TD/life-roots/cache-dlfail" ]; then
+    lifecycle_fail "failed download created rootfs"
+fi
+if find "$cache_dir" -maxdepth 1 \( -name '.dl.*' -o -name '.side.*' \) \
+    -print -quit | grep -q .; then
+    lifecycle_fail "failed download leaked cache temporary files"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_download_fail\n'
+
+fb_primary="https://example.invalid/cache-fallback.tar.gz"
+fb_fallback="https://github.com/termux/proot-distro/releases/download/v4.29.0/cache-fallback-aarch64-pd-v4.29.0.tar.xz"
+fb_primary_key=$(sha256_text "$fb_primary")
+fb_fallback_key=$(sha256_text "$fb_fallback")
+: > "$cache_curl_log"
+if ! env PATH="$curl_shim:$PATH" SHIM_CURL_LOG="$cache_curl_log" \
+    SHIM_CURL_OK_URL="$fb_fallback" SHIM_CURL_OK_SRC="$TD/life.tar.gz" \
+    FP="$FP" FP_ROOTFS_DIR="$TD/life-roots" FP_TMP_DIR="$TD/life-tmp" \
+    HOME="$TD/home" TMPDIR="$TD/tmp" \
+    bash "$SCRIPT" install cache-fallback "$fb_primary" \
+    >"$TD/cache-fb.out" 2>"$TD/cache-fb.err"; then
+    cat "$TD/cache-fb.err" >&2
+    lifecycle_fail "fallback download install failed"
+fi
+[ -f "$TD/life-roots/cache-fallback/etc/os-release" ] ||
+    lifecycle_fail "fallback download install is missing os-release"
+if [ -e "$cache_dir/$fb_primary_key.tarball" ] ||
+   [ -e "$cache_dir/$fb_primary_key.sha256" ]; then
+    lifecycle_fail "fallback download published under primary URL key"
+fi
+[ -f "$cache_dir/$fb_fallback_key.tarball" ] ||
+    lifecycle_fail "fallback download did not publish under fallback URL key"
+[ -f "$cache_dir/$fb_fallback_key.sha256" ] ||
+    lifecycle_fail "fallback download did not publish fallback sidecar"
+[ "$(head -n1 "$cache_dir/$fb_fallback_key.sha256")" = "$life_hash" ] ||
+    lifecycle_fail "fallback sidecar hash does not match archive"
+: > "$cache_curl_log"
+if ! run_lifecycle_nocurl install cache-fallback "$fb_primary" --force \
+    >"$TD/cache-fb2.out" 2>"$TD/cache-fb2.err"; then
+    cat "$TD/cache-fb2.err" >&2
+    lifecycle_fail "fallback cache hit install failed"
+fi
+[ -f "$TD/life-roots/cache-fallback/etc/os-release" ] ||
+    lifecycle_fail "fallback cache hit install is missing os-release"
+if [ -s "$cache_curl_log" ]; then
+    cat "$cache_curl_log" >&2
+    lifecycle_fail "fallback cache hit invoked curl"
+fi
+FP_PASS=$((FP_PASS + 1))
+printf 'PASS lifecycle_cache_fallback_key\n'
 
 printf 'dev-only\n' > "$TD/life-roots/life/dev/marker"
 mkdir -p "$TD/life-roots/life/proc" "$TD/life-roots/life/sys"

@@ -17,6 +17,8 @@ die() { printf 'fp-rootfs: %s\n' "$*" >&2; exit 1; }
 # Temp paths are global: bash drops function locals before EXIT traps run.
 INSTALL_TMP=''
 INSTALL_DL=''
+INSTALL_DL_SIDE=''
+INSTALL_COPY=''
 RESTORE_TMP=''
 BACKUP_TMP=''
 make_tree_removable() { # <dir>: make private staging dirs traversable/writable for cleanup
@@ -79,8 +81,16 @@ cleanup_install() {
     if [ -n "$INSTALL_DL" ]; then
         rm -f -- "$INSTALL_DL" || :
     fi
+    if [ -n "$INSTALL_DL_SIDE" ]; then
+        rm -f -- "$INSTALL_DL_SIDE" || :
+    fi
+    if [ -n "$INSTALL_COPY" ]; then
+        rm -f -- "$INSTALL_COPY" || :
+    fi
     INSTALL_TMP=''
     INSTALL_DL=''
+    INSTALL_DL_SIDE=''
+    INSTALL_COPY=''
 }
 cleanup_restore() {
     if [ -n "$RESTORE_TMP" ]; then
@@ -263,6 +273,57 @@ sha256_file() { # <file>: print lowercase SHA-256 hex digest
     fi
     printf '%s\n' "$out"
 }
+sha256_string() { # <string>: print lowercase SHA-256 hex digest
+    local s=$1 out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(printf '%s' "$s" | sha256sum | awk '{print $1}') || return 1
+    elif command -v openssl >/dev/null 2>&1; then
+        out=$(printf '%s' "$s" | openssl dgst -sha256 | awk '{print $NF}') || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        out=$(printf '%s' "$s" | shasum -a 256 | awk '{print $1}') || return 1
+    else
+        printf 'fp-rootfs: no SHA-256 tool found (sha256sum, openssl, or shasum)\n' >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+cache_entry_state() { # <tarball> <sidecar> <expected-hex|''>: 0 valid, 1 miss, 2 invalid
+    local file=$1 meta=$2 expected=$3 stored actual
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+        return 1
+    fi
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+        return 2
+    fi
+    if [ -L "$meta" ] || [ ! -f "$meta" ]; then
+        return 2
+    fi
+    stored=''
+    IFS= read -r stored < "$meta" || return 2
+    case "$stored" in
+        *[!0-9a-f]*) return 2 ;;
+    esac
+    [ "${#stored}" -eq 64 ] || return 2
+    if [ -n "$expected" ] && [ "$stored" != "$expected" ]; then
+        return 2
+    fi
+    actual=$(sha256_file "$file") || return 2
+    if [ "$actual" != "$stored" ]; then
+        return 2
+    fi
+    if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
+        return 2
+    fi
+    return 0
+}
+publish_cache_file() { # <src> <dest>: atomic last-writer-wins replace inside cache dir
+    local src=$1 dest=$2
+    if [ "$MV_NO_TARGET" = 1 ]; then
+        mv -T -- "$src" "$dest"
+    else
+        mv -f -- "$src" "$dest"
+    fi
+}
 validate_archive_paths() { # <archive> <strip-components>: validate names and links before extraction
     local file=$1 strip=${2:-0} listing
     if listing=$(tar -tvf "$file" --numeric-owner 2>/dev/null); then
@@ -392,9 +453,12 @@ Usage: fp-rootfs <command> [options]
 Commands:
   list                 installed rootfs
   catalog              known aliases and URLs
-  install NAME [URL] [--sha256 HEX] [--force]
+  install NAME [URL] [--sha256 HEX] [--force] [--offline]
                        download/extract a rootfs (--force replaces;
-                       --sha256 verifies SHA-256 before extraction)
+                       --sha256 verifies SHA-256 before extraction;
+                       verified downloads are cached in FP_ROOTFS_CACHE_DIR
+                       (default: ROOTDIR/.cache/downloads); --offline requires
+                       a cache hit and never downloads)
   login NAME           interactive /bin/sh -l
   run NAME CMD...      run one command
   backup NAME [FILE]   tar.gz excluding /dev,/proc,/sys
@@ -499,16 +563,17 @@ extract_archive() { # <archive> <dest> <strip-components>: detect gzip/xz/bzip2/
 
 cmd_install() {
     local name=$1; shift
-    local url='' force=0 sha256='' have_sha256=0
+    local url='' force=0 sha256='' have_sha256=0 offline=0
     while [ $# -gt 0 ]; do
         case $1 in
             --force) force=1 ;;
+            --offline) offline=1 ;;
             --sha256)
                 [ $# -ge 2 ] || die "invalid --sha256 (expected 64 hex chars): missing value"
                 sha256=$2
                 have_sha256=1
                 shift ;;
-            *) [ -z "$url" ] || die "install NAME [URL] [--sha256 HEX] [--force]"; url=$1 ;;
+            *) [ -z "$url" ] || die "install NAME [URL] [--sha256 HEX] [--force] [--offline]"; url=$1 ;;
         esac
         shift
     done
@@ -526,25 +591,115 @@ cmd_install() {
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ "$force" != 1 ]; then die "$dest exists (use --force)"; fi
     local archive; archive=$(archive_name "$name")
     [ -n "$url" ] || url=$(url_for "$archive")
-    local tmp dl
+    local cache_dir=${FP_ROOTFS_CACHE_DIR:-$ROOTDIR/.cache/downloads}
+    local cache_key cache_file cache_meta hit_file='' hit_meta='' file='' tmp copy=''
+    mkdir -p -- "$cache_dir" || die "cannot create download cache: $cache_dir"
+    if [ "$have_sha256" = 1 ]; then
+        cache_key=$sha256
+        cache_file="$cache_dir/$cache_key.tarball"
+        cache_meta="$cache_dir/$cache_key.sha256"
+        local cache_state=0
+        cache_entry_state "$cache_file" "$cache_meta" "$sha256" || cache_state=$?
+        if [ "$cache_state" = 0 ]; then
+            hit_file=$cache_file
+            hit_meta=$cache_meta
+        elif [ "$cache_state" = 2 ]; then
+            die "cache checksum mismatch for $url: $cache_file (remove it to re-download)"
+        fi
+    else
+        local alt_url cand_url cand_key cand_file cand_meta check_state=0
+        local -a cand_urls=("$url")
+        alt_url=$(fallback_url "$archive")
+        if [ -n "$alt_url" ] && [ "$alt_url" != "$url" ]; then
+            cand_urls+=("$alt_url")
+        fi
+        for cand_url in "${cand_urls[@]}"; do
+            cand_key=$(sha256_string "$cand_url") || die "cannot compute cache key for $cand_url"
+            cand_file="$cache_dir/$cand_key.tarball"
+            cand_meta="$cache_dir/$cand_key.sha256"
+            check_state=0
+            cache_entry_state "$cand_file" "$cand_meta" "" || check_state=$?
+            if [ "$check_state" = 0 ]; then
+                hit_file=$cand_file
+                hit_meta=$cand_meta
+                break
+            elif [ "$check_state" = 2 ]; then
+                die "cache checksum mismatch for $cand_url: $cand_file (remove it to re-download)"
+            fi
+        done
+    fi
+    if [ -z "$hit_file" ]; then
+        [ "$offline" != 1 ] || die "offline: archive not cached: $url (cache: $cache_dir)"
+        local attempt dl side actual='' content effective_url
+        for attempt in 1 2; do
+            effective_url=$url
+            dl=$(mktemp "$cache_dir/.dl.XXXXXX") || die "cannot create download temp file"
+            INSTALL_DL=$dl
+            if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$dl" "$url"; then
+                local alt; alt=$(fallback_url "$archive")
+                [ -n "$alt" ] && [ "$alt" != "$url" ] || die "download failed: $url"
+                curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$dl" "$alt" ||
+                    die "download failed: $alt"
+                effective_url=$alt
+            fi
+            actual=''
+            if [ "$have_sha256" = 1 ]; then
+                actual=$(sha256_file "$dl") || die "cannot compute SHA-256 for $url"
+                if [ "$actual" != "$sha256" ]; then
+                    die "SHA-256 mismatch for $url: expected $sha256, got ${actual:0:12}..."
+                fi
+            fi
+            if [ -n "$actual" ]; then
+                content=$actual
+            else
+                content=$(sha256_file "$dl") || die "cannot compute SHA-256 for $url"
+            fi
+            # Provenance: publish under the URL that actually served the bytes,
+            # so fallback downloads never occupy the primary URL's cache key.
+            if [ "$have_sha256" = 1 ]; then
+                cache_key=$sha256
+            else
+                cache_key=$(sha256_string "$effective_url") ||
+                    die "cannot compute cache key for $effective_url"
+            fi
+            cache_file="$cache_dir/$cache_key.tarball"
+            cache_meta="$cache_dir/$cache_key.sha256"
+            side=$(mktemp "$cache_dir/.side.XXXXXX") || die "cannot create cache metadata temp file"
+            INSTALL_DL_SIDE=$side
+            printf '%s\n' "$content" > "$side" || die "cannot write cache metadata for $url"
+            publish_cache_file "$side" "$cache_meta" || die "cannot publish cache metadata for $url"
+            INSTALL_DL_SIDE=''
+            publish_cache_file "$dl" "$cache_file" || die "cannot publish cache entry for $url"
+            INSTALL_DL=''
+            if cache_entry_state "$cache_file" "$cache_meta" "$sha256"; then
+                hit_file=$cache_file
+                hit_meta=$cache_meta
+                break
+            fi
+            [ "$attempt" = 1 ] || die "cache verification failed for $url: $cache_file"
+        done
+    fi
+    # Snapshot the resolved cache entry once and verify/extract the private copy
+    # so a concurrent publisher swapping tarball+sidecar cannot mix generations.
+    copy=$(mktemp "$ROOTDIR/.download.XXXXXX") || die "cannot create cached archive copy"
+    INSTALL_COPY=$copy
+    cp -- "$hit_file" "$copy" || die "cannot copy cached archive: $hit_file"
+    chmod 0600 -- "$copy" || die "cannot secure cached archive copy"
+    local expected_hash copied_hash
+    if [ "$have_sha256" = 1 ]; then
+        expected_hash=$sha256
+    else
+        IFS= read -r expected_hash < "$hit_meta" ||
+            die "cannot read cache metadata: $hit_meta"
+    fi
+    copied_hash=$(sha256_file "$copy") || die "cannot compute SHA-256 for $url"
+    if [ "$copied_hash" != "$expected_hash" ] ||
+       { [ "$have_sha256" = 1 ] && [ "$copied_hash" != "$sha256" ]; }; then
+        die "cache checksum mismatch for $url: $hit_file (remove it to re-download)"
+    fi
+    file=$copy
     tmp=$(mktemp -d "$ROOTDIR/.install.XXXXXX") || die "cannot create install temp directory"
     INSTALL_TMP=$tmp
-    dl=$(mktemp "$ROOTDIR/.download.XXXXXX") || { cleanup_install; die "cannot create download temp file"; }
-    INSTALL_DL=$dl
-    local file="$dl"
-    if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$url"; then
-        local alt; alt=$(fallback_url "$archive")
-        [ -n "$alt" ] && [ "$alt" != "$url" ] || die "download failed: $url"
-        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$file" "$alt" ||
-            die "download failed: $alt"
-    fi
-    if [ "$have_sha256" = 1 ]; then
-        local actual
-        actual=$(sha256_file "$file") || die "cannot compute SHA-256 for $url"
-        if [ "$actual" != "$sha256" ]; then
-            die "SHA-256 mismatch for $url: expected $sha256, got ${actual:0:12}..."
-        fi
-    fi
     local strip=1
     [ "$archive" = alpine ] && strip=0
     validate_archive_paths "$file" "$strip"
@@ -1018,7 +1173,7 @@ cmd=${1:-}; [ -n "$cmd" ] || { usage; exit 2; }; shift
 case $cmd in
     list) cmd_list ;;
     catalog) cmd_catalog ;;
-    install) [ $# -ge 1 ] || die "install NAME [URL] [--sha256 HEX] [--force]"; cmd_install "$@" ;;
+    install) [ $# -ge 1 ] || die "install NAME [URL] [--sha256 HEX] [--force] [--offline]"; cmd_install "$@" ;;
     login) [ $# -ge 1 ] || die "login NAME"; exec_guest "$1" "${@:2}" /bin/sh -l ;;
     run) [ $# -ge 2 ] || die "run NAME CMD..."; name=$1; shift; exec_guest "$name" "$@" ;;
     backup) [ $# -ge 1 ] || die "backup NAME [FILE]"; cmd_backup "$@" ;;
