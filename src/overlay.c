@@ -40,11 +40,16 @@ static volatile uint64_t g_ov_seq;
 #define FP_OV_SWEEP_COOLDOWN_MS 50
 static volatile uint64_t g_ov_sweep_retry_at;
 
-static uint64_t ov_now_ticks(void) {
+#ifdef FP_OVERLAY_TEST_CLOCK
+uint64_t fp_ov_now_ticks(void);
+#else
+/* Monotonic ticks for the sweep cooldown; weak so unit builds override it. */
+__attribute__((weak)) uint64_t fp_ov_now_ticks(void) {
     uint64_t v;
     __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
+#endif
 static uint64_t ov_tick_freq(void) {
     uint64_t f;
     __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
@@ -247,10 +252,10 @@ static volatile int *ov_mode_slot(void) {
         /* All slots occupied: reclaim only dead owners (never live), after
          * calibrating tgkill (a fake ESRCH filter must disable reclaim).
          * Cooldown bounds repeated failed sweeps from slotless threads. */
-        uint64_t now = ov_now_ticks();
+        uint64_t now = fp_ov_now_ticks();
         uint64_t retry_at =
             __atomic_load_n(&g_ov_sweep_retry_at, __ATOMIC_RELAXED);
-        if (retry_at && now < retry_at)
+        if (retry_at && (int64_t)(retry_at - now) > 0)
             return NULL;
         if (fp_sc3(FP_NR_tgkill, my_tgid, my_tid, 0) != 0) {
             __atomic_store_n(&g_ov_sweep_retry_at,
@@ -275,7 +280,7 @@ static volatile int *ov_mode_slot(void) {
             }
         }
         __atomic_store_n(&g_ov_sweep_retry_at,
-                         ov_now_ticks() +
+                         fp_ov_now_ticks() +
                              ov_tick_freq() * FP_OV_SWEEP_COOLDOWN_MS / 1000ULL,
                          __ATOMIC_RELAXED);
         return NULL;
