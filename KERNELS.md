@@ -191,6 +191,8 @@ bash tests/kernel_probe.sh
 результаты `openat2`/`faccessat2`/`fchmodat2`/`clone3`/`futex_waitv`/`statx`,
 `/proc/uptime`, `NETLINK_AUDIT`, `/dev/shm` и hardlink. Сырой вывод приложите к
 issue/ADR, если на устройстве обнаружено расхождение с таблицами выше.
+Поля для результатов, проверка noexec/anon-copy, BTI и 16 KiB на физическом
+устройстве — в [`docs/how-to/android-physical-checklist.md`](docs/how-to/android-physical-checklist.md).
 
 Источники: [bionic SYSCALLS.TXT](https://android.googlesource.com/platform/bionic/+/HEAD/libc/SYSCALLS.TXT),
 [Zygote SetUpSeccompFilter](https://android.googlesource.com/platform/frameworks/base/+/HEAD/core/jni/com_android_internal_os_Zygote.cpp),
