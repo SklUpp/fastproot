@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Runtime ENOSYS fallback probe: guest installs seccomp returning ENOSYS for
-# openat2/renameat2/close_range/statx/faccessat2/fchmodat2 and EPERM for linkat
-# after the loader feature probe, verifying runtime fallbacks incl. adaptive
-# link2symlink. Static/freestanding (no rootfs/libc).
+# Runtime fallback probe: guest installs a seccomp filter and then exercises
+# handler-side host/feature fallbacks (openat2, renameat2, close_range, statx,
+# faccessat2, fchmodat2), adaptive link2symlink, and clone3 translation /
+# fail-closed shapes under -k 6.6.0-fastproot. Static/freestanding (no libc).
+# Traced syscall nrs never take a guest RET_ERRNO action because the loader
+# BPF RET_TRAP outranks it; the guest filter rules below document the guest
+# filter surface, while the asserted fallbacks are driven by host/handler paths.
 set -u
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -91,6 +94,9 @@ struct xstatx {
 struct sock_filter { u16 code; u8 jt, jf; u32 k; };
 struct sock_fprog { u16 len; struct sock_filter *filter; };
 
+/* Rules for the guest filter. All nrs below are loader-traced (BPF RET_TRAP),
+ * which outranks guest RET_ERRNO; these rules are inert-by-precedence for them
+ * and only apply to syscalls the loader leaves native. */
 static struct sock_filter filt[] = {
     { 0x20, 0, 0, 0 },                    /* A = seccomp_data.nr */
     { 0x15, 0, 1, 437 },                  /* openat2 */
@@ -98,6 +104,8 @@ static struct sock_filter filt[] = {
     { 0x15, 0, 1, 276 },                  /* renameat2 */
     { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
     { 0x15, 0, 1, 436 },                  /* close_range */
+    { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
+    { 0x15, 0, 1, 435 },                  /* clone3 (inert: loader traps) */
     { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
     { 0x15, 0, 1, 291 },                  /* statx */
     { 0x06, 0, 0, SECCOMP_RET_ERRNO | 38 },
@@ -259,6 +267,40 @@ void _start(void) {
         one("close_range_cloexec_flag", flags & FD_CLOEXEC ? 1 : 0);
         sc6(57, xfd, 0, 0, 0, 0, 0);
     }
+    /* clone3 under a spoofed 6.x release (-k 6.6.0-fastproot): plain shapes
+     * translate to legacy clone and fork cleanly (pins the translation path,
+     * not guest-filter fallback), untranslatable shapes (set_tid) stay
+     * fail-closed ENOSYS regardless of the uname string, and the legacy clone
+     * fallback still forks cleanly. */
+    static unsigned long c3args[11];
+    c3args[4] = 17; /* SIGCHLD */
+    long p3 = sc6(435, (long)c3args, 88, 0, 0, 0, 0);
+    if (p3 == 0) {
+        sc6(94, 43, 0, 0, 0, 0, 0);
+        for (;;) {}
+    }
+    one("clone3_plain", p3 > 0 ? 0 : p3);
+    if (p3 > 0) {
+        int pst = 0;
+        long pw = sc6(260 /* wait4 */, p3, (long)&pst, 0, 0, 0, 0);
+        one("clone3_plain_status",
+            pw == p3 ? (long)((pst >> 8) & 0xff) : -1);
+    }
+    c3args[8] = 1;  /* set_tid: untranslatable -> ENOSYS */
+    one("clone3_enosys", sc6(435, (long)c3args, 88, 0, 0, 0, 0));
+    long cpid = sc6(220 /* clone */, 17, 0, 0, 0, 0, 0);
+    if (cpid == 0) {
+        sc6(94, 42, 0, 0, 0, 0, 0);
+        for (;;) {}
+    }
+    one("clone3_fallback", cpid > 0 ? 0 : cpid);
+    if (cpid > 0) {
+        int cst = 0;
+        long cw = sc6(260 /* wait4 */, cpid, (long)&cst, 0, 0, 0, 0);
+        one("clone3_fallback_status",
+            cw == cpid ? (long)((cst >> 8) & 0xff) : -1);
+    }
+
     /* linkat EPERM under a guest seccomp filter must take the adaptive
      * link2symlink fallback when -L is active, not surface EPERM. */
     one("linkat_eperm_fallback",
@@ -412,6 +454,11 @@ want "openat2_safe_copy_valid=111"
 want "close_range_many_prepare=0"
 want "close_range_many=0"
 want "close_range_many_left=0"
+want "clone3_plain=0"
+want "clone3_plain_status=43"
+want "clone3_enosys=-38"
+want "clone3_fallback=0"
+want "clone3_fallback_status=42"
 }
 
 # Exercise both dispatch tiers: SVCSIG and svc_patch (dynamic guests with preload).
@@ -443,4 +490,4 @@ if [ "$fail" -ne 0 ]; then
     printf '%s\n' "$out_no" >&2
     exit 1
 fi
-echo "fallback_runtime: PASS (runtime ENOSYS fallbacks: openat2, renameat2, statx, access/chmod, close_range; EPERM: linkat/link2symlink)"
+echo "fallback_runtime: PASS (handler fallbacks: openat2, renameat2, statx, access/chmod, close_range; clone3 under -k: plain translation, set_tid ENOSYS, legacy clone; linkat/link2symlink)"

@@ -161,6 +161,25 @@ printf '%s\n' "$out" |
 printf '%s\n' "$out" |
     grep -Eq '"netlink_audit":"(ok|eperm|enosys|fail:[0-9]+)"(,|\})' ||
     fail "probe JSON lacks netlink_audit status: $out"
+# Additive kernel-release shim fields: default-off reports compat_uname=0 and
+# an empty release; -k opts in and reports the escaped uts_release string.
+printf '%s\n' "$out" |
+    grep -Eq '"compat_uname":0,"kernel_release":""(,|\})' ||
+    fail "probe JSON default lacks compat_uname=0/kernel_release empty: $out"
+out_krel=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe -k 6.6.0-test \
+    2>"$TD/probe-krel.err") ||
+    fail "probe -k rc=$?: $(cat "$TD/probe-krel.err")"
+no_probe_rt_leftover "--probe -k"
+printf '%s\n' "$out_krel" |
+    grep -Eq '"compat_uname":1,"kernel_release":"6\.6\.0-test"(,|\})' ||
+    fail "probe JSON -k lacks compat_uname=1/kernel_release: $out_krel"
+out_krelq=$(FP_TMP_DIR="$PROBE_TMP" "$FP" --probe -k '6.6.0-"q"' \
+    2>"$TD/probe-krelq.err") ||
+    fail "probe -k quoted rc=$?: $(cat "$TD/probe-krelq.err")"
+no_probe_rt_leftover "--probe -k quoted"
+printf '%s\n' "$out_krelq" |
+    grep -Fq '"compat_uname":1,"kernel_release":"6.6.0-\"q\""' ||
+    fail "probe JSON kernel_release is not JSON-escaped: $out_krelq"
 # Overlay upper is wired into probe cfg without materializing anything:
 # symlink round-trip runs in the existing upper dir and leaves no artifact.
 mkdir -p "$TD/upper" || fail "mkdir probe upper"
