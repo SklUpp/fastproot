@@ -286,6 +286,19 @@ int main(void)
     scratch_drop_pool();
     ENDCASE();
 
+    CASE("rlimit-as-forced-min-slots");
+    scratch_drop_pool();
+    scratch_getrlimit_ret = 0;
+    /* budget = 2MiB; budget/stride ~= 10 < 16: filter selects nothing. */
+    scratch_as_cur = 8UL * 1024UL * 1024UL;
+    scratch_mmap_calls = 0;
+    EXPECT(fp_scratch_init() == 0);
+    EXPECT(g_scratch_max_slots == 16);
+    EXPECT(scratch_mmap_calls == 1);
+    EXPECT(g_scratch_hi - g_scratch_lo == 16U * g_scratch_stride);
+    scratch_drop_pool();
+    ENDCASE();
+
     CASE("rlimit-as-infinite-keeps-legacy");
     scratch_drop_pool();
     scratch_getrlimit_ret = 0;
