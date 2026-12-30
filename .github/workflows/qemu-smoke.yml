@@ -1,0 +1,129 @@
+name: qemu-smoke
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - src/loader.c
+      - src/trap.c
+      - src/scratch.c
+      - src/svc_patch.c
+      - src/launcher_bpf.c
+      - src/clone.c
+      - src/guest_mem.c
+      - scripts/ci-qemu-test.sh
+      - Makefile
+      - 'include/**'
+      - .github/workflows/release.yml
+      - .github/workflows/qemu-smoke.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - src/loader.c
+      - src/trap.c
+      - src/scratch.c
+      - src/svc_patch.c
+      - src/launcher_bpf.c
+      - src/clone.c
+      - src/guest_mem.c
+      - scripts/ci-qemu-test.sh
+      - Makefile
+      - 'include/**'
+      - .github/workflows/release.yml
+      - .github/workflows/qemu-smoke.yml
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and kernel dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld make file qemu-system-arm cpio gzip curl \
+            bc flex bison libssl-dev libelf-dev python3
+
+      # The Makefile has no static launcher target, so bin/fastproot links
+      # the runner's glibc; scripts/ci-qemu-test.sh copies the host
+      # ld-linux-aarch64.so.1 + libc.so.6 closure reported by ldd into the
+      # Alpine initramfs.
+      - name: Build fastproot
+        run: make clean && make
+
+      - name: Cache QEMU test kernels
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/qemu-kernels
+          key: qemu-kernels-arm64-4.4.302-4k-no-xmem-6.12.1-16k-v3
+
+      - name: Build QEMU test kernels
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qemu-kernels" "$RUNNER_TEMP/kernel-src"
+          # Pinned kernel.org source tarballs.  Linux 4.4 LTS with 4 KiB
+          # pages and CONFIG_CROSS_MEMORY_ATTACH disabled; Linux 6.12 LTS
+          # with CONFIG_ARM64_16K_PAGES=y.
+          curl -fsSL -o "$RUNNER_TEMP/kernel-src/linux-4.4.302.tar.xz" \
+            https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
+          tar -C "$RUNNER_TEMP/kernel-src" -xf "$RUNNER_TEMP/kernel-src/linux-4.4.302.tar.xz"
+          K44="$RUNNER_TEMP/kernel-src/linux-4.4.302"
+          # binutils >= 2.41 (Ubuntu 24.04) rejects the legacy
+          # `.section "...", #alloc, #execinstr` flag spelling in
+          # arch/arm64/mm/proc.S ("junk at end of line ... '#'").
+          # The quoted "ax" form is identical (alloc + execinstr).
+          sed -i 's/\.section ".text.init", #alloc, #execinstr/.section ".text.init", "ax"/' \
+            "$K44/arch/arm64/mm/proc.S"
+          grep -q '.section ".text.init", "ax"' "$K44/arch/arm64/mm/proc.S"
+          make -C "$K44" ARCH=arm64 defconfig
+          "$K44/scripts/config" --file "$K44/.config" \
+            --disable CROSS_MEMORY_ATTACH \
+            --enable SECCOMP --enable SECCOMP_FILTER \
+            --enable DEVTMPFS --enable DEVTMPFS_MOUNT
+          make -C "$K44" ARCH=arm64 olddefconfig
+          ! grep -q '^CONFIG_CROSS_MEMORY_ATTACH=y' "$K44/.config"
+          for opt in SECCOMP SECCOMP_FILTER DEVTMPFS DEVTMPFS_MOUNT; do
+            grep -q "^CONFIG_${opt}=y\$" "$K44/.config" ||
+              { echo "4.4 config missing CONFIG_${opt}=y" >&2; exit 1; }
+          done
+          # GCC >= 10 defaults to -fno-common; Linux 4.4's host dtc-lexer
+          # defines yylloc in two objects and fails to link with olddefconfig
+          # Image without -fcommon.
+          make -C "$K44" ARCH=arm64 HOSTCFLAGS=-fcommon -j"$(nproc)" Image
+          cp "$K44/arch/arm64/boot/Image" "$RUNNER_TEMP/qemu-kernels/Image-4.4"
+
+          curl -fsSL -o "$RUNNER_TEMP/kernel-src/linux-6.12.1.tar.xz" \
+            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.1.tar.xz
+          tar -C "$RUNNER_TEMP/kernel-src" -xf "$RUNNER_TEMP/kernel-src/linux-6.12.1.tar.xz"
+          K612="$RUNNER_TEMP/kernel-src/linux-6.12.1"
+          make -C "$K612" ARCH=arm64 defconfig
+          "$K612/scripts/config" --file "$K612/.config" \
+            --disable ARM64_4K_PAGES --enable ARM64_16K_PAGES \
+            --enable SECCOMP --enable SECCOMP_FILTER \
+            --enable DEVTMPFS --enable DEVTMPFS_MOUNT
+          make -C "$K612" ARCH=arm64 olddefconfig
+          grep -q '^CONFIG_ARM64_16K_PAGES=y' "$K612/.config"
+          ! grep -q '^CONFIG_ARM64_4K_PAGES=y' "$K612/.config"
+          for opt in SECCOMP SECCOMP_FILTER DEVTMPFS DEVTMPFS_MOUNT; do
+            grep -q "^CONFIG_${opt}=y\$" "$K612/.config" ||
+              { echo "6.12 config missing CONFIG_${opt}=y" >&2; exit 1; }
+          done
+          make -C "$K612" ARCH=arm64 -j"$(nproc)" Image
+          cp "$K612/arch/arm64/boot/Image" "$RUNNER_TEMP/qemu-kernels/Image-6.12-16k"
+
+      - name: Run headless QEMU tests
+        env:
+          KERNEL_44: ${{ runner.temp }}/qemu-kernels/Image-4.4
+          KERNEL_612: ${{ runner.temp }}/qemu-kernels/Image-6.12-16k
+          CC: clang
+        run: bash scripts/ci-qemu-test.sh
