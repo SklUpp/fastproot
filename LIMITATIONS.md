@@ -93,6 +93,11 @@ where it exists; `--` options are accepted only as documented.
 - **Coverage.** `llvm-cov` gates only the unit layer; the launcher installs
   seccomp and loader/preload cannot link `libclang_rt`. Golden, security,
   fallback and workload suites cover the remaining paths unsanitized.
+- **`--probe` fields.** The authoritative list of `--probe` JSON fields and
+  expected values is `tests/probe_test.sh`; this document does not enumerate
+  them. Field values can be unavailable or `unknown` when the corresponding
+  measurement cannot run (for example `dir_epoch` when the loader probe
+  fails), so consumers must tolerate degraded values on failure paths.
 
 ## Filesystem and paths
 
@@ -196,6 +201,16 @@ where it exists; `--` options are accepted only as documented.
   reconstruct bind-parent/`/dev` entries from `/proc/self/fd`; fds
   `>= FP_DIRFD_SAFE_SZ` (4096) route through the same reconstruction path.
   Only synthetic tmp-dir-backed bind parents are not reconstructed after exec.
+- **Directory-cache epoch sharing.** `g_dir_epoch` is backed by a `MAP_SHARED`
+  page in the launch's private `rt_dir` (`.fp-dir-epoch`), so processes from
+  the same launch (same runtime directory) share dircache/fdcache
+  invalidation; independent launches get separate runtime directories and do
+  not share epochs (except rootfs=`/` mode, where `rt_dir` reuses the shared
+  `tmp_dir`, so the `MAP_SHARED` epoch is shared across such launches). If the
+  shared page cannot be created or mapped, the epoch
+  falls back to a process-local word and dircache/fdcache use is disabled
+  (fail-safe, slower path walk). `--probe` reports the mode as `dir_epoch`
+  (`shm` or `local`).
 - **`close(2)` bookkeeping.** Tier 0 by default. `--track-close` traps close
   and invalidates guest fd/vdir/pin state. Without it, a long-lived guest that
   closes and reuses a tracked fd can see stale cache hints until the next

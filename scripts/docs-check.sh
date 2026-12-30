@@ -186,6 +186,77 @@ done <<EOF
 $md_list
 EOF
 
+# --- documented source/test inventories vs tree ---
+
+# Backticked src/*.c|*.S basenames inside ARCHITECTURE.md section 5.
+arch_src=$(
+    awk '
+        /^##[[:space:]]+5\./ { inside = 1; next }
+        inside && /^##[[:space:]]/ { exit }
+        inside { print }
+    ' ARCHITECTURE.md |
+        grep '^|' |
+        grep -oE '`src/[^`/]+\.(c|S)`' |
+        sed -e 's/^`//' -e 's/`$//' -e 's#^src/##' |
+        sort -u
+)
+if [ -z "$arch_src" ]; then
+    err "ARCHITECTURE.md §5: no src/*.c|*.S backticks extracted from table rows (heading/format changed?)"
+else
+    {
+        for f in src/*.c src/*.S; do
+            [ -f "$f" ] || continue
+            printf '%s\n' "${f#src/}"
+        done
+    } | sort -u >"$tmp"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! printf '%s\n' "$arch_src" | grep -qxF -- "$f"; then
+            err "ARCHITECTURE.md §5 omits src/$f (file exists in tree)"
+        fi
+    done <"$tmp"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! grep -qxF -- "$f" "$tmp"; then
+            err "ARCHITECTURE.md §5 lists src/$f (file does not exist in tree)"
+        fi
+    done <<EOF
+$arch_src
+EOF
+fi
+
+# Backticked tests/unit/test_*.c basenames in tests/ENVIRONMENTS.md table rows.
+env_tests=$(
+    grep '^|' tests/ENVIRONMENTS.md |
+        grep -oE '`(tests/unit/)?test_[A-Za-z0-9_]+\.c`' |
+        sed -e 's/^`//' -e 's/`$//' -e 's#^tests/unit/##' |
+        sort -u
+)
+if [ -z "$env_tests" ]; then
+    err "tests/ENVIRONMENTS.md: no test_*.c backticks extracted from table rows (format changed?)"
+else
+    {
+        for f in tests/unit/test_*.c; do
+            [ -f "$f" ] || continue
+            printf '%s\n' "${f##*/}"
+        done
+    } | sort -u >"$tmp"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! printf '%s\n' "$env_tests" | grep -qxF -- "$f"; then
+            err "tests/ENVIRONMENTS.md omits tests/unit/$f (file exists in tree)"
+        fi
+    done <"$tmp"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! grep -qxF -- "$f" "$tmp"; then
+            err "tests/ENVIRONMENTS.md lists tests/unit/$f (file does not exist in tree)"
+        fi
+    done <<EOF
+$env_tests
+EOF
+fi
+
 # --- man page options vs --help ---
 
 if [ ! -f bin/fastproot ]; then
