@@ -157,7 +157,24 @@ AOSP поддерживает userspace для 16 KiB начиная с лини
 - Altstack-порог (`4096..24576`) оставлен как есть: 16 KiB altstack
   классифицируется как tight, это поведение/скорость, не корректность.
 
-## 5. Политики Android
+## 5. BTI (Branch Target Identification)
+
+`HWCAP2_BTI` — бит 17 (`1 << 17`) в `AT_HWCAP2`, а не в `AT_HWCAP`.
+Устройство и ядро с BTI и гость, собранный с `-mbranch-protection=bti`
+(GNU property `AARCH64_FEATURE_1_BTI`, landing pads `bti`), поддерживаются и
+проверяются в CI: QEMU Linux 6.12 16 KiB с `-cpu max`, проба
+`tests/bti_probe.c` под fastproot по умолчанию, с `--no-svc-patch` и с
+`--wx-so-fallback` (маркер `FP_QEMU_BTI_PASS`; на профиле 4.4 —
+`FP_QEMU_BTI_SKIP`).
+
+Политика сборки fastproot: собственные бинарники (`bin/fastproot`,
+`fastproot-loader`, `libfp_preload.so`) собираются с
+`-mbranch-protection=none` намеренно — без `pac-ret` из-за ручных
+asm-переходов (gate/SIGSYS/relay) и совместимости с Linux 4.4. Строгое
+принуждение BTI для `LD_PRELOAD`-библиотеки (`libfp_preload.so`) не
+заявляется: она не является BTI-ELF и маппится без `PROT_BTI`.
+
+## 6. Политики Android
 
 - **SELinux / vendor.** `/proc/uptime` (и на том же семействе `/proc/stat`,
   `/proc/loadavg`) может быть `EACCES` для app uid; `--fake-proc-stat=on`
@@ -180,7 +197,7 @@ AOSP поддерживает userspace для 16 KiB начиная с лини
   бинарников из `app_data_file`; для APK нужен проверенный путь через
   `nativeLibraryDir`/`libddexec` (пока не E2E).
 
-## 6. Как проверить устройство
+## 7. Как проверить устройство
 
 ```sh
 bash tests/kernel_probe.sh

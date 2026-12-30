@@ -4,6 +4,15 @@ These probes are **manual-only**: they are not wired into CI, `tests/run_all.sh`
 or any Makefile target. Each file's header comment documents its build and run
 recipe; commands below assume the repository root as the working directory.
 
+- `android_physical_run.sh` — device-side, manual-only runner for
+  `docs/how-to/android-physical-checklist.md` P1–P6 on a physical
+  Android/Termux host (metadata, raw `kernel_probe.sh`, fastproot
+  `--probe`/`--doctor`, `/proc/uptime` states, exec-mapping and
+  `--wx-so-fallback` smoke, BTI auxval/guest ELF, `readelf` `p_align`). It is
+  never invoked by CI; failures are recorded in the report and do not abort
+  the run. Requires a guest rootfs and a built `bin/fastproot`.
+  `bash tests/manual/android_physical_run.sh --root "$PREFIX/var/lib/proot-distro/installed-rootfs/debian"`
+  (optional `--out FILE`, default stdout; `FP=/path/to/fastproot` overrides).
 - `w2_fast_probe.sh` — launcher probes for `--probe`, `--help`, `--version`,
   `--wx-so-fallback`, and (when `FP_ROOT` is set) guest `/proc` and `.fp-ux-*`
   pruning checks. Requires a built `bin/fastproot` (or set `FP`). Optional
