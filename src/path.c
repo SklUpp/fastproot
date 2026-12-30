@@ -1114,6 +1114,13 @@ static int fdcache_pin(const char *guest_dir, size_t n, const char *host_dir,
         __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
         return -1;
     }
+    /* Drain lock-timeout poisons an unlocked slot; a pin past the blocks check
+     * must not publish an fd the in-flight close_range would then reclaim. */
+    if (__atomic_load_n(&e->poisoned, __ATOMIC_ACQUIRE)) {
+        fp_sc1(FP_NR_close, hfd);
+        __atomic_store_n(&e->lock, 0U, __ATOMIC_RELEASE);
+        return -1;
+    }
     e->epoch = epoch;
     e->hash = h;
     e->dirfd = (int)hfd;

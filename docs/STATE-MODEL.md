@@ -132,9 +132,13 @@ across exec. *Loader restart* — the loader is entered again through
   orphaned, never closed. A non-`CLOEXEC` `close_range` covering fds `>= 8192`
   increments `g_fdcache_blocks` before the sweep and clears it after the
   kernel/`/proc/self/fd` close: pin lookups check it under the slot lock and
-  fall back when nonzero, while the sweep holds both safecopy/ro locks, waits
-  (bounded) for each busy slot and in-flight `refs` before closing pins, so no
-  borrowed dirfd can be closed and reused mid-syscall. `close(2)` is Tier 0
+  the insert path rechecks `poisoned`, falling back when either is set. The
+  sweep attempts the owner-tagged safecopy/ro locks (acquire may return 0 on
+  self-reentry/timeout) and drains each slot lock and in-flight `refs` with a
+  bounded spin. Mid-syscall protection is therefore best-effort: on a drain
+  timeout the slot is poisoned while the kernel close may still reclaim an
+  in-flight borrowed dirfd, with correctness relying on the consumers'
+  `EBADF`/`ENOTDIR` fallbacks in `trap.c`. `close(2)` is Tier 0
   unless `--track-close` (H5).
 - **Virtual directories.** `g_vdirs[64]` tracks directory fds on bind-parent,
   `/dev` synthetic, or `--overlay` paths, with `fp_vdir_*` serialized by

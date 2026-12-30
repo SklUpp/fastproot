@@ -676,7 +676,6 @@ static void t_fdcache_close_range(void)
         EXPECT(pfd > 0);
         EXPECT(pslot >= 0);
         fp_fdcache_release(pslot);
-        int pfd_old = pfd;
         /* close_range blocks new pins across the sweep + kernel close; a
          * concurrent resolve must fall back to the full host path. */
         fp_dircache_close_range_begin();
@@ -700,7 +699,6 @@ static void t_fdcache_close_range(void)
         EXPECT(fp_translate_clean_fd(FP_AT_FDCWD, "/a/x", h, g, &pfd, &pslot,
                                      &base, ts) == 1);
         EXPECT(pfd > 0);
-        EXPECT(pfd != pfd_old);
         EXPECT(pslot >= 0);
         fp_fdcache_release(pslot);
     }
