@@ -537,6 +537,12 @@ static inline int fp_strncmp(const char *a, const char *b, size_t n) {
     return 0;
 }
 
+/* Clamp an rlim_t value (u64 on aarch64) into the launcher's u32 fd limit.
+ * RLIM_INFINITY (~0ULL) saturates to UINT32_MAX rather than wrapping small. */
+static inline uint32_t fp_clamp_u32(uint64_t v) {
+    return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
 static inline char *fp_strcpy(char *dst, const char *src) {
     size_t i = 0;
     while ((dst[i] = src[i]) != '\0') i++;

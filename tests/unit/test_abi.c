@@ -119,7 +119,15 @@ int main(void)
     _Static_assert(sizeof(struct fp_statfs) == 120, "fp_statfs size");
     _Static_assert(__builtin_offsetof(struct fp_statfs, f_flags) == 80,
                    "fp_statfs f_flags offset");
+    /* rlim_t -> u32 must saturate; RLIM_INFINITY (~0ULL) maps to UINT32_MAX. */
+    if (fp_clamp_u32(0) != 0 || fp_clamp_u32(4096) != 4096 ||
+        fp_clamp_u32((uint64_t)UINT32_MAX) != UINT32_MAX ||
+        fp_clamp_u32((uint64_t)UINT32_MAX + 1) != UINT32_MAX ||
+        fp_clamp_u32(UINT64_MAX) != UINT32_MAX) {
+        printf("FAIL abi-headers: fp_clamp_u32 did not saturate at UINT32_MAX\n");
+        return 1;
+    }
     printf("PASS abi-headers (all static asserts held at compile time)\n");
-    printf("SUMMARY abi: cases 1 pass / 0 fail, checks 2 (0 failed)\n");
+    printf("SUMMARY abi: cases 1 pass / 0 fail, checks 3 (0 failed)\n");
     return 0;
 }
