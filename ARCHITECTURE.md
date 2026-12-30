@@ -126,12 +126,17 @@ ABI отвергается загрузчиком; `--probe` экспортир�
 
 | Блок | Файлы | Ответственность |
 |---|---|---|
-| Лаунчер | `src/fastproot.c` | CLI, bind-сортировка, snapshot, `FpConfig`, seccomp BPF, fork/exec, сигналы, временные каталоги, `--probe`, `--doctor` |
+| Лаунчер | `src/fastproot.c` | CLI и разбор аргументов, bind-сортировка, `FpConfig`, fork/exec, сигналы и subreaper, временные/`rt_dir`-каталоги и очистка |
+| BPF и диагностика лаунчера | `src/launcher_bpf.c`, `src/launcher_probe.c` | seccomp BPF (Tier 0 allowlist, gate check, ранний `ioctl`); gate page, `--probe` JSON, `--doctor` |
+| Снимки и diff | `src/launcher_snap.c` | полный userspace-снимок (`--ephemeral`/`--upper`), `--diff` и overlay-diff, hardlink/xattr |
 | Загрузчик | `src/loader.c`, `src/loader_entry.S` | static PIE relocation, `FP_GATE_ADDR`, ELF/`PT_INTERP`/BSS, стек/auxv, `SIGSYS`, `svc`-патч |
 | Trap runtime | `src/trap.c`, `src/scratch.c`, `src/vdir.c`, `src/sock_unix.c`, `src/fake_proc.c`, `src/ro_bind.c`, `src/cred.c` | диспетчеризация `SIGSYS`, path/syscall policy, `/dev`, vfork; scratch-пул, dirfd-identity, unix-сокеты, синтез `/proc`, `:ro`-реестр, fake-id |
+| Trap helpers | `src/clone.c`, `src/dents.c`, `src/guest_mem.c`, `src/sigframe.c` | `clone3`/vfork snapshot и altstack-пул, `getdents64` фильтрация и overlay-слияние, проверка/safe-copy гостевой памяти, arm64 signal-frame `extra_context` |
+| DAC и l2s | `src/dac.c`, `src/l2s.c` | fake-id0 `CAP_DAC_OVERRIDE` (eligibility, widen-slots, EACCES retry); link2symlink verdict-кэш, конвертация и GC backing-файлов |
+| Overlay | `src/overlay.c` | userspace lazy overlay `--overlay=DIR`: copy-up, whiteouts, per-thread режим записи |
 | Path engine | `src/path.c` | `guest↔host`, bind-ы, кэши, `compat_fallback_host`, l2s-развёртка |
 | SVC patcher | `src/svc_patch.c` | скан `PT_LOAD/PF_X`, relay, Build-ID-кэш |
-| Preload | `src/preload.c` | freestanding `libfp_preload.so` |
+| Preload | `src/preload.c`, `src/preload_shm.c` | freestanding `libfp_preload.so`; файловая эмуляция SysV SHM под гостевым `/dev/shm` (ADR 0010) |
 | Конфиг/диагностика | `include/fp_config.h`, `fp_runtime.h`, `fp_limits.h`, `fp_diag.h`, `fp_nr_table.h`, `fp_sys.h`, `src/features.c`, `src/nr_policy.c` | ABI, лимиты, nr-политика, probe и keyed/JSON-диагностика |
 
 ## 6. Android-приложение

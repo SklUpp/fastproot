@@ -1,7 +1,7 @@
 # Current project state
 
-Snapshot: 2026-12-28. HEAD at snapshot time: `e244462`
-(plus the waves 2–5 integration commits). Branch: `main`, pushed to origin.
+Snapshot: 2026-12-30. HEAD at snapshot time: `53ee9ef`
+(plus post-wave phase merges; see Completed waves). Branch: `main`, pushed to origin.
 
 ## What fastproot is
 
@@ -56,7 +56,7 @@ through the kernel and the parent snapshot restores guest cwd);
 `stack_blk` alignment in `exec_build_and_run` (already aligned and
 bounds-checked).
 
-## Verification at snapshot
+## Verification at previous snapshot (`e244462`)
 
 - Local: `make all`, `make unit`, `make lint`, `make docs-check`,
   `git diff --check`, `tests/negative_runtime.sh`, all runtime suites
@@ -134,6 +134,21 @@ bounds-checked).
   SysV SHM roundtrip probe. QEMU boot and GSI Bionic probe are
   CI-executed only (see `scripts/ci-qemu-test.sh`,
   `scripts/ci-bionic-probe.sh`).
+- Module split refactors (R1–R4, T1–T6): launcher split into
+  `launcher_bpf.c`/`launcher_snap.c`/`launcher_probe.c`, trap split into
+  `guest_mem.c`/`l2s.c`/`dac.c`/`clone.c`/`dents.c`/`overlay.c`/`sigframe.c`,
+  SysV SHM extracted into `preload_shm.c`, shared ARM64 I-cache header; test
+  scripts split into sourced fragments (golden/negative suites).
+- Post-W2–W5 hardening (P1–P6 and fastproot9 phases 0–3): cross-process
+  `dir_epoch` SHM with `--probe`/`--doctor` reporting, streaming maps and
+  safe ELF handling, overlay thread-slot cooldown/slotless unbind and
+  mode-12 fd identity, `RLIMIT_AS`-aware scratch/brk ladders, `close_range`
+  FD protection and fdcache poison rechecks, `rlim_nofile` saturation and
+  `fp-rootfs` lock-release quarantine, proc overflow flag/loader vector
+  caps/svc restore recovery, `openat2` size/tail validation,
+  `NETLINK_AUDIT` kernel-first and `io_uring` exact-`ENOSYS`, bind dircache
+  invalidation and hashed short leaf for overlong `AF_UNIX`; edge-case
+  battery and QEMU 4.4/6.12-16K smoke jobs.
 
 ## Location
 
