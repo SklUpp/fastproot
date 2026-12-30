@@ -23,6 +23,16 @@ expect_rc "wave1 dircache warm-pin fork invalidation" 0 \
     "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$WROOT" \
     /w1_dircache_probe warm
 
+# Sibling exec descendant visibility: rename a->b is the shared-epoch stale-pin
+# discriminator; bind/unlink /work/dir/sock are visibility-only regression checks.
+SROOT="$TD/dircache_sib_root"
+mkdir -p "$SROOT/work/dir/a"
+printf 'XORIG\n' > "$SROOT/work/dir/a/x"
+cp "$TD/w1_dircache_probe" "$SROOT/w1_dircache_probe"
+expect_rc "wave1 dircache sibling exec rename epoch visibility + bind/unlink visibility" 0 \
+    "$FP" --clean-env -0 -k 6.6.0-fastproot -r "$SROOT" \
+    /w1_dircache_probe sib
+
 # Concurrent first-start: 8 processes init dir epoch in fresh rt dirs; no
 # crash/SIGBUS and cross-process invalidation still works.
 RACE_N=8
