@@ -705,20 +705,65 @@ static void __attribute__((noinline)) publish_sites(FpSvcSite *sites, size_t n,
             for (size_t k = i; k < j; k++)
                 *sites[k].site = sites[k].branch;
             fp_icache_flush((char *)pg, (char *)run_end);
-            fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
+            if (fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg),
+                       (long)restore_prot) != 0) {
+                /* Restore failed and may have partially applied: some pages
+                 * can already be RX. Re-acquire the whole RW window before
+                 * direct-storing pristine SVC words, so no store can fault on
+                 * an RX page. If the window cannot be re-acquired, rewrite
+                 * through /proc/self/mem, which ignores page protection.
+                 * Sites on pages still RX keep their working branch when even
+                 * that fails; any site left SVC falls back to the trap path. */
+                int can_direct = fp_sc3(FP_NR_mprotect, (long)pg,
+                                        (long)(run_end - pg),
+                                        FP_PROT_READ | FP_PROT_WRITE) == 0;
+                if (can_direct) {
+                    for (size_t k = i; k < j; k++)
+                        *sites[k].site = AARCH64_SVC_0;
+                    fp_icache_flush((char *)pg, (char *)run_end);
+                } else {
+                    if (mem < 0)
+                        mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD,
+                                     (long)"/proc/self/mem",
+                                     FP_O_RDWR | FP_O_CLOEXEC, 0);
+                    if (mem >= 0) {
+                        uint32_t svc = AARCH64_SVC_0;
+                        for (size_t k = i; k < j; k++) {
+                            long w = fp_sc4(FP_NR_pwrite64, mem,
+                                            (long)&svc, sizeof(uint32_t),
+                                            (long)(uintptr_t)sites[k].site);
+                            if (w == sizeof(uint32_t))
+                                fp_icache_flush((char *)sites[k].site,
+                                                (char *)(sites[k].site + 1));
+                        }
+                    }
+                }
+                /* One retry; still-safe end states: RX with SVC or working
+                 * branch, or RW with SVC. */
+                (void)fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg),
+                             (long)restore_prot);
+            }
         } else {
-            /* mprotect may have partially applied; drop W again. */
-            fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg), (long)restore_prot);
-            if (mem < 0)
-                mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
-                             FP_O_RDWR | FP_O_CLOEXEC, 0);
-            if (mem >= 0) {
-                for (size_t k = i; k < j; k++) {
-                    long w = fp_sc4(FP_NR_pwrite64, mem, (long)&sites[k].branch,
-                                    sizeof(uint32_t), (long)(uintptr_t)sites[k].site);
-                    if (w == sizeof(uint32_t))
-                        fp_icache_flush((char *)sites[k].site,
-                                        (char *)(sites[k].site + 1));
+            /* mprotect may have partially applied; drop W again (retry once).
+             * If the range cannot be proven restored, leave sites pristine. */
+            long rrc = fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg),
+                              (long)restore_prot);
+            if (rrc != 0)
+                rrc = fp_sc3(FP_NR_mprotect, (long)pg, (long)(run_end - pg),
+                             (long)restore_prot);
+            if (rrc == 0) {
+                if (mem < 0)
+                    mem = fp_sc4(FP_NR_openat, FP_AT_FDCWD, (long)"/proc/self/mem",
+                                 FP_O_RDWR | FP_O_CLOEXEC, 0);
+                if (mem >= 0) {
+                    for (size_t k = i; k < j; k++) {
+                        long w = fp_sc4(FP_NR_pwrite64, mem, (long)&sites[k].branch,
+                                        sizeof(uint32_t),
+                                        (long)(uintptr_t)sites[k].site);
+                        if (w == sizeof(uint32_t))
+                            fp_icache_flush((char *)sites[k].site,
+                                            (char *)(sites[k].site + 1));
+                    }
                 }
             }
         }

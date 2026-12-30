@@ -329,12 +329,14 @@ static int guest_string_check(uintptr_t ptr, size_t *len_out,
     return -FP_E2BIG;
 }
 
+#define FP_GUEST_VECTOR_MAX 131072U
+
 static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
                               int prefix_only) {
     if (!vec) return 0;
     size_t pagesz = g_page_size ? (size_t)g_page_size : 4096;
     uintptr_t ptrs[64];
-    for (size_t i = 0; i < 131072; ) {
+    for (size_t i = 0; i < FP_GUEST_VECTOR_MAX; ) {
         uintptr_t slot = vec + i * sizeof(uintptr_t);
         if (slot < vec) return -FP_EFAULT;
         size_t off = (size_t)(slot & (pagesz - 1));
@@ -346,7 +348,7 @@ static int guest_vector_check(uintptr_t vec, char *chunk, size_t chunk_sz,
         } else {
             size_t fit = page_rem / sizeof(uintptr_t);
             if (batch > fit) batch = fit;
-            if (batch > 131072 - i) batch = 131072 - i;
+            if (batch > FP_GUEST_VECTOR_MAX - i) batch = FP_GUEST_VECTOR_MAX - i;
         }
         if (guest_read_mem(ptrs, slot, batch * sizeof(uintptr_t)) != 0)
             return -FP_EFAULT;
@@ -954,10 +956,26 @@ long fp_exec_in_process(const char *user_path, char *const argv[], char *const e
         user_path = path_copy;
     }
 
+    /* Count with the same cap guest_vector_check enforced: the guest can
+     * mutate argv/envp after the check (TOCTOU), so never scan unbounded. */
     int argc_orig = 0;
-    while (argv && argv[argc_orig]) argc_orig++;
+    if (argv) {
+        while (argc_orig < (int)FP_GUEST_VECTOR_MAX && argv[argc_orig])
+            argc_orig++;
+        if (argc_orig >= (int)FP_GUEST_VECTOR_MAX) {
+            fp_scratch_release_restore(s, prev);
+            return -FP_E2BIG;
+        }
+    }
     int envc_orig = 0;
-    while (envp && envp[envc_orig]) envc_orig++;
+    if (envp) {
+        while (envc_orig < (int)FP_GUEST_VECTOR_MAX && envp[envc_orig])
+            envc_orig++;
+        if (envc_orig >= (int)FP_GUEST_VECTOR_MAX) {
+            fp_scratch_release_restore(s, prev);
+            return -FP_E2BIG;
+        }
+    }
 
     char *arg_pool = s->stack_pad;
     size_t arg_pool_sz = sizeof(s->stack_pad);
