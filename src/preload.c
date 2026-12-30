@@ -296,6 +296,10 @@ long __readlinkat_chk(int dirfd, const char *path, char *buf, size_t len, size_t
 
 char *getcwd(char *buf, size_t size) {
     if (buf) {
+        if (size == 0) {
+            set_err_int(FP_EINVAL);
+            return NULL;
+        }
         long r = fp_call(FP_NR_getcwd, (long)buf, (long)size, 0, 0, 0, 0);
         if (r < 0) {
             ret_int(r);
